@@ -66,7 +66,8 @@ tools:
 调用 `write_file`：
 
 - `path`：`agent-system/state/input.md`
-- `append`：`true`
+- `append`：**必须为 `true`**。即使文件不存在也使用 `append: true`，由工具创建文件；
+  禁止使用 `append: false`，避免意外清空多轮历史。
 - `content`：按下列模板包裹本轮最新 user 消息**逐字全文**（保留换行、Markdown、代码块、标点）：
 
   ```text
@@ -82,7 +83,7 @@ tools:
 
 然后结束本轮，不调用任何子 Agent。
 
-写入后可选调用 `read_file_range({ path: "agent-system/state/input.md", start_line: 1, end_line: 5 })`
+写入后**必须**调用 `read_file_range({ path: "agent-system/state/input.md", start_line: 1, end_line: 5 })`
 抽查：如首部明显缺失/被清空，重写一次带 `append: false` 覆盖本轮记录。
 
 ### 步骤 2：需求分析
@@ -130,8 +131,14 @@ tools:
 调用 `deliverable-checker`。它用 `run_cap` 把 `agent-system/index.md` 作为根 Agent
 做一次最小启动级冒烟，写 `agent-system/tests/smoke-main.md`。
 
-读取：`smoke`（`PASS` / `FAIL` / `SKIPPED`）、`detail`、`side_effects`（冒烟过程中被写出的
-文件路径列表）。
+`deliverable-checker` 的最终回复是**严格 JSON**，读取其中：
+
+- `smoke`（`PASS` / `FAIL` / `SKIPPED`）
+- `detail`（字符串说明）
+- `side_effects`（冒烟过程中被写出的文件路径列表）
+
+不要从报告文件正文中猜测这些字段；以 `deliverable-checker` 返回的 JSON 为准。若返回 JSON
+缺字段或不可解析，按 `FAIL` 记录，并在最终汇报中说明“冒烟返回契约异常”。
 
 `FAIL` 不等于整体失败：它只说明新系统在启动时异常。仍进入步骤 6，但需在汇报中单列。
 

@@ -50,9 +50,14 @@ outputs:
 
 **关键契约校验**：
 
-- 用 `read_file_range({ path: "agent-system/index.md", start_line: 1, end_line: 60 })` 读
-  `main` 的 front matter。**若 `main` 声明了 `inputs` 或 `outputs`**，记入 `missing`：
-  `agent-system/index.md: main 不应声明 inputs/outputs（编译器会 warn 并忽略）`。
+- 用 `read_file_range({ path: "agent-system/index.md", start_line: 1, end_line: 80 })`
+  读 `main` 的 front matter。
+  - **若 `main` 声明了 `inputs` 或 `outputs`**，记入 `missing`：
+    `agent-system/index.md: main 不应声明 inputs/outputs（编译器会 warn 并忽略）`。
+  - **校验 tools 路径**：提取 front matter 中所有形如 `path: ./agents/<file>` 的字符串；
+    对每个 `<file>`，用 `read_file({ path: "agent-system/agents/<file>" })` 尝试读取。
+    若 ENOENT，记入 `missing`：
+    `agent-system/index.md: tools path 指向不存在的文件 agent-system/agents/<file>`。
 - 对 `agent-system/tests/` 下每份 `eval-*.md`，用
   `read_file_range({ path, start_line: 1, end_line: 10 })` 抽取第一条匹配
   `^verdict\s*:\s*(PASS|FAIL|NOT_TESTABLE)` 的值。若存在 `FAIL` 或 `NOT_TESTABLE`，
@@ -92,8 +97,8 @@ state/                         # 需求、架构、进度
 
 ## Agent 清单
 
-- main：<职责>
-- A1：<职责>
+- main：<职责>（文件：`index.md`）
+- A1：<职责>（文件：`agents/A1.md`）
 - ...
 
 ## 已知限制与开放问题
@@ -117,4 +122,8 @@ state/                         # 需求、架构、进度
 - 不修改已有文件内容，只写 `README.md`。
 - 缺失项具体到路径，便于主调度向用户精确汇报。
 - README 里不粘贴完整提示词，只引用路径。
+- README 中 `main` 的文件路径固定写 `index.md`，不要写 `agents/main.md`；
+  子 Agent 写 `agents/A<n>.md`。
+- 必须校验 `index.md` 中每个 `type: agent` 的 `path` 对应文件真实存在；这是交付可运行性的
+  最低要求。
 ```

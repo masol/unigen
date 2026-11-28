@@ -119,7 +119,7 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
         }
 
         const result = await pTimeout(promise, {
-            milliseconds: 60 * 60 * 1000,
+            milliseconds: 2 * 60 * 60 * 1000,
             fallback: () => {
                 if (this.pendingClarifications.has(uuid)) {
                     this.pendingClarifications.delete(uuid);

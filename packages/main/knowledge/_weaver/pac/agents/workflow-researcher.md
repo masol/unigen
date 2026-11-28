@@ -8,7 +8,7 @@ history: 0
 tools:
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
-  - { type: builtin, id: "mcp::anysearch-mcp-se::search" }
+  - { type: builtin, id: "mcp::anysearch-mcp-se::search", alias: search  }
 ---
 
 # 流程研究员

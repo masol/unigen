@@ -1,92 +1,25 @@
 <!-- 单个 trace 节点 · 显示真实动态内容 -->
 <script lang="ts" module>
-  /**
-   * 将 token 数格式化为紧凑形式：1234 → 1.2k，1234567 → 1.2M。
-   * 放在 module 脚本中，避免递归组件每个实例重复定义。
-   */
-  function formatTokens(n?: number): string {
-    if (!n) return "0";
-    return new Intl.NumberFormat("en-US", {
-      notation: "compact",
-      compactDisplay: "short",
-      maximumFractionDigits: 1,
-    }).format(n);
-  }
-
-  // ── Usage 安全解析 ────────────────────────────────────────
-  // 服务端 usage 对齐 Vercel AI SDK 的 LanguageModelUsage：
-  //   { inputTokens, outputTokens, totalTokens,
-  //     inputTokenDetails:  { noCacheTokens, cacheReadTokens, cacheWriteTokens },
-  //     outputTokenDetails: { textTokens, reasoningTokens } }
-  // 旧历史数据可能残留顶层 reasoningTokens / cachedInputTokens，一并兼容。
-  // 通过 unknown 窄化读取，不依赖 ModelUsage 类型是否已同步。
-  type UsageBag = Record<string, unknown>;
-
-  function asBag(v: unknown): UsageBag | undefined {
-    return v !== null && typeof v === "object" ? (v as UsageBag) : undefined;
-  }
-  function num(v: unknown): number | undefined {
-    return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-  }
-
-  type UsageView = {
-    input?: number;
-    output?: number;
-    total?: number;
-    noCache?: number;
-    cacheRead?: number;
-    cacheWrite?: number;
-    text?: number;
-    reasoning?: number;
-  };
-
-  function readUsage(raw: unknown): UsageView | null {
-    const u = asBag(raw);
-    if (!u) return null;
-
-    const input = num(u.inputTokens);
-    const output = num(u.outputTokens);
-    const total =
-      num(u.totalTokens) ??
-      (input != null && output != null ? input + output : (input ?? output));
-
-    const inDet = asBag(u.inputTokenDetails);
-    const outDet = asBag(u.outputTokenDetails);
-
-    const view: UsageView = {
-      input,
-      output,
-      total,
-      noCache: num(inDet?.noCacheTokens),
-      cacheRead: num(inDet?.cacheReadTokens) ?? num(u.cachedInputTokens),
-      cacheWrite: num(inDet?.cacheWriteTokens),
-      text: num(outDet?.textTokens),
-      reasoning: num(outDet?.reasoningTokens) ?? num(u.reasoningTokens),
-    };
-
-    // 没有任何可展示字段时返回 null，避免空徽章/空面板
-    const hasAny =
-      view.total != null ||
-      view.input != null ||
-      view.output != null ||
-      view.noCache != null ||
-      view.cacheRead != null ||
-      view.cacheWrite != null ||
-      view.text != null ||
-      view.reasoning != null;
-    return hasAny ? view : null;
-  }
+  import {
+    formatTokens,
+    readUsage,
+    type UsageView,
+  } from "$lib/store/local/msg/usage";
 
   /**
    * 将 usage 转成多行文本，作为原生 title。
    *
-   * 为什么不用 bits-ui Tooltip：
-   *   1. 本行可能被 Trace.CollapsibleTrigger（button）包裹，
-   *      使用 Tooltip.Trigger 的默认渲染会产生非法的按钮嵌套；
+   * 为什么不使用 bits-ui Tooltip：
+   *   1. 本行可能被 Trace.CollapsibleTrigger（button）包裹，使用
+   *      Tooltip.Trigger 的默认渲染会产生非法的按钮嵌套；
    *      走 `child` snippet 把 props 展开到 span 上又会引入
    *      "InvalidCharacterError: '=' is not a valid attribute name"，
    *      该错误会打断 Svelte 5 的 effect flush，使整个工作台卡在同步态。
    *   2. 原生 title 由浏览器绘制，无运行时依赖，零风险。
+   *
+   * 说明：
+   *   - usage 数据解析已抽到 `$lib/store/local/msg/usage`，此处只负责
+   *     把数值组织成中文多行文案（UI 专属），刻意不进入 store 层。
    */
   function buildUsageTooltip(view: UsageView): string {
     const lines: string[] = [];

@@ -4,16 +4,19 @@
   import { Button } from "$lib/components/ui/button";
   import type { ChatMessage } from "$lib/store/local/chat.types";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { buildMessageTranscript } from "$lib/store/local/msg/transcript";
   import autoAnimate from "@formkit/auto-animate";
   import {
     IconCheck,
     IconChevronDown,
     IconChevronUp,
+    IconClipboardText,
     IconCopy,
     IconLoader2,
     IconRobot,
     IconTrash,
   } from "@tabler/icons-svelte";
+  import { toast } from "svelte-sonner";
   import TypingDots from "../TypingDots.svelte";
   import { confirmDeleteMessage } from "../confirm.svelte";
   import AgentTrace from "../trace/AgentTrace.svelte";
@@ -21,6 +24,10 @@
   let { message }: { message: ChatMessage } = $props();
 
   let copied = $state(false);
+
+  /** "复制全部"成功态与普通复制独立，避免两个按钮状态串扰。 */
+  let copiedAll = $state(false);
+
   let collapsed = $derived(messageStore.collapsedMessages[message.id] === true);
   let deleting = $derived(messageStore.deletingMessages[message.id] === true);
 
@@ -77,6 +84,26 @@
     navigator.clipboard?.writeText(message.content);
     copied = true;
     setTimeout(() => (copied = false), 1500);
+  }
+
+  /**
+   * 复制完整内容（含 trace 历史 + 正文）。
+   *
+   * 输出格式见 `$lib/store/local/msg/transcript.ts`：结构稳定、时间与
+   * usage 全量保留，方便其它 AI 审查从思考到最终输出的全过程。
+   * 采用 async/await 以便失败反馈到位（普通 copy 走 fire-and-forget）。
+   */
+  async function copyAll() {
+    try {
+      const text = buildMessageTranscript(message);
+      await navigator.clipboard.writeText(text);
+      copiedAll = true;
+      setTimeout(() => (copiedAll = false), 1500);
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? `复制失败：${err.message}` : "复制失败",
+      );
+    }
   }
 
   function toggleCollapse() {
@@ -151,7 +178,7 @@
         {/if}
       </Button>
 
-      <!-- 复制 -->
+      <!-- 复制（仅正文） -->
       <Button
         variant="ghost"
         size="icon"
@@ -169,6 +196,31 @@
           />
         {:else}
           <IconCopy
+            size={14}
+            stroke={1.5}
+            class="transition-transform duration-200 group-active:scale-110"
+          />
+        {/if}
+      </Button>
+
+      <!-- 复制全部（含 trace 历史，供其它 AI 审查） -->
+      <Button
+        variant="ghost"
+        size="icon"
+        onclick={copyAll}
+        disabled={!hasContent && !hasTraces}
+        class="group size-6 shrink-0 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 disabled:opacity-30"
+        aria-label="复制完整内容（含 trace 历史）"
+        title="复制完整内容（含 trace 历史）"
+      >
+        {#if copiedAll}
+          <IconCheck
+            size={14}
+            stroke={1.5}
+            class="text-primary transition-transform duration-200 group-active:scale-110"
+          />
+        {:else}
+          <IconClipboardText
             size={14}
             stroke={1.5}
             class="transition-transform duration-200 group-active:scale-110"

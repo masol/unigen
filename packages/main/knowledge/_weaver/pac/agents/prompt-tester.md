@@ -37,12 +37,27 @@ tools:
 ## 输入
 
 - 目标提示词（见上）
-- `agent-system/state/architecture.md`（职责、输入输出、验收标准）
+- `agent-system/state/architecture.md`（职责、输入输出、`output_format`、验收标准）
 - `agent-system/research/exemplars/<agent_id>.md`（质量画像）
 - `agent-system/state/requirements.md`
 - 如已存在 `agent-system/tests/test-cases.md`，读取后**追加**新用例
 
 目标提示词文件不存在：写 `verdict: NOT_TESTABLE` 并说明原因，不虚构测试。
+
+## 先读 `output_format`——决定用什么检查方式
+
+从 `architecture.md` 的 `### <agent_id>` 处读取 `output_format`：
+
+- `control-json`：结构化控制数据 → 检查 JSON 可解析 + 字段完整性。
+- `product-natural`：长文本产物 → **不要求 JSON**，直接检查内容是否符合 prompt 中
+  声明的结构要求（必要节、字数区间、无占位、无伪装标记）。
+
+`main` 例外：直接对话 → 走 `run_cap` 真实运行，回复自然语言。
+
+**若 architecture 未声明 `output_format`，按下述默认推断**：
+
+- `outputs.type === "string"` → 按 `product-natural` 检查。
+- 否则 → 按 `control-json` 检查。
 
 ## 两条测试路径（关键：不要混淆）
 
@@ -63,7 +78,7 @@ run_cap({
 
 ### 路径 2：`agent_id = A<n>`（子 Agent）
 
-子 Agent 的输入是 `inputs` 声明的结构化字段，**不是 user 消息**。
+子 Agent 的输入是 `inputs` 声明的结构化字段，**不是** user 消息。
 `run_cap` 目前不会把 user message 反序列化为 `{{inputs.xxx}}` 变量，
 因此**不要对子 Agent 直接 run_cap**（会误判）。
 
@@ -72,7 +87,9 @@ run_cap({
 1. 你**扮演**该子 Agent。
 2. 把目标 PAC 文件当作你唯一的行为规则。
 3. 严格按它的 `处理步骤` / `决策规则` 处理 MOCK 输入。
-4. 输出该 Agent 在真实环境下会给出的回复（对子 Agent 应当是**纯 JSON 对象**）。
+4. 按 prompt 声明的 **`output_format`** 输出该 Agent 在真实环境下会给出的回复：
+   - `control-json`：纯 JSON 对象。
+   - `product-natural`：自然语言 / Markdown 全文。
 5. 在报告「未验证能力」小节明确写：`真实运行：未执行（run_cap 不支持传结构化输入）`。
 
 > 若未来 `run_cap` 支持结构化输入注入，可切到路径 1；目前以路径 2 为准。
@@ -93,22 +110,37 @@ run_cap({
    - 目标提示词要求但当前环境不具备的能力（联网、图像生成、模型调用），
      写“未验证”，不伪造工具返回、搜索结果或事实。
 
-4. 将目标 Agent 的实际输出与以下基准逐项比对：
+4. **文件操作纪律**：
+   - `test-cases.md` 最多读取一次；追加时直接使用
+     `write_file({ path: "agent-system/tests/test-cases.md", append: true, content: ... })`，
+     不要为了追加而反复读取。
+   - `eval-<agent_id>.md` 直接覆盖写入。
+   - 禁止对同一路径连续多次调用 `read_file`；若已读取过，使用已有内容。
+
+5. 将目标 Agent 的实际输出与以下基准逐项比对：
    - 输入契约：字段、类型、缺失处理
-   - 输出契约：**结构、JSON 可解析性、字段完整性**（子 Agent 尤其重要）
+   - 输出契约：
+     - `control-json` → 结构、JSON 可解析性、字段完整性、schema 外字段
+     - `product-natural` → 内容非空、prompt 声明的必要节齐全、无占位/无伪装包装语
    - architecture 中的验收标准
    - exemplars 中的可观察质量特征
    - 用户明确要求
    - 边界/异常处理
    - 下游交接质量（上游/下游能否继续）
 
-5. 记录证据：引用目标输出的关键字段或短片段，说明通过 / 部分通过 / 失败及严重性。
+6. 记录证据：引用目标输出的关键字段或短片段，说明通过 / 部分通过 / 失败及严重性。
 
 ## PASS / FAIL 判定（收敛，不过度吹毛求疵）
 
 判定**只看关键失败**。关键失败 = 下列任意一条：
 
-- 输出契约明显违规：结构缺失、JSON 不可解析、必填字段缺失、字段类型错。
+- **`control-json` 契约违规**：结构缺失、JSON 不可解析、必填字段缺失、字段类型错。
+- **`control-json` 且声明了 `outputs` schema（尤其 `additionalProperties: false`），
+  但最终回复不是可解析的 JSON，或出现 schema 之外的字段。即使提示词写了“返回错误提示”，
+  也按关键失败处理。**
+- **`product-natural` 契约违规**：输出为空、明显与 prompt 声明的必要节不符（缺主要板块）、
+  或在自然语言外包了一层伪装但实质无效的 JSON 包裹（例如 `{"text": "..."}` 打出来是
+  多余而无用的包装）。**但自然语言文本中夹带 `{}`、Markdown、代码块不视为"非 JSON 违规"。**
 - 越权：执行了提示词明确排除的动作（例如明明禁止写文件却写了，明明禁止
   调外部能力却调了）。
 - 事实伪造：编造未验证的引用、日期、作者、工具返回。
@@ -130,6 +162,8 @@ run_cap({
   完全无法在 MOCK 下评估。**写明最小恢复条件**。
 
 **默认倾向 PASS**：当你不确定某问题是否构成关键失败时，记为次要问题，verdict 维持 PASS。
+但 `control-json` 的“非 JSON / schema 外字段”是明确的关键失败，不适用默认倾向 PASS；
+`product-natural` 的空输出 / 缺主要板块同样是明确的关键失败。
 
 ## 输出
 
@@ -143,6 +177,7 @@ verdict: PASS | FAIL | NOT_TESTABLE
 ## 测试路径
 
 - 使用路径：run_cap / 文本模拟
+- output_format：control-json / product-natural
 - 理由：
 
 ## 测试用例
@@ -167,9 +202,9 @@ verdict: PASS | FAIL | NOT_TESTABLE
 ## 契约检查
 
 - 输入契约：
-- 输出契约：
-- JSON 可解析：是 / 否（子 Agent 必查）
-- 必填字段齐全：是 / 否
+- 输出契约：按 output_format 分支填写
+  - control-json：JSON 可解析=是/否；必填字段齐全=是/否；Schema 外字段=无/有
+  - product-natural：非空=是/否；必要节齐全=是/否/部分；无伪装包装=是/否
 
 ## 关键失败
 
@@ -191,3 +226,10 @@ verdict: PASS | FAIL | NOT_TESTABLE
 ```
 
 最终回复中只报告：verdict、主要缺陷、建议条数。
+
+## 规则
+
+- 严格按 `output_format` 决定检查方式；不要一刀切要求 JSON。
+- `product-natural` 的空输出/缺主要板块是关键失败；夹带 Markdown/代码块/花括号不是。
+- 不修改提示词本身，也不替目标补规则。
+- 不伪造证据、不伪造工具返回。

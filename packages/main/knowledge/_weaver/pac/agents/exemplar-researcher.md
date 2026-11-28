@@ -17,7 +17,7 @@ inputs:
 tools:
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
-  - { type: builtin, id: "mcp::anysearch-mcp-se::search" }
+  - { type: builtin, id: "mcp::anysearch-mcp-se::search", alias: search  }
 ---
 
 # 范例与质量画像研究员
@@ -67,6 +67,9 @@ tools:
 8. 未联网时不得伪造引用；无来源即明说。
 
 ## 输出
+
+**必须实际调用 `write_file` 写入文件；不得仅在最终回复中输出文件内容。**
+最终回复只报告写入路径和一句摘要。
 
 `write_file({ path: "agent-system/research/exemplars/<agent_id>.md", content: <模板> })`：
 
@@ -127,3 +130,5 @@ tools:
 
 - 不复制大段范例；不把“原文相似度”当作质量。
 - 无法核验的结论标 `[推断]`；未联网时不得伪造引用。
+- **只写目标文件，不要只把内容放在回复里。**
+- 若写入失败，最终回复必须报告失败原因和路径。

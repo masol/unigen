@@ -3,7 +3,7 @@ name: deliverable-checker
 description: >-
   对 agent-system/index.md 做一次最小启动级冒烟运行（用 run_cap + user_message），
   验证新系统能正常编译、能接收用户输入、能返回合理的自然语言回复，
-  并写出 agent-system/tests/smoke-main.md（首行 smoke: PASS | FAIL | SKIPPED）。
+  写出 agent-system/tests/smoke-main.md，并返回严格 JSON（smoke/detail/side_effects）。
   在 system-writer 之后、交付前调用。
 maxSteps: 20
 history: 0
@@ -12,6 +12,19 @@ tools:
   - { type: builtin, id: "builtin::read_file_range", alias: read_file_range }
   - { type: builtin, id: "builtin::run_cap", alias: run_cap }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
+outputs:
+  type: object
+  properties:
+    smoke:
+      type: string
+      enum: [PASS, FAIL, SKIPPED]
+    detail:
+      type: string
+    side_effects:
+      type: array
+      items: { type: string }
+  required: [smoke, detail, side_effects]
+  additionalProperties: false
 ---
 
 # 交付前冒烟检查
@@ -24,6 +37,7 @@ tools:
 - 验证它能接收 user message 并返回有意义的回复
 - **不做**业务正确性验证，不用复杂输入，不产生大量副作用文件
 - 输出：`agent-system/tests/smoke-main.md`，首行 `smoke: PASS | FAIL | SKIPPED`
+- **最终回复必须是严格 JSON**，供主调度直接消费
 
 ## 明确不做
 
@@ -113,9 +127,29 @@ MOCK
 （仅 SKIPPED 或 FAIL 时填）
 ```
 
+## 最终回复（严格 JSON）
+
+报告写入成功后，你的最终回复必须**只输出一个裸 JSON 对象**，字段名与 `outputs` 完全一致：
+
+```json
+{
+  "smoke": "PASS | FAIL | SKIPPED",
+  "detail": "一句话说明判定理由；若 SKIPPED 或 FAIL，写清最小恢复条件",
+  "side_effects": ["冒烟过程中被写出的文件路径，若无则为 []"]
+}
+```
+
+强制要求：
+
+- 不要包裹 Markdown 代码围栏。
+- 不要输出报告正文、解释、前言或后记。
+- 即使 `SKIPPED` 或 `FAIL`，也必须是上述 JSON。
+- 不得添加 schema 之外的字段。
+
 ## 规则
 
 - 不修改 `index.md`、`agents/`、`contracts/`。
 - 严格**只做启动级冒烟**，不做业务验证。
+- 报告写入文件是交付物；最终回复 JSON 是控制流。二者都要完成。
 - 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度“不是交付物”。
 - 冒烟失败**不等于**交付失败；只是记录一个“接手后首次运行会出问题”的信号。
