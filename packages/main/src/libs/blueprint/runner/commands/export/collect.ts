@@ -18,6 +18,13 @@ function listAll(prjdb: PrjDB, kind: BlueprintKind): ListItem[] {
     return items;
 }
 
+/**
+ * 根据标志位收集需要写盘的 prjdb 内容。
+ *
+ * - 目标路径由调用方传入（一般是临时目录里的 packageDir）；
+ * - 依次返回 job 列表；调用方用 pMap 并发写盘；
+ * - 所有 flag 关闭时返回空数组。
+ */
 export function collectJobs(
     prjdb: PrjDB,
     targetPath: string,
@@ -25,7 +32,7 @@ export function collectJobs(
 ): WriteJob[] {
     const jobs: WriteJob[] = [];
 
-    if (!flags.noMetag) {
+    if (flags.metag) {
         for (const item of listAll(prjdb, 'metag')) {
             const id = item.name;
             jobs.push({
@@ -36,7 +43,7 @@ export function collectJobs(
         }
     }
 
-    if (!flags.noCap) {
+    if (flags.cap) {
         for (const item of listAll(prjdb, 'capa')) {
             const id = item.name;
             jobs.push({
@@ -49,19 +56,19 @@ export function collectJobs(
         }
     }
 
-    if (!flags.noEntry || !flags.noRes) {
+    if (flags.entry || flags.res) {
         for (const item of listAll(prjdb, 'glossary')) {
             const id = item.name;
             const isRes = id.startsWith('_');
             const isEntry = id.startsWith('entry_');
 
-            if (isEntry && !flags.noEntry) {
+            if (isEntry && flags.entry) {
                 jobs.push({
                     kind: 'entry',
                     filePath: path.join(targetPath, 'entry', `${id}.kv`),
                     load: () => prjdb.getContent({ kind: 'glossary', id, content: true }),
                 });
-            } else if (isRes && !flags.noRes) {
+            } else if (isRes && flags.res) {
                 jobs.push({
                     kind: 'res',
                     filePath: path.join(targetPath, 'res', `${id}.kv`),
