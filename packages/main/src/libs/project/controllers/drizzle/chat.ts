@@ -10,6 +10,10 @@
 //   - FK 名义声明；运行期 pragma foreign_keys = OFF，故删除做手工级联。
 //   - trace.usage 独立列持久化，与 kind 解耦；旧数据为 null，读取转 undefined。
 //   - sessions.extra 为客户端扩展 JSON，只持久化/读取，不参与检索/排序/业务逻辑。
+//   - trace 的父节点可为 agent 或 tool：
+//       · agent 的子节点是常规 trace 树（input / reasoning / tool / output / 子 agent）；
+//       · tool 的子节点仅出现在 tool 内部触发了可独立展示的子能力时
+//         （典型是 run_cap 启动的 PAC agent），语义与 agent.children 完全一致。
 
 import { ConstUntitled } from "$libs/const.js";
 import {
@@ -31,6 +35,7 @@ import type {
     TraceAgentNode,
     TraceNode,
     TracePatch,
+    TraceToolNode,
 } from "$types/shared/chat.js";
 import { and, asc, desc, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import type { DrizzleDBType } from "./type.js";
@@ -601,6 +606,10 @@ export function saveTraces(
             });
             if (n.kind === "agent" && n.children.length > 0) {
                 flatten(n.children, n.id);
+            } else if (n.kind === "tool" && n.children && n.children.length > 0) {
+                // tool 节点内有子能力（run_cap 启动的 PAC agent）时递归展开；
+                // 普通 tool 没有 children，不进入此分支。
+                flatten(n.children, n.id);
             }
         }
     };
@@ -700,6 +709,9 @@ function rowToTraceNode(row: typeof traces.$inferSelect): TraceNode {
                 kind: "tool",
                 toolName: extra?.kind === "tool" ? extra.toolName : "",
                 errorText: extra?.kind === "tool" ? extra.errorText : undefined,
+                // children 初始为空：buildTraceTree 会在父子关系装配时填充；
+                // 老数据（无 tool.children 概念）行永远不会产生 tool 作为 parent 的子行，
+                // 因此保持 undefined 也不影响旧数据渲染。
             };
         case "source":
             return {
@@ -727,8 +739,8 @@ function rowToTraceNode(row: typeof traces.$inferSelect): TraceNode {
  *
  * 容错策略 (保持"最小可用，结构完整")：
  *   - parentId 指向不存在的节点  → 挂到根
- *   - parentId 指向非 agent 节点 → 挂到根
- *   - 其余按正常父子关系嵌入 children
+ *   - parentId 指向非 agent / 非 tool 节点 → 挂到根
+ *   - agent 的子节点与 tool 的子节点都合法，均正常嵌入 children
  */
 function buildTraceTree(
     rows: Array<typeof traces.$inferSelect>
@@ -741,8 +753,18 @@ function buildTraceTree(
         const node = map.get(r.id)!;
         if (r.parentId) {
             const parent = map.get(r.parentId);
-            if (parent && parent.kind === "agent") {
-                (parent as TraceAgentNode).children.push(node);
+            // parent 可以是 agent 或 tool：
+            // - agent：常规 trace 树；
+            // - tool：仅在 tool 内部触发了子能力（如 run_cap 启动的 PAC agent）时出现，
+            //   语义与 agent.children 完全一致。
+            if (parent && (parent.kind === "agent" || parent.kind === "tool")) {
+                const target = parent as TraceAgentNode | TraceToolNode;
+                // agent 的 children 必填、tool 的 children 可选：统一在此处
+                // 保证其为数组，然后 push。
+                if (!Array.isArray(target.children)) {
+                    target.children = [];
+                }
+                target.children.push(node);
                 continue;
             }
             // 父丢失或类型非法：降级为根节点

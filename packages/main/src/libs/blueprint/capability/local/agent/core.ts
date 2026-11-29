@@ -2,6 +2,8 @@
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
+import type { ChatStreamEvent } from "$types/shared/chat.js";
+import Logger from "electron-log/main.js";
 import { randomUUID } from "node:crypto";
 import { resolveEffectiveSettings } from "../settings.js";
 import type { CompiledPacAgent, IPacAgent, JsonValue } from "../type.js";
@@ -76,9 +78,21 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
         try {
             const prjdb = PrjDB.ensure(ctx.prj);
             const runAsRoot = this.runAsRoot;
-            const persist = runAsRoot
+            const traceCtx = options?.traceCtx;
+
+            // persist 语义：
+            // - traceCtx 存在时沿用父 run 的 persist（与普通 subAgent 一致地落库）；
+            // - 否则保持原有：仅根 run 且配置为持久化时落库。
+            const persist = traceCtx
+                ? traceCtx.persist
+                : runAsRoot
                 && resolveEffectiveSettings(this.compiled.settings, ctx.settings).persist;
-            const messageId = this.createAssistantMessageId(prjdb, ctx, persist);
+
+            // messageId 语义：
+            // - traceCtx 存在：使用父 messageId，客户端能查到对应 message 树；
+            // - 否则沿用 createAssistantMessageId（persist 决定落库 / 临时 UUID）。
+            const messageId = traceCtx?.messageId
+                ?? this.createAssistantMessageId(prjdb, ctx, persist);
 
             const state: PacRunState = {
                 messageId,
@@ -89,9 +103,16 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
                 persist,
             };
 
+            // traceCtx 存在 → 正常转发 trace.*（会挂到父 tool 节点下）；
+            // traceCtx 不存在且 isRoot=false → 屏蔽 trace.* IPC，避免客户端
+            // 收到孤立 messageId 的 trace 事件后刷 "node not found"。
+            const effectiveCtx = runAsRoot || traceCtx
+                ? ctx
+                : withoutTraceReport(ctx, this.compiled.name);
+
             const result = await executeAgent(
                 this.compiled,
-                ctx,
+                effectiveCtx,
                 prjdb,
                 this.inputsFromCtx(ctx),
                 {},
@@ -100,6 +121,7 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
                     isRoot: runAsRoot,
                     stepPath: "1",
                     allowBodyFallback: options?.allowBodyFallback,
+                    parentTraceId: traceCtx?.parentTraceId,
                 },
                 mcpClients,
                 state,
@@ -191,4 +213,49 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
         }
         return { ...(args as Record<string, unknown>) };
     }
+}
+
+/**
+ * 屏蔽 trace.* 事件的 IPC 转发包装。
+ *
+ * 背景：
+ * - PacAgent.run() 是"独立 run"入口（与 runSubAgent 走的 runWithInputs 相对）。
+ *   它由 PACFunctor.run 触发（典型是 run_cap 调用子能力时）。
+ * - 当 isRoot=false 且无 traceCtx 时，本 run 没有父 message 承载 trace 树：
+ *   客户端从未收到 message.start，trace.* 事件按 messageId 查找一律失败，
+ *   产生 "trace.detail.delta: node not found" 噪音。
+ * - traceCtx 存在时本投影不启用（父子结构已知，正常下发）。
+ *
+ * 实现取舍：
+ * - 用 Proxy 而非属性拷贝。IRunnerContext 实现可能带 getter/setter，
+ *   属性拷贝会触发 getter 并可能丢失 setter，导致 cmd / files 分叉；
+ *   也可能丢失原型链与属性描述符。
+ * - get / set 的 receiver 显式使用 target：让 getter 内部的 this 落在 target
+ *   上，避免 Reflect.get 触发 Proxy 递归 get。
+ * - report 的替换仍走原 ctx 的闭包，不依赖 this，避免丢失上下文。
+ */
+function withoutTraceReport(
+    ctx: IRunnerContext,
+    agentName: string,
+): IRunnerContext {
+    const originalReport = ctx.report.bind(ctx);
+    const suppressedReport = (evt: ChatStreamEvent): void => {
+        if (evt.type.startsWith("trace.")) {
+            Logger.debug(
+                `[PAC] 独立子 agent run(${agentName}) 不转发 trace 事件: ${evt.type}`,
+            );
+            return;
+        }
+        originalReport(evt);
+    };
+
+    return new Proxy(ctx, {
+        get(target, prop) {
+            if (prop === "report") return suppressedReport;
+            return Reflect.get(target, prop, target);
+        },
+        set(target, prop, value) {
+            return Reflect.set(target, prop, value, target);
+        },
+    });
 }

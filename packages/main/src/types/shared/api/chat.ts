@@ -158,6 +158,16 @@ export interface TraceToolNode extends TraceNodeBase {
     kind: "tool";
     toolName: string;
     errorText?: string;
+    /**
+     * tool 内部触发的子 trace 树。
+     *
+     * 仅当 tool 调用触发了可独立展示的子能力（典型是 run_cap 启动的 PAC agent）
+     * 时才会被填充；普通 tooldb 工具此字段始终为 undefined，不影响既有渲染。
+     *
+     * 语义与 TraceAgentNode.children 完全一致：客户端以相同方式递归渲染，
+     * 保证 "tool 里的子 agent" 与 "父 agent 里的子 agent" 视觉零差别。
+     */
+    children?: TraceNode[];
 }
 
 export interface TraceSourceNode extends TraceNodeBase {
@@ -259,6 +269,9 @@ export const traceToolNodeSchema: z.ZodType<TraceToolNode, TraceToolNode> =
         kind: z.literal("tool"),
         toolName: z.string(),
         errorText: z.string().optional(),
+        // 递归：与 agent 同构，支持 tool 内部子 trace 树
+        // （run_cap 触发子 agent 时出现；普通工具为 undefined）
+        children: z.lazy(() => z.array(traceNodeSchema)).optional(),
     });
 
 export const traceSourceNodeSchema: z.ZodType<TraceSourceNode, TraceSourceNode> =

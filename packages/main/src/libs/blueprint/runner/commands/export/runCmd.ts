@@ -14,7 +14,10 @@ import { parseFlags } from './flags.js';
 import { runJob, type WriteResult } from './write.js';
 
 /** 对外唯一入口：解析目标目录后执行导出 */
-export async function runCmd(ctx: IRunnerContext): Promise<void> {
+export async function runCmd(ctx: IRunnerContext): Promise<string> {
+
+    console.log("enter exort !!!");
+    return "";
     const args = ctx.cmd.args ?? {};
     const useKc = Boolean(args['kc']);
 

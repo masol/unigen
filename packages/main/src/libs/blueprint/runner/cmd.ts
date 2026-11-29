@@ -81,8 +81,7 @@ export class CmdRunner extends BaseRunner {
     private async dispatchCmds(ctx: IRunnerContext): Promise<string> {
         switch (ctx.cmd.command) {
             case 'export':
-                await doExport(ctx);
-                return "";
+                return await doExport(ctx);
             case 'plan':
                 await doPlan(ctx);
                 return "";

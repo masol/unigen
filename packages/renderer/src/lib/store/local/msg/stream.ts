@@ -8,7 +8,7 @@
 //
 // 依赖 store 的副作用统一通过 StreamSideEffects 注入，具体实现见 msg.svelte.ts。
 import Logger from "electron-log/renderer.js";
-import { isTraceAgentNode } from "../chat.guards";
+import { hasTraceChildren } from "../chat.guards";
 import {
     findMessageIn,
     findTraceNodeIn,
@@ -98,14 +98,19 @@ export function applyStreamEvent(
                     event.messageId,
                     event.parentId,
                 );
-                if (parent && isTraceAgentNode(parent)) {
+                // parent 允许 agent 或 tool：
+                // - agent：常规 trace 树（子 agent 的 trace 挂父 agent 下）；
+                // - tool：tool 内部触发了可独立展示的子能力时（典型是 run_cap
+                //   启动的 PAC agent），其 agent 节点挂在 tool 下，UI 与父 agent
+                //   下的子 agent 视觉一致。
+                if (parent && hasTraceChildren(parent)) {
                     if (!Array.isArray(parent.children)) {
                         parent.children = [];
                     }
                     parent.children.push(event.node);
                 } else {
                     Logger.warn(
-                        "trace.start: parentId not found or not an agent node, mounting to root",
+                        "trace.start: parentId not found or not expandable, mounting to root",
                         { parentId: event.parentId, nodeId: event.node.id },
                     );
                     m.traces.push(event.node);
@@ -127,6 +132,19 @@ export function applyStreamEvent(
             break;
         }
         case "trace.detail.delta": {
+            // 先查 message 再查 node：两类失败语义不同。
+            // - message 找不到：服务器端把"独立 run"（未发送 message.start 的
+            //   messageId）的 trace 推给了 IPC，属于服务器端事件路由问题；
+            // - node 找不到：message 已在，但节点未按协议先 trace.start（或
+            //   nodeId 不一致）。
+            // 分开诊断避免两类问题互相掩盖。
+            if (!findMessageIn(messages, event.messageId)) {
+                Logger.warn("trace.detail.delta: message not found", {
+                    messageId: event.messageId,
+                    nodeId: event.nodeId,
+                });
+                break;
+            }
             const node = findTraceNodeIn(
                 messages,
                 event.messageId,
@@ -134,6 +152,7 @@ export function applyStreamEvent(
             );
             if (!node) {
                 Logger.warn("trace.detail.delta: node not found", {
+                    messageId: event.messageId,
                     nodeId: event.nodeId,
                 });
                 break;

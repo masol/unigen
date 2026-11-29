@@ -1,5 +1,6 @@
 // packages/main/src/libs/blueprint/capability/local/agent/types.ts
 
+import type { TraceContext } from "$libs/blueprint/trace-context.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ModelMessage } from "ai";
 import { randomUUID } from "node:crypto";
@@ -112,6 +113,18 @@ export interface RunOptions {
     * 提供时以本字段为准，典型用途见 CapaRunInput.allowBodyFallback。
     */
     allowBodyFallback?: boolean;
+    /**
+     * 由 tool.execute 内部拉起的能力（典型是 run_cap）复用父 trace 树所需的上下文。
+     *
+     * 提供时 PacAgent.run 会：
+     *   - 使用 traceCtx.messageId 作为 state.messageId（不再开独立 message）；
+     *   - 使用 traceCtx.persist 作为 state.persist（与父 subAgent 一致地落库/不落库）；
+     *   - 使用 traceCtx.parentTraceId 作为本次 agent 节点的 parent（挂在 tool 节点下）。
+     *
+     * 未提供时退化为独立 run：PacAgent.run 会用 withoutTraceReport 屏蔽
+     * trace.* IPC，避免客户端收到孤立 messageId 的 trace 事件。
+     */
+    traceCtx?: TraceContext;
 }
 
 export interface StreamResult {

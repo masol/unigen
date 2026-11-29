@@ -47,10 +47,17 @@ export function isTraceOutputNode(node: TraceNode): node is TraceOutputNode {
 }
 
 /**
- * 判断节点是否为可展开类型（拥有 children 属性）
+ * 判断节点是否为可展开类型（拥有 children 属性）。
+ *
+ * agent 与 tool 都可能拥有 children：
+ * - agent：其内部 input / reasoning / tool / output 等子节点；
+ * - tool：当其内部触发了可独立展示的子能力（如 run_cap 启动的 PAC agent）时。
+ *
+ * 遍历类代码（transcript / recovery / helpers / stream）都通过本守卫判定，
+ * 因此扩展 tool 后无需在这些调用点重复判断。
  */
 export function hasTraceChildren(
     node: TraceNode,
-): node is TraceAgentNode {
-    return isTraceAgentNode(node);
+): node is TraceAgentNode | TraceToolNode {
+    return isTraceAgentNode(node) || isTraceToolNode(node);
 }

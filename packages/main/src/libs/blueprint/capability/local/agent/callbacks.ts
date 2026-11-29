@@ -1,5 +1,9 @@
 // packages/main/src/libs/blueprint/capability/local/agent/callbacks.ts
 
+import {
+    clearActiveToolTrace,
+    setActiveToolTrace,
+} from "$libs/blueprint/trace-context.js";
 import type { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { TraceStreamEvent } from "$types/shared/chat.js";
@@ -35,6 +39,22 @@ export function createToolCallbacks(
             isAgent: false,
         });
 
+        // 登记本次 tool 调用的 trace 上下文：让 tool.execute 内部能起子能力
+        // （典型是 run_cap 启动的 PAC agent）把 trace 事件挂到这个 tool 节点下，
+        // 而不是用独立 messageId 推给客户端。
+        //
+        // key 是 AI SDK 生成的 toolCallId —— onToolExecutionStart 与 tool.execute
+        // 看到的是同一个值（前提：buildAiTool 透传了 ToolCallOptions，见 builder.ts）。
+        // 若 AI SDK / buildAiTool 未透传，run_cap 拿到的仍为 undefined，
+        // 走"独立 run + 屏蔽 trace IPC"的兜底路径（见 PacAgent.run）。
+        if (e.toolCall.toolCallId) {
+            setActiveToolTrace(e.toolCall.toolCallId, {
+                messageId: state.messageId,
+                parentTraceId: toolTraceNodeId,
+                persist: state.persist,
+            });
+        }
+
         const paramsDetail = `**参数：**\n\`\`\`json\n${JSON.stringify(e.toolCall.input, null, 2)}\n\`\`\``;
 
         const toolNode = {
@@ -66,6 +86,15 @@ export function createToolCallbacks(
 
     const onToolExecutionEnd = (e: ToolExecEndEvent) => {
         const traceInfo = toolCallTraces.get(e.toolCall.toolCallId);
+
+        // 无论 normal 还是 isAgent 分支，都要清理注册表：
+        // - normal 分支：删掉本次 tool 的 trace 上下文；
+        // - isAgent 分支：本函数不写注册表（onToolExecutionStart 已 return），
+        //   这里清理不存在 key 的删除是防御性动作，无害。
+        // 清理必须在 toolCallTraces 检查之前：即便 traceInfo 缺失（例如
+        // 事件乱序），也要保证不会让 registry 里残留本次 toolCallId。
+        clearActiveToolTrace(e.toolCall.toolCallId);
+
         if (!traceInfo || traceInfo.isAgent) return;
 
         const status =

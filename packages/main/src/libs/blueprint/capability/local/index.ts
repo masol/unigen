@@ -1,4 +1,5 @@
 // file: index.ts
+import type { TraceContext } from "$libs/blueprint/trace-context.js";
 import { IProjectContext } from "$libs/project/type.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import Logger from "electron-log/main.js";
@@ -57,98 +58,61 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *     helper 作为另一个 helper 的参数,需要写成 `( helperName ... )`:
  *       {{#if ( input )}} ... {{/if}}
  *       {{#each ( history )}} ... {{/each}}
- *       {{#each ( history "sub/foo" )}} ... {{/each}}
- *       {{lookup ( setting ) "maxSteps"}}
- *     无括号的 `{{#if input}}` 走 context 路径查找（预计算值同时也放入了
- *     context 作为兜底，因此简单 if 场景仍然工作）；带参 helper 必须使用括号。
  *
  * **fileContent 的异步语义**:模板引擎是同步的，`{{fileContent}}` 在渲染时
- * 先返回占位符，渲染完成后由 `template.ts` 统一 await 异步读取并替换。任何
- * 读取/路径错误都以 `[fileContent 错误: ...]` 形式取代占位符，不会打断渲染，
- * 也不会打断主进程。
+ * 先返回占位符，渲染完成后由 `template.ts` 统一 await 异步读取并替换。
  *
  * **路径机制**:入口由 entry 分段路径显式定位;所有相对路径文件统一通过
  * prj.getPath([...base, ...relPaths]) 解析;prj.getPath 只返回路径,不检查存在性。
- *
- * prj 不在编译期缓存:编译期通过函数参数沿调用链传递;运行期一律使用 ctx.prj
- * (如技能工具的 Tool 在 materializeTools 时用 ctx.prj 完成构建)。
  *
  * **根 agent 的输入/输出**:根 agent 不接受结构化 inputs/outputs——其输入是用户原始录入
  * (文本/文档/语音…),输出直接响应用户。编译期若根文件声明了 inputs/outputs,告警并忽略。
  *
  * **常用开关(settings.ts 统一处理,全部给默认值):**
- *   streaming          默认 true,根 agent 流式输出,ctx.notify("stream", chunk)
- *   reasoning          默认 "provider-default";可选 none/minimal/low/medium/high/xhigh/max
- *   persist            默认 true;false 时运行期不写 messages 表(仅 trace 汇报)
- *   history            默认 null（根 agent 全部；子 agent 等效 0）;0 禁用;N>0 最多最近 N 条
+ *   streaming          默认 true
+ *   reasoning          默认 "provider-default"
+ *   persist            默认 true
+ *   history            默认 null（根 agent 全部；子 agent 等效 0）
  *   maxSteps           默认 30
- *   timeout            默认 provider 默认;可写数字(总超时毫秒)或对象
- *                      { totalMs?, stepMs?, firstChunkMs?, chunkMs? }
- *   temperature        可选;非负数
- *   maxOutputTokens    可选;正整数
- *   toolCallConcurrency 可选;正整数
- *   strict             可选;布尔值,启用 strict tool calling
- *   useTemplate        默认 false；**编译期真相源**，不可被 ctx.settings 动态覆盖，
- *                        如需切换请直接修改源文件并重新编译：
- *                        - true :正文与 userTemplate 均走 Handlebars 渲染；
- *                        - false:系统提示词与作者显式声明的 userTemplate 原样返回；
- *                                但 userTemplate 若来自兜底 `{{input}}`
- *                                (userTemplateSource="default")，运行期直接通过
- *                                loadInputVar 注入输入值，完全绕开模板子系统。
+ *   timeout            默认 provider 默认
+ *   temperature        可选
+ *   maxOutputTokens    可选
+ *   toolCallConcurrency 可选
+ *   strict             可选
+ *   useTemplate        默认 false；**编译期真相源**
  *
  * **历史管理(事务化)**:每个 PAC 文件以 compiled.id(相对源文件路径)识别。
- * HistoryStore 的实际存取由宿主通过 registerHistoryStore() 注入,复合键为
- * `${ctx.sessId}:${compiled.id}`。
  *
- * **Trace 体系**:全链路汇报进度——root agent 节点为树根,工具/子 agent/推理分别为树节点。
- * Trace 节点 id 编码规范见 traceid.ts。消息与 trace 通过 messageId 关联持久化到 PrjDB。
+ * **Trace 体系**:全链路汇报进度。Trace 节点 id 编码规范见 traceid.ts。
  *
- * **流式消息**:根 agent 流式生成时,每个 delta 通过 ctx.notify("stream", chunk) 实时汇报,
- * 并定期落库到 messages 表 content 列;thinking 部分通过 message.thinking.delta 独立汇报。
+ * **流式消息**:根 agent 流式生成时,每个 delta 通过 ctx.notify("stream", chunk) 实时汇报。
  *
  * 调用流程:
  *   1. 读取 N 条历史(调用前,不含本轮)
- *   2. 读取时若末尾是孤立 user(进程崩溃或旧数据遗留),自动追加 SYSTEM_FAILURE_MARKER
- *      占位 assistant 并持久化
- *   3. 在内存里组装 [历史..., 本轮 user] 作为 messages 传给 agent
- *   4. 同步创建 root agent trace 节点 (status=running)
- *   5. 开始调用——流式汇报:
- *      - 每条 tool 调用创建 tool trace 节点(或 agent 子调用的 agent 节点)
- *      - thinking 内容创建 reasoning trace 节点,detail 增量追加
- *      - 文本 delta 通过 stream 通道汇报,同时定期落库 message content
- *   6. 调用成功 → 更新 agent 节点 status=success,完成 message 落库；
- *      → 写入一对 (user, assistant 结果) 到 history store
- *      调用失败 → 更新 agent 节点 status=error；
- *      → 写入一对 (user, SYSTEM_FAILURE_MARKER) 到 history store 并抛出原始错误
- *      中断场景 → 不写历史,静默返回空字符串
+ *   2. 组装 [历史..., 本轮 user] 作为 messages
+ *   3. 同步创建 root agent trace 节点
+ *   4. 流式汇报 tool / agent / reasoning / text
+ *   5. 成功/失败/中断分别汇报 trace.end 完成 message 落库
  *
  * 工具型子 agent(被父 agent 反复调用的无状态工具)应在 front matter 中显式声明
  * `history: 0`,避免结构化 JSON user 消息无限累积在自己的历史里。
  *
- * **中断与超时**:ctx.signal 透传给 agent.generate/stream,provider 请求可被即时中断;
- * settings.timeout 透传为 SDK 的 timeout 参数。
- *
  * **模型选择:**
  *   运行期每一层(含子 tools)读取 prjdb.get("model") 决定使用哪个模型。
- *   字符串 → modelPattern;对象 → getSmartModel 的 options 透传。
- *   模型 id (providerId/modelId) 在 trace 节点 description 与 message.meta 中汇报。
  *
- * **文件缺失:** entry 不存在时不报错,构造一个"直通 agent"
- * (无系统提示词、无工具,userTemplate = {{input}}),等价于把用户原始录入直送 LLM。
- *
- * 编译期一次性构建整棵树(纯函数,与 ctx 无关);
- * 运行期按 ctx 物化 ToolSet,并为每个步骤分配 stepPath(如 "1.2.1"),
- * 通过 ctx.debug 上报进入/完成及输入/输出,通过 ctx.notify("usage", ...) 上报 token 用量。
+ * **文件缺失:** entry 不存在时不报错,构造一个"直通 agent"。
  *
  * **CapaRunInput 作用域**:
  *   run(ctx, input) 会在 input 非空时把 ctx 包装成一个作用域视图，
  *   使得本次运行内部读取 ctx.cmd / ctx.files 时得到 view，而非外层原值。
  *   input 为空时直接走原 ctx，与旧版完全一致。
- *   典型用途：agent 通过 run_cap 调用子能力时，用 input 指定本轮用户消息，
- *   而不污染外层会话的 ctx。
  *
  *   input.isRoot 显式提供时，在本轮 run 中切换 root / sub-agent 语义
  *   （run_cap 固定传 false，避免污染会话历史）；未提供时保持构造期默认。
+ *
+ *   input.traceCtx 显式提供时（典型由 run_cap 从 toolCallId 查表的 trace 上下文），
+ *   子能力 agent 节点会挂到对应 tool 节点下，形成 "tool → agent" 的层级；
+ *   若未提供，则独立 run 且屏蔽 trace.* IPC，避免客户端噪音。
  */
 export class PACFunctor implements ICapaFunctor {
     private status: CompileStatus = "idle";
@@ -282,15 +246,16 @@ export class PACFunctor implements ICapaFunctor {
         const scopedCtx = scopeRunnerContext(ctx, input);
 
         try {
-            // allowBodyFallback 通过 RunOptions 透传到 executeAgent，
-            // 与 isRoot 解耦：run_cap 可以 isRoot=false + allowBodyFallback=true，
-            // 从而在不写会话历史的前提下让 user_message 进入 {{input}}。
-            const runOptions =
-                input?.allowBodyFallback !== undefined
-                    ? { allowBodyFallback: input.allowBodyFallback }
-                    : undefined;
+            // traceCtx 通过 CapaRunInput 的交叉扩展字段进入（见 run_cap.execute）：
+            // - 不改 CapaRunInput 定义，保持"非侵入式"；
+            // - 未提供时走原逻辑，向后兼容（PacAgent.run 会用 withoutTraceReport 兜底）。
+            const traceCtx = (input as { traceCtx?: TraceContext } | undefined)?.traceCtx;
 
-            const result = await this.agent.run(scopedCtx, runOptions);
+            const result = await this.agent.run(scopedCtx, {
+                allowBodyFallback: input?.allowBodyFallback,
+                traceCtx,
+            });
+
             ctx.debug(`[PAC] 运行结果(${this.type}):`, result);
             return result;
         } catch (e) {

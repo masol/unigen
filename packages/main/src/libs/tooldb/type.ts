@@ -1,5 +1,5 @@
 // packages/main/src/libs/tooldb/type.ts
-import type { Tool } from "ai";
+import type { Tool, ToolExecutionOptions } from "ai";
 import type { z } from "zod";
 
 export type { McpServerConfig } from "$types/shared/mcp.js";
@@ -54,13 +54,22 @@ export interface ToolMeta<TInput = unknown, TOutput = unknown> {
 
 /**
  * 注册工具的 DSL：强类型、零样板。
+ *
+ * 关于第二参数 `opts`：
+ * - 对齐 AI SDK `tool()` 的 execute 签名 `(input, options: ToolCallOptions)`；
+ * - **可选**，现有工具实现无需改动（TS 函数参数协变允许实现忽略 opts）；
+ * - 只有需要在 tool.execute 内部感知 toolCallId 的工具（典型是 run_cap）
+ *   才需要用到；
+ * - 透传依赖 `builder.ts` 的 `buildAiTool` 在装配 AI SDK Tool 时把第二参数
+ *   原样送进 `def.execute`。若该透传未落地，opts 为 undefined，
+ *   run_cap 走"独立 run + 屏蔽 trace IPC"的兜底路径（见 PacAgent.run）。
  */
 export interface ToolDefinition<TInput = unknown, TOutput = unknown> {
     name: string;
     description: string;
     inputSchema: z.ZodType<TInput>;
     outputSchema?: z.ZodType<TOutput>;
-    execute: (input: TInput) => Promise<TOutput> | TOutput;
+    execute: (input: TInput, opts?: ToolExecutionOptions<unknown>) => Promise<TOutput> | TOutput;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     toModelOutput?: Tool<any, any>['toModelOutput'];
 }
