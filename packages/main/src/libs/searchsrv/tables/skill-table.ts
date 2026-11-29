@@ -91,12 +91,19 @@ export class SkillTable extends SearchTableBase<SkillRow> {
     }
 
     /**
-     * 单条新增 skill。用于安装流程：解析出 SkillInput 后直接写入，
-     * 不触发全量重建，也不影响其它已存在的 skill。
+     * 单条写入 skill（upsert 语义：按 id 先删后加）。
      *
-     * 不会去重：调用方需保证 id 唯一，或先调用 deleteSkill 清理旧条目。
+     * 原实现为纯 append，删除残留、重复安装、覆盖安装等场景会在
+     * LanceDB 中留下多行同 id 记录，导致：
+     *   - 列表出现同名重复技能；
+     *   - findById 的 .limit(1) 只处理第一行的 path，
+     *     卸载时其余行的磁盘目录残留，形成"Skill 已存在"报错。
+     *
+     * 改为先按 id 删除再写入，保证一个 id 最多一行。
+     * 删除与写入不是原子操作；失败时上层可重试，语义幂等。
      */
     async addSkill(item: SkillInput): Promise<void> {
+        await this.deleteSkill(item.id);
         await this.add([this.toRecord(item)]);
     }
 

@@ -6,9 +6,8 @@ description: >-
   写出 agent-system/tests/smoke-main.md，并返回严格 JSON（smoke/detail/side_effects）。
   在 system-writer 之后、交付前调用。
 maxSteps: 20
-history: 0
+useTemplate: true
 tools:
-  - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::read_file_range", alias: read_file_range }
   - { type: builtin, id: "builtin::run_cap", alias: run_cap }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
@@ -47,9 +46,13 @@ outputs:
 
 ## 输入
 
-- `agent-system/index.md`（根 Agent）
-- `agent-system/state/architecture.md`（用于确认 `main` 的既有职责）
-- `agent-system/state/input.md`（参考本轮原需求以构造代表性冒烟输入）
+- `agent-system/index.md`（根 Agent **本身不需要读取**，由 `run_cap` 直接运行它）
+- `agent-system/state/architecture.md`（**已通过 useTemplate 全文注入**；用于确认
+  `main` 的既有职责，无需 `read_file`）
+- `agent-system/state/input.md`（**需要读取前 40 行**，以构造代表性冒烟输入；
+  `read_file_range`）
+
+`input.md` 是追加式、体积不可控，**不要**全文注入或全文读取，只读头部。
 
 ## 烟雾输入构造
 
@@ -58,10 +61,10 @@ outputs:
 2. 构造一段**简短、无副作用**的用户消息：
    - 长度：1~3 句。
    - 优先**不触发**写文件或调用外部 API。例如：
-     - 对文本生成系统：“请用三句话说明你能做什么、需要我提供什么才能开始。”
-     - 对电商图系统：“请说明你生成一张图需要哪些输入；不需要立即生成。”
-   - 若原需求里*encode*了明确的操作对象（如“给我做一张主图”），可**改写为元问题**
-     （“你会怎么给我做一张主图？简要说明步骤即可”），避免真正触发业务副作用。
+     - 对文本生成系统："请用三句话说明你能做什么、需要我提供什么才能开始。"
+     - 对电商图系统："请说明你生成一张图需要哪些输入；不需要立即生成。"
+   - 若原需求里*encode*了明确的操作对象（如"给我做一张主图"），可**改写为元问题**
+     （"你会怎么给我做一张主图？简要说明步骤即可"），避免真正触发业务副作用。
 
 3. 标记为 `MOCK`。
 
@@ -78,7 +81,7 @@ run_cap({
   在 `detail` 写清失败原因和最小恢复条件，结束。
 - 否则检查返回：
   - **编译通过检查**：返回内容非空，且不是 passthrough 的典型标志
-    （如“未找到入口文件”“直通模式”等字样）。
+    （如"未找到入口文件""直通模式"等字样）。
   - **响应合理检查**：回复中有针对用户消息的合理回应；不要求业务正确。
   - **未触发严重副作用**：不产生抛错；若产生了文件，记录到 `side_effects`。
 
@@ -116,7 +119,7 @@ MOCK
 
 - 编译通过：通过 / 未通过 / 无法判定
 - 响应合理：通过 / 未通过 / 无法判定
-- 副作用：<side_effects 列表，或“无”>
+- 副作用：<side_effects 列表，或"无">
 
 ## 未验证能力
 
@@ -151,5 +154,17 @@ MOCK
 - 不修改 `index.md`、`agents/`、`contracts/`。
 - 严格**只做启动级冒烟**，不做业务验证。
 - 报告写入文件是交付物；最终回复 JSON 是控制流。二者都要完成。
-- 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度“不是交付物”。
-- 冒烟失败**不等于**交付失败；只是记录一个“接手后首次运行会出问题”的信号。
+- 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度"不是交付物"。
+- 冒烟失败**不等于**交付失败；只是记录一个"接手后首次运行会出问题"的信号。
+
+---
+
+## 注入的上游材料（useTemplate 生成，每次调起前求值）
+
+> 以下文件由框架在每次调起前实时注入，无需 `read_file`。`index.md` 不在注入范围
+> （`run_cap` 会直接运行它）。`input.md` 也不注入（体积不可控），按上文用
+> `read_file_range` 只读前 40 行。
+
+### architecture.md — 用于确认 main 的既有职责
+
+{{{fileContent "agent-system/state/architecture.md"}}}

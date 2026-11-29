@@ -3,6 +3,7 @@ import { openGlobalSearch } from "$libs/searchsrv/index.js";
 import { parseSkillFile } from "$libs/searchsrv/skill-loader.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
 import { globalSkillDir } from "$libs/utils/sys/dir.js";
+import Logger from "electron-log/main.js";
 import { ensureDir, move, pathExists, remove } from "fs-extra";
 import { randomUUID } from "node:crypto";
 import { basename, join, posix } from "node:path";
@@ -39,7 +40,11 @@ function archiveBaseName(filePath: string): string {
  * 若位于根目录，则使用归档文件名作为安装目录名。
  *
  * 解压成功后会解析该 skill 并增量写入检索库；只有检索库写入成功才算安装成功，
- * 任一步失败都会回滚已解压目录。
+ * 任一步失败都会回滚，保证用户原有技能不会因一次失败的安装丢失。
+ *
+ * 覆盖语义：目标目录已存在时**静默覆盖**（旧目录先备份，成功后清理，
+ * 失败则回滚），不再抛「Skill 已存在」。历史删除残留目录因此可以被
+ * 一次正常安装自动修复。
  */
 export async function installSkill(source: string): Promise<InstalledSkill> {
     const trimmed = source.trim();
@@ -77,15 +82,18 @@ async function installSkillFromArchive(
     const root = globalSkillDir();
     const targetDir = join(root, dirName);
 
-    if (await pathExists(targetDir)) {
-        throw new Error(`Skill 已存在: ${targetDir}`);
-    }
-
     const tempDir = join(root, `.install-${randomUUID()}`);
+    const backupDir = join(root, `.backup-${randomUUID()}`);
 
     await ensureDir(root);
     await ensureDir(tempDir);
 
+    Logger.debug(
+        `[Skill] 解压开始: source=${JSON.stringify(filePath)}, ` +
+        `target=${JSON.stringify(targetDir)}`,
+    );
+
+    // 1) 先解压到临时目录，暂不触碰目标目录。
     try {
         await extractArchive({
             archivePath: filePath,
@@ -96,13 +104,52 @@ async function installSkillFromArchive(
         if (!(await pathExists(join(tempDir, "SKILL.md")))) {
             throw new Error("归档解压后缺少 SKILL.md");
         }
-
-        await move(tempDir, targetDir, { overwrite: false });
     } catch (error) {
+        Logger.warn(
+            `[Skill] 解压失败，已清理临时目录: ${tempDir}`,
+            error,
+        );
         await remove(tempDir).catch(() => undefined);
         throw error;
     }
 
+    // 2) 覆盖语义：目标目录已存在时先备份，安装成功后清理；
+    //    任一步失败则回滚，避免用户原有技能被一次失败的安装抹掉。
+    const existed = await pathExists(targetDir);
+    let backedUp = false;
+
+    if (existed) {
+        Logger.debug(
+            `[Skill] 目标目录已存在，改为覆盖安装（旧目录将备份）: ${targetDir}`,
+        );
+
+        try {
+            await move(targetDir, backupDir, { overwrite: false });
+            backedUp = true;
+        } catch (error) {
+            Logger.error(
+                `[Skill] 备份旧目录失败，中止安装: ${targetDir}`,
+                error,
+            );
+            await remove(tempDir).catch(() => undefined);
+            throw error;
+        }
+    }
+
+    // 3) 落位。
+    try {
+        await move(tempDir, targetDir, { overwrite: false });
+    } catch (error) {
+        Logger.error(
+            `[Skill] 移动解压结果失败，尝试恢复旧目录: ${targetDir}`,
+            error,
+        );
+        await remove(tempDir).catch(() => undefined);
+        await restoreBackup(backupDir, targetDir, backedUp);
+        throw error;
+    }
+
+    // 4) 解析并写入检索库（addSkill 内部按 id 先删后加，避免重复行）。
     try {
         const scanned = await parseSkillFile(
             join(targetDir, "SKILL.md"),
@@ -128,13 +175,52 @@ async function installSkillFromArchive(
             text: scanned.text,
             metadata: scanned.metadata,
         });
+
+        Logger.debug(
+            `[Skill] 安装完成: id=${JSON.stringify(scanned.id)}, ` +
+            `dir=${JSON.stringify(dirName)}, ` +
+            `path=${JSON.stringify(targetDir)}`,
+        );
     } catch (error) {
+        Logger.error(
+            `[Skill] 安装后写入检索库失败，回滚目录: ${targetDir}`,
+            error,
+        );
         await remove(targetDir).catch(() => undefined);
+        await restoreBackup(backupDir, targetDir, backedUp);
         throw error;
+    }
+
+    // 5) 成功：清理备份。
+    if (backedUp) {
+        await remove(backupDir).catch((error) => {
+            Logger.warn(
+                `[Skill] 清理备份失败（不影响主流程）: ${backupDir}`,
+                error,
+            );
+        });
     }
 
     return {
         source: filePath,
         targetDir,
     };
+}
+
+async function restoreBackup(
+    backupDir: string,
+    targetDir: string,
+    backedUp: boolean,
+): Promise<void> {
+    if (!backedUp) return;
+
+    try {
+        await move(backupDir, targetDir, { overwrite: true });
+        Logger.debug(`[Skill] 已恢复旧目录: ${targetDir}`);
+    } catch (error) {
+        Logger.error(
+            `[Skill] 恢复旧目录失败，备份保留在: ${backupDir}（目标: ${targetDir}）`,
+            error,
+        );
+    }
 }

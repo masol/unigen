@@ -4,9 +4,9 @@
 //
 // 路径约定:
 //   /xxx 或 C:\xxx : 操作系统绝对路径,直接读取(不受项目/PAC 根限制);
-//   $xxx           : 相对项目根,不允许通过 `..` 逃逸项目根;
+//   $xxx           : 相对当前 agent 源文件所在目录(compiled.base),可上溯但不出项目根。
 //   #xxx           : 相对 PAC 根(compiled.rootBase),不允许逃逸 PAC 根;
-//   xxx            : 相对当前 agent 源文件所在目录(compiled.base),可上溯但不出项目根。
+//   xxx            : 相对项目根,不允许通过 `..` 逃逸项目根;
 //
 // 输入分隔符统一按 POSIX 处理:先 `\` → `/`,再 split,即使跨平台也能一致。
 // 最终交给 `prj.getPath(segments)` 拼为宿主平台可读的绝对路径。
@@ -84,13 +84,13 @@ export function resolveContentPath(
     let rel: string[];
 
     if (prefix === "$") {
-        base = [];
+        base = compiled.base;
         rel = toPosixSegments(trimmed.slice(1));
     } else if (prefix === "#") {
         base = compiled.rootBase;
         rel = toPosixSegments(trimmed.slice(1));
     } else {
-        base = compiled.base;
+        base = [];
         rel = toPosixSegments(trimmed);
     }
 
