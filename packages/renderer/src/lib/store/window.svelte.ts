@@ -8,6 +8,7 @@
 import { api } from '$lib/utils/api'
 import evtbus from '$lib/utils/evtbus'
 import log from 'electron-log/renderer'
+import { projectStore } from './project.svelte'
 
 // ─── 类型 ────────────────────────────────────────────────────
 
@@ -53,7 +54,7 @@ class WindowStore {
           }
           break
         default:
-          // log.debug('[WindowStore] unhandled winstate event:', payload)
+        // log.debug('[WindowStore] unhandled winstate event:', payload)
       }
     })
 
@@ -125,8 +126,10 @@ class WindowStore {
   async close(): Promise<void> {
     log.debug('[WindowStore] close() called')
     try {
-      if (await api().window.close()) {
-        log.info('[WindowStore] close() succeeded')
+      if (await projectStore.close()) {
+        if (await api().window.close()) {
+          log.info('[WindowStore] close() succeeded')
+        }
       }
     } catch (err) {
       log.error('[WindowStore] close() failed', err)

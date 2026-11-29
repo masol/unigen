@@ -7,11 +7,28 @@ import { z } from 'zod';
 import { RpcContext } from '../type.js';
 // import { configService } from '$libs/store/index.js';
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
+import type { IProjectContext } from '$libs/project/type.js';
 import { throwUnprocessable, UNIGEN_ERROR_DEFS } from '$libs/utils/err.js';
 import { GetListResponseSchema, QueryParamsSchema } from '$types/shared/api/list.js';
 import { projectActivityDataSchema } from '$types/shared/template/project.js';
 import { COMMON_ORPC_ERROR_DEFS } from "@orpc/client";
 // import { PrjCreator } from '$libs/project/helper/create.js';
+
+function bringWindowToTop(prj: IProjectContext): never {
+    // if (prj.wid !== ctx.project.wid) {
+    const window = BrowserWindow.fromId(prj.wid)
+    if (window) {
+        // window.restore();
+        // window.maximize();
+        // window.setAlwaysOnTop(true);
+        window.focus();
+        // window.setAlwaysOnTop(false); // 立即取消置顶，恢复用户原本的窗口层级
+    }
+    throw new ORPCError(COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.message, {
+        status: COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.status,
+        message: "项目已打开。"
+    })
+}
 
 const open = os
     .input(z.string().optional())
@@ -38,16 +55,7 @@ const open = os
         const ctx = context as RpcContext;
         const prj = projectManager.getByPath(pathName);
         if (prj && prj.wid >= 0) {
-            // if (prj.wid !== ctx.project.wid) {
-            const window = BrowserWindow.fromId(prj.wid)
-            window?.focus();
-            throw new ORPCError(COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.message, {
-                status: COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.status,
-                message: "任务已被打开。"
-            })
-            // } else { // 已经被自身打开了。
-            //     return true;
-            // }
+            bringWindowToTop(prj)
         }
         return await ctx.project.open(pathName);
     })
@@ -96,16 +104,7 @@ const create = os
         const ctx = context as RpcContext;
         const prj = projectManager.getByPath(pathName);
         if (prj && prj.wid >= 0) {
-            // if (prj.wid !== ctx.project.wid) {
-            const window = BrowserWindow.fromId(prj.wid)
-            window?.focus();
-            throw new ORPCError(COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.message, {
-                status: COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.status,
-                message: "任务已被打开。"
-            })
-            // } else { // 已经被自身打开了。
-            //     return true;
-            // }
+            bringWindowToTop(prj)
         }
         return await ctx.project.create(pathName, input.type, input.force);
     })
