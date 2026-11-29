@@ -1,8 +1,11 @@
+// packages/main/src/libs/blueprint/capability/local/context/index.ts
+
+export { readFileContent, resolveContentPath } from "./file-content.js";
 export { loadInputVar } from "./input.js";
-export { loadStorageVars } from "./storage.js";
+export { loadStorageValue } from "./storage.js";
 export {
-    BI_PREFIX, classifyVars, emptyBuckets,
-    HISTORIES_VAR, HISTORY_VAR, INPUT_VAR,
-    SETTING_VAR, STORAGE_PREFIX, TOOL_DOC_VAR
+    FILE_CONTENT_HELPER,
+    HISTORY_VAR, INPUT_VAR,
+    SETTING_VAR, STORAGE_HELPER, TOOL_DOC_VAR
 } from "./vars.js";
 

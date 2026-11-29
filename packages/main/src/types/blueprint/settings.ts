@@ -89,6 +89,7 @@ export const ResolvedSettingsSchema = z.object({
     toolCallConcurrency: z.number().int().positive().optional(),
     /** 是否启用 strict tool calling；undefined 表示不显式指定 */
     strict: z.boolean().optional(),
+    useTemplate: z.boolean().default(false),
 });
 
 export type ResolvedSettings = z.infer<typeof ResolvedSettingsSchema>;

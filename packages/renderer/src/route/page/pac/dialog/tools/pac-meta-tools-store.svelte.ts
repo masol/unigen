@@ -78,9 +78,17 @@ export class PickerSource {
         }, 200);
     }
 
+    /**
+     * 释放资源。
+     *
+     * 除了清除防抖 timer，还递增 `#seq` 让所有 in-flight 请求作废：
+     * 对话框可能在搜索词输入后立即关闭，若不递增，请求返回时
+     * `seq !== this.#seq` 不成立，会把结果写回已无订阅者的 source。
+     */
     dispose(): void {
         if (this.#timer) clearTimeout(this.#timer);
         this.#timer = undefined;
+        this.#seq += 1;
     }
 }
 
@@ -180,7 +188,7 @@ function canonicalizeRelativePath(path: string): string {
 /**
  * 将 Agent path 规范化为选择器可匹配的形式：
  * - 绝对路径：基于当前 PAC 文件转成相对路径；
- * - 相对路径：补齐 `./` 前缀，保持“相对于当前文件”的语义。
+ * - 相对路径：补齐 `./` 前缀，保持"相对于当前文件"的语义。
  */
 export function normalizeAgentPath(currentPath: string, path: string): string {
     const trimmed = path.trim();

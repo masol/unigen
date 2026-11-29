@@ -26,21 +26,52 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   - front matter 声明 name / description / inputs / outputs(JSON Schema)/
  *     tools / maxSteps / userTemplate(内联)/ userTemplatePath(外部文件)/
  *     setDefault / streaming / reasoning / persist / history / timeout /
- *     temperature / maxOutputTokens / toolCallConcurrency / strict
- *   - 正文是 Handlebars 系统提示词模板,支持四类变量:
- *       {{_BI_tool}}     工具目录(仅在模板显式引用时渲染；不自动追加)
- *       {{_BI_input}}    用户原始录入
- *       {{_BI_history}}  历史消息 JSON(字符串,给模板展开用;不含本轮 user 消息)
- *       {{_T_xxx}}       内部存储变量,可通过 setDefault 设默认值
+ *     temperature / maxOutputTokens / toolCallConcurrency / strict / useTemplate
+ *   - 正文是 Handlebars 系统提示词模板（仅当 useTemplate === true）。
  *
- * 用户提示词模板:内联 userTemplate 字符串,或 userTemplatePath 指向另一份 md 文件,
- * 均未声明时默认模板为 "{{_BI_input}}"。
+ * **模板能力体系(helper 模式)**:所有内置能力均以 Handlebars helper 提供,
+ * 编译期统一 `noEscape: true`,推荐三重大括号 `{{{ }}}` 显式表达原始输出。
+ * 编译期不再对模板做 AST 变量扫描:helper 是运行期按需被动调用的,预扫描在
+ * helper 体系下既冗余又对动态访问漏报;未定义变量由 Handlebars 渲染为空串。
  *
- * **路径机制**:入口由 entry 分段路径显式定位；所有相对路径文件统一通过
- * prj.getPath([...base, ...relPaths]) 解析；prj.getPath 只返回路径，不检查存在性。
+ *   纯数据(来自渲染 context,不是 helper):
+ *     {{project}} {{command}} {{inputs}} {{outputs}}
+ *     + front matter 中未保留的字段
  *
- * prj 不在编译期缓存：编译期通过函数参数沿调用链传递；运行期一律使用 ctx.prj
- * （如技能工具的 Tool 在 materializeTools 时用 ctx.prj 完成构建）。
+ *   PAC 内置 helper:
+ *     {{{input}}}                      用户当前录入(结构化 inputs 或 ctx.cmd.body)
+ *     {{{history}}}                    当前 agent 历史 ModelMessage[]
+ *     {{{history "root"}}}             根会话完整历史(排除本轮 user / assistant)
+ *     {{{history "sub/foo"}}}          指定子 agent 的内存历史快照
+ *     {{{tool}}}                       工具目录(编译期生成)
+ *     {{{setting}}}                    当前 agent 的 ResolvedSettings
+ *     {{{storage "key"}}}              读 KV 存储 key(缺省回退 setDefault)
+ *     {{{storage "key" "default"}}}    都缺失时使用 default
+ *     {{{fileContent "path"}}}         读取文件内容
+ *        $xxx      → 相对项目根
+ *        #xxx      → 相对 PAC 根
+ *        /xxx      → 文件系统绝对路径
+ *        xxx       → 相对当前 agent 源文件所在目录
+ *
+ * **必须使用 subexpression 语法的场景**:
+ *     helper 作为另一个 helper 的参数,需要写成 `( helperName ... )`:
+ *       {{#if ( input )}} ... {{/if}}
+ *       {{#each ( history )}} ... {{/each}}
+ *       {{#each ( history "sub/foo" )}} ... {{/each}}
+ *       {{lookup ( setting ) "maxSteps"}}
+ *     无括号的 `{{#if input}}` 走 context 路径查找（预计算值同时也放入了
+ *     context 作为兜底，因此简单 if 场景仍然工作）；带参 helper 必须使用括号。
+ *
+ * **fileContent 的异步语义**:模板引擎是同步的，`{{fileContent}}` 在渲染时
+ * 先返回占位符，渲染完成后由 `template.ts` 统一 await 异步读取并替换。任何
+ * 读取/路径错误都以 `[fileContent 错误: ...]` 形式取代占位符，不会打断渲染，
+ * 也不会打断主进程。
+ *
+ * **路径机制**:入口由 entry 分段路径显式定位;所有相对路径文件统一通过
+ * prj.getPath([...base, ...relPaths]) 解析;prj.getPath 只返回路径,不检查存在性。
+ *
+ * prj 不在编译期缓存:编译期通过函数参数沿调用链传递;运行期一律使用 ctx.prj
+ * (如技能工具的 Tool 在 materializeTools 时用 ctx.prj 完成构建)。
  *
  * **根 agent 的输入/输出**:根 agent 不接受结构化 inputs/outputs——其输入是用户原始录入
  * (文本/文档/语音…),输出直接响应用户。编译期若根文件声明了 inputs/outputs,告警并忽略。
@@ -49,7 +80,7 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   streaming          默认 true,根 agent 流式输出,ctx.notify("stream", chunk)
  *   reasoning          默认 "provider-default";可选 none/minimal/low/medium/high/xhigh/max
  *   persist            默认 true;false 时运行期不写 messages 表(仅 trace 汇报)
- *   history            默认加载全部历史;0 禁用;N>0 最多最近 N 条
+ *   history            默认 null（根 agent 全部；子 agent 等效 0）;0 禁用;N>0 最多最近 N 条
  *   maxSteps           默认 30
  *   timeout            默认 provider 默认;可写数字(总超时毫秒)或对象
  *                      { totalMs?, stepMs?, firstChunkMs?, chunkMs? }
@@ -57,6 +88,13 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   maxOutputTokens    可选;正整数
  *   toolCallConcurrency 可选;正整数
  *   strict             可选;布尔值,启用 strict tool calling
+ *   useTemplate        默认 false；**编译期真相源**，不可被 ctx.settings 动态覆盖，
+ *                        如需切换请直接修改源文件并重新编译：
+ *                        - true :正文与 userTemplate 均走 Handlebars 渲染；
+ *                        - false:系统提示词与作者显式声明的 userTemplate 原样返回；
+ *                                但 userTemplate 若来自兜底 `{{input}}`
+ *                                (userTemplateSource="default")，运行期直接通过
+ *                                loadInputVar 注入输入值，完全绕开模板子系统。
  *
  * **历史管理(事务化)**:每个 PAC 文件以 compiled.id(相对源文件路径)识别。
  * HistoryStore 的实际存取由宿主通过 registerHistoryStore() 注入,复合键为
@@ -96,7 +134,7 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   模型 id (providerId/modelId) 在 trace 节点 description 与 message.meta 中汇报。
  *
  * **文件缺失:** entry 不存在时不报错,构造一个"直通 agent"
- * (无系统提示词、无工具,userTemplate = {{_BI_input}}),等价于把用户原始录入直送 LLM。
+ * (无系统提示词、无工具,userTemplate = {{input}}),等价于把用户原始录入直送 LLM。
  *
  * 编译期一次性构建整棵树(纯函数,与 ctx 无关);
  * 运行期按 ctx 物化 ToolSet,并为每个步骤分配 stepPath(如 "1.2.1"),
@@ -246,7 +284,7 @@ export class PACFunctor implements ICapaFunctor {
         try {
             // allowBodyFallback 通过 RunOptions 透传到 executeAgent，
             // 与 isRoot 解耦：run_cap 可以 isRoot=false + allowBodyFallback=true，
-            // 从而在不写会话历史的前提下让 user_message 进入 _BI_input。
+            // 从而在不写会话历史的前提下让 user_message 进入 {{input}}。
             const runOptions =
                 input?.allowBodyFallback !== undefined
                     ? { allowBodyFallback: input.allowBodyFallback }
@@ -280,23 +318,29 @@ function countSub(c: CompiledPacAgent): number {
 export { buildAgentTool, PacAgent, type PacRunState } from "./agent/index.js";
 export { buildAgentId, compilePacAgent, createCompileCache, resolveProjectPath } from "./compiler/index.js";
 export {
-    BI_PREFIX,
-    classifyVars,
+    FILE_CONTENT_HELPER,
     HISTORY_VAR, INPUT_VAR,
-    loadInputVar, loadStorageVars,
-    STORAGE_PREFIX, TOOL_DOC_VAR
+    loadInputVar, loadStorageValue,
+    readFileContent, resolveContentPath,
+    SETTING_VAR, STORAGE_HELPER, TOOL_DOC_VAR
 } from "./context/index.js";
 export { loadExternalTools } from "./loader.js";
 export { connectLocalMcp, probeMcpMetadata, type LocalMcpClient } from "./mcp.js";
 export { buildToolDoc, jsonSchemaToZod } from "./schema.js";
-export { REASONING_LEVELS, resolveModelOptions, resolveOwnDefaults, resolveSettings } from "./settings.js";
-export { buildUserPrompt, renderSystemPrompt, scanTemplateVars } from "./template.js";
+export {
+    REASONING_LEVELS,
+    resolveEffectiveSettings,
+    resolveModelOptions,
+    resolveOwnDefaults,
+    resolveSettings
+} from "./settings.js";
+export { buildUserPrompt, renderPrompts, renderSystemPrompt } from "./template.js";
 export {
     agentTraceId, nextSeq, reasoningTraceId, stepTraceId, toolTraceId
 } from "./traceid.js";
 export type {
     CompileCache, CompiledPacAgent, IPacAgent, JsonValue, LocalMcpConfig, LocalToolSpec,
     ModelSelectOptions, PacFrontMatter, PacTimeoutConfig, PacToolConfig, ReasoningLevel,
-    ResolvedSettings, ToolOrigin, ToolRef, VarBuckets
+    ResolvedSettings, ToolOrigin, ToolRef, UserTemplateSource
 } from "./type.js";
 

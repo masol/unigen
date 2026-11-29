@@ -21,14 +21,14 @@ import type { Tool } from "ai";
 import { z } from "zod";
 
 /**
- * 设置相关的 schema 与类型真源位于 `$types/blueprint/settings.ts`；
+ * 设置相关的 schema 与类型真源位于 `$types/blueprint/settings.ts`;
  * 这里重导出，供 $libs 内部与既有调用方继续从 `local/type.js` 导入。
  */
 export { PacTimeoutConfigSchema, ReasoningLevelSchema, ResolvedSettingsSchema };
 export type { PacTimeoutConfig, ReasoningLevel, ResolvedSettings };
 
 /**
- * front matter 相关的类型真源位于 `$types/blueprint/frontmatter.ts`；
+ * front matter 相关的类型真源位于 `$types/blueprint/frontmatter.ts`;
  * 这里重导出，供 $libs 内部与既有调用方继续从 `local/type.js` 导入。
  */
     export type {
@@ -100,6 +100,20 @@ export type { GetSmartModelOptions };
 export type ModelSelectOptions = GetSmartModelOptions;
 
 /**
+ * `userTemplate` 的来源。
+ *
+ * - "inline":   作者在 front matter 中声明了 `userTemplate`；
+ * - "file":     通过 `userTemplatePath` 成功加载；
+ * - "default":  未声明,或 `userTemplatePath` 读取 / 正文为空而降级为兜底。
+ *               此时 `userTemplate` 恒为 `{{input}}`。
+ *
+ * "default" 与 `useTemplate: false` 组合时,运行期会绕过模板子系统,
+ * 直接通过 `loadInputVar` 取出输入值 —— 避免把 `{{input}}` 字面量
+ * 送入 LLM。
+ */
+export type UserTemplateSource = "inline" | "file" | "default";
+
+/**
  * 编译后的 PAC Agent:纯数据,与 ctx 无关。构成一棵递归树。
  */
 export interface CompiledPacAgent {
@@ -119,13 +133,24 @@ export interface CompiledPacAgent {
     systemTemplate: string;
     userTemplate: string;
 
+    /**
+     * userTemplate 的来源:
+     *   - "inline":   作者在 front matter 中声明了 `userTemplate`;
+     *   - "file":     通过 `userTemplatePath` 成功加载;
+     *   - "default":  未声明,或 `userTemplatePath` 读取 / 正文为空而降级为兜底。
+     *
+     * 当 `useTemplate=false` 且 `userTemplateSource === "default"` 时,
+     * `buildUserPrompt` 会直接调用 `loadInputVar` 取出输入值,完全解耦模板子系统。
+     * 显式声明的 "inline" / "file" 来源仍按原语义原样返回(尊重作者关闭模板的选择)。
+     */
+    userTemplateSource: UserTemplateSource;
+
     inputSchema: z.ZodObject<z.ZodRawShape>;
     outputSchema: z.ZodObject<z.ZodRawShape> | null;
 
     toolRefs: ToolRef[];
     toolDoc: string;
 
-    vars: VarBuckets;
     ownDefaults: Readonly<Record<string, JsonValue>>;
 
     /** 集中处理后的运行配置,见 settings.ts */
@@ -136,14 +161,6 @@ export interface CompiledPacAgent {
     /** PAC 根目录相对项目根的分段路径 */
     rootBase: string[];
     sourcePath: string;
-}
-
-/** 模板变量按来源分桶的结果 */
-export interface VarBuckets {
-    bi: string[];
-    storage: string[];
-    unknown: string[];
-    all: string[];
 }
 
 /**

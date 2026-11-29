@@ -3,13 +3,9 @@ import { throwPrecondition } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
 import { basename } from "node:path";
 import { z } from "zod";
-import {
-    INPUT_VAR,
-    classifyVars,
-} from "../context/index.js";
+import { INPUT_VAR } from "../context/index.js";
 import { buildToolDoc, jsonSchemaToZod, renderOutputSemantics } from "../schema.js";
 import { resolveOwnDefaults, resolveSettings } from "../settings.js";
-import { scanTemplateVars } from "../template.js";
 import type {
     CompileCache,
     CompiledPacAgent,
@@ -125,8 +121,11 @@ async function compileOne(
     const toolDoc = await buildToolDoc(toolRefs);
 
     // Stage 6: 用户模板与默认值。
-    const { template: userTemplate, extraDefaults: utExtraDefaults } =
-        await resolveUserTemplate(fm, cc.rootBase, prj, base, sourcePath);
+    const {
+        template: userTemplate,
+        extraDefaults: utExtraDefaults,
+        source: userTemplateSource,
+    } = await resolveUserTemplate(fm, cc.rootBase, prj, base, sourcePath);
 
     const mainDefaults = resolveOwnDefaults(fm);
     for (const k of Object.keys(utExtraDefaults)) {
@@ -142,24 +141,21 @@ async function compileOne(
         ...mainDefaults,
     });
 
-    // Stage 7: 变量扫描与输出要点补全。
-    // 工具目录不再自动追加：只有模板显式引用 {{_BI_tool}} 时，
-    // 运行期 buildContext 才会把 toolDoc 放入渲染上下文。
-    const scanAll = () =>
-        classifyVars([
-            ...scanTemplateVars(systemTemplate),
-            ...scanTemplateVars(userTemplate),
-        ]);
-
-    let vars = scanAll();
-
+    // Stage 7: 输出要点补全。
+    //
+    // 编译期不再扫描模板变量：所有内置能力（input / history / tool / setting /
+    // storage / fileContent）均已切换为 Handlebars helper，由 Handlebars 在
+    // 渲染期按需被动调用，无需 AST 预扫描即可工作。
+    //
+    // 工具目录不再自动追加：只有模板显式引用 {{tool}} 时，运行期
+    // buildRenderBundle 才会把 toolDoc 放入渲染上下文；工具定义本身由 AI SDK
+    // 在调用时提供给模型。
     if (outputSchema) {
         const semantics = await renderOutputSemantics(outputSchema);
         if (semantics) {
             systemTemplate =
                 `${systemTemplate}\n\n## 最终回复要点\n\n` +
                 `你的最终回复应清楚覆盖以下要点,供上游读者直接理解:\n\n${semantics}\n`;
-            vars = scanAll();
         }
     }
 
@@ -171,11 +167,11 @@ async function compileOne(
         config: fm,
         systemTemplate,
         userTemplate,
+        userTemplateSource,
         inputSchema,
         outputSchema,
         toolRefs,
         toolDoc,
-        vars,
         ownDefaults,
         settings: resolveSettings(fm),
         base,

@@ -14,11 +14,24 @@ import type {
  *     默认值可直接工作,所有开关都有合理 fallback。
  *
  *  2) 编译期默认值(resolveOwnDefaults)
- *     front matter.setDefault → _T_ 变量默认值表。
+ *     front matter.setDefault → storage 变量的默认值表。
  *
  *  3) 运行期可变(resolveModelOptions)
  *     ctx.settings.userSelModel / front matter.model → getSmartModel 的 options。
  *     对所有层级(含子 agent)生效。
+ *
+ * `ResolvedSettings` 的类型真源位于 `$types/blueprint/settings.ts`，
+ * 其中已包含 `useTemplate: boolean`，因此本模块的默认值类型直接使用
+ * `ResolvedSettings` 即可，不再需要本地 workaround。
+ *
+ * ── 真相源原则 ──────────────────────────────────────────────────────────
+ * `ResolvedSettings` 中的**每一个字段**都只有唯一真相源：
+ *   - 编译期常量来自 `front matter`（`resolveSettings`）；
+ *   - 运行期可覆盖字段（`userSelModel`）来自 `ctx.settings`。
+ *
+ * 但有极少数开关**只承认编译期真相源**，不允许 `ctx.settings` 动态覆盖——
+ * 见下方 `NON_OVERRIDABLE`。这类开关的"用户覆盖"应当通过修改源文件
+ * 并重新编译实现，而不是通过请求参数注入。
  */
 
 /**
@@ -28,6 +41,7 @@ import type {
  *   timeout: undefined → 使用 provider 默认。
  *   reasoning: "provider-default" → 使用 provider 默认推理行为。
  *   persist: true → 写入 messages 表。
+ *   useTemplate: false → 不执行 Handlebars 渲染，模板作为静态文本使用。
  */
 const DEFAULTS: ResolvedSettings = {
     maxSteps: 30,
@@ -35,7 +49,7 @@ const DEFAULTS: ResolvedSettings = {
     reasoning: "provider-default",
     persist: true,
     history: null,
-    timeout: undefined,
+    useTemplate: false,
 };
 
 /** 合法推理级别,顺序与文档一致 */
@@ -55,9 +69,26 @@ function isReasoningLevel(v: unknown): v is ReasoningLevel {
 }
 
 /**
+ * `ctx.settings` 中**禁止**覆盖 `ResolvedSettings` 的字段集合。
+ *
+ * 当前仅 `useTemplate` 一项：
+ * - 真相源唯一：编译期 `front matter.useTemplate` → `compiled.settings.useTemplate`；
+ * - 客户端的"切换模板"语义是**直接修改源文件并重新编译**，不通过请求参数注入；
+ * - 若允许动态覆盖，会造成「编译期决定是否渲染 / 渲染期又换一个开关」的
+ *   双真相源，与整个 settings 体系的设计初衷相反。
+ *
+ * 该集合上的字段即使出现在 `ctx.settings` 中也会被 `resolveEffectiveSettings`
+ * 静默忽略（不告警，避免每次调用刷日志）。
+ */
+const NON_OVERRIDABLE: ReadonlySet<keyof ResolvedSettings> = new Set<keyof ResolvedSettings>([
+    "useTemplate",
+]);
+
+/**
  * 使用本次请求的临时 settings 覆盖 agent 编译期默认值。
  *
  * 仅覆盖显式提供且非 undefined 的字段，避免 JSON 中缺省字段把默认值打穿。
+ * `NON_OVERRIDABLE` 中的字段一律按 `base` 值保留，不允许被 `ctx.settings` 覆盖。
  */
 export function resolveEffectiveSettings(
     base: ResolvedSettings,
@@ -67,6 +98,7 @@ export function resolveEffectiveSettings(
 
     const out: ResolvedSettings = { ...base };
     for (const key of Object.keys(overrides) as (keyof ResolvedSettings)[]) {
+        if (NON_OVERRIDABLE.has(key)) continue;
         const value = overrides[key];
         if (value !== undefined) {
             (out as unknown as Record<string, unknown>)[key] = value;
@@ -75,10 +107,6 @@ export function resolveEffectiveSettings(
     return out;
 }
 
-/**
- * 解析 `ProviderID::ModelID`，返回 getSmartModel 的 exact 选项。
- * 非法格式只告警并返回 undefined，由调用方继续走后续策略。
- */
 function parseExactModel(
     raw: string,
     source: string,
@@ -141,6 +169,11 @@ export function resolveSettings(fm: PacFrontMatter): ResolvedSettings {
     const toolCallConcurrency = parsePositiveInt(fm.toolCallConcurrency, "toolCallConcurrency");
     const strict = parseBoolean(fm.strict, "strict");
 
+    // useTemplate: 类型真源已在 PacFrontMatter 中声明，直接使用类型化访问；
+    // 非法值告警后回落默认，与 strict 保持一致。
+    const useTemplate =
+        parseBoolean(fm.useTemplate, "useTemplate") ?? DEFAULTS.useTemplate;
+
     return {
         maxSteps,
         streaming,
@@ -152,6 +185,7 @@ export function resolveSettings(fm: PacFrontMatter): ResolvedSettings {
         maxOutputTokens,
         toolCallConcurrency,
         strict,
+        useTemplate,
     };
 }
 
@@ -234,9 +268,6 @@ export function resolveOwnDefaults(fm: PacFrontMatter): Record<string, JsonValue
  *   3. 以上未取到值时，使用当前 agent front matter.model 解析：
  *      - string：按 `modelPattern` 正则处理；
  *      - object：作为模型选择选项透传；其中 modelPattern 字段若为字符串则转正则。
- *
- * @param requireModel 当前 agent front matter.requireModel
- * @param fmModel 当前 agent front matter.model
  */
 export function resolveModelOptions(
     ctx: IRunnerContext,

@@ -11,7 +11,7 @@ import { isStepCount, ToolLoopAgent, type ModelMessage } from "ai";
 import Logger from "electron-log/main.js";
 import { getErrorMessage, isPlainObject } from "radashi";
 import { resolveEffectiveSettings, resolveModelOptions } from "../settings.js";
-import { buildUserPrompt, renderSystemPrompt } from "../template.js";
+import { renderPrompts } from "../template.js";
 import { nextSeq } from "../traceid.js";
 import type { CompiledPacAgent, JsonValue } from "../type.js";
 import {
@@ -240,10 +240,8 @@ export async function executeAgent(
         }
     }
 
-    const system = await renderSystemPrompt(
-        compiled, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
-    );
-    const userText = await buildUserPrompt(
+    // 一次渲染同时拿到 system 与 user：I/O（输入 / 历史 / 会话快照）只做一次。
+    const { system, user: userText } = await renderPrompts(
         compiled, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
     );
     const userMessage: ModelMessage = { role: "user", content: userText };
@@ -315,7 +313,14 @@ export async function executeAgent(
         onToolExecutionStart: callbacks.onToolExecutionStart,
         onToolExecutionEnd: callbacks.onToolExecutionEnd,
         onError: (ev: { error: unknown }) => {
-            Logger.warn(`[PAC][step=${stepPath}] ${compiled.name} agent 内部错误:`, ev.error);
+            const msg = `agent 内部错误: ${getErrorMessage(ev.error)}`
+            const from = `[${compiled.name}][step=${stepPath}]`;
+            Logger.warn(from, msg);
+            ctx.prj.notify("toast", {
+                type: "warning",
+                msg,
+                from
+            });
         },
     } as never);
 

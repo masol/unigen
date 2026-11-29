@@ -4,11 +4,24 @@ import matter from "@11ty/gray-matter";
 import Logger from "electron-log/main.js";
 import fs from "node:fs/promises";
 import { INPUT_VAR } from "../context/index.js";
-import type { JsonValue, PacFrontMatter } from "../type.js";
+import type { JsonValue, PacFrontMatter, UserTemplateSource } from "../type.js";
 import { resolveProjectPath } from "./paths.js";
 
 const USER_TEMPLATE_FM_ALLOWED = new Set(["setDefault"]);
 const FALLBACK_TEMPLATE = `{{${INPUT_VAR}}}`;
+
+export interface ResolvedUserTemplate {
+    template: string;
+    extraDefaults: Record<string, JsonValue>;
+    /**
+     * 模板来源:
+     *   - "inline":  作者在 front matter 中声明了 userTemplate;
+     *   - "file":    通过 userTemplatePath 成功加载;
+     *   - "default": 未声明,或 userTemplatePath 读取 / 正文为空而降级为兜底。
+     *                此时 template 恒为 `{{input}}`,运行期需要绕过模板子系统。
+     */
+    source: UserTemplateSource;
+}
 
 export async function resolveUserTemplate(
     fm: PacFrontMatter,
@@ -16,7 +29,7 @@ export async function resolveUserTemplate(
     prj: IProjectContext,
     currentBase: string[],
     sourcePath: string,
-): Promise<{ template: string; extraDefaults: Record<string, JsonValue> }> {
+): Promise<ResolvedUserTemplate> {
     const inline = fm.userTemplate;
     const path = fm.userTemplatePath;
 
@@ -30,7 +43,11 @@ export async function resolveUserTemplate(
     }
 
     if (hasInline) {
-        return { template: inline as string, extraDefaults: {} };
+        return {
+            template: inline as string,
+            extraDefaults: {},
+            source: "inline",
+        };
     }
 
     if (hasPath) {
@@ -43,7 +60,11 @@ export async function resolveUserTemplate(
                 `[PAC] 读取 userTemplatePath 失败，回退 ${FALLBACK_TEMPLATE}: ${path} ` +
                 `(${e instanceof Error ? e.message : String(e)}) (${sourcePath})`,
             );
-            return { template: FALLBACK_TEMPLATE, extraDefaults: {} };
+            return {
+                template: FALLBACK_TEMPLATE,
+                extraDefaults: {},
+                source: "default",
+            };
         }
 
         let utFm: Record<string, unknown> = {};
@@ -86,10 +107,18 @@ export async function resolveUserTemplate(
                 `[PAC] userTemplatePath 文件正文为空，回退 ${FALLBACK_TEMPLATE}: ${path} ` +
                 `(${sourcePath})`,
             );
-            return { template: FALLBACK_TEMPLATE, extraDefaults };
+            return {
+                template: FALLBACK_TEMPLATE,
+                extraDefaults,
+                source: "default",
+            };
         }
-        return { template: tpl, extraDefaults };
+        return { template: tpl, extraDefaults, source: "file" };
     }
 
-    return { template: FALLBACK_TEMPLATE, extraDefaults: {} };
+    return {
+        template: FALLBACK_TEMPLATE,
+        extraDefaults: {},
+        source: "default",
+    };
 }

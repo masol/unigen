@@ -77,6 +77,20 @@ export interface PacFrontMatter {
     userTemplate?: string;
     /** 外部用户模板文件,解析规则同 agent path */
     userTemplatePath?: string;
+    /**
+     * 是否启用 Handlebars 模板渲染。默认 `false`。
+     *
+     * - `true`：正文与作者显式声明的 `userTemplate` 均走 Handlebars 渲染，
+     *   支持 `input` / `history` / `tool` / `setting` / `storage` / `fileContent` 等 helper；
+     * - `false`：正文与作者显式声明的 `userTemplate` 原样返回；
+     *   若 `userTemplate` 来自兜底 `{{input}}`（`userTemplateSource === "default"`），
+     *   运行期直接通过 `loadInputVar` 注入输入值，完全绕开模板子系统，
+     *   避免字面量 `{{input}}` 被送入 LLM。
+     *
+     * 该字段由 `resolveSettings` 归一化后落在 `ResolvedSettings.useTemplate`，
+     * 运行期读取 `CompiledPacAgent.settings.useTemplate` 即可。
+     */
+    useTemplate?: boolean;
     /** _T_ 变量默认值声明表 */
     setDefault?: Record<string, JsonValue>;
 

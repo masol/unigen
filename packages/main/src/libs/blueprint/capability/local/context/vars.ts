@@ -1,48 +1,87 @@
-import type { VarBuckets } from "../type.js";
+// packages/main/src/libs/blueprint/capability/local/context/vars.ts
 
 /**
- * PAC 内置变量命名空间。
+ * PAC 模板 helper 命名空间。
  *
- *  _BI_input     : 用户当前录入(文本/语音/文件路径等)
- *  _BI_history   : 当前 agent 的历史消息(ModelMessage[]，受 settings.history 约束)
- *  _BI_histories : 整树历史对象，key 为 "root" 或子 agent 的 compiled.id
- *                  - .root       : 完整会话历史(不受 settings.history 约束)
- *                  - .<agentId>  : 指定子 agent 的内存历史
- *                  含 `/` 的 key 请用 `{{lookup _BI_histories "sub/foo"}}` 访问
- *  _BI_tool      : 工具目录(编译期生成)
- *  _BI_setting   : 当前 agent 的 ResolvedSettings
- *  _T_xxx        : KV 存储变量,运行期读 PrjDB,支持 front matter.setDefault 默认值
+ * 内置能力统一以 Handlebars helper 形式提供，helper 名称即函数名：
+ *   - 无参 helper：`{{input}}`、`{{history}}`、`{{tool}}`、`{{setting}}`；
+ *   - 带参 helper：`{{history "root"}}`、`{{storage "key" "default"}}`、
+ *     `{{fileContent "path"}}`；
+ *   - 所有 helper 通过闭包捕获 ctx / state / compiled，按 run / 按 agent 隔离。
  *
- * 注:技能不再由编译期一等公民承担;如需 skill 能力,通过 tools 声明的内建工具完成。
+ * 本系统为全新系统，无历史模板需要兼容——因此统一使用裸名称，不保留
+ * `_BI_*` / `_T` 旧前缀别名。
+ *
+ * ── 内置 helper 清单 ─────────────────────────────────────────────────────
+ *   {{{input}}}                      用户当前录入(结构化 inputs 或 ctx.cmd.body)
+ *   {{{history}}}                    当前 agent 历史 ModelMessage[]
+ *                                    (根 agent 受 settings.history 约束;
+ *                                     子 agent 受 resolveSubAgentHistoryLimit 约束)
+ *   {{{history "root"}}}             根会话完整历史(排除本轮 user / assistant)
+ *   {{{history "sub/foo"}}}          指定子 agent 的内存历史快照
+ *   {{{tool}}}                       工具目录(编译期生成)
+ *   {{{setting}}}                    当前 agent 的 ResolvedSettings
+ *   {{{storage "key"}}}              读 KV 存储 key(缺省回退 setDefault)
+ *   {{{storage "key" "default"}}}    都缺失时使用 fallback
+ *   {{{fileContent "path"}}}         读取文件内容
+ *                                     $xxx → 项目根；#xxx → PAC 根；
+ *                                     /xxx → 文件系统绝对路径；
+ *                                     xxx  → 相对当前 agent 源文件目录
+ *
+ * ── 调用注意事项(重要)──────────────────────────────────────────────────
+ * 1) helper 作为另一个 helper 的参数时，**必须**使用 subexpression 括号:
+ *        {{#if ( input )}} ... {{/if}}
+ *        {{#each ( history )}} ... {{/each}}
+ *        {{#each ( history "sub/foo" )}} ... {{/each}}
+ *    无括号的 `{{#if input}}` 走 context 路径查找，不会显式调用 helper
+ *    （虽然 PAC helper 无参时也把预计算值放入了 context，行为一致，但显式
+ *    subexpression 的意图更清晰，且带参 helper 必须使用括号）。
+ *
+ * 2) `{{input.foo}}` 这类路径访问不会调用 helper，需改写为:
+ *        {{lookup ( input ) "foo"}}
+ *        {{#with ( input )}}{{foo}}{{/with}}
+ *
+ * 3) 模板转义:编译期统一 `noEscape: true`，单/双/三重大括号等价;
+ *    官方推荐用三重大括号 `{{{ }}}` 显式表达"原始输出"语义。
+ *
+ * ── 与内置 helper 无关的纯数据变量(仍走 context)──────────────────────
+ *   project / command / inputs / outputs / <front matter 非保留字段>
  */
-export const BI_PREFIX = "_BI_";
-export const STORAGE_PREFIX = "_T_";
+export const INPUT_VAR = "input";
+export const HISTORY_VAR = "history";
+export const TOOL_DOC_VAR = "tool";
+export const SETTING_VAR = "setting";
 
-export const INPUT_VAR = `${BI_PREFIX}input`;
-export const HISTORY_VAR = `${BI_PREFIX}history`;
-export const HISTORIES_VAR = `${BI_PREFIX}histories`;
-export const TOOL_DOC_VAR = `${BI_PREFIX}tool`;
-export const SETTING_VAR = `${BI_PREFIX}setting`;
+/** KV 存储读取 helper:`{{storage "key" ["default"]}}` */
+export const STORAGE_HELPER = "storage";
+/** 文件内容读取 helper:`{{fileContent "path"}}` */
+export const FILE_CONTENT_HELPER = "fileContent";
 
-export function emptyBuckets(): VarBuckets {
-    return { bi: [], storage: [], unknown: [], all: [] };
-}
+// /**
+//  * PAC 内置 helper 名集合(不包含 Handlebars 内置 helper)。
+//  *
+//  * 说明：本项目已不再依赖编译期变量扫描；`isPacHelper` / `isHandlebarsBuiltin`
+//  * 仅作为对外查询接口保留（供宿主或插件按需判断某个名字是否为内置 helper）。
+//  */
+// const PAC_HELPERS: ReadonlySet<string> = new Set([
+//     INPUT_VAR, HISTORY_VAR, TOOL_DOC_VAR, SETTING_VAR,
+//     STORAGE_HELPER, FILE_CONTENT_HELPER,
+// ]);
 
-/** 按前缀把模板中出现的变量分桶。保序 + 去重。 */
-export function classifyVars(names: string[]): VarBuckets {
-    const b = emptyBuckets();
-    const seen = new Set<string>();
-    for (const n of names) {
-        if (seen.has(n)) continue;
-        seen.add(n);
-        b.all.push(n);
-        if (n.startsWith(BI_PREFIX)) {
-            b.bi.push(n);
-        } else if (n.startsWith(STORAGE_PREFIX)) {
-            b.storage.push(n);
-        } else {
-            b.unknown.push(n);
-        }
-    }
-    return b;
-}
+// /**
+//  * Handlebars 自身注册的 helper。
+//  */
+// const HANDLEBARS_BUILTINS: ReadonlySet<string> = new Set([
+//     "if", "unless", "each", "with", "lookup", "log",
+//     "helperMissing", "blockHelperMissing",
+// ]);
+
+// /** 是否为 PAC 内置 helper */
+// export function isPacHelper(name: string): boolean {
+//     return PAC_HELPERS.has(name);
+// }
+
+// /** 是否为 Handlebars 内置 helper */
+// export function isHandlebarsBuiltin(name: string): boolean {
+//     return HANDLEBARS_BUILTINS.has(name);
+// }

@@ -1,8 +1,10 @@
 import type { PacFrontMatter } from "@app/main/types";
 
 import {
+    buildBooleanPatch,
     buildNumberPatch,
     buildStringPatch,
+    readBoolean,
     readNumberText,
     readString,
 } from "../pac-meta-dialog-utils";
@@ -58,18 +60,26 @@ export function createInitialEnvironmentForm(
         maxOutputTokens: readNumberText(value, "maxOutputTokens"),
         toolCallConcurrency: readNumberText(value, "toolCallConcurrency"),
         strict: readTriState(value, "strict"),
+        useTemplate: readBoolean(value, "useTemplate", false),
     };
 }
 
+/**
+ * 归一化表单值：
+ * - 数字 / 历史字段做 trim 并与 `buildEnvironmentPatch` 内部的 trim 逻辑对齐，
+ *   避免用户输入无意义的首尾空格被误判为"已修改"（保存按钮变为可点、但实际
+ *   不产生任何写入的抖动体验）；
+ * - `requireModel` 是自由文本，不做 trim —— 写入与展示保持用户原样输入。
+ */
 function normalizeForm(form: PacEnvironmentForm): PacEnvironmentForm {
     return {
         ...form,
         requireModel: toText(form.requireModel),
-        maxSteps: toText(form.maxSteps),
-        historyText: toText(form.historyText),
-        temperature: toText(form.temperature),
-        maxOutputTokens: toText(form.maxOutputTokens),
-        toolCallConcurrency: toText(form.toolCallConcurrency),
+        maxSteps: toTrimmedText(form.maxSteps),
+        historyText: toTrimmedText(form.historyText),
+        temperature: toTrimmedText(form.temperature),
+        maxOutputTokens: toTrimmedText(form.maxOutputTokens),
+        toolCallConcurrency: toTrimmedText(form.toolCallConcurrency),
     };
 }
 
@@ -184,6 +194,14 @@ export function buildEnvironmentPatch(
 
     if (initial.strict !== normalized.strict) {
         patch.strict = parseTriState(normalized.strict);
+    }
+
+    if (initial.useTemplate !== normalized.useTemplate) {
+        patch.useTemplate = buildBooleanPatch(
+            value.useTemplate,
+            normalized.useTemplate,
+            false,
+        );
     }
 
     return { ok: true, patch };

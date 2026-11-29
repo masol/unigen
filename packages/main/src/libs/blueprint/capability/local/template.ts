@@ -1,44 +1,29 @@
+// packages/main/src/libs/blueprint/capability/local/template.ts
+
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import Logger from "electron-log/main.js";
-import Handlebars, { type TemplateDelegate } from "handlebars";
+import Handlebars, {
+    type HelperDelegate,
+    type TemplateDelegate,
+} from "handlebars";
+import { randomUUID } from "node:crypto";
+import { getErrorMessage } from "radashi";
 import { buildHistoriesMap, loadHistoryForTemplate } from "./agent/history.js";
 import type { PacRunState } from "./agent/types.js";
 import {
-    HISTORIES_VAR, HISTORY_VAR, INPUT_VAR, SETTING_VAR, TOOL_DOC_VAR,
-    loadInputVar, loadStorageVars,
+    FILE_CONTENT_HELPER,
+    HISTORY_VAR, INPUT_VAR,
+    SETTING_VAR, STORAGE_HELPER, TOOL_DOC_VAR,
+    loadInputVar, loadStorageValue,
+    readFileContent, resolveContentPath,
 } from "./context/index.js";
 import type { CompiledPacAgent, JsonValue } from "./type.js";
 
 /* ------------------------------------------------------------------ *
- * 变量扫描 —— 直接复用 Handlebars.Visitor。
+ * 编译缓存
  * ------------------------------------------------------------------ */
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type PathNode = any;
-
-class VariableCollector extends Handlebars.Visitor {
-    readonly names = new Set<string>();
-
-    PathExpression(path: PathNode): void {
-        if (path?.data === true) return;
-        if ((path?.depth ?? 0) !== 0) return;
-        if (typeof path?.original !== "string") return;
-        this.names.add(path.original);
-    }
-}
-
-export function scanTemplateVars(template: string): string[] {
-    if (!template || template.trim().length === 0) return [];
-    const ast = Handlebars.parse(template);
-    const collector = new VariableCollector();
-    collector.accept(ast);
-    return [...collector.names];
-}
-
-/* ------------------------------------------------------------------ *
- * 编译 + 渲染
- * ------------------------------------------------------------------ */
-
+// 编译期统一关闭转义:模板输出是发给 LLM 的纯文本,不是 HTML。
 const COMPILE_OPTS: CompileOptions = { noEscape: true };
 
 const cache = new WeakMap<CompiledPacAgent, {
@@ -57,11 +42,83 @@ function getDelegates(c: CompiledPacAgent) {
     return e;
 }
 
+/* ------------------------------------------------------------------ *
+ * 异步占位符机制
+ * ------------------------------------------------------------------ *
+ *
+ * 背景：Handlebars 4.7 是**同步**模板引擎。helper 一旦返回 Promise，会被
+ * 直接 `String(promise)` 化为 "[object Promise]" 并进入最终文本——外层无法
+ * 通过 thenable 检测补救。但有些 helper（典型是 `{{fileContent}}`）天然是
+ * 异步的 I/O，若为了兼容模板引擎而同步读盘，会阻塞 Electron 主进程。
+ *
+ * 方案：
+ *   1. helper 被调用时立即生成唯一占位符（前缀 + UUID + 后缀）并**同步返回**；
+ *   2. 将真正的异步任务及其占位符推入本轮渲染专属的 `pending` 数组；
+ *   3. 模板渲染完成后，`await Promise.all(pending)`；
+ *   4. 用每个占位符对应的最终字符串替换正文；
+ *   5. 失败时不抛出：错误信息本身取代占位符，保证一次失败不打断整个渲染，
+ *      同时把具体路径 / 错误原因暴露给 LLM 和阅读模板的人。
+ *
+ * 占位符包裹字符使用 `\u0001`(SOH)，几乎不可能出现在普通源文件里，
+ * 且 `noEscape: true` 下 Handlebars 会原样透传，不会被 HTML 转义破坏。
+ */
+
+const ASYNC_TOKEN_PREFIX = "\u0001PAC-ASYNC:";
+const ASYNC_TOKEN_SUFFIX = ":PAC-END\u0001";
+
+interface PendingReplacement {
+    token: string;
+    promise: Promise<string>;
+}
+
+function makeAsyncToken(): string {
+    return `${ASYNC_TOKEN_PREFIX}${randomUUID()}${ASYNC_TOKEN_SUFFIX}`;
+}
+
+/**
+ * 用占位符对应的异步结果替换正文。
+ *
+ * - 无占位符时零成本短路；
+ * - 任一 Promise 失败也不阻断整次渲染：错误信息取代占位符；
+ * - 使用 split/join 而非 `replaceAll`，避免替换值中的 `$&` / `$1` 触发正则替换语义。
+ */
+async function resolveAsyncPlaceholders(
+    rendered: string,
+    pending: PendingReplacement[],
+): Promise<string> {
+    if (pending.length === 0 || rendered.length === 0) return rendered;
+
+    const resolved = await Promise.all(
+        pending.map(async ({ token, promise }) => {
+            let value: string;
+            try {
+                value = await promise;
+            } catch (e) {
+                // helper 内部已 catch 过；此分支纯属兜底，绝不外抛。
+                value = `[异步替换失败: ${getErrorMessage(e)}]`;
+            }
+            return [token, value] as const;
+        }),
+    );
+
+    let out = rendered;
+    for (const [token, value] of resolved) {
+        // 正常情况占位符只出现一次；若因某种极端情况出现多次，也全部替换。
+        if (!out.includes(token)) continue;
+        out = out.split(token).join(value);
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ *
+ * 渲染上下文 / helper 构建
+ * ------------------------------------------------------------------ */
+
 /** FM 中已被框架消费的字段,渲染时不再暴露到模板上下文根。 */
 const RESERVED = new Set([
     "name", "description", "inputs", "outputs",
     "tools", "skills", "knowledgeBases", "maxSteps",
-    "userTemplate", "userTemplatePath",
+    "userTemplate", "userTemplatePath", "useTemplate",
     "setDefault", "streaming", "reasoning", "persist", "history",
     "timeout", "temperature", "maxOutputTokens", "toolCallConcurrency", "strict",
     "requireModel", "model",
@@ -75,47 +132,61 @@ function stripReserved(fm: Record<string, unknown>): Record<string, unknown> {
     return out;
 }
 
-const warnedAgents = new WeakSet<CompiledPacAgent>();
-
-function warnMissingVarsOnce(c: CompiledPacAgent, finalCtx: Record<string, unknown>): void {
-    if (warnedAgents.has(c)) return;
-    warnedAgents.add(c);
-    for (const v of c.vars.unknown) {
-        const root = v.split(".")[0];
-        if (!root || !(root in finalCtx)) {
-            Logger.warn(
-                `[PAC] ${c.sourcePath}: 模板引用了未定义变量 {{${v}}} ` +
-                `(根段 "${root}" 不在渲染上下文中),将渲染为空字符串。`,
-            );
-        }
-    }
+/**
+ * 单次模板渲染专属的 helpers + pending 占位符队列。
+ *
+ * system 与 user 模板各自调用一次 `createHelpers()`，两边的异步占位符队列
+ * 相互隔离：`fileContent` 在 system 里返回的 token 只在 system 的 pending 中，
+ * 替换时互不干扰，也避免"用一个模板的 pending 去替换另一个模板正文"的荒谬。
+ */
+interface RenderHelpers {
+    helpers: Record<string, HelperDelegate>;
+    pending: PendingReplacement[];
 }
 
 /**
- * 构建模板上下文(系统/用户模板共用)。
- *
- * **BI 变量按根段加载**：模板中的 `{{_BI_input.foo}}` / `{{_BI_history.length}}`
- * 会被扫描为 `_BI_input.foo` / `_BI_history.length` 这类带子路径的名字。
- * 渲染时 Handlebars 沿 parts 逐级查找，因此 `_BI_input` / `_BI_history` /
- * `_BI_histories` 必须以完整对象存在，扁平键写入无效。这里按首段归并，命中
- * 已知内置变量后一次性加载根对象，保证 `{{_BI_x}}` 与 `{{_BI_x.y}}` 两种写法都正确。
- *
- * - `_BI_history`  ：当前 agent 的历史（受 settings.history 约束）；
- * - `_BI_histories`：整树历史对象，`.root` 为完整会话历史，其它 key 为
- *                    子 agent 的 compiled.id；含 `/` 的 key 请用 `lookup` 访问；
- * - `_BI_setting`  ：当前 agent 的 ResolvedSettings。
- *
- * `_BI_history` / `_BI_histories` 读取的都是"调用前"的历史（不含本轮 user /
- * assistant 占位），数据源与执行路径一致：根 agent 走 PrjDB，子 agent 走
- * PacRunState 内存历史。
- *
- * @param isRoot 仅根 agent 为 true；控制历史读取路径。
- * @param allowBodyFallback 控制 `_BI_input` 是否可以读 ctx.cmd.body；
- *        由 executeAgent 从 RunOptions.allowBodyFallback ?? isRoot 派生。
- *        与 isRoot 解耦：run_cap 可以 isRoot=false 但 allowBodyFallback=true，
- *        从而在不写会话历史的前提下让 user_message 进入 `_BI_input`。
+ * 跨两份模板共享的渲染资源：一次 `buildRenderBundle` 只产生一份 context，
+ * 其中 I/O（`loadInputVar` / `loadHistoryForTemplate` / `buildHistoriesMap`）
+ * 只发生一次。system / user 各自 `createHelpers()` 得到独立的 pending。
  */
-async function buildContext(
+interface RenderBundle {
+    context: Record<string, unknown>;
+    createHelpers(): RenderHelpers;
+}
+
+/**
+ * `useTemplate` 开关的唯一真相源：
+ *   编译期 `front matter.useTemplate` → `CompiledPacAgent.settings.useTemplate`。
+ *
+ * 客户端的"切换模板"语义是**直接修改源文件并重新编译**，
+ * 不通过 `ctx.settings` 动态注入——`resolveEffectiveSettings` 已将
+ * `useTemplate` 列入 `NON_OVERRIDABLE`，保证此处值始终是编译期产物。
+ */
+function isUseTemplate(c: CompiledPacAgent): boolean {
+    return c.settings.useTemplate;
+}
+
+/**
+ * 构建一次模板渲染所需的共享资源（context）与 helpers 工厂。
+ *
+ * 关键设计:
+ *  1. **预计算无参 helper 值**：input / history / tool / setting 在进入
+ *     Handlebars 之前完成 await，再以同步 helper（返回已算好的值）注入；
+ *     不依赖 Handlebars 的任何异步路径。
+ *  2. **history 支持 scope 参数**：预计算阶段已把「当前历史」「全部 histories 快照」
+ *     准备好，helper 仅做按 key 分派。
+ *  3. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
+ *     helper 直接返回 JsonValue。
+ *  4. **fileContent 异步占位符**：路径解析为同步，失败直接返回错误字符串；读取
+ *     走异步 I/O，先同步返回占位符并推入当前渲染的 pending，渲染完成后统一替换。
+ *     每个模板渲染用独立 pending（见 `RenderHelpers`）。
+ *  5. 同时把预计算值放入 context（同名键），作为极端情况下 helper 未注册的
+ *     兜底（例如模板作者使用了 `{{#with input}}` 而非 subexpression 调用）。
+ *
+ * 编译期**不再**扫描模板变量：helper 是运行期被动调用的；未定义变量在
+ * Handlebars 中本就渲染为空串，不会阻断渲染。
+ */
+async function buildRenderBundle(
     c: CompiledPacAgent,
     ctx: IRunnerContext,
     state: PacRunState,
@@ -123,60 +194,236 @@ async function buildContext(
     effectiveDefaults: Record<string, JsonValue>,
     isRoot: boolean,
     allowBodyFallback: boolean,
-): Promise<Record<string, unknown>> {
+): Promise<RenderBundle> {
     const fm = c.config as Record<string, unknown>;
 
-    const storage = await loadStorageVars(c.vars.storage, ctx, effectiveDefaults);
+    // 预计算无参 helper 值（任何失败/降级逻辑已在各 loader 内部处理）。
+    const inputVal = await loadInputVar(ctx, inputs, allowBodyFallback);
 
-    const biVars: Record<string, unknown> = {};
-    const loadedRoots = new Set<string>();
+    // 当前 agent 历史（受 settings.history 约束）。
+    // 与 `{{history}}` 无参调用一致。
+    const currentHistory = await loadHistoryForTemplate(ctx, state, c, isRoot);
 
-    for (const name of c.vars.bi) {
-        const root = name.split(".")[0];
-        if (!root) continue;
-        if (loadedRoots.has(root)) continue;
+    // 按 scope 查找的历史快照：
+    //   - "root"     → 根会话完整历史（PrjDB，不受 settings.history 约束）
+    //   - "<sub/id>" → 指定子 agent 的内存历史（浅拷贝）
+    // 供 `{{history "root"}}` / `{{history "sub/foo"}}` 使用。
+    const historiesMap = await buildHistoriesMap(ctx, state);
 
-        if (root === TOOL_DOC_VAR) {
-            loadedRoots.add(root);
-            biVars[root] = c.toolDoc;
-        } else if (root === INPUT_VAR) {
-            loadedRoots.add(root);
-            biVars[root] = await loadInputVar(ctx, inputs, allowBodyFallback);
-        } else if (root === HISTORY_VAR) {
-            loadedRoots.add(root);
-            biVars[root] = await loadHistoryForTemplate(ctx, state, c, isRoot);
-        } else if (root === HISTORIES_VAR) {
-            loadedRoots.add(root);
-            biVars[root] = await buildHistoriesMap(ctx, state);
-        } else if (root === SETTING_VAR) {
-            loadedRoots.add(root);
-            biVars[root] = c.settings;
-        } else {
-            Logger.warn(
-                `[PAC] ${c.sourcePath}: 未知内置变量 {{${name}}},渲染为空串`,
-            );
-            biVars[name] = "";
-        }
-    }
+    const toolDocVal = c.toolDoc;
+    const settingVal = c.settings;
 
-    const builtins: Record<string, unknown> = {
+    /**
+     * `{{history}}` / `{{history "<scope>"}}` 的运行时实现。
+     *
+     * 参数形态：
+     *   - 无参：Handlebars 传入 [HelperOptions]，pop 后长度 0 → scope=undefined
+     *   - "root"：scope="root"，命中 historiesMap.root
+     *   - "sub/foo"：scope="sub/foo"，命中 historiesMap["sub/foo"]
+     */
+    const historyHelper: HelperDelegate = (...args: unknown[]) => {
+        void args.pop(); // 丢弃 HelperOptions
+        const rawScope = args.length > 0 ? args[0] : undefined;
+        const scope = typeof rawScope === "string" ? rawScope.trim() : "";
+
+        if (!scope) return currentHistory;
+        return historiesMap[scope] ?? [];
+    };
+
+    const renderContext: Record<string, unknown> = {
         project: ctx.prj,
         command: ctx.cmd,
         inputs,
         outputs: c.config.outputs ?? null,
+        // 预计算值入 context：既可被 helper 覆盖，又能在 helper 缺失时兜底。
+        [INPUT_VAR]: inputVal,
+        [HISTORY_VAR]: currentHistory,
+        [TOOL_DOC_VAR]: toolDocVal,
+        [SETTING_VAR]: settingVal,
         ...stripReserved(fm),
     };
 
-    const final: Record<string, unknown> = {
-        ...builtins,
-        ...biVars,
-        ...storage,
+    const createHelpers = (): RenderHelpers => {
+        const pending: PendingReplacement[] = [];
+
+        const storageHelper: HelperDelegate = (...args: unknown[]): JsonValue => {
+            void args.pop(); // 丢弃 HelperOptions
+            const key = String(args[0] ?? "").trim();
+            const fallback = args.length > 1 ? (args[1] as JsonValue) : undefined;
+
+            if (!key) {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${STORAGE_HELPER}}} 缺少 key 参数,渲染为空串`,
+                );
+                return "";
+            }
+            return loadStorageValue(key, ctx, effectiveDefaults, fallback);
+        };
+
+        /**
+         * `{{fileContent "path"}}`。
+         *
+         * 路径解析是同步的，失败立即返回错误字符串；读取是异步的，先同步返回占位符，
+         * 渲染完成后由 resolveAsyncPlaceholders 统一回填。任何读取异常都会被捕获并
+         * 以错误信息的形式取代占位符，不打断模板渲染/主进程。
+         */
+        const fileContentHelper: HelperDelegate = (...args: unknown[]) => {
+            void args.pop(); // 丢弃 HelperOptions
+
+            const raw = args[0];
+            if (typeof raw !== "string" || raw.trim().length === 0) {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${FILE_CONTENT_HELPER}}} 缺少 path 参数或参数不是字符串字面量,渲染为空串。` +
+                    `正确写法示例: {{${FILE_CONTENT_HELPER} "$test.txt"}}（路径必须加引号）`,
+                );
+                return "";
+            }
+
+            const rawPath = raw.trim();
+
+            // 路径解析是纯同步计算，失败直接以错误字符串落入正文。
+            try {
+                resolveContentPath(rawPath, c, ctx.prj);
+            } catch (e) {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${FILE_CONTENT_HELPER} "${rawPath}"}} 路径解析失败`,
+                    e,
+                );
+                return `[fileContent 错误: ${getErrorMessage(e)}]`;
+            }
+
+            // 异步读取：立即返回占位符，稍后统一替换。
+            const token = makeAsyncToken();
+            const promise = readFileContent(rawPath, c, ctx.prj).catch((e) => {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${FILE_CONTENT_HELPER} "${rawPath}"}} 读取失败`,
+                    e,
+                );
+                return `[fileContent 错误: ${getErrorMessage(e)}]`;
+            });
+            pending.push({ token, promise });
+            return token;
+        };
+
+        return {
+            helpers: {
+                [INPUT_VAR]: () => inputVal,
+                [HISTORY_VAR]: historyHelper,
+                [TOOL_DOC_VAR]: () => toolDocVal,
+                [SETTING_VAR]: () => settingVal,
+                [STORAGE_HELPER]: storageHelper,
+                [FILE_CONTENT_HELPER]: fileContentHelper,
+            },
+            pending,
+        };
     };
 
-    warnMissingVarsOnce(c, final);
-    return final;
+    return { context: renderContext, createHelpers };
 }
 
+/**
+ * 渲染单个模板为字符串。
+ *
+ * Handlebars 4.7 是同步模板引擎，因此这里只负责同步渲染；占位符替换由
+ * `resolveAsyncPlaceholders` 在渲染完成后执行。
+ */
+function renderTemplate(
+    delegate: TemplateDelegate,
+    context: Record<string, unknown>,
+    helpers: Record<string, HelperDelegate>,
+): string {
+    const rendered = delegate(context, { helpers }) as unknown;
+    return typeof rendered === "string" ? rendered : String(rendered ?? "");
+}
+
+/**
+ * 在共享 bundle 上渲染一个具体模板：分配独立 pending，渲染，替换占位符。
+ */
+async function renderWithBundle(
+    delegate: TemplateDelegate,
+    bundle: RenderBundle,
+): Promise<string> {
+    const { helpers, pending } = bundle.createHelpers();
+    const rendered = renderTemplate(delegate, bundle.context, helpers);
+    return await resolveAsyncPlaceholders(rendered, pending);
+}
+
+/* ------------------------------------------------------------------ *
+ * 对外入口
+ * ------------------------------------------------------------------ */
+
+/**
+ * 一次性渲染系统提示词与用户提示词。
+ *
+ * 与分别调用 `renderSystemPrompt` + `buildUserPrompt` 相比：
+ * - 只构建一次 render bundle（`loadInputVar` / `loadHistoryForTemplate` /
+ *   `buildHistoriesMap` 这些 I/O 只做一次）；
+ * - system 与 user 各自持有独立的 `pending` 占位符队列，互不干扰；
+ * - `useTemplate=false` 时按短路语义直接返回，不构建 render bundle ——
+ *   该路径下 user 若为兜底 `{{input}}`，直接调用 `loadInputVar` 注入输入值。
+ *
+ * 建议新代码用本入口；`renderSystemPrompt` / `buildUserPrompt` 保留给外部
+ * 单独需要某一份模板的场景（内部会走相同的构建流程，但仅用于那一份）。
+ */
+export async function renderPrompts(
+    c: CompiledPacAgent,
+    ctx: IRunnerContext,
+    state: PacRunState,
+    inputs: Record<string, unknown>,
+    effectiveDefaults: Record<string, JsonValue>,
+    isRoot: boolean,
+    allowBodyFallback: boolean,
+): Promise<{ system: string; user: string }> {
+    // useTemplate=false：模板原文直接送入 LLM，完全不进入 Handlebars。
+    // 兜底模板 `{{input}}` 由 loadInputVar 精确注入输入，显式声明的
+    // inline/file 模板尊重作者关闭模板的选择，原样返回。
+    if (!isUseTemplate(c)) {
+        const system = c.systemTemplate;
+        const user = c.userTemplateSource === "default"
+            ? await loadInputVar(ctx, inputs, allowBodyFallback)
+            : c.userTemplate;
+        return { system, user };
+    }
+
+    const delegates = getDelegates(c);
+    const bundle = await buildRenderBundle(
+        c, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
+    );
+
+    const system = delegates.system
+        ? await renderWithBundle(delegates.system, bundle)
+        : "";
+
+    let user: string;
+    if (delegates.user) {
+        user = await renderWithBundle(delegates.user, bundle);
+    } else {
+        Logger.warn(`[PAC] ${c.sourcePath}: userTemplate 为空,返回空用户提示词`);
+        user = "";
+    }
+
+    return { system, user };
+}
+
+/**
+ * 渲染系统提示词。
+ *
+ * 单入口便捷方法：内部通过 `renderPrompts` 走完整流程；`useTemplate=false`
+ * 时短路返回模板原文，不构建 render bundle。
+ *
+ * 可用能力:
+ *   纯数据       : `{{project}}` `{{command}}` `{{inputs}}` `{{outputs}}`
+ *                  + front matter 非保留字段(自动成为 context 根成员)
+ *   PAC helper   : `{{input}}` `{{history}}` `{{history "root"}}`
+ *                  `{{history "sub/foo"}}` `{{tool}}` `{{setting}}`
+ *                  `{{storage "key" "default"}}` `{{fileContent "path"}}`
+ *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等
+ *
+ * **调用注意**:helper 作为另一个 helper 的参数时必须用 subexpression 括号,
+ * 例如 `{{#if ( input )}}`、`{{#each ( history )}}`、
+ * `{{#each ( history "sub/foo" )}}`;
+ * 无括号的 `{{#if input}}` 走 context 路径查找，带参 helper 必须使用括号。
+ */
 export async function renderSystemPrompt(
     c: CompiledPacAgent,
     ctx: IRunnerContext,
@@ -186,14 +433,26 @@ export async function renderSystemPrompt(
     isRoot: boolean,
     allowBodyFallback: boolean,
 ): Promise<string> {
-    const d = getDelegates(c).system;
-    if (!d) return "";
-    const tplCtx = await buildContext(
+    if (!isUseTemplate(c)) return c.systemTemplate;
+    return (await renderPrompts(
         c, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
-    );
-    return d(tplCtx);
+    )).system;
 }
 
+/**
+ * 渲染用户提示词。可用变量/helper 与 {@link renderSystemPrompt} 完全一致。
+ *
+ * 当 `useTemplate=false` 时:
+ *   - `userTemplateSource === "inline"` / `"file"`: 作者显式声明了模板,
+ *     尊重其关闭模板的选择,原文返回(即使内容恰好是 `{{input}}`)。
+ *   - `userTemplateSource === "default"`: 模板来自兜底 `{{input}}`,
+ *     此时直接调用 `loadInputVar` 取出输入值 —— 完全绕开 Handlebars,
+ *     避免把字面量 `{{input}}` 送入 LLM。
+ *
+ * 这一分支专门解决"模板默认关闭,但 `userTemplate` 默认依赖模板子系统"
+ * 引发的管线问题:直通 agent 与未声明 userTemplate 的 agent 都能拿到
+ * 真实的用户录入。
+ */
 export async function buildUserPrompt(
     c: CompiledPacAgent,
     ctx: IRunnerContext,
@@ -203,13 +462,16 @@ export async function buildUserPrompt(
     isRoot: boolean,
     allowBodyFallback: boolean,
 ): Promise<string> {
-    const d = getDelegates(c).user;
-    if (!d) {
-        Logger.warn(`[PAC] ${c.sourcePath}: userTemplate 为空,返回空用户提示词`);
-        return "";
+    if (!isUseTemplate(c)) {
+        // 兜底模板 `{{input}}` 不进入 Handlebars,直接注入输入值。
+        // 显式声明的 inline/file 模板仍原样返回,尊重作者关闭模板的选择。
+        if (c.userTemplateSource === "default") {
+            return await loadInputVar(ctx, inputs, allowBodyFallback);
+        }
+        return c.userTemplate;
     }
-    const tplCtx = await buildContext(
+
+    return (await renderPrompts(
         c, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
-    );
-    return d(tplCtx);
+    )).user;
 }

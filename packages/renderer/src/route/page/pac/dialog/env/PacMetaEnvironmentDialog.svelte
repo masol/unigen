@@ -6,6 +6,7 @@
   import PacEnvironmentHistorySection from "./PacEnvironmentHistorySection.svelte";
   import PacEnvironmentModelSection from "./PacEnvironmentModelSection.svelte";
   import PacEnvironmentRuntimeSection from "./PacEnvironmentRuntimeSection.svelte";
+  import PacEnvironmentTemplateSection from "./PacEnvironmentTemplateSection.svelte";
   import {
     buildEnvironmentPatch,
     createInitialEnvironmentForm,
@@ -14,6 +15,7 @@
 
   let { value, onClose, onCancel }: PacMetaDialogCommonProps = $props();
 
+  // svelte-ignore state_referenced_locally
   const initial = createInitialEnvironmentForm(value);
   let form = $state({ ...initial });
   let error = $state<string | null>(null);
@@ -76,6 +78,8 @@
   />
 
   <PacEnvironmentHistorySection bind:historyText={form.historyText} />
+
+  <PacEnvironmentTemplateSection bind:useTemplate={form.useTemplate} />
 
   {#if error}
     <p class="rounded-xl bg-destructive/10 px-3 py-2 text-xs text-destructive">

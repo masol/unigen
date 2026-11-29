@@ -41,7 +41,7 @@ export const PAC_META_SECTIONS: Record<PacMetaSectionId, PacMetaSectionDefinitio
         id: "environment",
         label: "环境",
         description:
-            "定义 Agent 运行环境：期望模型、推理深度、步数、流式、持久化、历史、超时与采样参数等。",
+            "定义 Agent 运行环境：期望模型、推理深度、步数、流式、持久化、历史、超时、采样参数与模板开关等。",
         fields: [
             "requireModel",
             "model",
@@ -55,6 +55,7 @@ export const PAC_META_SECTIONS: Record<PacMetaSectionId, PacMetaSectionDefinitio
             "maxOutputTokens",
             "toolCallConcurrency",
             "strict",
+            "useTemplate",
         ],
     },
 };
@@ -81,7 +82,7 @@ export const PAC_META_CAPABILITY_GROUPS: readonly PacMetaFieldGroup[] = [
     {
         id: "tools",
         label: "AI装备栏",
-        description: "声明本Agent的“装备栏”，包含各种工具和协作的子Agent。",
+        description: "声明本Agent的\"装备栏\"，包含各种工具和协作的子Agent。",
         fields: ["tools", "skills", "knowledgeBases"],
     },
 ];

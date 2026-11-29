@@ -30,4 +30,5 @@ export interface PacEnvironmentForm {
     maxOutputTokens: string;
     toolCallConcurrency: string;
     strict: TriState;
+    useTemplate: boolean;
 }

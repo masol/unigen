@@ -21,7 +21,7 @@
 //       N>0  → 最近 N 条
 //   - 子 agent 内存历史只存在于当前根 run 的 PacRunState 生命周期内。
 //
-// 并发模型（重要）:
+// 并发模型(重要):
 //   子 agent 同一 agentId 可能被父 agent 并行调用。为避免读写竞争，
 //   历史操作为「读快照 → 执行 → 原子追加一对 user/assistant」：
 //     - 调用开始: loadSubAgentPriorMessages 返回快照（浅拷贝，不持有锁）;
@@ -30,6 +30,11 @@
 //     - 因此并发调用各自追加自己的一对，不会互相覆盖，也不会丢失。
 //   失败/中断时 assistant 一律写 SYSTEM_FAILURE_MARKER，
 //   保证 messages 始终 user/assistant 成对，避免孤立 user 触发 provider 报错。
+//
+// 模板 helper 语义:
+//   - `{{history}}`               → loadHistoryForTemplate（当前 agent，受 settings.history 约束）
+//   - `{{history "root"}}`        → buildHistoriesMap().root（根会话，不受 settings.history 约束）
+//   - `{{history "<compiled.id>"}}` → buildHistoriesMap()[compiled.id]（子 agent 快照）
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
@@ -209,10 +214,11 @@ export async function loadPriorMessages(
 }
 
 /**
- * 为模板变量 {{_BI_history}} 加载当前 agent 的历史。
+ * 为 `{{history}}`（无参形式）加载当前 agent 的历史。
  *
  * 语义：返回值与"本次 run 喂给 LLM 的 prior messages"完全一致，
- * 是 AI SDK 的 ModelMessage[]，模板可直接用 `_BI_history.length` 或迭代。
+ * 是 AI SDK 的 ModelMessage[]，模板可直接用 `{{history.length}}`
+ * 或 `{{#each (history)}}` 迭代。
  *
  *   - 根 agent：从 PrjDB 读取会话历史，按 settings.history 截断；
  *     排除本轮 user 消息（ctx.msgId）与 assistant 占位（state.messageId），
@@ -250,22 +256,25 @@ export async function loadHistoryForTemplate(
 }
 
 /**
- * 为模板变量 {{_BI_histories}} 构建整树历史对象。
+ * 为 `{{history "<scope>"}}` helper 构建按 scope 查找的历史快照。
  *
  * 返回值的 key 语义：
- *   - "root"         : 完整会话历史（不受任何 agent 的 settings.history 约束）。
+ *   - "root"         : 完整会话历史（不受任何 agent 的 settings.history 约束），
  *                      始终从 PrjDB 读取，排除本轮 user / assistant 占位。
+ *                      对应 `{{history "root"}}`。
  *                      persist=false 时 PrjDB 无落库数据，.root 为空数组。
  *   - "<compiled.id>": 指定子 agent 的内存历史（浅拷贝）。
  *                      compiled.id 即"相对 rootBase 的源文件路径去 .md"，
  *                      例如 "sub/foo"、"research/web"。
+ *                      对应 `{{history "sub/foo"}}`。
  *
- * 访问含 `/` 或 `.` 的 key 时，模板请使用 Handlebars 标准 `lookup`：
- *
- *   {{#each (lookup _BI_histories "sub/foo")}} ... {{/each}}
+ * 注意：`"root"` 是保留 key。若某个子 agent 的 compiled.id 恰为 "root"
+ * （PAC 根目录下存在 root.md），`{{history "root"}}` 永远指向根会话；
+ * 访问该子 agent 请使用其它 id 或改名。
  *
  * 使用场景：父 agent 在反思场景下需要读取某个子 agent 的对话轨迹，
- * 用变量直接获取比走一次 tool 调用（额外一轮 LLM round-trip）更高效。
+ * 用 `{{history "sub/foo"}}` 直接获取比走一次 tool 调用
+ * （额外一轮 LLM round-trip）更高效。
  */
 export async function buildHistoriesMap(
     ctx: IRunnerContext,
