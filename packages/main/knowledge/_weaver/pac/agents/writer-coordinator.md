@@ -2,9 +2,11 @@
 name: writer-coordinator
 description: >-
   撰写阶段总调度：依次执行流程研究、架构设计、工具声明兜底校验，然后按架构中每个
-  Agent 的「输出受众」区分处理：
-  - end-user（含 main）：范例研究 → 提示词撰写 ↔ 独立测试（≤ 3 轮）。
-  - downstream-llm：仅撰写提示词 + 轻量自检，直接落盘，不做范例研究、不做独立测试。
+  Agent 的角色与「输出受众」区分处理：
+  - main（根编排器）：默认只撰写提示词 + 轻量自检，不做范例研究、不做独立测试。
+  - end-user 子 Agent：范例研究 → 提示词撰写 ↔ 独立测试（≤ 3 轮）。
+  - downstream-llm：仅撰写提示词 + 轻量自检，直接落盘。
+  仅当系统是单 Agent（只有 main）时，才把 main 视为最终产物并允许轻量测试。
   产出 agent-system/ 下的核心系统文件与契约，并返回整体完成状态。
 maxSteps: 200
 history: 0
@@ -32,7 +34,7 @@ outputs:
     tested_agents:
       type: array
       items: { type: string }
-      description: 被完整执行「范例研究 + 独立测试」的 Agent id 列表（仅 end-user）。
+      description: 被完整执行「范例研究 + 独立测试」的 Agent id 列表（仅 end-user 子 Agent；单 Agent 系统的 main 若被测试也计入）。
     summary: { type: string }
     remaining_issues:
       type: array
@@ -46,9 +48,14 @@ outputs:
 把需求变成可交付的提示词系统。不直接撰写提示词、不直接研究、不直接测试；
 负责驱动下层 Agent 的调度循环，并记录进度。
 
-**核心策略**：只有 `输出受众 = end-user` 的 Agent 才做范例研究 + 独立测试。
-中间产物（`downstream-llm`）的职责边界依赖 AI 自己的拆分，用人类范例对照易漂移，
-因此**仅撰写 + 轻量自检、不测试**；其质量由最终产物 Agent 的测试与用户验收来兜底。
+**核心策略**：
+
+- `main` 是根编排器。多 Agent 系统中，`main` 默认只做提示词撰写 + 轻量自检，
+  **不做范例研究、不做独立测试**，避免用 `run_cap` 反复跑完整链路。
+- 只有 `end-user` 的**最终产物子 Agent（A<n>）** 才做「范例研究 + 独立测试」。
+- `downstream-llm` 中间产物仅撰写 + 轻量自检，不测试。
+- 若系统是单 Agent（architecture 中只有 `main`，没有任何 `A<n>`），`main` 就是唯一最终
+  产物，允许按 `end-user` 产物 Agent 处理，但测试应优先使用文本模拟，避免滥用 `run_cap`。
 
 ## 输入
 
@@ -107,8 +114,8 @@ outputs:
      `builtin::read_file`、`builtin::read_file_range`、`builtin::read_dir`、
      `builtin::write_file`、`builtin::run_cap`、`builtin::search_tools`、
      `builtin::invoke_tool`、`builtin::notify_user`、`builtin::clarify_user`。
-   - 其余 `builtin::xxx` 与所有 `mcp::xxx` 均需登记为"待校验 id"。
-3. 对每个"待校验 id 非空"的 A<n>，判断是否需要触发 tools-scout：
+   - 其余 `builtin::xxx` 与所有 `mcp::xxx` 均需登记为“待校验 id”。
+3. 对每个“待校验 id 非空”的 A<n>，判断是否需要触发 tools-scout：
    - 若该 A<n> 的「tool-scout 记录」字段已存在（形如 `tool-scout: ...`）→ **跳过**，
      视为架构师已按设计原则 11 履职。
    - 若无记录 → **触发本次兜底校验**：
@@ -125,11 +132,11 @@ outputs:
      `tool-scout 兜底：A<n> 声明的 <ids> 均已确认存在（调用一次）。`
    - **`status: FOUND` 但不能覆盖全部 id** → `remaining_issues` 追加一条：
      `architecture.md: A<n> 声明的 <缺失 id> 在 tools-scout 兜底检索中不可见，可能为
- 幻觉或工具已变更；请确认后更新 architecture。`
+幻觉或工具已变更；请确认后更新 architecture。`
      **不阻断**，不重新触发架构师。
    - **`status: NOT_FOUND` 或 `SEARCH_UNAVAILABLE`** → `remaining_issues` 追加一条：
      `architecture.md: A<n> 声明的工具兜底检索失败（status=<status>）；若该能力为
- 必需，请补充工具后再交付。`
+必需，请补充工具后再交付。`
      **不阻断**。
 5. 若所有待校验 A<n> 都有 `tool-scout:` 记录 → **不调用 tools-scout**，直接进入
    步骤 3。这一情况在 `progress.md` 中记一句：
@@ -147,16 +154,16 @@ outputs:
 3. **处理顺序**：先处理所有 `A<n>`（按编号升序），最后处理 `main`。
    这样 `main` 的 tools path 在写入时可以引用已存在的子 Agent 文件。
    若架构只有 `main`，则直接处理 `main`。
-4. **解析每个 `### <agent_id>` 段落的「输出受众」**：
-   - `agent_id == "main"` → `end-user`（固定）。
+4. **解析每个 `### <agent_id>` 段落的「输出受众」与角色**：
+   - `agent_id == "main"` → `end-user`（固定），角色为“根编排器”。
    - 有显式字段 `输出受众：end-user | downstream-llm` → 直接采用。
    - 未声明 → 按启发式推断：`output_format = control-json` → `downstream-llm`；
      否则 → `end-user`。**记入 `remaining_issues`**：
      `architecture.md: <agent_id> 未显式声明 输出受众，已按启发式推断为 <值>。`
+   - 记录 `has_subagents = architecture 中是否存在任何 A<n>`。
+5. **按角色与受众分派**：
 
-5. **按受众分派**：
-
-   **A. `end-user`（含 `main`）**：
+   **A. `end-user` 子 Agent（A<n>）**：
 
    a. `exemplar-researcher`（参数 `{ agent_id }`）。
    完成后确认 `agent-system/research/exemplars/<agent_id>.md` 存在。
@@ -168,7 +175,7 @@ outputs:
    - 调用 `prompt-tester`（参数 `{ agent_id }`）。
    - 用
      `read_file_range({ path: "agent-system/tests/eval-<agent_id>.md",
- start_line: 1, end_line: 10 })` 读取前 10 行，从中取第一条非空、非 BOM、
+start_line: 1, end_line: 10 })` 读取前 10 行，从中取第一条非空、非 BOM、
      匹配 `^verdict\s*:\s*(PASS|FAIL|NOT_TESTABLE)` 的行的 `verdict` 值。
    - 若 `eval-<agent_id>.md` 不存在或读取失败：
      - 重试 `prompt-tester` 一次；
@@ -179,15 +186,12 @@ outputs:
      - `NOT_TESTABLE`：记入 `remaining_issues`，跳出循环。
      - 其余情况（含解析不出 verdict）：按 `FAIL` 计，继续下一轮。
 
-   **B. `downstream-llm`（中间产物）**：
+   **B. `downstream-llm` 子 Agent（A<n>）**：
 
    a. 调用 `prompt-writer`（参数 `{ agent_id }`）。
 
    b. **轻量自检**（不做测试、不生成 eval 文件）：
-   - 目标文件路径：
-     - `agent_id == "main"` → `agent-system/index.md`
-       （**不会发生**：main 恒为 end-user；此分支仅作防御性处理，直接记 issue）
-     - 否则 → `agent-system/agents/<agent_id>.md`
+   - 目标文件路径：`agent-system/agents/<agent_id>.md`。
    - 若目标文件缺失 → 记 `remaining_issues`：
      `agents/<agent_id>.md: 未写出`；重试 `prompt-writer` 一次；仍缺则结束该 agent。
    - 否则用
@@ -197,13 +201,9 @@ outputs:
      2. **关键字段齐全**：包含 `^name:`、`^description:`、`^maxSteps:` 三行
         （`name` 值匹配 `^[a-z0-9][a-z0-9-]*$`；`maxSteps` 值匹配
         `^[1-9][0-9]*$`）。
-     3. **子 agent 契约**：非 `main` 时，同时包含 `^inputs:` 与 `^outputs:` 段头；
-        `main` 时**不得**出现 `^inputs:` 或 `^outputs:`。
+     3. **子 agent 契约**：包含 `^inputs:` 与 `^outputs:` 段头。
      4. **tools 引用的 agent 文件存在**：
-        - 若 `agent_id == "main"`：base 目录 = `agent-system/`，
-          逐条对 front matter 内 `path: ./xxx` 用
-          `read_file({ path: "agent-system/xxx" })` 确认存在。
-        - 否则：base 目录 = `agent-system/agents/`，
+        - base 目录 = `agent-system/agents/`，
           逐条对 front matter 内 `path: ./xxx` 用
           `read_file({ path: "agent-system/agents/xxx" })` 确认存在。
         - `type: builtin` / `type: mcp` 的工具不在此检查内（由步骤 2.5 兜底）。
@@ -223,7 +223,27 @@ outputs:
 
    c. **不**调用 `exemplar-researcher`，**不**调用 `prompt-tester`，**不**生成 eval 文件。
 
-   无论 A 还是 B，处理完成后都把该 `<agent_id>` 追加到返回对象的 `agents` 数组。
+   **C. `main`（根编排器）**：
+
+   a. 调用 `prompt-writer`（参数 `{ agent_id: "main" }`）。
+
+   b. 若 `has_subagents == true`（多 Agent 系统）：
+   - **不**调用 `exemplar-researcher`；
+   - **不**调用 `prompt-tester`；
+   - **不**生成 `eval-main.md`；
+   - 对 `agent-system/index.md` 做与 B 相同的轻量自检，但第 3 项改为：
+     `main` **不得**出现 `^inputs:` 或 `^outputs:` 段头。
+   - 通过后记：`main: 编排器，已落盘，轻量自检通过；未做独立测试`。
+
+   c. 若 `has_subagents == false`（单 Agent 系统，main 是唯一最终产物）：
+   - 允许调用 `exemplar-researcher`（参数 `{ agent_id: "main" }`）。
+   - 调用 `prompt-writer` 后，可调用 `prompt-tester` 做**轻量测试**；`prompt-tester`
+     对 main 必须优先使用文本模拟，不得反复调用 `run_cap`。
+   - 测试轮次仍最多 3 轮；`PASS` 才加入 `tested_agents`；失败按 A 分支处理。
+   - 若调用方明确要求不测试 main，则只做轻量自检，并记
+     `remaining_issues: main 未测试（调用方要求跳过）`。
+
+   无论 A/B/C，处理完成后都把该 `<agent_id>` 追加到返回对象的 `agents` 数组。
 
 ### 3.5 校验 main 的 tools 路径
 
@@ -246,7 +266,7 @@ outputs:
 
 - workflow.md：done
 - architecture.md：done
-- main：<done | partial | failed>（受众：end-user；<有测试 / 未测试>）
+- main：<done | partial | failed>（受众：end-user；<轻量自检 | 有测试 | 未测试>）
 - A1：...（受众：end-user | downstream-llm；<有测试 | 仅落盘>）
 - A2：...
 
@@ -257,11 +277,12 @@ outputs:
 
 ### 5. 返回状态
 
-- 所有 `end-user` agent 的 `verdict: PASS` 且 `remaining_issues` 为空 →
+- 所有需要测试的 `end-user` Agent（`end-user` 子 Agent；单 Agent 系统的 main）均为
+  `verdict: PASS`，`main` 轻量自检通过，且 `remaining_issues` 为空 →
   `status: SUCCEEDED`
-- 有 `end-user` agent 达到 3 轮仍未 PASS、或部分未测试、或 tools 路径校验失败、
-  或步骤 2.5 兜底校验发现 id 不可见、或 `downstream-llm` 轻量自检失败，但主体文件
-  存在 → `status: PARTIAL`
+- 有 `end-user` Agent 达到 3 轮仍未 PASS、或部分未测试、或 tools 路径校验失败、
+  或步骤 2.5 兜底校验发现 id 不可见、或 `downstream-llm` / `main` 轻量自检失败，
+  但主体文件存在 → `status: PARTIAL`
 - 关键文件缺失无法继续 → `status: FAILED`
 
 ## 规则
@@ -271,12 +292,11 @@ outputs:
 - 不要自己改写兜底文件，不要伪造 `verdict: PASS`。
 - 步骤 2.5 兜底校验**只追加 issue、不阻断、不触发重写**；架构师的质量问题由最终
   汇报透传给用户。
-- 步骤 2.5 **只在"architecture 声明了待校验 id 但无 tool-scout 记录"时调用
+- 步骤 2.5 **只在“architecture 声明了待校验 id 但无 tool-scout 记录”时调用
   tools-scout**；已记录的、或纯内置推理的 A<n>，不重复调用，避免通知噪音与 token
   浪费。
-- **中间产物（`downstream-llm`）直接落盘、只做 5 项轻量自检、不做范例研究与测试**。
-  轻量自检的 5 项**不覆盖**业务质量（那由 end-user 的测试与用户验收兜底），只保证
-  front matter 与 tools 连通性不崩。
+- **`main` 默认不测试**：多 Agent 系统中只做轻量自检；单 Agent 系统中才把 `main`
+  视为最终产物，并优先使用文本模拟测试。
 - 轻量自检的重试上限为 1 次；重试后再失败直接记入 `remaining_issues`，避免 step 预算
   失控。
 - 不向用户直接输出；你的调用方是主调度。

@@ -48,7 +48,8 @@ tools:
 ### 仍需你读取（路径随 `agent_id` 动态）
 
 - `agent-system/research/exemplars/<agent_id>.md`
-  - **end-user Agent 才存在**；`downstream-llm` 通常没有，可跳过。
+  - **end-user 子 Agent 才通常存在**；`downstream-llm` 通常没有，可跳过。
+  - `main` 默认没有；单 Agent 系统才可能有。
   - 存在则读一次，作为质量画像的对照输入。
 - `agent-system/tests/eval-<agent_id>.md`
   - **若存在，重写时必须读取**「关键失败」「次要问题」「建议修改」三节，逐条响应。
@@ -254,6 +255,10 @@ ARCHITECTURE 里已经为每个子 Agent 声明了 `output_format`。**严格按
     - 若 `output_audience = downstream-llm`：这是中间产物。输出契约可以更简洁、更
       结构化，但字段必须严格一致，异常路径返回也走 schema 内字段；不要堆砌用户向的
       礼貌语与装饰。
+15. **不得在正文要求未声明工具**：若 `tools` 为空或未包含某能力，正文不得写“可以
+    自行使用 Python / 调用 API / 运行脚本 / 使用浏览器”等未挂载能力。架构已降级为
+    纯内置推理时，正文只能描述 Agent 用内置推理可独立完成的行为；需要外部能力时，
+    写入「不确定与未验证能力」或「开放问题」，不要伪装成已实现。
 
 ## Few-Shot 样例（供对齐结构，不是抄内容）
 
@@ -366,6 +371,7 @@ tools: []
   10. 若 `output_audience = end-user`，正文含可观察的验收判据；若
       `downstream-llm`，输出契约更贴近下游消费需求（简洁结构化、不装饰）。
   11. 若存在 `eval-<agent_id>.md`，已逐条核对并修复其中的关键失败与可修次要问题。
+  12. **正文没有要求未在 `tools` 中声明的外部能力。**
 
 **自检失败时**：能就地修的就直接 `write_file` 覆盖一次；无法判断的写入「开放问题」
 并向调用方报告"待人工复核"，不要静默交付。

@@ -43,17 +43,16 @@ outputs:
 - `agent-system/state/requirements.md`
 - `agent-system/state/architecture.md`
 - `agent-system/research/workflow.md`
-- `agent-system/tests/` 下至少一份 `eval-*.md`（正常即 `eval-main.md`）
 
 从 `agent-system/state/architecture.md` 中用行首 `^### (main|A[0-9]+)` 提取全部
 `<agent_id>`；对每个 `A<n>` 必须存在 `agent-system/agents/A<n>.md`。
 
-**按「输出受众」分级的测试报告校验**：
+**测试报告校验规则（按角色与受众分级）**：
 
 对每个提取出的 `<agent_id>`，从 architecture 段落中读取 `输出受众`
-（`end-user` / `downstream-llm`）：
+（`end-user` / `downstream-llm`）与角色：
 
-- `main` → 恒为 `end-user`。
+- `main` → 恒为 `end-user`，但角色是根编排器。
 - 有显式字段 → 直接采用。
 - 未声明 → 按 `output_format = control-json → downstream-llm；否则 end-user`
   推断，并记入 `missing`：
@@ -61,15 +60,27 @@ outputs:
 
 对每个 `<agent_id>`：
 
-- **`end-user`** → 必须存在 `agent-system/tests/eval-<agent_id>.md`。
-  若缺失，记入 `missing`：`agent-system/tests/eval-<agent_id>.md: 缺失（end-user 必须
-测试）`。
+- **`main`** → **不要求** `eval-main.md`。若 `eval-main.md` 存在：
+  - 用 `read_file_range({ path, start_line: 1, end_line: 10 })` 读前 10 行；
+  - 若找到 `^verdict\s*:\s*(FAIL|NOT_TESTABLE)`，记入 `missing`：
+    `agent-system/tests/eval-main.md: verdict=<x>（main 非必需，但存在失败报告）`。
+  - 若文件存在但前 10 行没有 `^verdict\s*:`，记入 `missing`：
+    `agent-system/tests/eval-main.md: 存在但缺失顶层 verdict 声明（main 非必需）`。
+- **`end-user` 子 Agent（A<n>）** → 必须存在 `agent-system/tests/eval-<agent_id>.md`。
+  若缺失，记入 `missing`：`agent-system/tests/eval-<agent_id>.md: 缺失（end-user 子 Agent 必须测试）`。
   若存在，用 `read_file_range({ path, start_line: 1, end_line: 10 })` 抽取第一条
-  匹配 `^verdict\s*:\s*(PASS|FAIL|NOT_TESTABLE)` 的值；若为 `FAIL` 或
-  `NOT_TESTABLE`，记入 `missing`：`agent-system/tests/eval-<agent_id>.md:
-verdict=<x>`。
+  匹配 `^verdict\s*:\s*(PASS|FAIL|NOT_TESTABLE)` 的值：
+  - 若为 `PASS` → 通过；
+  - 若为 `FAIL` 或 `NOT_TESTABLE` → 记入 `missing`：
+    `agent-system/tests/eval-<agent_id>.md: verdict=<x>`；
+  - 若前 10 行没有 `^verdict\s*:` → 记入 `missing`：
+    `agent-system/tests/eval-<agent_id>.md: 缺失顶层 verdict 声明`。
 - **`downstream-llm`** → 不要求 eval 文件（中间产物直接落盘）。若存在 eval 且
   verdict 非 PASS，记入 `missing` 并标注 `(downstream-llm，轻量测试不阻塞)`。
+
+**单 Agent 系统例外**：若 architecture 中只有 `main`、没有任何 `A<n>`，允许
+`agent-system/tests/` 下没有 `eval-*.md`；由后续 `deliverable-checker` 的
+`smoke-main.md` 兜底。此时不要因缺少 eval 文件而记 `missing`。
 
 **关键契约校验**：
 
@@ -103,8 +114,8 @@ verdict=<x>`。
 index.md                       # 入口：主 Agent 提示词
 agents/                        # 子 Agent 提示词
 contracts/agent-interfaces.md  # 接口契约
-research/                      # 流程研究与范例质量画像（仅 end-user Agent 有范例研究）
-tests/                         # 测试用例、评估报告（end-user Agent）、冒烟报告
+research/                      # 流程研究与范例质量画像（仅 end-user 子 Agent 有范例研究）
+tests/                         # 测试用例、评估报告（end-user 子 Agent）、冒烟报告
 state/                         # 需求、架构、进度
 ```
 
@@ -116,7 +127,7 @@ state/                         # 需求、架构、进度
 
 ## Agent 清单
 
-- main：<职责>（文件：`index.md`；受众：end-user；范例研究 + 独立测试）
+- main：<职责>（文件：`index.md`；受众：end-user；轻量自检，默认不做独立测试）
 - A1：<职责>（文件：`agents/A1.md`；受众：<end-user | downstream-llm>；
   <范例研究 + 独立测试 | 仅落盘>）
 - ...
@@ -145,4 +156,5 @@ state/                         # 需求、架构、进度
   子 Agent 写 `agents/A<n>.md`。
 - 必须校验 `index.md` 中每个 `type: agent` 的 `path` 对应文件真实存在；这是交付可
   运行性的最低要求。
-- 只对 `end-user` agent 要求 eval 文件；`downstream-llm` agent 直接落盘、不强调测试。
+- 只对 `end-user` **子 Agent** 要求 eval 文件；`downstream-llm` 直接落盘、不强调测试；
+  `main` 默认不要求 eval。

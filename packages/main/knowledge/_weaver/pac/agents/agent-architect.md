@@ -131,6 +131,11 @@ Markdown 正文**：
     「假设与开放问题」中至少留一条 `tool-scout:` 记录（即便成功，也记录 FOUND 便于
     追溯）。
 
+    **使用豁免 builtin 时**：若 A<n> 只使用豁免清单中的 builtin（如
+    `builtin::run_cap`），不要写 `tool-scout:` 记录冒充检索；在「工具 / 能力」写
+    `builtin::run_cap（框架豁免）`，在「tool-scout 记录」写
+    `无（使用豁免内置工具）`。
+
     **不需要 tools-scout 的情况**：该 A<n> 纯粹是 LLM 推理 / 文本生成 / 结构化产出，
     不需要任何外部工具。此时 `工具 / 能力：无（纯内置推理）`，`tools: []`，无需调用。
 
@@ -145,6 +150,14 @@ Markdown 正文**：
     - 产物类：长文本交付物 —— `outputs` 声明为 `{type: string}`，最终回复直接自然语言。
 
     不得混用：控制类不要内嵌大段文本；产物类不要强塞 JSON 转义。
+
+    **Architecture 的「输出类型」与 contracts 的 `output_format` 必须一一对应**：
+    - 控制类 ↔ `control-json`
+    - 产物类 ↔ `product-natural`
+
+    不得出现 architecture 写“产物类”而 contracts 写 `control-json`，或反之。
+    若输出是中间图像/大段二进制数据，优先作为 `control-json` 的字符串字段传递；
+    只有最终直接给用户阅读/下载的文本或媒体才用 `product-natural`。
 
 13. **每个子 Agent 必须声明「输出受众」**：
     - `end-user`：输出直接面向用户阅读/使用（最终交付物本身：Markdown 报告、文章、
@@ -208,7 +221,7 @@ status: READY
 - 工具 / 能力：<具体 tool id / agent path；若为纯内置推理写"无（纯内置推理）"；
   若能力缺失已降级，按原则 11 写清降级原因>
 - tool-scout 记录：<若有，写 `tool-scout: <能力> -> <FOUND: id.list | NOT_FOUND | SEARCH_UNAVAILABLE>`；
-  无则写"无（不依赖外部工具）">
+  无则写"无（不依赖外部工具）"；仅使用豁免 builtin 时写"无（使用豁免内置工具）">
 - 上游：<main / A2>
 - 下游：<A2 / 无>
 - 可否并行：
