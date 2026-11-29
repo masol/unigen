@@ -1,14 +1,10 @@
 import fsExtra from 'fs-extra';
-import { writeFile } from 'fs/promises';
-import type { WriteJob } from './types.js';
-
-export interface WriteResult {
-    filePath: string;
-    codePath?: string;
-}
+import { writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import type { WriteJob, WriteResult } from './types.js';
 
 export async function runJob(job: WriteJob): Promise<WriteResult> {
-    await fsExtra.ensureDir(dirOf(job.filePath));
+    await fsExtra.ensureDir(dirname(job.filePath));
     await writeFile(job.filePath, job.load(), 'utf8');
 
     const result: WriteResult = { filePath: job.filePath };
@@ -22,9 +18,4 @@ export async function runJob(job: WriteJob): Promise<WriteResult> {
     }
 
     return result;
-}
-
-function dirOf(filePath: string): string {
-    const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
-    return idx === -1 ? '.' : filePath.slice(0, idx);
 }

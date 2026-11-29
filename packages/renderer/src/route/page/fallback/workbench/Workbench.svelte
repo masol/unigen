@@ -36,6 +36,22 @@
   //   console.error("[Workbench] destroy", instanceId);
   // });
 
+  // function isCommand(userInput: string) {
+  //   const firstNonWhitespaceIndex = userInput.search(/\S/);
+  //   if (firstNonWhitespaceIndex < 0) {
+  //     return false;
+  //   }
+
+  //   const commandMarker = userInput[firstNonWhitespaceIndex];
+  //   const nextChar = userInput[firstNonWhitespaceIndex + 1];
+
+  //   // 命令必须以 / 开头；但 // 和 /* 更可能是源码注释，不能当作命令。
+  //   if (commandMarker !== "/" || nextChar === "/" || nextChar === "*") {
+  //     return false;
+  //   }
+  //   return true;
+  // }
+
   /**
    * 发送入口。
    *
@@ -60,13 +76,15 @@
       return;
     }
 
+    // const bCmd = isCommand(trimmed);
+
     const userMsg = messageStore.addMessage({
       role: "user",
       content: trimmed,
       files,
     });
 
-    await messageStore.AIResponse(userMsg);
+    await messageStore.AIResponse(userMsg); //, bCmd ? "cmd" : null);
   }
 
   async function handleClear() {

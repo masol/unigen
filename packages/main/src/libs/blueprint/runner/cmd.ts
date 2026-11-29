@@ -45,6 +45,9 @@ export class CmdRunner extends BaseRunner {
     private async runDefault(ctx: IRunnerContext): Promise<string> {
         const prjdb: PrjDB = PrjDB.ensure(ctx.prj);
         const capId = prjdb.get<string>(ProjectDbKeys.entry_common);
+        if (ctx.mode === "cmd") {
+            ctx.setMode(null);
+        }
         if (!capId) {
             if (ctx.prj.agent) {
                 return await this.runCap(ctx.prj.agent, ctx);

@@ -1,38 +1,37 @@
 // packages/main/src/libs/blueprint/runner/commands/export/runCmd.ts
 //
 // export 命令主流程：
-//   1) 解析 flags（entry/res/cap/metag，默认全 false）；
-//   2) 决议源目录（--dir，缺省为 MetaDirname）；
-//   3) 构造临时目录 <tmpRoot>/<packageId>/；
-//   4) 按 --dir 语义把源内容整理成 pac/ 布局；
-//   5) 校验 pac/index.md 存在性（front-matter 的 name/description 允许为空）；
-//   6) 缺失 type.json / type.txt 时截断生成；缺失 entry.json 时按默认生成；
-//   7) 若 flags 打开，收集 prjdb 内容写入 <packageDir>/{entry,res,capa,metag}/；
-//   8) 用 createArchive 压缩 tmpRoot 到 zip，包顶层即 <packageId> 目录。
+//   1) 归一化 args（-a 快捷方式 → --dir=agent-system，显式 --dir 优先）；
+//   2) 解析 flags（entry/res/cap/metag，默认全 false）；
+//   3) 决议源目录（--dir，缺省为 MetaDirname）；
+//   4) 决议包名（--type > entry.json.id > UUID；目录名不参与）；
+//   5) 构造临时目录 <tmpRoot>/<packageId>/；
+//   6) 按 --dir 语义把源内容整理成 pac/ 布局；
+//   7) 校验 pac/index.md 存在性（front-matter 的 name/description 允许为空）；
+//   8) 缺失 type.json 时截断生成；缺失 entry.json 时按默认生成（type.txt 不再打包）；
+//   9) 若 flags 打开，收集 prjdb 内容写入 <packageDir>/{entry,res,capa,metag}/；
+//  10) 用 createArchive 压缩 tmpRoot 到 zip，包顶层即 <packageId> 目录。
 //
-// IPC 汇报（遵循 types/shared/chat-stream-protocol.md）：
-//   message.start → trace.start → message.delta* / trace.detail.delta* → trace.end → message.end
-//   成功：trace.end(success) → message.end(meta.isError=false)
-//   失败：message.delta("导出失败…") → trace.end(error) → message.end(meta.isError=true)
-//   之后才向调用方抛出，用于上层记录日志；UI 已在 message 完整看到过程。
+// 进度汇报：
+//   - 使用通用 CommandProgressReporter（../progressReporter.ts）；
+//   - 新建独立 assistant 消息，不复用 ctx.msgId；
+//   - 只使用 message.start / message.delta / message.end，不发送 trace.*；
+//   - 只通知不落库：不调用 saveMessage / appendMessageDelta / finishMessage；
+//   - 失败以 message.end（meta.isError=true）收尾，异常在 message.end 之后向上抛出。
 
 import { MetaDirname } from '$libs/const.js';
 import { createArchive } from '$libs/loader/archive.js';
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
 import { configService } from '$libs/store/index.js';
 import { throwUnprocessable } from '$libs/utils/err.js';
-import { IRunnerContext } from '$types/blueprint/context.js';
-import type {
-    AgentIdentity,
-    ChatStreamEvent,
-    TraceNode,
-} from '$types/shared/chat.js';
+import type { IRunnerContext } from '$types/blueprint/context.js';
+import type { AgentIdentity } from '$types/shared/chat.js';
 import fsExtra from 'fs-extra';
-import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import pMap from 'p-map';
+import { CommandProgressReporter } from '../progressReporter.js';
 import { collectJobs } from './collect.js';
 import { parseFlags } from './flags.js';
 import {
@@ -48,12 +47,18 @@ import { runJob } from './write.js';
 
 const DEFAULT_TARGET_NAME = 'project_type.zip';
 
-/** 导出命令在 trace/message 上的身份 */
+/** `-a` 快捷方式指向的源目录，代表标准 agent 创建产物 */
+const AGENT_PRESET_DIR = 'agent-system';
+
+/** 导出命令在 message 上的身份 */
 const EXPORT_AGENT: AgentIdentity = { id: 'export', name: '导出' };
 
 /** 对外唯一入口 */
 export async function runCmd(ctx: IRunnerContext): Promise<string> {
-    const reporter = new ExportReporter(ctx, '导出项目类型');
+    const reporter = new CommandProgressReporter(ctx, {
+        agent: EXPORT_AGENT,
+        title: '导出项目类型',
+    });
     reporter.start();
 
     try {
@@ -61,141 +66,49 @@ export async function runCmd(ctx: IRunnerContext): Promise<string> {
         reporter.success();
         return targetZip;
     } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        // 先通过 message + trace 体系汇报完整内容，再向上抛出；
-        // 上层捕获时通常只用于日志记录，UI 侧已阅完整过程。
-        reporter.fail(msg);
+        // 先通过 message 通道汇报完整内容，再向上抛出；
+        // 上层捕获时通常只用于日志记录，UI 侧已完成 message.end。
+        reporter.fail(e, '导出失败');
         throw e;
     }
 }
 
-/* ─── IPC 上报器 ────────────────────────────────────────────────────── */
+/* ─── 参数归一化 ───────────────────────────────────────────────────── */
 
-type StepNode = Extract<TraceNode, { kind: 'step' }>;
+/**
+ * 归一化 export 参数：
+ *
+ * - `-a` / `--a` 为快捷方式，等价于 `--dir=agent-system`，用于导出标准
+ *   agent 创建产物；
+ * - 显式 `--dir` 优先于 `-a`，避免快捷方式覆盖用户意图；
+ * - 返回新对象，不修改 `ctx.cmd.args`。
+ */
+function normalizeArgs(rawArgs: Record<string, unknown>): Record<string, unknown> {
+    const args: Record<string, unknown> = { ...rawArgs };
 
-class ExportReporter {
-    private readonly ctx: IRunnerContext;
-    private readonly messageId: string;
-    private readonly nodeId: string;
-    private readonly startedAt: number;
-    /** 本 message 完整累积正文，用于 message.end 一次性下发 */
-    private body = '';
-
-    constructor(ctx: IRunnerContext, private readonly title: string) {
-        this.ctx = ctx;
-        this.messageId = ctx.msgId;
-        this.nodeId = randomUUID();
-        this.startedAt = Date.now();
+    const hasExplicitDir =
+        typeof args['dir'] === 'string' &&
+        (args['dir'] as string).trim() !== '';
+    if (hasExplicitDir) {
+        return args;
     }
 
-    /** 启动：message.start → trace.start */
-    start(): void {
-        this.report({
-            type: 'message.start',
-            messageId: this.messageId,
-            sessionId: this.ctx.sessId,
-            timestamp: this.startedAt,
-            agent: EXPORT_AGENT,
-        });
-
-        const node: StepNode = {
-            id: this.nodeId,
-            kind: 'step',
-            status: 'running',
-            title: this.title,
-            startedAt: this.startedAt,
-            streaming: true,
-        };
-        this.report({
-            type: 'trace.start',
-            messageId: this.messageId,
-            node,
-        });
+    // 不同参数解析器可能把 `-a` 落到 args['a'] 或 args['-a']
+    const wantsAgent = Boolean(args['a'] ?? args['-a']);
+    if (wantsAgent) {
+        args['dir'] = AGENT_PRESET_DIR;
     }
 
-    /** 追加正文到 message 与 trace.detail（同步双写，保持两端内容一致） */
-    append(text: string): void {
-        if (!text) return;
-        this.body += text;
-        this.report({
-            type: 'message.delta',
-            messageId: this.messageId,
-            delta: text,
-        });
-        this.report({
-            type: 'trace.detail.delta',
-            messageId: this.messageId,
-            nodeId: this.nodeId,
-            delta: text,
-        });
-    }
-
-    /** 成功：trace.end(success) → message.end(isError=false) */
-    success(): void {
-        const finishedAt = Date.now();
-        this.report({
-            type: 'trace.end',
-            messageId: this.messageId,
-            nodeId: this.nodeId,
-            patch: { status: 'success', finishedAt },
-        });
-        this.report({
-            type: 'message.end',
-            messageId: this.messageId,
-            content: this.body,
-            meta: { isError: false },
-        });
-    }
-
-    /** 失败：追加完整错误并结束；不抛错，让调用方决定是否继续向上抛 */
-    fail(errorMessage: string): void {
-        const finishedAt = Date.now();
-        const tail =
-            `\n\n**导出失败**\n\n` +
-            `${errorMessage.trim()}\n`;
-
-        // 先把错误信息补进 message.delta，保证客户端最终内容完整
-        this.body += tail;
-        this.report({
-            type: 'message.delta',
-            messageId: this.messageId,
-            delta: tail,
-        });
-
-        // 再关 trace（message.end 之后不允许再发 trace 事件）
-        this.report({
-            type: 'trace.end',
-            messageId: this.messageId,
-            nodeId: this.nodeId,
-            patch: { status: 'error', finishedAt },
-        });
-
-        // 最后以带 isError 的 message.end 关闭 message
-        this.report({
-            type: 'message.end',
-            messageId: this.messageId,
-            content: this.body,
-            meta: { isError: true, error: errorMessage },
-        });
-    }
-
-    private report(evt: ChatStreamEvent): void {
-        try {
-            this.ctx.report(evt);
-        } catch (e) {
-            // 上报链自身出错不能影响命令结果
-            this.ctx.warn('export 事件上报失败:', e);
-        }
-    }
+    return args;
 }
 
 /* ─── 主流程 ────────────────────────────────────────────────────────── */
 
 async function doExport(
     ctx: IRunnerContext,
-    reporter: ExportReporter,
+    reporter: CommandProgressReporter,
 ): Promise<string> {
-    const args = ctx.cmd.args ?? {};
+    const args = normalizeArgs(ctx.cmd.args ?? {});
     const flags = parseFlags(ctx.cmd);
 
     const dirArgRaw = args['dir'];
@@ -207,12 +120,25 @@ async function doExport(
         throwUnprocessable(`源目录不存在: ${sourceDir}`);
     }
 
+    // 包名决议前置：仅依赖 sourceDir / entry.json / args，先算好再统一上报。
+    // --type 是显式指定的"项目类型名"，优先级最高；目录名（无论默认 meta 还是
+    // 用户 --dir 指定的名字）一律不参与决议，缺失可用名字时回落 UUID。
+    const typeArgRaw = args['type'];
+    const explicitType =
+        typeof typeArgRaw === 'string' && typeArgRaw.trim() !== ''
+            ? typeArgRaw.trim()
+            : undefined;
+    const packageId = await resolvePackageId(sourceDir, {
+        typeName: explicitType,
+    });
+
     reporter.append(
         [
             '**导出开始**',
             `- 源目录: \`${sourceDir}\``,
             `- 处理模式: ${isDirectPacSource ? '目录内容视作 pac' : '完整项目类型'
             }`,
+            `- 包名: \`${packageId}\``,
             `- 附加导出: ${describeFlags(flags) || '无'}`,
             '',
         ].join('\n') + '\n',
@@ -221,7 +147,6 @@ async function doExport(
     const tmpRoot = await fs.mkdtemp(join(tmpdir(), 'blueprint-export-'));
 
     try {
-        const packageId = await resolvePackageId(sourceDir);
         const packageDir = join(tmpRoot, packageId);
         await fsExtra.ensureDir(packageDir);
 
@@ -234,7 +159,7 @@ async function doExport(
         // 校验 pac/index.md（front-matter 的 name / description 允许为空）
         const pacMeta = await readPacIndexMeta(packageDir);
 
-        // 补齐 type.json / type.txt / entry.json
+        // 补齐 type.json / entry.json
         const resolved = await ensureMetaFiles(
             packageDir,
             packageId,

@@ -100,3 +100,67 @@
   1. 该条 `messageId` 是否有对应的 `message.start`？
   2. 该 `nodeId` 是否有对应的 `trace.start`？`parentId` 是否为 agent 节点？
   3. 事件顺序是否严格是 `message.start → trace.start → trace.detail.delta → trace.end → message.end`？
+  4. `messageId` 是否与触发命令的 user 消息 id 发生了冲突？（对照 §6.2 第一条）
+
+---
+
+## 6. 纯 message 进度模式（命令类操作专用）
+
+命令类操作（`/export` 等）的执行过程是**线性的**：读输入 → 执行 → 写输出，没有需要树状展开的"思考 / 工具调用"嵌套结构。为此提供一个只使用 message 事件汇报进度的简化模式。
+
+**适用场景**：命令输出、脚本执行日志、批处理进度 —— 任何"一条 assistant 消息就够"的过程。
+
+**不适用场景**：agent 执行 —— 有 reasoning、多轮工具调用、子 agent 嵌套，需要 trace 树展示。
+
+### 6.1 客户端行为
+
+只发送三种事件，客户端不需要任何额外适配：
+
+| 事件            | 客户端行为                                                      |
+| --------------- | --------------------------------------------------------------- |
+| `message.start` | 创建一个 assistant message（使用 `agent` 字段的 identity 展示） |
+| `message.delta` | 追加正文到该 message                                            |
+| `message.end`   | 关闭 message，`content` 应当是完整正文，`meta.isError` 表达成败 |
+
+**不发送任何 `trace.*` 事件**。`trace.start` / `trace.detail.delta` / `trace.end` / `trace.update` 一概不出现。
+
+### 6.2 服务器端实现步骤
+
+```ts
+// 1) 在构造时创建独立 assistant 消息
+const messageId = prjdb.saveMessage({
+  sessionId: ctx.sessId,
+  role: "assistant",
+  content: "",
+  mode: "cmd", // ← 命令输出必须用 "cmd"，见 §6.2 第 3 条
+  timestamp: Date.now(),
+});
+
+// 2) 发 message.start 注册 message
+ctx.report({
+  type: "message.start",
+  messageId,
+  sessionId: ctx.sessId,
+  timestamp,
+  agent: { id: "export", name: "导出" },
+});
+
+// 3) 每次进度：先落库，再推实时事件（顺序反了客户端会收到未持久化的内容）
+prjdb.appendMessageDelta(messageId, text);
+ctx.report({ type: "message.delta", messageId, delta: text });
+
+// 4) 成功收尾
+prjdb.finishMessage(messageId, { content: fullBody, isError: false });
+ctx.report({ type: "message.end", messageId, content: fullBody, meta: { isError: false } });
+
+// 4') 失败收尾 —— 先把错误尾部作为最后一次 message.delta 下发，再 end
+prjdb.appendMessageDelta(messageId, errorTail);
+ctx.report({ type: "message.delta", messageId, delta: errorTail });
+prjdb.finishMessage(messageId, { content: fullBody + errorTail, isError: true });
+ctx.report({
+  type: "message.end",
+  messageId,
+  content: fullBody + errorTail,
+  meta: { isError: true, error: errorMessage },
+});
+```

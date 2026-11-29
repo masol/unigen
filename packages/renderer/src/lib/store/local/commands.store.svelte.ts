@@ -10,15 +10,26 @@ export type ChatCommand = {
     desc: string;
 };
 
-const DEV_COMMANDS: ChatCommand[] = [
+const COMMON_COMMANDS: ChatCommand[] = [
     {
-        id: "导出知识库", label: "/export", desc: `将项目知识库导出，支持如下参数:
---kc 导出到知识库项目类型目录下。
---noentry: 不导出入口设置信息。
---nores:\t 不导出资源。
---nocap:\t 不导出能力。
---nometag: 不导出元术语。
-` },
+        id: '导出项目类型',
+        label: '/export',
+        desc: `将工作指南导出为项目类型，支持如下参数:
+
+--dir=<路径>    指定源目录（缺省为 meta）。目录内容将作为 pac/ 打包。
+-a              快捷参数，等价于 --dir=agent-system，用于导出agent制作器创建的项目类型。
+--type=<名称>   指定包名（缺省优先取 entry.json 的 id，否则回落 UUID）。
+--target=<路径> 指定输出 zip 文件或目录（缺省为项目根目录下 project_type.zip）。
+--entry         导出入口设置信息（entry_ 前缀）。
+--res           导出资源（_ 前缀）。
+--cap           导出能力。
+--metag         导出元术语。
+
+注意：默认不附带任何 存储 内容；--entry / --res / --cap / --metag 需显式开启以追加导出。`,
+    },
+];
+
+const DEV_COMMANDS: ChatCommand[] = [
     {
         id: "plan", label: "/plan", desc: `给出输入/输出(如从剧本生成视频)，规划工作流。支持如下参数：
 --cap: 指定根能力，而不是当前项目类型。new或uuid,new表示新建。
@@ -99,8 +110,8 @@ class CommandsStore {
 
     private getAvailableCommands(): ChatCommand[] {
         return configStore.showDevUI
-            ? [...this.#projectCommands, ...DEV_COMMANDS]
-            : this.#projectCommands;
+            ? [...this.#projectCommands, ...COMMON_COMMANDS, ...DEV_COMMANDS]
+            : [...this.#projectCommands, ...COMMON_COMMANDS];
     }
 
     private async reload(): Promise<void> {

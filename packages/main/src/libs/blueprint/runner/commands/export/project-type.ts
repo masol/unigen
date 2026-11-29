@@ -12,15 +12,25 @@
 //       entry.json           ← 强约束：必须进包（缺失自动生成默认）
 //
 // packageId 决议顺序：
-//   1) 源目录下 entry.json 中的 id（若合法）；
-//   2) 源目录 basename（若合法）；
+//   1) 显式 --type 参数（合法时）；
+//   2) 源目录下 entry.json 中的 id（合法时）；
 //   3) randomUUID()。
+//
+// 无论是否显式 --dir，sourceDir 的 basename 一律不参与决议：
+//   - 默认源目录恒为 MetaDirname（"meta"），所有导出包的顶层目录若都叫 meta
+//     显然没有任何"项目类型名"的语义；
+//   - 用户手写的 --dir 目录名（my-plugin / workspace 之类）重复度同样极高，
+//     拿它当包名会导致多次导出互相撞名。
+//   缺失可用名字时回落到 UUID，保证每次导出相互独立。
 //
 // 关于 pac/index.md front-matter：
 //   - name / description 缺省或空串 → 使用默认标题 / 空描述，不抛错；
 //   - 需要 AI 增强（如从正文再提炼）时，通过 TypeEnrichHook 注入，
 //     当前默认 noopEnrich 不做任何增强；
 //   - 只有 pac/index.md 文件本身缺失才是硬错误。
+//
+// 关于 type.txt：
+//   旧格式，已不再打进包；元信息统一由 type.json 承载。
 
 import { extractFrontMatter } from '$libs/blueprint/capability/local/compiler/frontmatter.js';
 import { throwUnprocessable } from '$libs/utils/err.js';
@@ -28,7 +38,7 @@ import type { IRunnerContext } from '$types/blueprint/context.js';
 import fsExtra from 'fs-extra';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 
 /** 缺省 type.json 中使用的固定图标（@tabler/icons-svelte） */
 export const DEFAULT_TYPE_ICON = 'IconRobot';
@@ -42,10 +52,13 @@ const TITLE_MAX = 40;
 /** detail 截断宽度 */
 const DETAIL_MAX = 160;
 
-/** 完整项目类型模式下从源目录可选拷贝到包根的文件 */
+/**
+ * 完整项目类型模式下从源目录可选拷贝到包根的文件。
+ *
+ * 注意：type.txt 是旧格式，已不再打包；元信息统一由 type.json 承载。
+ */
 const PROJECT_TYPE_OPTIONAL_FILES = [
     'type.json',
-    'type.txt',
     'entry.json',
 ] as const;
 
@@ -60,12 +73,38 @@ export function isValidPackageDirName(name: string): boolean {
     return !/[<>:"/\\|?*\x00-\x1f]/.test(name);
 }
 
+export interface ResolvePackageIdOptions {
+    /** 显式 --type 参数（若合法则优先使用） */
+    typeName?: string;
+}
+
 /**
  * 决议 packageId（决定 zip 内顶层子目录名）。
  *
- * 优先级：entry.json.id > 目录名 > UUID，均经过 isValidPackageDirName 校验。
+ * 优先级：
+ *   1) 显式 --type 参数（合法时）；
+ *   2) entry.json.id（存在且合法时）；
+ *   3) randomUUID()。
+ *
+ * 说明：
+ *   - sourceDir 的目录名一律**不**参与决议 —— 默认源目录恒为 "meta"，
+ *     `--dir` 指向的目录名（如 my-plugin、workspace 之类）重复度同样极高，
+ *     拿它们当包名既无区分度，也会让多个导出包撞名；
+ *   - 缺少可用的显式 / 元信息名时一律回落 UUID，保证每次导出相互独立。
  */
-export async function resolvePackageId(sourceDir: string): Promise<string> {
+export async function resolvePackageId(
+    sourceDir: string,
+    options: ResolvePackageIdOptions = {},
+): Promise<string> {
+    const { typeName } = options;
+
+    if (typeof typeName === 'string') {
+        const trimmed = typeName.trim();
+        if (trimmed !== '' && isValidPackageDirName(trimmed)) {
+            return trimmed;
+        }
+    }
+
     const entryPath = join(sourceDir, 'entry.json');
     if (await fsExtra.pathExists(entryPath)) {
         try {
@@ -75,16 +114,17 @@ export async function resolvePackageId(sourceDir: string): Promise<string> {
                 return parsed.id;
             }
         } catch {
-            // 解析失败 → 回退到目录名 / UUID
+            // 解析失败 → 回退到 UUID
         }
     }
-    const base = basename(sourceDir);
-    if (isValidPackageDirName(base)) return base;
+
     return randomUUID();
 }
 
 /**
- * 完整项目类型：从 sourceDir 拷贝 pac/ 与 type.json / type.txt / entry.json（存在则拷贝）到 packageDir。
+ * 完整项目类型：从 sourceDir 拷贝 pac/ 与 type.json / entry.json（存在则拷贝）到 packageDir。
+ *
+ * type.txt 旧格式已不再打包。
  */
 export async function copyProjectType(
     sourceDir: string,
@@ -167,9 +207,9 @@ export interface ResolvedMeta {
 }
 
 /**
- * 保证 packageDir 里存在 type.json/type.txt 和 entry.json（缺失则生成默认）。
+ * 保证 packageDir 里存在 type.json 和 entry.json（缺失则生成默认）。
  *
- * - type.json 仅在 type.json 与 type.txt **都没有** 时才生成；
+ * - type.json 仅在缺失时生成；type.txt 旧格式不再打包，也不参与判断；
  * - entry.json **必须存在**（缺失则按默认生成）；
  * - 传入 enrich 可覆盖 title/detail/icon（AI 增强等）。
  */
@@ -196,10 +236,8 @@ export async function ensureMetaFiles(
     const icon = enriched.icon || DEFAULT_TYPE_ICON;
 
     const jsonPath = join(packageDir, 'type.json');
-    const txtPath = join(packageDir, 'type.txt');
     const hasTypeJson = await fsExtra.pathExists(jsonPath);
-    const hasTypeTxt = await fsExtra.pathExists(txtPath);
-    if (!hasTypeJson && !hasTypeTxt) {
+    if (!hasTypeJson) {
         const payload = {
             icon,
             statusText: title,
