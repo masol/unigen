@@ -2,7 +2,6 @@ import { testMcpServerConnection } from '$libs/mcp/client.js'
 import { listModels } from '$libs/model/list.js'
 import { configService } from '$libs/store/index.js'
 import { throwCancel } from '$libs/utils/err.js'
-import { dataCenter } from '$libs/utils/sys/data.js'
 import { getBuildinPath } from '$libs/utils/sys/dir.js'
 import { nextIncrementalName } from '$libs/utils/sys/fs.js'
 import { appLife } from '$libs/utils/tapable/applife.js'
@@ -12,7 +11,6 @@ import {
     mcpConnectionTestResultSchema,
     mcpTestServerConfigSchema,
 } from '$types/shared/mcp.js'
-import { projectTypeSchema } from '$types/shared/template/prjtype.js'
 import { os } from '@orpc/server'
 import type { OpenDialogOptions } from 'electron'
 import { dialog, shell } from 'electron'
@@ -450,13 +448,6 @@ const bootstrapped = os
         await appLife.bootstrapped.promise
     })
 
-// 获取系统当前安装的所有项目类型。
-const prjTypes = os
-    .input(z.boolean().optional())
-    .output(z.array(projectTypeSchema))
-    .handler(async ({ input }) => {
-        return dataCenter.loadTplMetas(input)
-    })
 
 const validTaskName = os
     .input(z.void())
@@ -479,6 +470,5 @@ export default {
     streamLogs,
     version,
     bootstrapped,
-    prjTypes,
     validTaskName
 }

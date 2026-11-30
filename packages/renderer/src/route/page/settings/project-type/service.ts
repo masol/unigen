@@ -1,8 +1,7 @@
 // 说明:本地能力通过 orpc 调用 Electron main 进程。
 // client 的实际导入路径以你项目为准(常见为 $lib/orpc)。
-// 各 procedure 名称(listInstalled / uninstall / openInstallDir)请与 router 对齐。
+// 各 procedure 名称(install / uninstall)请与 router 对齐。
 import { safeApi } from '$lib/utils/api';
-import { toast } from 'svelte-sonner';
 import type { ProjectType, RemoteProjectType } from './types';
 
 /** 远程能力尚未开放时抛出,供 UI 呈现「即将上线」。 */
@@ -15,25 +14,42 @@ export class FeatureNotSupportedError extends Error {
 
 /** 读取本机已安装的项目类型(main 进程扫描插件目录)。 */
 export async function fetchInstalledProjectTypes(bForce?: boolean): Promise<ProjectType[]> {
-    return await safeApi().system.prjTypes(bForce);
+    return await safeApi().prjtype.list(bForce);
+}
+
+/** 弹出文件选择框，选择项目类型 zip。取消或失败时返回 null。 */
+export async function pickProjectTypeZip(): Promise<string | null> {
+    try {
+        const paths = await safeApi().system.openFile({
+            filters: [{ name: 'Zip', extensions: ['zip'] }],
+            multi: false,
+        });
+        return paths[0] ?? null;
+    } catch {
+        return null;
+    }
+}
+
+/** 安装指定 zip 项目类型。main 进程会在同名冲突时通过 UI_clarify 询问覆盖。 */
+export async function installProjectTypeFromZip(
+    zipPath: string,
+): Promise<{ canceled: boolean; type?: ProjectType }> {
+    return await safeApi().prjtype.install({ zipPath });
 }
 
 /** 卸载指定项目类型。 */
-export async function uninstallProjectType(_id: string): Promise<void> {
-    // await client.projectType.uninstall({ id });
-    const msg = "尚未实现自动卸载，请手动维护目录后重启。"
-    toast.error(msg)
-    throw new FeatureNotSupportedError(msg);
+export async function uninstallProjectType(id: string): Promise<void> {
+    await safeApi().prjtype.uninstall({ id });
 }
 
 /** 在系统文件管理器中打开本机插件目录。 */
 export async function openInstallDirectory(): Promise<void> {
     const basePath = await safeApi().system.getPath({
         name: 'kc',
-        create: true
+        create: true,
     });
     await safeApi().system.showItemInFolder({
-        path: basePath
+        path: basePath,
     });
 }
 

@@ -104,7 +104,9 @@
    * 性能约束：
    * - 组合（IME）期间不调用，只由 compositionend 触发一次；
    * - 命令只认首行，首字符不是 "/" 时立即返回，
-   *   避免对超长正文做换行扫描或整段切片。
+   *   避免对超长正文做换行扫描或整段切片；
+   * - 首行出现空格，即认为已进入参数书写阶段：命令名至此结束，
+   *   不再属于候选菜单的语义范围，直接关闭菜单。
    */
   function syncInputState() {
     if (!textarea) {
@@ -125,7 +127,18 @@
     }
 
     const lineEnd = nextValue.indexOf("\n");
-    commandQuery = lineEnd === -1 ? nextValue : nextValue.slice(0, lineEnd);
+    const firstLine = lineEnd === -1 ? nextValue : nextValue.slice(0, lineEnd);
+
+    // 命令名内不允许空格，出现空格即视为进入参数书写阶段，
+    // 关闭候选菜单，避免把 "无匹配" 误报成 "项目无命令"。
+    if (firstLine.indexOf(" ") !== -1) {
+      commandQuery = "";
+      showCommands = false;
+      adjustHeight(hasContent);
+      return;
+    }
+
+    commandQuery = firstLine;
     showCommands = true;
     selectedIndex = 0;
     openMenu = null;
@@ -369,6 +382,15 @@
         {selectedIndex}
         onSelect={selectCommand}
       />
+    {:else if hasCommands}
+      <div
+        class="absolute bottom-full left-0 right-0 z-20 mb-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-lg"
+        role="note"
+      >
+        没有匹配的命令。继续输入以筛选，或按
+        <span class="font-mono text-foreground">Esc</span>
+        关闭提示。
+      </div>
     {:else}
       <div
         class="absolute bottom-full left-0 right-0 z-20 mb-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-lg"

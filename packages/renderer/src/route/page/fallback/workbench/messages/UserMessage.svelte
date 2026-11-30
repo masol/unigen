@@ -9,6 +9,7 @@
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import * as Chat from "$lib/components/ui/chat";
+  import { RelativeTime } from "$lib/components/ui/relative-time";
   import * as Rename from "$lib/components/ui/rename";
   import { configStore } from "$lib/store/config.svelte";
   import type { ChatMessage } from "$lib/store/local/chat.types";
@@ -171,6 +172,20 @@
     {/snippet}
 
     {#snippet actions()}
+      <!-- 开始时间：置于操作区最左端（用户消息的操作区位于头像左侧），与 AI 侧镜像 -->
+      {#if message.timestamp > 0}
+        <span
+          class="mr-1 shrink-0 text-[11px] leading-none text-muted-foreground/70 opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
+        >
+          <RelativeTime
+            date={message.timestamp}
+            formatStyle="narrow"
+            locale={configStore.lang}
+            updateInterval={60_000}
+          />
+        </span>
+      {/if}
+
       <!-- 复制 -->
       <Button
         variant="ghost"

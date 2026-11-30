@@ -9,15 +9,15 @@
         {
             "type": "anyOf",
             "severity": "error",
-            "impact": "无法检索互联网信息",
+            "impact": "无法检索互联网信息（优先使用 web-search）",
             "of": [
                 {
                     "type": "mcp",
-                    "id": "anysearch-mcp-se"
+                    "id": "web-search"
                 },
                 {
                     "type": "mcp",
-                    "id": "web-search"
+                    "id": "anysearch-mcp-se"
                 }
             ]
         },

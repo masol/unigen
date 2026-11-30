@@ -1,50 +1,8 @@
 import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { ClarifyInput, clarifyInputSchema, ClarifyOutput, clarifyOutputSchema, UI_clarify } from "$libs/utils/ui/clarify.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
-import Logger from "electron-log/main.js";
-import { randomUUID } from "node:crypto";
-import pTimeout from "p-timeout";
-import z from "zod";
 import type { ToolDefinition } from "../../type.js";
 
-// ─────────────────────────────────────────────────────────────
-// Schema 定义
-// ─────────────────────────────────────────────────────────────
-
-export const clarifyInputSchema = z.object({
-    question: z
-        .string()
-        .describe('具体的追问内容，例如："请问报告的主题和用途是什么？"'),
-    options: z
-        .array(z.string())
-        .optional()
-        .describe("可选的快速答案列表，供用户一键选择"),
-    mode: z
-        .string()
-        .optional()
-        .describe(
-            '可选的澄清模式。不传时为标准对话选择；传入 "confirm" 时表示仅询问是否(是/否)。'
-        ),
-});
-
-export const clarifyOutputSchema = z.object({
-    user_response: z.string().describe("用户对追问的回答"),
-});
-
-export type ClarifyOutput = z.infer<typeof clarifyOutputSchema>;
-export type ClarifyInput = z.infer<typeof clarifyInputSchema>;
-
-// ─────────────────────────────────────────────────────────────
-// 待处理条目
-// ─────────────────────────────────────────────────────────────
-
-type PendingEntry = {
-    resolve: (value: ClarifyOutput) => void;
-    reject: (reason?: string) => void;
-};
-
-// ─────────────────────────────────────────────────────────────
-// 用户追问工具类(单例):同时实现 ToolDefinition 结构
-// ─────────────────────────────────────────────────────────────
 
 class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
     readonly name = "clarify_user";
@@ -55,8 +13,6 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
 
     readonly inputSchema = clarifyInputSchema;
     readonly outputSchema = clarifyOutputSchema;
-
-    private pendingClarifications = new Map<string, PendingEntry>();
 
     /**
      * ToolDefinition.execute:提供给统一的工具调用器使用。
@@ -69,93 +25,27 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
     /**
      * 底层实现:允许外部直接传入 ctx / mode(便于非工具调用场景或测试)。
      * mode 未显式传入时，回退到 input.mode。
+     * 跨进程逻辑已在同文件的 UI_clarify 中，这里只取 prj 并 await。
      */
     async callTool(
         input: ClarifyInput,
         ctx: IRunnerContext,
         mode?: string,
     ): Promise<ClarifyOutput> {
-        const effectiveMode = mode ?? input.mode;
-        const uuid = randomUUID();
-        const defaultResponse: ClarifyOutput = { user_response: "你自己随意确定吧。" };
-
-        ctx.info(`[Clarify] 创建追问，UUID: ${uuid}, 问题: ${input.question}`);
-        if (input.options) {
-            ctx.info(`[Clarify] 提供选项: ${input.options.join(" | ")}`);
-        }
-
-        let resolveFunc: (value: ClarifyOutput) => void;
-        let rejectFunc: (reason?: string) => void;
-        const promise = new Promise<ClarifyOutput>((resolve, reject) => {
-            resolveFunc = resolve;
-            rejectFunc = reject;
+        return UI_clarify.clarify(ctx.prj, {
+            ...input,
+            mode: mode ?? input.mode,
         });
-        this.pendingClarifications.set(uuid, {
-            resolve: resolveFunc!,
-            reject: rejectFunc!,
-        });
-
-        // 通知外部系统，携带问题、UUID 以及可选的选项
-        try {
-            const payload: {
-                question: string;
-                uuid: string;
-                mode?: string;
-                options?: string[];
-            } = {
-                question: input.question,
-                mode: effectiveMode,
-                uuid,
-            };
-            if (input.options) {
-                payload.options = input.options;
-            }
-            ctx.prj.notify("clarify", payload);
-            ctx.info(`[Clarify] 已通知外部，等待 UUID ${uuid} 的回复`);
-        } catch (error) {
-            this.pendingClarifications.delete(uuid);
-            ctx.error(`[Clarify] 通知失败: ${error}`);
-            return defaultResponse;
-        }
-
-        const result = await pTimeout(promise, {
-            milliseconds: 2 * 60 * 60 * 1000,
-            fallback: () => {
-                if (this.pendingClarifications.has(uuid)) {
-                    this.pendingClarifications.delete(uuid);
-                    ctx.error(`[Clarify] UUID ${uuid} 超时，返回默认值`);
-                }
-                return defaultResponse;
-            },
-        });
-
-        return result;
     }
 
+    /** @deprecated 请改用 UI_clarify.resolve；保留以兼容既有调用方。 */
     resolveClarification(uuid: string, answer: string): boolean {
-        const entry = this.pendingClarifications.get(uuid);
-        if (entry) {
-            this.pendingClarifications.delete(uuid);
-            entry.resolve({ user_response: answer });
-            Logger.debug(`[Clarify] UUID ${uuid} 已解析，回答: ${answer}`);
-            return true;
-        }
-        Logger.debug(`[Clarify] UUID ${uuid} 未找到或已处理，无法解析`);
-        return false;
+        return UI_clarify.resolve(uuid, answer);
     }
 
+    /** @deprecated 请改用 UI_clarify.reject；保留以兼容既有调用方。 */
     rejectClarification(uuid: string, reason?: string): boolean {
-        const entry = this.pendingClarifications.get(uuid);
-        if (entry) {
-            this.pendingClarifications.delete(uuid);
-            entry.reject(reason || "用户取消追问");
-            Logger.debug(
-                `[Clarify] UUID ${uuid} 已拒绝，原因: ${reason || "用户取消追问"}`,
-            );
-            return true;
-        }
-        Logger.debug(`[Clarify] UUID ${uuid} 未找到或已处理，无法拒绝`);
-        return false;
+        return UI_clarify.reject(uuid, reason);
     }
 }
 

@@ -2,6 +2,9 @@
 <script lang="ts">
   import MarkdownView from "$lib/components/markdown/Message.svelte";
   import { Button } from "$lib/components/ui/button";
+  import { RelativeTime } from "$lib/components/ui/relative-time";
+  import { configStore } from "$lib/store/config.svelte";
+  import { hasTraceChildren } from "$lib/store/local/chat.guards";
   import type { ChatMessage } from "$lib/store/local/chat.types";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { buildMessageTranscript } from "$lib/store/local/msg/transcript";
@@ -31,6 +34,8 @@
   let collapsed = $derived(messageStore.collapsedMessages[message.id] === true);
   let deleting = $derived(messageStore.deletingMessages[message.id] === true);
 
+  // 防御 content 可能为 null（历史落盘 / 旧版本数据）：
+  // 直接用 message.content.length 会在 undefined 上抛错。
   let hasContent = $derived(
     typeof message.content === "string" && message.content.length > 0,
   );
@@ -49,14 +54,16 @@
     message.streaming && !hasContent && !showingTraces,
   );
 
-  // 递归检测 trace 树中是否存在仍在运行的节点
+  // 递归检测 trace 树中是否存在仍在运行的节点。
+  // 子节点判定必须走 hasTraceChildren：agent 之外，tool 也可能持有 children
+  // （如 run_cap 启动的 PAC agent 挂在 tool 下），只递归 agent 会漏检。
   function hasRunningTrace(traces?: ChatMessage["traces"]): boolean {
     if (!Array.isArray(traces) || traces.length === 0) return false;
     for (const node of traces) {
       if (!node) continue;
       if (node.status === "running" && node.streaming !== false) return true;
       if (
-        node.kind === "agent" &&
+        hasTraceChildren(node) &&
         Array.isArray(node.children) &&
         hasRunningTrace(node.children)
       ) {
@@ -76,7 +83,7 @@
    * 三者同时成立时，才允许自动展开有子节点的 trace 节点。
    */
   let autoExpand = $derived(
-    message.streaming === true && message.content.length === 0 && traceRunning,
+    message.streaming === true && !hasContent && traceRunning,
   );
 
   function copy() {
@@ -118,7 +125,7 @@
 </script>
 
 <div class="group/msg flex min-w-0 flex-col gap-2" use:autoAnimate>
-  <!-- Header：Robot图标 → AI → 按钮区 -->
+  <!-- Header：Robot图标 → AI → 按钮区 → 开始时间 -->
   <div class="flex min-w-0 items-center gap-2">
     <div
       class="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
@@ -131,7 +138,7 @@
     <div
       class="flex min-w-0 items-center gap-0.5 transition-opacity duration-200 {deleting
         ? 'opacity-100'
-        : 'opacity-0 group-hover/msg:opacity-100'}"
+        : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'}"
     >
       <!-- 删除 -->
       <Button
@@ -203,31 +210,50 @@
         {/if}
       </Button>
 
-      <!-- 复制全部（含 trace 历史，供其它 AI 审查） -->
-      <Button
-        variant="ghost"
-        size="icon"
-        onclick={copyAll}
-        disabled={!hasContent && !hasTraces}
-        class="group size-6 shrink-0 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 disabled:opacity-30"
-        aria-label="复制完整内容（含 trace 历史）"
-        title="复制完整内容（含 trace 历史）"
-      >
-        {#if copiedAll}
-          <IconCheck
-            size={14}
-            stroke={1.5}
-            class="text-primary transition-transform duration-200 group-active:scale-110"
-          />
-        {:else}
-          <IconClipboardText
-            size={14}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {/if}
-      </Button>
+      <!--
+        复制全部（含 trace 历史，供其它 AI 审查）。
+        无 trace 时 transcript 与"复制"完全等价（只有正文），属于重复入口，
+        故整颗按钮不渲染。
+      -->
+      {#if hasTraces}
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={copyAll}
+          class="group size-6 shrink-0 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 disabled:opacity-30"
+          aria-label="复制完整内容（含 trace 历史）"
+          title="复制完整内容（含 trace 历史）"
+        >
+          {#if copiedAll}
+            <IconCheck
+              size={14}
+              stroke={1.5}
+              class="text-primary transition-transform duration-200 group-active:scale-110"
+            />
+          {:else}
+            <IconClipboardText
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {/if}
+        </Button>
+      {/if}
     </div>
+
+    <!-- 开始时间：紧随按钮区右侧；timestamp 为 message.start 的下发时刻 -->
+    {#if message.timestamp > 0}
+      <span
+        class="shrink-0 text-[11px] leading-none text-muted-foreground/70 opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
+      >
+        <RelativeTime
+          date={message.timestamp}
+          formatStyle="narrow"
+          locale={configStore.lang}
+          updateInterval={60_000}
+        />
+      </span>
+    {/if}
   </div>
 
   {#if collapsed}

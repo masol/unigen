@@ -7,6 +7,7 @@ import { alsMiddleware } from "./als.js";
 import agent from './common/agent.js';
 import config from './common/cfg.js';
 import code from './common/code.js';
+import prjtype from './common/prjtype.js';
 import system from './common/sys.js';
 import project from './project/index.js';
 import { RpcContext } from "./type.js";
@@ -22,6 +23,7 @@ const appRouter = os
         config,
         system,
         project,
+        prjtype,
         agent,
         code,
     });

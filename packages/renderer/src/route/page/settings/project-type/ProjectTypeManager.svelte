@@ -1,15 +1,20 @@
 <script lang="ts">
+  import { Button } from "$lib/components/ui/button";
   import * as UnderlineTabs from "$lib/components/ui/underline-tabs";
-  import { IconHelpCircle } from "@tabler/icons-svelte";
+  import { IconFileZip, IconLoader2 } from "@tabler/icons-svelte";
   import { debounce } from "radashi";
+  import { toast } from "svelte-sonner";
   import InstalledTab from "./InstalledTab.svelte";
   import OnlineTab from "./OnlineTab.svelte";
   import SearchBar from "./SearchBar.svelte";
   import { SEARCH_DEBOUNCE_MS } from "./constants";
+  import { installProjectTypeFromZip, pickProjectTypeZip } from "./service";
 
   let activeTab = $state("installed"); // 'installed' | 'online'
   let searchTerm = $state(""); // 输入框即时值
   let query = $state(""); // 防抖后的检索值(两个 tab 共用)
+  let installLoading = $state(false);
+  let refreshKey = $state(0);
 
   const applySearch = debounce({ delay: SEARCH_DEBOUNCE_MS }, (v: string) => {
     query = v.trim();
@@ -21,32 +26,50 @@
       : "搜索在线项目类型…",
   );
 
-  function onHelp() {
-    // TODO: 打开「如何编写项目类型」帮助文档,随后处理。
+  async function onInstall() {
+    if (installLoading) return;
+    installLoading = true;
+    try {
+      const zipPath = await pickProjectTypeZip();
+      if (!zipPath) return;
+
+      const result = await installProjectTypeFromZip(zipPath);
+      if (result.canceled) return;
+
+      toast.success("项目类型安装成功");
+      refreshKey += 1;
+      activeTab = "installed";
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      installLoading = false;
+    }
   }
 </script>
 
 <div class="mx-auto flex h-full w-full max-w-6xl flex-col gap-6 p-6 md:p-8">
-  <!-- 标题区 + 帮助文档链接 -->
+  <!-- 标题区 + 安装 -->
   <header class="flex items-start justify-between gap-4">
     <div class="space-y-1">
       <h1 class="text-xl font-semibold tracking-tight text-foreground">
         项目类型
       </h1>
-      <p class="text-sm text-muted-foreground">
-        管理项目类型。
-      </p>
+      <p class="text-sm text-muted-foreground">管理项目类型。</p>
     </div>
-    <button
-      type="button"
-      onclick={onHelp}
-      class="flex shrink-0 items-center gap-1 text-xs text-muted-foreground
-                   underline-offset-4 transition-colors hover:text-foreground hover:underline
-                   focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    <Button
+      variant="outline"
+      size="sm"
+      class="shrink-0 gap-1.5 rounded-lg"
+      onclick={onInstall}
+      disabled={installLoading}
     >
-      <IconHelpCircle class="size-3.5" />
-      如何编写项目类型?
-    </button>
+      {#if installLoading}
+        <IconLoader2 class="size-4 animate-spin" />
+      {:else}
+        <IconFileZip class="size-4" />
+      {/if}
+      安装项目类型
+    </Button>
   </header>
 
   <!-- 共用搜索 -->
@@ -70,7 +93,7 @@
     <!-- 默认切走即卸载 => 切回本地会重新加载(符合"现加载");
              如需切 tab 不重载,给两个 Content 加 forceMount 即可。 -->
     <UnderlineTabs.Content value="installed" class="min-h-0 flex-1 pt-4">
-      <InstalledTab {query} />
+      <InstalledTab {query} {refreshKey} />
     </UnderlineTabs.Content>
 
     <UnderlineTabs.Content value="online" class="min-h-0 flex-1 pt-4">

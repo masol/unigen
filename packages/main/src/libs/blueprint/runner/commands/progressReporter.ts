@@ -60,6 +60,8 @@ export class CommandProgressReporter {
             agent: this.agent,
         });
 
+         this.append(`**命令消息不会保存，重新打开会丢失--包括配套命令语句**\n\n`);
+
         if (title) {
             this.append(`**${title}**\n\n`);
         }

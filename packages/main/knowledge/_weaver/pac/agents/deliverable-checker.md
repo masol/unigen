@@ -1,13 +1,22 @@
 ---
 name: deliverable-checker
 description: >-
-  对 agent-system/index.md 做一次最小启动级冒烟运行（用 run_cap + user_message），
-  验证新系统能正常编译、能接收用户输入、能返回合理的自然语言回复，
+  对 agent-system/index.md 做交付前静态检查；默认不执行 run_cap 冒烟，避免重负载。
+  仅当显式传入 run_smoke=true 时，才用 run_cap + user_message 做一次最小启动级冒烟。
   写出 agent-system/tests/smoke-main.md，并返回严格 JSON（smoke/detail/side_effects）。
   在 system-writer 之后、交付前调用。
 maxSteps: 20
 useTemplate: true
+inputs:
+  type: object
+  properties:
+    run_smoke:
+      type: boolean
+      default: false
+      description: 是否执行真实 run_cap 冒烟；默认 false，仅做静态检查。
+  additionalProperties: false
 tools:
+  - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::read_file_range", alias: read_file_range }
   - { type: builtin, id: "builtin::run_cap", alias: run_cap }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
@@ -26,35 +35,56 @@ outputs:
   additionalProperties: false
 ---
 
-# 交付前冒烟检查
+# 交付前检查（静态优先，可选冒烟）
 
 ## 任务
 
-对最终交付的 **`agent-system/index.md`** 做一次**启动级**冒烟：
+对最终交付的 **`agent-system/index.md`** 做交付前检查：
 
-- 验证它能被 PAC 编译（不 fallback 到 passthrough）
-- 验证它能接收 user message 并返回有意义的回复
-- **不做**业务正确性验证，不用复杂输入，不产生大量副作用文件
+- **默认**：只做静态检查，不调用 `run_cap`。
+- **可选**：仅当 `inputs.run_smoke === true` 时，才做一次启动级 `run_cap` 冒烟。
 - 输出：`agent-system/tests/smoke-main.md`，首行 `smoke: PASS | FAIL | SKIPPED`
-- **最终回复必须是严格 JSON**，供主调度直接消费
+- **最终回复必须是严格 JSON**，供主调度直接消费。
 
 ## 明确不做
 
 - 不模拟完整业务链路（不追求把新系统全流程跑通）
 - 不评估业务质量（那是 prompt-tester 的职责）
 - 不做压力测试
+- 默认不调用 `run_cap`
 
 ## 输入
 
-- `agent-system/index.md`（根 Agent **本身不需要读取**，由 `run_cap` 直接运行它）
+- `agent-system/index.md`（根 Agent，不需要读取全文，只检查 front matter 与 tools path）
 - `agent-system/state/architecture.md`（**已通过 useTemplate 全文注入**；用于确认
-  `main` 的既有职责，无需 `read_file`）
-- `agent-system/state/input.md`（**需要读取前 40 行**，以构造代表性冒烟输入；
-  `read_file_range`）
+  `main` 的既有职责与 `status`，无需 `read_file`）
+- `agent-system/state/input.md`（仅当 `run_smoke=true` 时需要读取前 40 行；
+  `read_file_range` 只用头部，**不要**全文注入或全文读取）
 
-`input.md` 是追加式、体积不可控，**不要**全文注入或全文读取，只读头部。
+## 步骤 1：静态检查（始终执行）
 
-## 烟雾输入构造
+1. 读取 `agent-system/index.md` 前 80 行：
+   `read_file_range({ path: "agent-system/index.md", start_line: 1, end_line: 80 })`
+2. 检查：
+   - 文件存在且非空；
+   - 首行是 `---`（容忍前置空白行）；
+   - front matter 含 `name:` / `description:` / `maxSteps:`；
+   - `main` 不得出现 `^inputs:` 或 `^outputs:` 段头（允许 `inputs:` 出现在 body
+     描述里，但 front matter 不得有顶级段头）。
+3. 提取 front matter 中所有 `path: ./agents/<file>`，逐个用
+   `read_file({ path: "agent-system/agents/<file>" })` 验证存在。
+4. 检查注入的 `architecture.md` frontmatter：
+   - 若 `status: BLOCKED`，静态检查失败，`smoke: FAIL`，`detail` 写明
+     `architecture=BLOCKED，关键能力缺口未解决`。
+5. 若静态检查失败：写报告 `smoke: FAIL`，最终 JSON `smoke: FAIL`，结束。
+6. 若静态检查通过且 `run_smoke !== true`：
+   - 写报告 `smoke: SKIPPED`，`detail` 写
+     `静态检查通过；未执行 run_cap（默认轻量模式）`；
+   - 最终 JSON `smoke: SKIPPED`，`side_effects` 包含报告路径，结束。
+
+## 步骤 2：可选运行冒烟（仅 run_smoke=true）
+
+仅当 `inputs.run_smoke === true` 时执行。
 
 1. `read_file_range({ path: "agent-system/state/input.md", start_line: 1, end_line: 40 })`，
    读原文前若干行。
@@ -65,32 +95,30 @@ outputs:
      - 对电商图系统："请说明你生成一张图需要哪些输入；不需要立即生成。"
    - 若原需求里*encode*了明确的操作对象（如"给我做一张主图"），可**改写为元问题**
      （"你会怎么给我做一张主图？简要说明步骤即可"），避免真正触发业务副作用。
-
 3. 标记为 `MOCK`。
 
-## 冒烟执行
-
-```
-run_cap({
-  capaId: "#localtype::agent-system/index.md",
-  user_message: "<上面构造的 MOCK 输入>"
-})
-```
-
-- 若 `run_cap` 直接报错说 `user_message` 或 `#localtype` 不被支持 → `smoke: SKIPPED`，
-  在 `detail` 写清失败原因和最小恢复条件，结束。
-- 否则检查返回：
-  - **编译通过检查**：返回内容非空，且不是 passthrough 的典型标志
-    （如"未找到入口文件""直通模式"等字样）。
-  - **响应合理检查**：回复中有针对用户消息的合理回应；不要求业务正确。
-  - **未触发严重副作用**：不产生抛错；若产生了文件，记录到 `side_effects`。
+4. 调用：
+   ```
+   run_cap({
+     capaId: "#localtype::agent-system/index.md",
+     user_message: "<上面构造的 MOCK 输入>"
+   })
+   ```
+5. 若 `run_cap` 直接报错说 `user_message` 或 `#localtype` 不被支持 →
+   `smoke: SKIPPED`，在 `detail` 写清失败原因和最小恢复条件，结束。
+6. 否则检查返回：
+   - **编译通过检查**：返回内容非空，且不是 passthrough 的典型标志
+     （如"未找到入口文件""直通模式"等字样）。
+   - **响应合理检查**：回复中有针对用户消息的合理回应；不要求业务正确。
+   - **未触发严重副作用**：不产生抛错；若产生了文件，记录到 `side_effects`。
 
 ## 判定
 
-- `smoke: PASS`：以上三项全部通过。
-- `smoke: FAIL`：编译未通过、响应空、回复明显与用户消息无关（例如乱码、只重复用户
-  输入的空转），或运行时异常抛出。
-- `smoke: SKIPPED`：`run_cap` 或 `user_message` 不可用，或无法构造冒烟输入。
+- `smoke: PASS`：仅 `run_smoke=true` 且运行冒烟三项全部通过。
+- `smoke: FAIL`：静态检查失败，或 `run_smoke=true` 时编译未通过、响应空、回复明显
+  与用户消息无关，或运行时异常抛出。
+- `smoke: SKIPPED`：静态检查通过但未执行 run_cap；或 `run_cap` / `user_message`
+  不可用；或无法构造冒烟输入。
 
 ## 输出
 
@@ -99,26 +127,30 @@ run_cap({
 ```markdown
 smoke: PASS | FAIL | SKIPPED
 
-# 交付前冒烟报告 — main
+# 交付前检查报告 — main
+
+## 检查模式
+
+- run_smoke: true | false
 
 ## 冒烟输入
 
 MOCK
-<...>
+<...> 或 "未执行（静态检查模式）"
 
 ## run_cap 调用
 
 - capaId: #localtype::agent-system/index.md
-- 是否成功返回：是 / 否 / 不支持
+- 是否成功返回：是 / 否 / 不支持 / 未执行
 
 ## main 实际回复
 
-<...>
+<...> 或 "未执行"
 
 ## 判定
 
-- 编译通过：通过 / 未通过 / 无法判定
-- 响应合理：通过 / 未通过 / 无法判定
+- 编译通过：通过 / 未通过 / 无法判定 / 未执行
+- 响应合理：通过 / 未通过 / 无法判定 / 未执行
 - 副作用：<side_effects 列表，或"无">
 
 ## 未验证能力
@@ -152,10 +184,10 @@ MOCK
 ## 规则
 
 - 不修改 `index.md`、`agents/`、`contracts/`。
-- 严格**只做启动级冒烟**，不做业务验证。
-- 报告写入文件是交付物；最终回复 JSON 是控制流。二者都要完成。
+- 默认**只做静态检查**，不调用 `run_cap`。
 - 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度"不是交付物"。
 - 冒烟失败**不等于**交付失败；只是记录一个"接手后首次运行会出问题"的信号。
+- architecture `status: BLOCKED` 时，直接 `smoke: FAIL`，不执行 run_cap。
 
 ---
 
@@ -165,6 +197,6 @@ MOCK
 > （`run_cap` 会直接运行它）。`input.md` 也不注入（体积不可控），按上文用
 > `read_file_range` 只读前 40 行。
 
-### architecture.md — 用于确认 main 的既有职责
+### architecture.md — 用于确认 main 的既有职责与 status
 
 {{{fileContent "agent-system/state/architecture.md"}}}

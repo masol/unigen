@@ -12,7 +12,7 @@ import { type ProjectType } from './types';
 export async function fetchInstalledProjectTypes(
     force = false,
 ): Promise<ProjectType[]> {
-    return await safeApi().system.prjTypes(force);
+    return await safeApi().prjtype.list(force);
 }
 
 /**

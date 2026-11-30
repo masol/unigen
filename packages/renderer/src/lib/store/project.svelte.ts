@@ -4,7 +4,7 @@ import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
 import { DbKeys } from "$lib/utils/service/dbkeys";
 import type { ProjectActivityData, RunState } from "@app/main/types";
-import { push } from "@keenmate/svelte-spa-router";
+import { location, push } from "@keenmate/svelte-spa-router";
 import { COMMON_ORPC_ERROR_DEFS, ORPCError } from "@orpc/client";
 import Logger from "electron-log/renderer";
 import { toast } from "svelte-sonner";
@@ -208,7 +208,7 @@ class ProjectStore {
         }
         // 首先关闭项目。
         this.#path = "";
-        push("/")
+        await this.gotoWorkbench();
         if (this.#activity) {
             setTimeout(() => {
                 this.#activity?.clearTop();
@@ -230,6 +230,12 @@ class ProjectStore {
     async close(): Promise<boolean> {
         if (!await this.beforeClose()) return false;
         return await this.doClose();
+    }
+
+    private async gotoWorkbench() {
+        if (location() !== "/") {
+            await push("/");
+        }
     }
 
     async open(pathName?: string): Promise<boolean> {
@@ -277,6 +283,7 @@ class ProjectStore {
             return this.procError(e);
         } finally {
             this.loading = null;
+            await this.gotoWorkbench();
         }
     }
 
@@ -312,6 +319,7 @@ class ProjectStore {
             return true;
         } finally {
             this.loading = null;
+            await this.gotoWorkbench();
         }
     }
 

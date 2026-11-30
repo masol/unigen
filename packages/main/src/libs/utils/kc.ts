@@ -1,5 +1,6 @@
 import { isCapability } from '$libs/blueprint/capability/is.js';
 import { isMetagJson, metagFromJson } from '$libs/blueprint/metag/is.js';
+import { KnowlegeDirName } from '$libs/const.js';
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
 import { IProjectContext } from '$libs/project/type.js';
 import { configService } from '$libs/store/index.js';
@@ -28,8 +29,6 @@ type Category = 'mg' | 'capa' | 'kv' | 'other';
 
 /** 处理 other 类别的回调：拿到一批文件名，自行处理 */
 type OtherFilesHandler = (files: CollectedFile[]) => Promise<void> | void;
-
-const KnowlegeDirName = 'knowledge';
 
 /**
  * 全局知识中心。支持从训练好的任务中导出知识，下次新建此类任务时，自动初始化其知识中心。
