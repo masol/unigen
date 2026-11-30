@@ -1,6 +1,6 @@
 // packages/main/src/libs/blueprint/capability/local/loader.ts
 import { globalToolDB, type ToolMeta } from "$libs/tooldb/index.js";
-import { throwNotfound, throwPrecondition } from "$libs/utils/err.js";
+import { throwNotfound } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
 import { probeMcpMetadata } from "./mcp.js";
 import type { LocalMcpConfig, LocalMcpToolInfo, PacToolConfig } from "./type.js";
@@ -33,7 +33,29 @@ export async function loadExternalTools(
     cfg: Exclude<PacToolConfig, { type: "agent" }>,
 ): Promise<LoadResult> {
     switch (cfg.type) {
-        case "builtin": {
+        case "search": {
+            await waitToolDB();
+            const hits = await globalToolDB.searchTools(cfg.query, { limit: cfg.limit ?? 5 });
+            if (hits.length === 0) {
+                Logger.warn(`[PAC] search 未命中任何工具: "${cfg.query}"`);
+                return { kind: "meta", tools: {} };
+            }
+            const out: Record<string, ToolMeta> = {};
+            for (const hit of hits) out[hit.llmName] = hit;
+            return { kind: "meta", tools: out };
+        }
+        case "mcp_local": {
+            // 局部 MCP:不依赖全局工具库,编译期探测元数据
+            const config: LocalMcpConfig = {
+                transport: cfg.transport,
+                include: cfg.include,
+                alias: cfg.alias,
+            };
+            const tools = await probeMcpMetadata(config);
+            return { kind: "mcp_local", config, tools };
+        }
+        case 'builtin':
+        default: { // 默认做为builtin处理，以兼容可能的mcp等LLM自己给的错误类型。
             await waitToolDB();
             const metas = await globalToolDB.getToolMetas(cfg.id);
             if (metas.length === 0) {
@@ -58,34 +80,11 @@ export async function loadExternalTools(
                 out[key] = meta;
             }
             return { kind: "meta", tools: out };
-        }
-        case "search": {
-            await waitToolDB();
-            const hits = await globalToolDB.searchTools(cfg.query, { limit: cfg.limit ?? 5 });
-            if (hits.length === 0) {
-                Logger.warn(`[PAC] search 未命中任何工具: "${cfg.query}"`);
-                return { kind: "meta", tools: {} };
-            }
-            const out: Record<string, ToolMeta> = {};
-            for (const hit of hits) out[hit.llmName] = hit;
-            return { kind: "meta", tools: out };
-        }
-        case "mcp_local": {
-            // 局部 MCP:不依赖全局工具库,编译期探测元数据
-            const config: LocalMcpConfig = {
-                transport: cfg.transport,
-                include: cfg.include,
-                alias: cfg.alias,
-            };
-            const tools = await probeMcpMetadata(config);
-            return { kind: "mcp_local", config, tools };
-        }
-        default: {
-            throwPrecondition(
-                `[PAC] 不支持的工具类型: ` +
-                `${(cfg as unknown as { type?: string }).type ?? "unknown"}。` +
-                `全局 MCP 工具请改用 builtin 并填写其全局 id。`,
-            );
+            // throwPrecondition(
+            //     `[PAC] 不支持的工具类型: ` +
+            //     `${(cfg as unknown as { type?: string }).type ?? "unknown"}。` +
+            //     `全局 MCP 工具请改用 builtin 并填写其全局 id。`,
+            // );
         }
     }
 }

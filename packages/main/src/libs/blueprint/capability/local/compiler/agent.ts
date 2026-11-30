@@ -101,7 +101,7 @@ async function compileOne(
         : jsonSchemaToZod(fm.inputs, "inputs", sourcePath);
     const outputSchema = isRoot
         ? null
-        : (fm.outputs ? jsonSchemaToZod(fm.outputs, "outputs", sourcePath) : null);
+        : (fm.outputs ? jsonSchemaToZod(fm.outputs, "outputs", sourcePath, true) : null);
 
     // Stage 4: 工具引用。
     const taken = new Set<string>();
@@ -114,7 +114,6 @@ async function compileOne(
         sourcePath,
         taken,
         compileSubAgent,
-        isRoot,
     );
 
     // Stage 5: 工具目录。

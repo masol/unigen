@@ -12,43 +12,73 @@ import type { ToolRef } from "./type.js";
  * ========================================================================== */
 
 /**
- * JSON Schema → Zod。依赖 zod >= 4.3.0 的原生 z.fromJSONSchema()。
+ * JSON Schema → ZodObject。
+ *
+ * 支持两类输入：
+ *   1. 标准 object JSON Schema → 直接返回 z.ZodObject；
+ *   2. 非 object 的简易 schema（如 `{ type: string, description: ... }`，
+ *      LLM 常见假想写法）→ 自动包裹为 `z.object({ [key]: <schema> })`，
+ *      字段名优先取 raw.required 中第一个字符串，否则默认 "content"。
+ *
+ * 依赖 zod >= 4.3.0 的原生 z.fromJSONSchema()。
+ *
+ * @param lenient 非严格模式。为 true 时解析失败不抛异常，返回宽松对象兜底。
  */
 export function jsonSchemaToZod(
     raw: Record<string, unknown> | undefined,
     field: "inputs" | "outputs",
     sourcePath: string,
+    lenient = false,
 ): z.ZodObject<z.ZodRawShape> {
-    const empty = z.object({});
-
     if (!raw || typeof raw !== "object" || Object.keys(raw).length === 0) {
-        return empty;
+        return z.object({});
     }
 
-    if (typeof z.fromJSONSchema !== "function") {
-        throwPrecondition(
-            `[PAC] z.fromJSONSchema 不可用,请升级 zod 至 >= 4.3.0 (${sourcePath})`,
-        );
-    }
+    const fallback = (msg: string): z.ZodObject<z.ZodRawShape> => {
+        if (lenient) {
+            Logger.warn(`${msg}（lenient 模式，已回退为宽松对象）`);
+            return z.object({}).catchall(z.any()) as z.ZodObject<z.ZodRawShape>;
+        }
+        throwPrecondition(msg);
+        return z.object({}); // unreachable
+    };
 
     try {
         const schema = z.fromJSONSchema(raw as never);
-        if (schema instanceof z.ZodType) {
-            if (schema instanceof z.ZodObject) return schema;
-            throwPrecondition(
-                `[PAC] front matter.${field} 必须是 JSON Schema object 类型 (${sourcePath})`,
-            );
+        if (schema instanceof z.ZodObject) {
+            return schema as z.ZodObject<z.ZodRawShape>;
         }
-        throwPrecondition(
+        if (schema instanceof z.ZodType) {
+            // 非 object schema（如 { type: string, description }）→ 包裹为 object
+            const key = pickWrappedKey(raw);
+            return z.object({ [key]: schema }) as z.ZodObject<z.ZodRawShape>;
+        }
+        return fallback(
             `[PAC] front matter.${field} 无法转换为 Zod (${sourcePath})`,
         );
     } catch (e) {
-        if (e instanceof Error && e.message.startsWith("[PAC]")) throw e;
-        throwPrecondition(
-            `[PAC] front matter.${field} 转换失败: ${e instanceof Error ? e.message : String(e)} (${sourcePath})`,
+        if (!lenient && e instanceof Error && e.message.startsWith("[PAC]")) {
+            throw e;
+        }
+        return fallback(
+            `[PAC] front matter.${field} 转换失败: ${e instanceof Error ? e.message : String(e)
+            } (${sourcePath})`,
         );
     }
-    return empty; // unreachable
+}
+
+/**
+ * 当 schema 顶层不是 object 时，选择包裹用的字段名。
+ * 优先取 raw.required 中第一个字符串，否则默认 "content"。
+ */
+function pickWrappedKey(raw: Record<string, unknown>): string {
+    const required = raw.required;
+    if (Array.isArray(required)) {
+        for (const k of required) {
+            if (typeof k === "string" && k.trim()) return k;
+        }
+    }
+    return "content";
 }
 
 /**
