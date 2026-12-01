@@ -2,7 +2,7 @@
 import { projectManager } from '$libs/project/manager.js';
 import { WindowService } from '$libs/utils/window.js';
 import { ORPCError, os } from "@orpc/server";
-import { BrowserWindow, dialog } from 'electron';
+import { app, BrowserWindow, dialog } from 'electron';
 import { z } from 'zod';
 import { RpcContext } from '../type.js';
 // import { configService } from '$libs/store/index.js';
@@ -18,15 +18,34 @@ function bringWindowToTop(prj: IProjectContext): never {
     // if (prj.wid !== ctx.project.wid) {
     const window = BrowserWindow.fromId(prj.wid)
     if (window) {
-        // window.restore();
-        // window.maximize();
-        // window.setAlwaysOnTop(true);
-        window.focus();
-        // window.setAlwaysOnTop(false); // 立即取消置顶，恢复用户原本的窗口层级
+        const wasAlwaysOnTop = window.isAlwaysOnTop();
+        const bringToFront = () => {
+            window.show();           // 隐藏状态也能显示
+            window.maximize();
+            window.setAlwaysOnTop(true);
+            window.moveTop();
+            window.focus();
+
+            window.once('focus', () => {
+                window.setAlwaysOnTop(wasAlwaysOnTop);
+
+                if (process.platform === 'darwin') {
+                    app.dock?.show();        // 确保 Dock 图标可见（使用可选链）
+                    app.focus({ steal: true }); // 强制应用获取焦点（Electron 9.0+）
+                }
+            });
+        };
+
+        if (window.isMinimized()) {
+            window.once('restore', bringToFront);
+            window.restore();
+        } else {
+            bringToFront();
+        }
     }
     throw new ORPCError(COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.message, {
         status: COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.status,
-        message: "项目已打开。"
+        message: `项目${prj.path}已打开。`
     })
 }
 
