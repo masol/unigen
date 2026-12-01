@@ -161,7 +161,7 @@
     </div>
 
     <p
-      class="line-clamp-2 wrap-break-word text-xs leading-relaxed text-muted-foreground"
+      class="line-clamp-2 min-h-10 wrap-break-word text-xs leading-relaxed text-muted-foreground"
       title={type.description}
     >
       {type.description}

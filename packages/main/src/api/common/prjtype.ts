@@ -1,5 +1,7 @@
 import { installProjectType, uninstallProjectType } from '$libs/loader/project-type/index.js';
+import { configService } from '$libs/store/index.js';
 import { dataCenter } from '$libs/utils/sys/data.js';
+import { nextIncrementalName } from '$libs/utils/sys/fs.js';
 import { projectTypeSchema } from '$types/shared/template/prjtype.js';
 import { os } from '@orpc/server';
 import { z } from 'zod';
@@ -43,8 +45,17 @@ const list = os
     })
 
 
+const validTaskName = os
+    .input(z.void())
+    .output(z.string())
+    .handler(async () => {
+        return await nextIncrementalName(configService().get("task_dir"), "untitled")
+    })
+
 export default {
     install,
     uninstall,
     list,
+    validTaskName
+
 };

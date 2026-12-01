@@ -14,9 +14,11 @@
   import type { DialogComponentProps } from "$lib/types/dialog";
   import { PinyinFuseSearch } from "$lib/utils/fuse";
   import {
+    IconCircleLetterX,
     IconFolderSearch,
     IconMoodEmpty,
     IconSearch,
+    IconX,
   } from "@tabler/icons-svelte";
   import { debounce } from "radashi";
   import { onMount } from "svelte";
@@ -66,6 +68,17 @@
     query = v.trim();
     currentPage = 1; // 新搜索回到首页
   });
+
+  /**
+   * 清空搜索：同步清空输入、待触发的 debounce 与过滤状态。
+   * 三步分开的原因见下方注释（避免残余 debounce 把旧词重新刷回）。
+   */
+  function clearSearch() {
+    searchTerm = "";
+    applySearch.cancel(); // 取消尚未触发的过滤，防止旧词在 300ms 后回填
+    query = "";
+    currentPage = 1;
+  }
 
   /**
    * 从绝对路径取出末段目录名。
@@ -125,9 +138,28 @@
   // key 同时随「搜索内容」与「页码」变化 → 搜索/翻页都触发交叉淡变
   const viewKey = $derived(`${query}#${safePage}`);
   const trimmedName = $derived(projectName.trim());
-  const canConfirm = $derived(selectedId.length > 0 && trimmedName.length > 0);
-  // 当前选中的类型对象，用于标题栏展示；始终可见，不受翻页/搜索影响
+  // 当前选中的类型对象，用于标题栏展示；由下方 effect 保证与当前页同步。
   const selectedType = $derived(allTypes.find((t) => t.id === selectedId));
+  const canConfirm = $derived(
+    !isLoading &&
+      pageItems.some((t) => t.id === selectedId) &&
+      trimmedName.length > 0,
+  );
+
+  // 搜索/翻页后，若当前选中项不在当前页，自动选中当前页第一项；
+  // 无结果时清空选中，避免「看不到却仍可创建」。
+  $effect.pre(() => {
+    if (isLoading) return;
+
+    if (pageItems.length === 0) {
+      if (selectedId !== "") selectedId = "";
+      return;
+    }
+
+    if (!pageItems.some((t) => t.id === selectedId)) {
+      selectedId = pageItems[0].id;
+    }
+  });
 
   async function load() {
     isLoading = true;
@@ -190,7 +222,11 @@
 
 <BlockUi bind:value={creating} message="正在创建项目…">
   <DialogHeader>
-    <div class="flex items-center gap-3">
+    <!--
+      标题行：左侧 title + 当前选中类型徽章，右侧关闭按钮。
+      w-full 撑满使 ml-auto 生效；关闭按钮 shrink-0 防止被长标题挤压。
+    -->
+    <div class="flex w-full items-center gap-3">
       <DialogTitle class="shrink-0">{title}</DialogTitle>
       {#if selectedType}
         {#key selectedType.id}
@@ -211,12 +247,27 @@
           </span>
         {/key}
       {/if}
+
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        class="ml-auto shrink-0 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
+        onclick={() => onCancel()}
+        aria-label="关闭"
+      >
+        <IconCircleLetterX class="size-4" />
+      </Button>
     </div>
   </DialogHeader>
 
-  <div class="space-y-4 py-4">
-    <!-- 搜索框：占位符即引导，双击卡片直接创建 -->
-    <div class="relative">
+  <div class="w-full min-w-0 space-y-4 py-4">
+    <!--
+      搜索框：占位符即引导，双击卡片直接创建。
+      输入非空时右侧显示清空按钮；右侧 pr-9 为按钮预留空间，避免文字被覆盖。
+      Esc 键由 Dialog 兜底关闭，这里只处理「清空」这个高频动作。
+    -->
+    <div class="relative w-full">
       <IconSearch
         class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
       />
@@ -224,34 +275,70 @@
         bind:value={searchTerm}
         oninput={() => applySearch(searchTerm)}
         placeholder="选择一个项目类型，或搜索…"
-        class="rounded-xl pl-9"
+        class="rounded-xl pl-9 pr-9"
         disabled={isLoading}
       />
+      {#if !isLoading && searchTerm.length > 0}
+        <button
+          type="button"
+          onclick={clearSearch}
+          class="absolute right-2 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center
+                 rounded-md text-muted-foreground transition-colors
+                 hover:bg-muted hover:text-foreground
+                 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-label="清除搜索"
+        >
+          <IconX class="size-3.5" />
+        </button>
+      {/if}
     </div>
 
     <!-- 网格区：单元格叠层。新旧页占同一 grid cell，在流内交叉淡变；容器随内容撑高，绝不溢出压住分页器 -->
-    <div class="grid min-h-80">
+    <div class="grid min-h-80 w-full min-w-0">
+      <!-- 高度占位：始终保留两行卡片高度，避免最后一页/无结果时跳动。 -->
+      <div
+        class="invisible col-start-1 row-start-1 grid w-full grid-cols-3 content-start gap-4"
+        aria-hidden="true"
+        inert
+      >
+        {#each Array(PAGE_SIZE) as _, i (i)}
+          <ProjectTypeCard type={BLANK_PROJECT_TYPE} />
+        {/each}
+      </div>
+
       {#if isLoading}
         <div
-          class="col-start-1 row-start-1 grid grid-cols-3 content-start gap-4"
+          class="col-start-1 row-start-1 grid w-full grid-cols-3 content-start gap-4"
         >
           {#each Array(PAGE_SIZE) as _, i (i)}
-            <Skeleton class="h-40 rounded-2xl" />
+            <Skeleton class="h-44 rounded-2xl" />
           {/each}
         </div>
       {:else if pageItems.length === 0}
         <div
-          class="col-start-1 row-start-1 flex flex-col items-center justify-center gap-2 text-center"
+          class="col-start-1 row-start-1 flex w-full min-w-0 flex-col items-center justify-center gap-3 px-4 text-center"
           in:fade={{ duration: DUR, easing: cubicInOut }}
         >
           <IconMoodEmpty class="size-8 text-muted-foreground" />
-          <p class="text-sm text-foreground">没有匹配的项目类型</p>
-          <p class="text-xs text-muted-foreground">换个关键词试试。</p>
+          <div class="space-y-1">
+            <p class="text-sm text-foreground">没有匹配的项目类型</p>
+            <p class="text-xs text-muted-foreground">试试其他关键词</p>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            class="rounded-lg"
+            onclick={clearSearch}
+          >
+            <IconX class="size-3.5" />
+            清除搜索
+          </Button>
         </div>
       {:else}
         {#key viewKey}
           <div
-            class="col-start-1 row-start-1 grid grid-cols-3 content-start gap-4"
+            class="col-start-1 row-start-1 grid w-full grid-cols-3 content-start gap-4"
             in:fade={{ duration: DUR, easing: cubicInOut }}
             out:fade={{ duration: DUR, easing: cubicInOut }}
           >
@@ -268,66 +355,75 @@
       {/if}
     </div>
 
-    <!-- 分页器：可直接跳页，仅多页时显示 -->
-    {#if !isLoading && pageCount > 1}
-      <Pagination.Root
-        count={filtered.length}
-        perPage={PAGE_SIZE}
-        bind:page={currentPage}
-      >
-        {#snippet children({ pages, currentPage: cp })}
-          <Pagination.Content>
-            <Pagination.Item>
-              <Pagination.PrevButton class="rounded-xl" />
-            </Pagination.Item>
-            {#each pages as p (p.key)}
-              {#if p.type === "ellipsis"}
-                <Pagination.Item>
-                  <Pagination.Ellipsis />
-                </Pagination.Item>
-              {:else}
-                <Pagination.Item>
-                  <Pagination.Link
-                    page={p}
-                    isActive={cp === p.value}
-                    class="rounded-xl"
-                  >
-                    {p.value}
-                  </Pagination.Link>
-                </Pagination.Item>
-              {/if}
-            {/each}
-            <Pagination.Item>
-              <Pagination.NextButton class="rounded-xl" />
-            </Pagination.Item>
-          </Pagination.Content>
-        {/snippet}
-      </Pagination.Root>
-    {/if}
+    <!--
+    ╭─────────────────────────────────────────────────────╮
+    │ [分页区]                                              │
+    │ 常驻占位（min-h 与分页按钮同高），避免搜索/翻页引发     │
+    │ 的高度跳动（CLS）。内部根据状态切换成有意义的内容：      │
+    │  - 加载中：留白，高度已由容器保证                       │
+    │  - 多页：真正的分页器                                   │
+    │  - 单页 / 无结果：轻量计数，避免出现一块空白区           │
+    ╰─────────────────────────────────────────────────────╯
+    -->
+    <div class="flex min-h-9 w-full items-center justify-center">
+      {#if isLoading}
+        <!-- 加载中：容器已占位，无需额外内容 -->
+      {:else if pageCount > 1}
+        <Pagination.Root
+          count={filtered.length}
+          perPage={PAGE_SIZE}
+          bind:page={currentPage}
+        >
+          {#snippet children({ pages, currentPage: cp })}
+            <Pagination.Content>
+              <Pagination.Item>
+                <Pagination.PrevButton class="rounded-xl" />
+              </Pagination.Item>
+              {#each pages as p (p.key)}
+                {#if p.type === "ellipsis"}
+                  <Pagination.Item>
+                    <Pagination.Ellipsis />
+                  </Pagination.Item>
+                {:else}
+                  <Pagination.Item>
+                    <Pagination.Link
+                      page={p}
+                      isActive={cp === p.value}
+                      class="rounded-xl"
+                    >
+                      {p.value}
+                    </Pagination.Link>
+                  </Pagination.Item>
+                {/if}
+              {/each}
+              <Pagination.Item>
+                <Pagination.NextButton class="rounded-xl" />
+              </Pagination.Item>
+            </Pagination.Content>
+          {/snippet}
+        </Pagination.Root>
+      {:else}
+        <p class="text-xs text-muted-foreground">
+          {#if filtered.length === 0}
+            共 0 项
+          {:else if query}
+            共 {filtered.length} 项匹配 · 已全部显示
+          {:else}
+            共 {filtered.length} 项 · 已全部显示
+          {/if}
+        </p>
+      {/if}
+    </div>
   </div>
 
   <!-- 辅助信息：安静地存在，不抢焦点 -->
   <Separator />
-  <!-- <div class="flex items-center justify-between pt-3">
-    <p class="text-xs text-muted-foreground">
-        本机已安装的项目类型。可在
-        <button
-            type="button"
-            onclick={() => onManage?.()}
-            class="rounded-lg text-primary underline-offset-2 transition-all duration-200
-                   hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-            设置 · 项目类型
-        </button>
-        中安装更多。
-    </p>
-</div> -->
 
   <!--
   Footer：左侧「浏览 + 名称输入」低调占位，右侧确认/取消；
   sm:justify-between 让两组在流内自然分列，手机折行时也符合预期。
 -->
-  <DialogFooter class="mt-4 gap-2 sm:justify-between">
+  <DialogFooter class="mt-4 w-full gap-2 sm:justify-between">
     <!-- ╭─────────────────────────────────────────────────────╮ -->
     <!-- │ [名称输入组]                                           │ -->
     <!-- │ 浏览按钮使用 ghost + muted 色，刻意低调，不与主按钮竞争   │ -->
@@ -371,7 +467,9 @@
 
     <div class="flex shrink-0 items-center gap-2">
       <Button variant="outline" onclick={() => onCancel()}>取消</Button>
-      <Button disabled={!canConfirm} onclick={handleCreate}>创建项目</Button>
+      <Button disabled={!canConfirm || creating} onclick={handleCreate}>
+        创建项目
+      </Button>
     </div>
   </DialogFooter>
 </BlockUi>

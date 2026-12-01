@@ -1,5 +1,5 @@
 export const REASONING_OPTIONS = [
-    { value: "provider-default", label: "自动（Provider 默认）" },
+    { value: "provider-default", label: "自动（供应商默认值）" },
     { value: "none", label: "关闭推理" },
     { value: "minimal", label: "极简推理" },
     { value: "low", label: "快速推理" },

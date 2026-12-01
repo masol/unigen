@@ -73,7 +73,7 @@
   <div class="grid gap-4 md:grid-cols-2">
     <FieldShell
       label="推理级别"
-      hint="自动表示使用 Provider 默认推理级别。"
+      hint="自动表示使用 供应商 默认推理级别。"
     >
       <select class={inputClass} bind:value={reasoning}>
         {#each REASONING_OPTIONS as option (option.value)}
@@ -84,14 +84,14 @@
 
     <FieldShell
       label="工具并发上限"
-      hint="留空由 SDK 决定。"
+      hint="留空为无限制。"
     >
       <input
         type="number"
         min="1"
         class={inputClass}
         bind:value={toolCallConcurrency}
-        placeholder="留空由 SDK 决定"
+        placeholder="留空默认无限制--模型可以并行执行的工具数量无限制。"
       />
     </FieldShell>
   </div>

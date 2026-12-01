@@ -1,9 +1,8 @@
 import { testMcpServerConnection } from '$libs/mcp/client.js'
 import { listModels } from '$libs/model/list.js'
-import { configService } from '$libs/store/index.js'
 import { throwCancel } from '$libs/utils/err.js'
 import { getBuildinPath } from '$libs/utils/sys/dir.js'
-import { nextIncrementalName } from '$libs/utils/sys/fs.js'
+
 import { appLife } from '$libs/utils/tapable/applife.js'
 import { WindowService } from '$libs/utils/window.js'
 import { FileFilterPreset } from '$types/shared/api/sys.js'
@@ -449,13 +448,6 @@ const bootstrapped = os
     })
 
 
-const validTaskName = os
-    .input(z.void())
-    .output(z.string())
-    .handler(async () => {
-        return await nextIncrementalName(configService().get("task_dir"), "untitled")
-    })
-
 export default {
     openFile,
     selectDirectory,
@@ -470,5 +462,4 @@ export default {
     streamLogs,
     version,
     bootstrapped,
-    validTaskName
 }

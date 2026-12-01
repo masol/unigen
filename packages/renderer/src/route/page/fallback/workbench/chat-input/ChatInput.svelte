@@ -374,7 +374,17 @@
   }
 </script>
 
-<div class="relative shrink-0 border-t border-border/50 bg-muted/20 p-3">
+<!--
+  输入区不再承载于"底座 card"上：移除 border-t / bg-muted/20 / 统一 p-3，
+  改为裸容器 px-3 pb-3 pt-2 —— input box 直接落在消息区域下方。
+  用户识别输入区依靠 input box 自身：
+    · rounded-2xl border border-input bg-card shadow-sm
+    · focus-within 时 border-primary + ring
+    · textarea 与 toolbar 之间的 border-t divider
+  `relative` 保留，作为 AttachmentMenu / PickerMenu / ChatCommandMenu 的定位锚点；
+  `shrink-0` 保留，避免在 flex 纵向布局下被消息区域"压扁"。
+-->
+<div class="relative shrink-0 px-3 pb-3 pt-2">
   {#if showCommands && !disabled}
     {#if filtered.length > 0}
       <ChatCommandMenu
@@ -436,7 +446,7 @@
   {/if}
 
   <div
-    class="rounded-2xl border border-input bg-background/50 transition-all duration-200 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 {disabled
+    class="rounded-2xl border border-input bg-card shadow-sm transition-all duration-200 focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 {disabled
       ? 'opacity-60'
       : ''}"
   >

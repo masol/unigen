@@ -12,7 +12,7 @@
 
 <FieldShell
   label="提示词模板"
-  hint="开启后，对提示词使用handlebar渲染；关闭时输入原样透传（默认）。与上方“输入”分区中的模板内容配合使用。"
+  hint="开启后，对提示词使用handlebar渲染；关闭时输入原样透传（默认）。"
 >
   <div
     class="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-background px-3 py-2"

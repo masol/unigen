@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { Pagination as PaginationPrimitive } from "bits-ui";
-	import { cn } from "$lib/utils/index.js";
 	import { buttonVariants } from "$lib/components/ui/button/index.js";
+	import { cn } from "$lib/utils/index.js";
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
+	import { Pagination as PaginationPrimitive } from "bits-ui";
 
 	let {
 		ref = $bindable(null),
@@ -13,7 +13,7 @@
 
 <PaginationPrimitive.NextButton
 	bind:ref
-	aria-label="Go to next page"
+	aria-label="转到下一页"
 	class={cn(
 		buttonVariants({ variant: "ghost", size: "default" }),
 		"pr-2!",
@@ -21,6 +21,6 @@
 	)}
 	{...restProps}
 >
-	<span class="cn-pagination-next-text hidden sm:block">Next</span>
+	<span class="cn-pagination-next-text hidden sm:block">下一页</span>
 	<ChevronRightIcon data-icon="inline-end" />
 </PaginationPrimitive.NextButton>

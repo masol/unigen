@@ -164,6 +164,11 @@
 </ImageZoom.Root>
 
 <svelte:head>
+  <title
+    >{projectStore.path
+      ? projectStore.path.split(/[/\\]/).pop()
+      : "unigen"}</title
+  >
   {@html `<style>${highlightThemeCss}</style>`}
 </svelte:head>
 

@@ -4,7 +4,7 @@
   import type { TimeGroup } from "$lib/store/local/session.store.svelte";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import autoAnimate from "@formkit/auto-animate";
-  import VirtualList from "@humanspeak/svelte-virtual-list";
+  import Logger from "electron-log/renderer";
   import { onMount } from "svelte";
   import SessionEmpty from "./session.empty.svelte";
   import SessionGroup from "./session.group.svelte";
@@ -17,28 +17,14 @@
     | { type: "group"; data: TimeGroup }
     | { type: "session"; data: ChatSession };
 
-  // 超过此阈值启用虚拟滚动
-  const VIRTUALIZATION_THRESHOLD = 100;
-  // 单行条目 36px + 分组标题约 32px 的加权均值；
-  // 库会在首次渲染后用真实测量值自动替换
-  const ESTIMATED_ITEM_SIZE = 38;
-  // 约 2 屏预渲染，兼顾内存与滚动平滑度
-  const BUFFER_SIZE = 30;
-
-  const shouldVirtualize = $derived(
-    sessionStore.sessions.length >= VIRTUALIZATION_THRESHOLD,
-  );
-
   const flattenedItems = $derived.by((): VirtualListItem[] => {
     const items: VirtualListItem[] = [];
-
     for (const group of sessionStore.groupedSessions) {
       items.push({ type: "group", data: group });
       for (const session of group.sessions) {
         items.push({ type: "session", data: session });
       }
     }
-
     return items;
   });
 
@@ -47,6 +33,28 @@
       ? `group-${item.data.id}`
       : `session-${item.data.id}`;
   }
+
+  // 诊断日志：仅在关键状态变化时打点，避免刷屏。
+  // 过滤关键字 "[SessionList]" 即可定位。
+  let lastDiagKey = "";
+  $effect(() => {
+    const key = [
+      sessionStore.sessions.length,
+      sessionStore.filteredSessions.length,
+      sessionStore.groupedSessions.length,
+      flattenedItems.length,
+      sessionStore.isLoadingInit,
+    ].join("|");
+    if (key === lastDiagKey) return;
+    lastDiagKey = key;
+    Logger.info("[SessionList] state", {
+      sessions: sessionStore.sessions.length,
+      filtered: sessionStore.filteredSessions.length,
+      grouped: sessionStore.groupedSessions.length,
+      flattenedItems: flattenedItems.length,
+      loading: sessionStore.isLoadingInit,
+    });
+  });
 
   onMount(() => {
     if (location() !== "/") {
@@ -64,27 +72,6 @@
     {:else if sessionStore.groupedSessions.length === 0}
       <div class="h-full overflow-y-auto overflow-x-hidden px-3 py-3">
         <SessionEmpty />
-      </div>
-    {:else if shouldVirtualize}
-      <!-- overflow-hidden 外层兜底：即便内部测量出现瞬时偏差，也不会冒横向滚动条 -->
-      <div class="h-full min-w-0 overflow-hidden">
-        <VirtualList
-          items={flattenedItems}
-          itemKey={getItemKey}
-          defaultEstimatedItemSize={ESTIMATED_ITEM_SIZE}
-          bufferSize={BUFFER_SIZE}
-          contentClass="min-w-0 px-3 py-2"
-        >
-          {#snippet renderItem(item: VirtualListItem)}
-            {#if item.type === "group"}
-              <SessionGroup group={item.data} />
-            {:else}
-              <div class="pb-0.5">
-                <SessionItem session={item.data} />
-              </div>
-            {/if}
-          {/snippet}
-        </VirtualList>
       </div>
     {:else}
       <div class="h-full min-w-0 overflow-x-hidden overflow-y-auto px-3 py-2">

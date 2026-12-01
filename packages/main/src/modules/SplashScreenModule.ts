@@ -168,6 +168,7 @@ class SplashScreenModule implements AppModule {
             show: false,
             frame: false,
             transparent: true,
+            title: "unigen",
             backgroundColor: "#00000000",
             resizable: false,
             movable: false,

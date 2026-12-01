@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { Pagination as PaginationPrimitive } from "bits-ui";
-	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
 	import { cn } from "$lib/utils/index.js";
+	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
+	import { Pagination as PaginationPrimitive } from "bits-ui";
 	import { buttonVariants } from "../button/index.js";
 
 	let {
@@ -14,12 +14,12 @@
 
 {#snippet Fallback()}
 	<ChevronLeftIcon class={cn("size-4", className)} />
-	<span>Previous</span>
+	<span>上一页</span>
 {/snippet}
 
 <PaginationPrimitive.PrevButton
 	bind:ref
-	aria-label="Go to previous page"
+	aria-label="转到上一页"
 	class={cn(buttonVariants({ variant: "ghost" }), "pl-2!", className)}
 	{...restProps}
 >

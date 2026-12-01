@@ -26,7 +26,7 @@ export const NAV_SECTIONS: NavSection[] = [
 
 /** 推理级别的语义标签映射 */
 export const REASONING_LABELS: Record<ReasoningLevel, string> = {
-    'provider-default': '自动（Provider 默认）',
+    'provider-default': '自动（供应商默认值）',
     none: '关闭推理',
     minimal: '极简推理',
     low: '快速推理',

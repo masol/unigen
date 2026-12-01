@@ -157,4 +157,6 @@
       <IconRefresh class="size-4" stroke={1.5} />
     {/if}
   </Button>
+  <!-- 与右侧面板按钮的分隔竖线 -->
+  <div class="h-4 w-px shrink-0 bg-border" aria-hidden="true"></div>
 </div>

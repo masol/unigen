@@ -158,6 +158,11 @@
   const streamingCtx = getContext<MarkdownStreamingState | undefined>(
     MARKDOWN_STREAMING_KEY,
   );
+
+  // header 内图标按钮统一类名：与折叠 / 复制 / 滚动按钮共享，避免漏写
+  const headerIconBtn =
+    "inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50";
+
   let documentStreaming = $derived(
     streamingCtx?.documentStreaming ?? streamingProp ?? false,
   );
@@ -499,8 +504,9 @@
           onclick={scrollToTop}
           aria-label="滚动至代码块开头"
           title="滚动至代码块开头"
-          class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          class={headerIconBtn}
         >
+          >
           <IconArrowUp size={14} stroke={1.5} />
         </button>
       {/if}
@@ -510,7 +516,7 @@
           onclick={scrollToBottom}
           aria-label="滚动至代码块结尾"
           title="滚动至代码块结尾"
-          class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+          class={headerIconBtn}
         >
           <IconArrowDown size={14} stroke={1.5} />
         </button>
@@ -522,7 +528,7 @@
         onclick={toggleCollapse}
         aria-label={isCollapsed ? "展开代码" : "收起代码"}
         title={isCollapsed ? "展开代码" : "收起代码"}
-        class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        class={headerIconBtn}
       >
         {#if isCollapsed}
           <IconChevronDown size={14} stroke={1.5} />
@@ -543,7 +549,7 @@
         disabled={copyDisabled}
         aria-label={copyTooltip}
         title={copyTooltip}
-        class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+        class="{headerIconBtn} disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
       >
         {#if copied}
           <IconCheck size={14} stroke={1.5} />

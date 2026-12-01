@@ -78,38 +78,47 @@
     </span>
   {/if}
 
-  <!-- 只看执行中的会话 -->
-  <Button
-    variant="ghost"
-    size="icon"
-    title={sessionStore.runningOnly ? "显示全部会话" : "只看任务中的会话"}
-    aria-label="只看任务中的会话"
-    aria-pressed={sessionStore.runningOnly}
-    class={[
-      "size-7 shrink-0 rounded-lg transition-all duration-200",
-      sessionStore.runningOnly
-        ? "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
-        : "text-muted-foreground hover:bg-accent hover:text-foreground",
-    ].join(" ")}
-    onclick={() => sessionStore.toggleRunningOnly()}
+  <!-- 会话操作组：只看任务中的会话 + 新建会话 -->
+  <div
+    class="flex h-7 shrink-0 items-center overflow-hidden rounded-lg border border-border/50 bg-background"
   >
-    <IconActivity class="size-4" stroke={1.5} />
-  </Button>
+    <Button
+      variant="ghost"
+      size="icon"
+      title={sessionStore.runningOnly ? "显示全部会话" : "只看任务中的会话"}
+      aria-label="只看任务中的会话"
+      aria-pressed={sessionStore.runningOnly}
+      class={[
+        "h-6 w-7 rounded-none transition-all duration-200",
+        sessionStore.runningOnly
+          ? "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
+          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+      ].join(" ")}
+      onclick={() => sessionStore.toggleRunningOnly()}
+    >
+      <IconActivity class="size-4" stroke={1.5} />
+    </Button>
 
-  <!-- 新建会话 -->
-  <Button
-    variant="ghost"
-    size="icon"
-    title="新建会话"
-    aria-label="新建会话"
-    disabled={sessionStore.isCreating}
-    class="size-7 shrink-0 rounded-lg text-primary transition-all duration-200 hover:bg-primary/10 hover:text-primary"
-    onclick={handleCreate}
-  >
-    {#if sessionStore.isCreating}
-      <IconLoader2 class="size-4 animate-spin" stroke={1.5} />
-    {:else}
-      <IconPlus class="size-4" stroke={1.5} />
-    {/if}
-  </Button>
+    <!-- 组内分隔线 -->
+    <div class="h-4 w-px shrink-0 bg-border/60" aria-hidden="true"></div>
+
+    <Button
+      variant="ghost"
+      size="icon"
+      title="新建会话"
+      aria-label="新建会话"
+      disabled={sessionStore.isCreating}
+      class="h-6 w-7 rounded-none text-primary transition-all duration-200 hover:bg-primary/10 hover:text-primary"
+      onclick={handleCreate}
+    >
+      {#if sessionStore.isCreating}
+        <IconLoader2 class="size-4 animate-spin" stroke={1.5} />
+      {:else}
+        <IconPlus class="size-4" stroke={1.5} />
+      {/if}
+    </Button>
+  </div>
+
+  <!-- 与右侧面板按钮的分隔竖线 -->
+  <div class="h-4 w-px shrink-0 bg-border" aria-hidden="true"></div>
 </div>

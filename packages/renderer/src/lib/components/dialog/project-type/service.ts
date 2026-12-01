@@ -21,7 +21,7 @@ export async function fetchInstalledProjectTypes(
  * 返回空字符串时，对话框将显示占位符并等待用户输入。
  */
 export async function fetchDefaultProjectName(): Promise<string> {
-    return await safeApi().system.validTaskName();
+    return await safeApi().prjtype.validTaskName();
 }
 
 /**

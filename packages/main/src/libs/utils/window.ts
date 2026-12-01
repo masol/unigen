@@ -35,7 +35,7 @@ interface RevealState {
   hardShowTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const REVEAL_FALLBACK_MS = 4000;
+const REVEAL_FALLBACK_MS = 9_000;
 const HARD_SHOW_MS = 15_000;
 
 // ─── 窗口服务 ───────────────────────────────────────────────────
