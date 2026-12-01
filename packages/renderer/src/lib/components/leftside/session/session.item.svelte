@@ -162,9 +162,12 @@
   }
 </script>
 
+<!-- 原生虚拟化：视口外条目跳过渲染，显著降低 100+ 会话时的布局与绘制成本；
+     contain-intrinsic-size 的 auto 关键字会缓存首次真实尺寸，避免估计偏差累计。 -->
 <div
   class={[
     "group/item relative flex h-9 min-w-0 items-center rounded-lg transition-colors duration-150",
+    "[content-visibility:auto] [contain-intrinsic-size:auto_36px]",
     isActive
       ? "bg-primary/10"
       : isRunning

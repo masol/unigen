@@ -2,8 +2,10 @@
 <!-- Agent 对话工作台：唯一主视图 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
+  import { configStore } from "$lib/store/config.svelte";
   import type { ChatCommand } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { eventToCombo } from "$lib/utils/commands/keycode";
   import { toast } from "svelte-sonner";
   import { fade } from "svelte/transition";
   import { ChatInput } from "./chat-input";
@@ -11,6 +13,93 @@
   import { confirmClearAll } from "./confirm.svelte";
   import TypingDots from "./TypingDots.svelte";
   import WorkbenchHeader from "./WorkbenchHeader.svelte";
+
+  // ── 局部快捷键 ─────────────────────────────────────────
+  // 白名单登记在 Workbench 层处理的 local 命令。顺序决定命中优先级——
+  // 若用户误把两条命令绑到同一 combo，只有靠前的生效，避免双发。
+  const LOCAL_SHORTCUT_IDS = [
+    "chat.copyMessage",
+    "chat.copyAll",
+    "chat.scrollToMessageTop",
+    "chat.scrollToMessageBottom",
+    "chat.jumpToBottom",
+  ] as const;
+  type LocalShortcutId = (typeof LOCAL_SHORTCUT_IDS)[number];
+
+  // 通过 Svelte 5 的 `export function` 暴露 ChatMessageList 的动作方法。
+  // 这些动作与内部 activeId / longMessageId / 虚拟滚动实例强耦合，不适宜
+  // 在 Workbench 内部重复实现，因此仅转发调用。
+  let chatList = $state<ReturnType<typeof ChatMessageList>>();
+
+  /** 判断事件目标是否落在可编辑控件上；是则放行给浏览器 / 控件自行处理。 */
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+  }
+
+  /**
+   * 匹配单条命令：与 ChatInput 中 `isComboForCmd` 使用相同机制。
+   * - 录制中跳过，避免设置页被聊天热键干扰；
+   * - 通过 `findCommandByHotkey` 反查，保证与配置中心（hotkeys-js 那套）
+   *   完全一致，不产生双份真相。
+   */
+  function matchCommand(event: KeyboardEvent, cmdId: string): boolean {
+    if (configStore.keybinding.isRecording) return false;
+    const combo = eventToCombo(event);
+    if (!combo) return false;
+    return configStore.keybinding.findCommandByHotkey(combo) === cmdId;
+  }
+
+  async function runShortcut(cmdId: LocalShortcutId): Promise<void> {
+    switch (cmdId) {
+      case "chat.jumpToBottom":
+        chatList?.jumpToBottom();
+        return;
+      case "chat.scrollToMessageTop":
+        chatList?.scrollActiveTop();
+        return;
+      case "chat.scrollToMessageBottom":
+        chatList?.scrollActiveBottom();
+        return;
+      case "chat.copyMessage": {
+        const ok = await chatList?.copyActiveMessage();
+        if (ok) toast.success("已复制当前消息");
+        else toast.warning("当前没有可复制的消息");
+        return;
+      }
+      case "chat.copyAll": {
+        const ok = await chatList?.copyActiveAll();
+        if (ok) toast.success("已复制当前消息（含思考历史）");
+        else toast.warning("当前没有可复制的消息");
+        return;
+      }
+    }
+  }
+
+  /**
+   * 全局快捷键调度。
+   *
+   * 约束：
+   * 1. 已被子组件（ChatInput 的 textarea）preventDefault 的事件不再处理，
+   *    与 `chat.send` 保持井水不犯河水；
+   * 2. 落在 input / textarea / contenteditable 的事件直接放行，
+   *    保证浏览器原生复制/粘贴/输入行为不被覆盖；
+   * 3. 录制模式由 `matchCommand` 内部短路，无需额外判断。
+   */
+  function handleGlobalKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
+    if (isEditableTarget(event.target)) return;
+
+    for (const cmdId of LOCAL_SHORTCUT_IDS) {
+      if (!matchCommand(event, cmdId)) continue;
+      event.preventDefault();
+      void runShortcut(cmdId).catch((err) => {
+        toast.error(err instanceof Error ? err.message : "快捷键操作失败");
+      });
+      return;
+    }
+  }
 
   function blurActive() {
     if (typeof document === "undefined") return;
@@ -122,6 +211,8 @@
   }
 </script>
 
+<svelte:window onkeydown={handleGlobalKeydown} />
+
 <div class="flex h-full w-full flex-col overflow-hidden bg-background">
   <WorkbenchHeader onClear={handleClear} />
 
@@ -146,7 +237,7 @@
           ChatMessageList 内部还有单条消息级 boundary，两者是互补关系。
         -->
         <svelte:boundary>
-          <ChatMessageList />
+          <ChatMessageList bind:this={chatList} />
           {#snippet failed(error, reset)}
             <div class="flex h-full w-full items-center justify-center p-6">
               <div

@@ -3,6 +3,7 @@ import { configStore } from "$lib/store/config.svelte";
 import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "../api";
 import { AppearanceBuildin } from "./appearance";
+import { beginChat, newSession } from "./chat";
 import type { CommandDescriptor } from "./type";
 
 import {
@@ -130,9 +131,24 @@ export const builtins: CommandDescriptor[] = [
         label: '打开命令面板',
         category: 'Navigation',
         description: '打开或关闭顶部命令面板',
-        // local: true,
-        // 占位：实际触发在 CommandPaletteBar 的 window keydown
+        // 局部热键（占位）：实际触发在 CommandPaletteBar 的 window keydown
         handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.begin',
+        label: '开始聊天',
+        category: 'Chat',
+        description: '聚焦聊天输入框，准备开始对话',
+        local: false,
+        handler: beginChat,
+    },
+    {
+        id: 'chat.newsession',
+        label: '新建会话',
+        category: 'Chat',
+        description: '创建新的聊天会话',
+        local: false,
+        handler: newSession,
     },
     {
         id: 'chat.send',
@@ -141,6 +157,51 @@ export const builtins: CommandDescriptor[] = [
         description: '在聊天输入框中发送消息（局部热键）',
         local: true,
         // 占位：实际触发在 ChatInput 的 textarea keydown
+        handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.copyMessage',
+        label: '复制当前消息',
+        category: 'Chat',
+        description: '复制视口中当前活动消息的正文（局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.copyActiveMessage()
+        handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.copyAll',
+        label: '复制当前消息（含思考历史）',
+        category: 'Chat',
+        description: '复制视口中当前活动消息的完整对话（含 trace，局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.copyActiveAll()
+        handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.scrollToMessageTop',
+        label: '滚动到当前消息顶部',
+        category: 'Chat',
+        description: '将当前视口中心的长消息滚动到其顶部（局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.scrollActiveTop()
+        handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.scrollToMessageBottom',
+        label: '滚动到当前消息底部',
+        category: 'Chat',
+        description: '将当前视口中心的长消息滚动到其底部（局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.scrollActiveBottom()
+        handler: () => { /* noop */ },
+    },
+    {
+        id: 'chat.jumpToBottom',
+        label: '回到底部',
+        category: 'Chat',
+        description: '滚动到对话列表最底部（局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.jumpToBottom()
         handler: () => { /* noop */ },
     },
 ];

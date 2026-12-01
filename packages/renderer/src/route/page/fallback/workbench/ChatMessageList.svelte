@@ -2,7 +2,9 @@
 <!-- 长消息快速导航：以"视口垂直中心（按钮所在位置）下方的消息"为锚点；边界可见时按钮自动渐隐 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
+  import type { ChatMessage } from "$lib/store/local/chat.types";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { buildMessageTranscript } from "$lib/store/local/msg/transcript";
   import autoAnimate from "@formkit/auto-animate";
   import SvelteVirtualChat from "@humanspeak/svelte-virtual-chat";
   import { IconArrowDown, IconArrowUp } from "@tabler/icons-svelte";
@@ -248,7 +250,12 @@
     chat.scrollToMessage(id, { smooth });
   }
 
-  function jumpToBottom() {
+  /**
+   * 滚动到对话列表最底部。
+   *
+   * 公开导出以供 Workbench 的全局快捷键调用（"回到底部"）。
+   */
+  export function jumpToBottom() {
     following = true;
     const smooth = !messageStore.isLoading;
     chat?.scrollToBottom({ smooth });
@@ -298,6 +305,66 @@
       top: Math.max(0, Math.min(target, maxTop)),
       behavior: messageStore.isLoading ? "auto" : "smooth",
     });
+  }
+
+  /**
+   * 公开导出的滚动入口。
+   *
+   * 语义与左右浮动按钮完全一致：仅当"当前中心锚点消息是长消息"时才生效，
+   * 否则静默 noop——此时按钮本身不出现，用户不应期待任何动作。
+   * 短路时不抛错，避免在无长消息场景下污染调用方（Workbench 全局快捷键）。
+   */
+  export function scrollActiveTop(): void {
+    if (!longMessageId) return;
+    scrollToMessageEdge(longMessageId, "top");
+  }
+
+  export function scrollActiveBottom(): void {
+    if (!longMessageId) return;
+    scrollToMessageEdge(longMessageId, "bottom");
+  }
+
+  /**
+   * 解析"当前视口中最相关的消息"。
+   *
+   * 优先 DOM scrollspy 结果（`measuredActiveId`），不可用时回退比例估算
+   * （`fallbackActiveId`）。两者都与 minimap 使用同一 activeId，语义一致。
+   */
+  function resolveActiveMessage(): ChatMessage | undefined {
+    const id = measuredActiveId ?? fallbackActiveId;
+    if (!id) return undefined;
+    return messageStore.messages.find((m) => m.id === id);
+  }
+
+  /**
+   * 复制"当前活动消息"的正文。
+   *
+   * 与 `AssistantMessage.copy` / `UserMessage.copy` 行为一致：只复制正文，
+   * 不含时间戳 / trace / 文件清单。空白内容视为不可复制，返回 false 由调用
+   * 方决定提示方式（Workbench 走 toast.warning）。
+   */
+  export async function copyActiveMessage(): Promise<boolean> {
+    const msg = resolveActiveMessage();
+    if (!msg) return false;
+    const content = msg.content ?? "";
+    if (!content.trim()) return false;
+    await navigator.clipboard.writeText(content);
+    return true;
+  }
+
+  /**
+   * 复制"当前活动消息"的完整 transcript（含 trace 历史 / 时间 / usage）。
+   *
+   * 复用 `$lib/store/local/msg/transcript.ts#buildMessageTranscript`，
+   * 与 `AssistantMessage.copyAll` 输出格式完全一致，确保无论走按钮还是
+   * 快捷键，粘贴出去的内容都相同。
+   */
+  export async function copyActiveAll(): Promise<boolean> {
+    const msg = resolveActiveMessage();
+    if (!msg) return false;
+    const text = buildMessageTranscript(msg);
+    await navigator.clipboard.writeText(text);
+    return true;
   }
 
   function errorText(err: unknown): string {

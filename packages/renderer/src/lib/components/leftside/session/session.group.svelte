@@ -6,9 +6,13 @@
 </script>
 
 <!-- 借鉴 DeepSeek：分组标题为静态标签，不可折叠。
-     折叠会让列表项数量突变，虚拟列表与 autoAnimate 同时重排，
+     折叠会让列表项数量突变，列表与 autoAnimate 同时重排，
      是右侧滚动条抖动的主要来源。 -->
-<div class="flex select-none items-center gap-2 px-2.5 pb-1 pt-4">
+<!-- 原生虚拟化：与 SessionItem 同一套 content-visibility + contain-intrinsic-size，
+     分组标题高度约 36px，auto 关键字会缓存首次真实测量值。 -->
+<div
+  class="flex select-none items-center gap-2 px-2.5 pb-1 pt-4 [content-visibility:auto] [contain-intrinsic-size:auto_36px]"
+>
   <span
     class="text-[11px] font-medium uppercase tracking-wider text-muted-foreground"
   >

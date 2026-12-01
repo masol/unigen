@@ -452,6 +452,7 @@
   >
     <textarea
       bind:this={textarea}
+      id="chat-input"
       oninput={handleInput}
       onkeydown={handleKeydown}
       oncompositionstart={handleCompositionStart}

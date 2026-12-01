@@ -4,7 +4,6 @@
   import type { TimeGroup } from "$lib/store/local/session.store.svelte";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import autoAnimate from "@formkit/auto-animate";
-  import Logger from "electron-log/renderer";
   import { onMount } from "svelte";
   import SessionEmpty from "./session.empty.svelte";
   import SessionGroup from "./session.group.svelte";
@@ -33,28 +32,6 @@
       ? `group-${item.data.id}`
       : `session-${item.data.id}`;
   }
-
-  // 诊断日志：仅在关键状态变化时打点，避免刷屏。
-  // 过滤关键字 "[SessionList]" 即可定位。
-  let lastDiagKey = "";
-  $effect(() => {
-    const key = [
-      sessionStore.sessions.length,
-      sessionStore.filteredSessions.length,
-      sessionStore.groupedSessions.length,
-      flattenedItems.length,
-      sessionStore.isLoadingInit,
-    ].join("|");
-    if (key === lastDiagKey) return;
-    lastDiagKey = key;
-    Logger.info("[SessionList] state", {
-      sessions: sessionStore.sessions.length,
-      filtered: sessionStore.filteredSessions.length,
-      grouped: sessionStore.groupedSessions.length,
-      flattenedItems: flattenedItems.length,
-      loading: sessionStore.isLoadingInit,
-    });
-  });
 
   onMount(() => {
     if (location() !== "/") {

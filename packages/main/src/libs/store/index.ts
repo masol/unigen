@@ -31,6 +31,8 @@ const DEFAULT_KEYBINDINGS: Record<string, string[]> = {
     'header.commandPalette': ['ctrl+p', 'ctrl+shift+p'],
     // 聊天发送（ChatInput 内部消费，local 命令）
     'chat.send': ['ctrl+return'],
+    "chat.newsession": ["ctrl+n"],
+    "chat.begin": ["ctrl+b"],
     // 主题循环切换
     'appearance.toggleDarkMode': ['ctrl+shift+l'],
     // 回到工作台
