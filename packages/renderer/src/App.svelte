@@ -18,6 +18,7 @@
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { longTaskStore } from "$lib/store/ui/longTask.svelte";
   import { windowStore } from "$lib/store/window.svelte";
+  import { eventToCombo } from "$lib/utils/commands/keycode";
   import { highlightThemeCss } from "$lib/utils/highlight";
   import { ModeWatcher } from "mode-watcher";
   import pTimeout from "p-timeout";
@@ -39,24 +40,54 @@
     const key = event.key.toLowerCase();
     const ctrlDown = event.ctrlKey || event.metaKey; // 兼容 macOS 的 Command 键
 
+    /**
+     * 统一拦截入口（window 捕获阶段）。
+     *
+     * 语义：
+     *   - 无论如何都要 preventDefault()，阻止浏览器/Electron 内置行为
+     *     （Ctrl+W 关窗、Ctrl+R 刷新、Ctrl+±/0 缩放、F12 开发者工具）；
+     *   - 录制期间（configStore.keybinding.isRecording === true）：
+     *     调用方（Keybindings UI）正在等待用户按键以采集绑定，
+     *     此键不应触发任何命令 —— 提前 return，交给 hotkeys-js 的 filter
+     *     （已被 beginRecording 设为 () => false）统一屏蔽。
+     *   - 非录制期间：
+     *     尝试命中已绑定的热键。命中时（trigger 返回 true）调 stopPropagation，
+     *     避免事件继续冒泡到 window 冒泡阶段的 hotkeys-js 二次执行。
+     *
+     * 注意：主进程 before-input-event 转发是异步的（setTimeout 10ms），
+     * renderer 侧无法在此处 stopPropagation 阻住它；录制刚结束的迟到转发
+     * 由 KeybindConfig.trigger() 内部的冷却窗口兜底，见 RECORDING_COOLDOWN_MS。
+     */
+    const intercept = () => {
+      event.preventDefault();
+
+      // 录制期间：阻止默认行为后直接返回，不执行任何已绑定命令。
+      if (configStore.keybinding.isRecording) return;
+
+      const combo = eventToCombo(event);
+      if (combo && configStore.keybinding.trigger(combo)) {
+        event.stopPropagation();
+      }
+    };
+
     // 1. 拦截 Ctrl + W (关闭标签/窗口)
     if (ctrlDown && key === "w") {
-      event.preventDefault();
+      intercept();
     }
 
     // 2. 拦截 Ctrl + R 或 F5 (刷新页面)
     if ((ctrlDown && key === "r") || key === "f5") {
-      event.preventDefault();
+      intercept();
     }
 
     // 3. 拦截 Ctrl + +/- 或 Ctrl + 0 (页面缩放)
     if (ctrlDown && ["+", "-", "=", "0"].includes(key)) {
-      event.preventDefault();
+      intercept();
     }
 
     // 4. 拦截开发者工具 (Ctrl+Shift+I / F12)
     if ((ctrlDown && event.shiftKey && key === "i") || key === "f12") {
-      event.preventDefault();
+      intercept();
     }
 
     if (event.key === "Tab") document.body.classList.add("kb-nav");

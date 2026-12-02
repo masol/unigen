@@ -1,6 +1,6 @@
 // packages/main/src/libs/tooldb/globaltooldb.ts
 import type { McpToolDescriptor } from "$libs/mcp/index.js";
-import { getGlobalSearchDB } from "$libs/searchsrv/index.js";
+import { getGlobalSearchDB, type ToolRow } from "$libs/searchsrv/index.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import type { Tool } from "ai";
 import Logger from "electron-log/main.js";
@@ -12,6 +12,7 @@ import {
 } from "./mcp-catalog.js";
 import { builtinId, mcpId, sanitizeToolName } from "./naming.js";
 import { ToolRegistry } from "./registry.js";
+import { diffToolRows, isToolRowUnchanged } from "./tool-row-diff.js";
 import {
     invokeTool,
     invokeToolName,
@@ -30,6 +31,9 @@ import type {
 
 const searchToolMetaId = builtinId(searchToolsToolName);
 const invokeToolMetaId = builtinId(invokeToolName);
+
+/** 单次分页拉取数量；builtin 工具通常几十个，500 足够一轮读完。 */
+const BUILTIN_PAGE_SIZE = 500;
 
 export interface InitOptions {
     /** 启动期一次性注入的代码工具，source = "builtin" */
@@ -108,20 +112,19 @@ function builtinMetaToRow(meta: BuiltinMetaScalars): BuiltinSyncRow {
  * tooldb 不持有 MCP 配置、不连接、不管理 MCP 生命周期；调用时通过
  * 包装器触发 mcpRoute.callTool。
  *
- * 检索表同步：
- *   - searchTools 走 searchsrv 的 tool 表（持久化 + hybrid 检索），
- *     而 register 原本只写内存 registry → 运行期注册的工具搜不到；
- *   - register / unregister 在数据库已打开时做单条增量同步；
- *   - init 在数据库已打开时只补写检索表缺失的 builtin，不重写已存在行；
- *   - 外部 `syncToolsToSearchDB()` 负责完整增量 diff（新增/变更/删除），
- *     并应在每次启动、检索库打开后调用。
+ * 检索表同步（**真正的增量**，避免每次启动全量 upsert）：
+ *   - `register` / `unregister` / `init` 在数据库已打开时自动同步 builtin；
+ *   - 单条同步先 `getById` 取回现存行，`isToolRowUnchanged`（只比
+ *     name + description）判定未变则**跳过** upsert，避免
+ *     `upsertTools` 内部无谓地重算 embedding；
+ *   - init 结尾的批量同步同样走 `diffToolRows`，跳过未变行；
+ *   - 外部 `syncToolsToSearchDB()` 保留为全量 diff 兜底（清理陈旧行），
+ *     同样享受"内容未变跳过"。
  *
  * 查询入口：
  *   - searchTools：检索 / 全量枚举（含 MCP，按 id 回表构造惰性包装器）；
  *   - mcpCatalog：MCP 元数据的只读目录（listServers / listTools /
- *     findByReference），由本类聚合，调用方可直接用 `globalToolDB.mcpCatalog`，
- *     也可用 `listMcpServers()` / `listMcpServerTools()` 便捷方法。
- *     这条路径不连接任何 MCP server。
+ *     findByReference），由本类聚合。这条路径不连接任何 MCP server。
  */
 export class GlobalToolDB {
     #registry = new ToolRegistry();
@@ -154,7 +157,7 @@ export class GlobalToolDB {
      *
      * 放在 getter 上而不是 init 里提前构造：catalog 本身无状态，
      * 真正的依赖（tool 表）在每次调用时通过宿主函数解析，
-     * 因此不存在“构造时检索库还没打开”的时序问题。
+     * 因此不存在"构造时检索库还没打开"的时序问题。
      */
     get mcpCatalog(): McpToolCatalog {
         return (this.#mcpCatalog ??= new McpToolCatalog({
@@ -174,14 +177,14 @@ export class GlobalToolDB {
     // ---------- 初始化 ----------
 
     /**
-     * 初始化：加载 builtins → 兜底注册元工具 → 补写检索表缺失项（若已 open）。
+     * 初始化：加载 builtins → 兜底注册元工具 → 同步到检索表（若已 open）。
      *
      * 本方法**不处理 MCP**：MCP 配置、连接、发现均由外部（mcp-sync）
      * 通过 `replaceMcpServerTools` / `removeMcpServerTools` 被动写入。
      *
-     * 关于同步：若 `getGlobalSearchDB().opened === true`，只补写 tool 表中
-     * 缺失的 builtin id；已存在行不重写。完整增量 diff（新增/变更/删除）
-     * 由外部 `syncToolsToSearchDB()` 在数据库打开后执行。
+     * 关于同步：若 `getGlobalSearchDB().opened === true`，会对全部 builtin
+     * 做一次内容 diff 后 upsert（跳过未变行）；否则跳过，由外部
+     * `syncToolsToSearchDB()` 在数据库打开后补一次。
      */
     async init(options: InitOptions = {}): Promise<void> {
         return this.#enqueue(async () => {
@@ -198,7 +201,7 @@ export class GlobalToolDB {
             );
             this.#readyResolve();
 
-            await this.#syncMissingBuiltinsToDbIfOpened();
+            await this.#syncAllBuiltinsToDbIfOpened();
         });
     }
 
@@ -237,11 +240,12 @@ export class GlobalToolDB {
     /**
      * 注册任意函数为工具（source = "builtin"）。
      *
-     * 落内存后，若检索库已打开，**单条幂等 upsert 至 tool 表**，
-     * 从而使 search_tools / searchTools 立即可见。meta 工具跳过同步
-     * （它们不属于检索面，且不与其他工具共享检索语料）。
+     * 落内存后，若检索库已打开，**内容未变则跳过**单条同步——
+     * `upsertTools` 内部会重算 embedding，无谓的写入既是 CPU 浪费，
+     * 也消耗外部 embedding 服务配额。
      *
-     * 同名重复注册等价于覆盖旧实现；旧行在检索表里会被新行覆盖。
+     * 同名重复注册等价于覆盖旧实现；只有 name / description 发生变化
+     * 才会写入检索表。
      */
     async register<TInput, TOutput>(
         def: ToolDefinition<TInput, TOutput>,
@@ -287,6 +291,12 @@ export class GlobalToolDB {
      *   - inputSchema / outputSchema：用于检索命中后无需连接即可展示/校验。
      *
      * 调用方：mcp-sync 在 discover 后调用。
+     *
+     * 注意：MCP 路径不做内容内容判等。原因：
+     *   - 该函数语义是"以 descriptors 为准替换"，配置指纹变了就说明需要
+     *     重新 discover，此时应该整体刷新；
+     *   - MCP 工具数量少，重新 embed 的成本可控；
+     *   - 语义上保持"配置驱动"的纯替换，避免引入额外的隐藏状态。
      */
     async replaceMcpServerTools(
         serverId: string,
@@ -317,7 +327,7 @@ export class GlobalToolDB {
     /**
      * 列出持久化中每个 MCP server 的配置指纹。
      * 返回值：serverId -> configFingerprint。
-     * 旧数据可能缺少指纹，此时值为空字符串，调用方应视为“需要 discover”。
+     * 旧数据可能缺少指纹，此时值为空字符串，调用方应视为"需要 discover"。
      */
     async listMcpServerStates(): Promise<Map<string, string>> {
         return this.mcpCatalog.serverStates();
@@ -461,9 +471,20 @@ export class GlobalToolDB {
     // ---------- 内部：builtin 工具与检索表的同步 ----------
 
     /**
-     * 单条 builtin upsert（幂等）。检索库未打开则跳过。
+     * 单条 builtin 同步（幂等，带内容判等）。
      *
-     * meta 工具不同步：它们由框架直接挂载，不属于检索面。
+     * 核心：`upsertTools` 会重新计算 embedding；先 `getById` 取回现存行，
+     * 若 name / description 完全一致则**直接跳过**——本次不写库、不复算
+     * 向量。register() 在"重复注册同一工具"场景下退化为纯内存 noop。
+     *
+     * 诊断日志：把三种分支（跳过 / 新增 / 内容变化）翻译成不同 debug 行，
+     * 便于确认 diff 是否生效：
+     *   - "内容未变，跳过"           → 增量生效；
+     *   - "首次写入检索表"           → getById 返回 null，是首次写入或数据缺失；
+     *   - "内容变更，重写检索表"      → description 真的有变化。
+     *
+     * 检索库未打开则跳过（由外部 syncToolsToSearchDB 在 open 后补做）。
+     * meta 工具不同步：不属于检索面。
      */
     async #syncBuiltinToDbIfOpened(row: BuiltinSyncRow): Promise<void> {
         if (isMetaToolId(row.id)) return;
@@ -472,6 +493,25 @@ export class GlobalToolDB {
         if (!db.opened) return;
 
         try {
+            const existing = await db.tool.getById(row.id);
+            if (isToolRowUnchanged(existing, row)) {
+                Logger.debug(
+                    `[ToolDB] 工具 ${row.id} 内容未变，跳过 upsert（不重算 embedding）。`,
+                );
+                return;
+            }
+
+            if (!existing) {
+                Logger.debug(
+                    `[ToolDB] 工具 ${row.id} 首次写入检索表，触发 embedding。`,
+                );
+            } else {
+                const prevDesc = String(existing.description ?? "");
+                Logger.debug(
+                    `[ToolDB] 工具 ${row.id} 内容变更（descLen ${prevDesc.length} → ${row.description.length}），重写检索表并复算 embedding。`,
+                );
+            }
+
             await db.tool.upsertTools([row]);
         } catch (error) {
             Logger.warn(
@@ -495,37 +535,64 @@ export class GlobalToolDB {
     }
 
     /**
-     * init 结束时把内存中**检索表尚未登记**的 builtin（跳过 meta）补写到检索表。
-     * 检索库未打开则跳过，由外部 `syncToolsToSearchDB()` 在打开后补齐。
+     * init 结束时把全部 builtin（跳过 meta）**增量**并入检索表：
+     *   - 内容未变的行跳过（避免每次启动都全量复算 embedding）；
+     *   - 只有新增 / 变化的行才 upsert；
+     *   - 陈旧行不在此处删除（清理由 `syncToolsToSearchDB` 兜底）。
      *
-     * 这里只补缺失 id，不重写已存在行：已存在行的描述/元数据变更由
-     * `syncToolsToSearchDB()` 做增量 diff，避免每次启动对全部 builtin
-     * 重新生成 embedding。
+     * 检索库未打开则跳过，由外部 `syncToolsToSearchDB()` 在打开后补齐。
      */
-    async #syncMissingBuiltinsToDbIfOpened(): Promise<void> {
+    async #syncAllBuiltinsToDbIfOpened(): Promise<void> {
         const db = getGlobalSearchDB();
         if (!db.opened) return;
 
-        const rows = this.#registry
+        const targetRows = this.#registry
             .list("builtin")
             .filter((meta) => !isMetaToolId(meta.id))
             .map(builtinMetaToRow);
-        if (rows.length === 0) return;
+        if (targetRows.length === 0) return;
 
         try {
-            const existingIds = new Set(
-                await db.tool.listToolIds({ source: "builtin" }),
-            );
-            const missing = rows.filter((row) => !existingIds.has(row.id));
-            if (missing.length === 0) return;
+            // 分页枚举现存 builtin 行；MCP 行已在 syncToolsToSearchDB 中
+            // 明确隔离，这里用 id 前缀过滤，双重保险。
+            const existingRows: ToolRow[] = [];
+            for (
+                let offset = 0;
+                ;
+                offset += BUILTIN_PAGE_SIZE
+            ) {
+                const chunk = await db.tool.listTools({
+                    limit: BUILTIN_PAGE_SIZE,
+                    offset,
+                });
+                for (const row of chunk) {
+                    if (String(row.id).startsWith("builtin::")) {
+                        existingRows.push(row);
+                    }
+                }
+                if (chunk.length < BUILTIN_PAGE_SIZE) break;
+            }
 
-            await db.tool.upsertTools(missing);
+            const { upserts, skipped } = diffToolRows(
+                existingRows,
+                targetRows,
+            );
+
+            if (upserts.length === 0) {
+                Logger.debug(
+                    `[ToolDB] init 同步 builtin 工具：全部内容未变（${targetRows.length} 个），跳过 upsert。`,
+                );
+                return;
+            }
+
+            await db.tool.upsertTools(upserts);
             Logger.debug(
-                `[ToolDB] init 已增量补写 ${missing.length} 个新 builtin 工具到检索表。`,
+                `[ToolDB] init 已同步 ${upserts.length} / ${targetRows.length} 个 builtin 工具到检索表` +
+                `（内容未变跳过 ${skipped}）。`,
             );
         } catch (error) {
             Logger.warn(
-                `[ToolDB] init 增量同步 builtin 工具到检索表失败：${error instanceof Error ? error.message : String(error)
+                `[ToolDB] init 同步 builtin 工具到检索表失败：${error instanceof Error ? error.message : String(error)
                 }`,
             );
         }

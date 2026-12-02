@@ -195,6 +195,7 @@ class UnigenModule implements AppModule {
             "正在调度代码运行时初始化（后台）...",
             88,
         );
+        // @TODO：builtin工具未剪枝(syncToolsToSearchDB({prune:true}))。出现找到无效工具的情况，后续可考虑在此处加上prune逻辑。
         void codeRuntimeManager.init().catch((error) => {
             Logger.error(
                 `[UnigenModule] code-runtime 初始化调度失败：${error instanceof Error ? error.message : String(error)}`,
