@@ -1,19 +1,19 @@
+// provider.ts
+import { type Provider } from '$types/index.js';
+import { ProviderProtocol } from "$types/shared/model.js";
+import { createDashScopeRerankModel } from './dashscope-rerank-model.js';
+
+
 import { throwPrecondition } from '$libs/utils/err.js';
-import type { Provider } from '$types/index.js';
 import type { ProviderV4, RerankingModelV4 } from '@ai-sdk/provider';
 import { rerank } from 'ai';
-import Logger from 'electron-log/main.js';
-import { createProvider } from './provider.js';
+import { createProvider } from '../provider.js';
 import type {
     RerankImpl,
-    RerankOp,
     RerankOptions,
-    RerankResultLike,
-} from './type.js';
+    RerankResultLike
+} from '../type.js';
 
-type ProviderWithRerank = ProviderV4 & {
-    rerankingModel?: (modelId: string) => RerankingModelV4;
-};
 
 function getAiRerank(rerankModel: RerankingModelV4): RerankImpl {
     return {
@@ -48,23 +48,15 @@ function getAiRerank(rerankModel: RerankingModelV4): RerankImpl {
     };
 }
 
-/**
- * 使用外部 Provider 创建 rerank 模型。
- *
- * 保留 provider 可选参数仅用于源码兼容；本地 node-llama-cpp 已移除，
- * 运行时必须传入支持 rerank 的外部 Provider。
- */
-export async function createRerank(
-    modelId: string,
-    provider?: Provider,
-): Promise<RerankOp> {
-    if (!provider) {
-        throwPrecondition(
-            '本地 node-llama-cpp 重排已移除；请传入支持 rerank 的外部 Provider。',
-        );
+
+export function createRerankImpl(modelId: string, provider: Provider): RerankImpl {
+    const protocol = provider.protocol || ProviderProtocol.OpenAI;
+
+    if (protocol === ProviderProtocol.alibaba) {
+        return getAiRerank(createDashScopeRerankModel(modelId, provider));
     }
 
-    const pvInst = createProvider(provider) as ProviderWithRerank;
+    const pvInst = createProvider(provider) as ProviderV4;
 
     if (typeof pvInst.rerankingModel !== 'function') {
         throwPrecondition(
@@ -72,11 +64,5 @@ export async function createRerank(
         );
     }
 
-    const rerankHandle = getAiRerank(pvInst.rerankingModel(modelId));
-
-    Logger.debug(
-        `[createRerank] provider=${provider.id}, model=${modelId}`,
-    );
-
-    return rerankHandle;
+    return getAiRerank(pvInst.rerankingModel(modelId));
 }

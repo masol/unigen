@@ -1,4 +1,4 @@
-import { createRerank } from "$libs/model/factory/rerank.js";
+import { createRerank } from "$libs/model/factory/rerank/index.js";
 import type {
     RerankOp,
     RerankOptions,

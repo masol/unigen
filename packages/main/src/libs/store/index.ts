@@ -35,6 +35,9 @@ const DEFAULT_KEYBINDINGS: Record<string, string[]> = {
     "chat.begin": ["ctrl+b"],
     // 主题循环切换
     'appearance.toggleDarkMode': ['ctrl+shift+l'],
+    'appearance.showSession': ['ctrl+e'],
+    'appearance.showModelConfig': ['ctrl+m'],
+    'appearance.showPacEditor': ['ctrl+w'],
     // 回到工作台
     'navigation.home': ['ctrl+d'],
     // 项目操作

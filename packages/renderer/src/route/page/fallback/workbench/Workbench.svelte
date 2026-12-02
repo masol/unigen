@@ -5,6 +5,7 @@
   import { configStore } from "$lib/store/config.svelte";
   import type { ChatCommand } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { sessionStore } from "$lib/store/local/session.store.svelte";
   import { eventToCombo } from "$lib/utils/commands/keycode";
   import { toast } from "svelte-sonner";
   import { fade } from "svelte/transition";
@@ -200,6 +201,11 @@
     toast.warning("语音输入功能尚未实现");
   }
 
+  async function onNewSession() {
+    await sessionStore.createSession();
+    document.getElementById("chat-input")?.focus();
+  }
+
   function errorText(err: unknown): string {
     if (err instanceof Error) return err.message;
     if (typeof err === "string") return err;
@@ -270,6 +276,7 @@
       onSend={handleSend}
       onCommand={handleCommand}
       onRecord={handleRecord}
+      {onNewSession}
     />
   </main>
 </div>

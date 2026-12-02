@@ -30,6 +30,7 @@
     onSend = () => {},
     onCommand = () => {},
     onRecord = () => {},
+    onNewSession = () => {},
   }: {
     placeholder?: string;
     /**
@@ -40,6 +41,11 @@
     onSend?: (content: string, files: string[]) => void;
     onCommand?: (cmd: ChatCommand) => void;
     onRecord?: () => void;
+    /**
+     * `chat.newsession` 热键命中时触发。
+     * 默认 no-op —— 由业务侧（Workbench）注入实际的新会话创建逻辑。
+     */
+    onNewSession?: () => void;
   } = $props();
 
   let textarea = $state<HTMLTextAreaElement>();
@@ -47,6 +53,8 @@
   let selectedIndex = $state(0);
   let isComposing = $state(false);
   let hasContent = $state(false);
+  /** textarea 是否处于聚焦态：用于"未聚焦时的开始对话提示" */
+  let isFocused = $state(false);
   /** 命令过滤词：始终是首行，不是整段文本 */
   let commandQuery = $state("");
 
@@ -74,8 +82,20 @@
   let canSend = $derived(hasContent && !disabled);
 
   /**
+   * `chat.begin` 热键（用于"未聚焦提示 + 聚焦"）。
+   * 多条热键的约定与 `chat.send` 一致：展示时取第一条，
+   * 实际匹配交给 `findCommandByHotkey`。
+   */
+  let beginHotkey = $derived.by(() => {
+    const hotkeyStr = configStore.keybinding.getHotkeyForCommand("chat.begin");
+    if (!hotkeyStr) return null;
+    return hotkeyStr.split(",")[0]?.trim() || null;
+  });
+
+  /**
    * 占位符派生：优先遵循调用方传入的 placeholder；
-   * 否则根据 `chat.send` 热键自动生成。
+   * 未聚焦 + 空输入时优先提示"开始对话"入口；
+   * 否则根据 `chat.send` 热键自动生成提示。
    *
    * 因为读取 `configStore.keybinding.getHotkeyForCommand` 会访问其 $state，
    * 此 $derived 会随快捷键变更自动刷新。
@@ -84,6 +104,12 @@
     if (reloading) return "正在同步会话…";
     if (deleting) return "正在删除消息…";
     if (placeholder) return placeholder;
+
+    // 未聚焦 + 空输入：展示"开始对话"入口（热键 / 点击均可）
+    if (!isFocused && !hasContent) {
+      if (beginHotkey) return `按 ${formatCombo(beginHotkey)} 开始对话`;
+      return "未设置开始热键 · 点击此处开始对话";
+    }
 
     const hotkeyStr = configStore.keybinding.getHotkeyForCommand("chat.send");
     if (!hotkeyStr) return "Enter 换行（未配置发送热键）";
@@ -97,6 +123,14 @@
     }
     return `Enter 换行，${formatCombo(firstCombo)} 发送`;
   });
+
+  function handleFocus() {
+    isFocused = true;
+  }
+
+  function handleBlur() {
+    isFocused = false;
+  }
 
   /**
    * 从原生 textarea 同步出组件内部需要的少量状态。
@@ -221,6 +255,32 @@
     }
   });
 
+  /**
+   * 未聚焦状态下，按下 `chat.begin` 热键 → 主动聚焦输入框。
+   *
+   * 设计要点：
+   * - 仅在输入框未聚焦时生效（已聚焦时用户可直接输入，无需再聚焦）；
+   * - 全局 keydown 需跳过其它可编辑控件，避免抢占别处输入；
+   * - 尊重 `event.defaultPrevented`，不与子/父层已有处理器抢同一次事件；
+   * - 热键录制期间由 `isComboForCmd` 内部短路，避免与设置页冲突。
+   */
+  $effect(() => {
+    if (typeof window === "undefined") return;
+
+    const onWindowKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (disabled) return;
+      if (isFocused) return;
+      if (isEditableTarget(event.target)) return;
+      if (!isComboForCmd(event, "chat.begin")) return;
+      event.preventDefault();
+      textarea?.focus();
+    };
+
+    window.addEventListener("keydown", onWindowKeydown);
+    return () => window.removeEventListener("keydown", onWindowKeydown);
+  });
+
   function resetInput() {
     if (textarea) {
       textarea.value = "";
@@ -316,6 +376,16 @@
   }
 
   /**
+   * 判断事件目标是否为可编辑控件（INPUT / TEXTAREA / contenteditable）。
+   * 用于全局监听时避让其它输入控件。
+   */
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
+  }
+
+  /**
    * 判断当前键事件是否命中指定命令的快捷键。
    * - 录制中：直接跳过，避免用户在设置页改动时被聊天热键干扰；
    * - 通过 `findCommandByHotkey` 反查，保证与配置中心一致。
@@ -349,7 +419,17 @@
             selectedIndex === 0 ? filtered.length - 1 : selectedIndex - 1;
           return;
         }
-        if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey) {
+        // 仅"纯 Enter"（不带任何修饰键）视为确认选择命令。
+        // 带修饰键（Ctrl/Meta/Alt/Shift）的组合继续下放给
+        // chat.send / chat.newsession 处理，避免 macOS 上 ⌘Enter 等
+        // 被命令菜单抢先消费后再也无法触发送。
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey
+        ) {
           event.preventDefault();
           const cmd = filtered[selectedIndex];
           if (cmd) selectCommand(cmd);
@@ -370,7 +450,20 @@
       send();
       return;
     }
-    // 其余按键保持浏览器默认（Enter 换行）
+
+    // local 热键：新建会话（默认 no-op，由业务侧注入 onNewSession 填充）。
+    // 放在 send 之后，避免用户若把两条命令绑到同一 combo 时误触发新会话。
+    if (isComboForCmd(event, "chat.newsession")) {
+      event.preventDefault();
+      onNewSession();
+      return;
+    }
+
+    // 其余按键保持浏览器默认（Enter 换行）并继续向上冒泡。
+    // 注意：全局热键层（Workbench.handleGlobalKeydown）会忽略可编辑目标，
+    // textarea 内未特化的修饰键组合不会触发全局命令——这与"输入优先"的
+    // 默认预期一致；如需在输入区内触发更多全局命令，应像 newsession 一样
+    // 在此特化。
   }
 </script>
 
@@ -457,6 +550,8 @@
       onkeydown={handleKeydown}
       oncompositionstart={handleCompositionStart}
       oncompositionend={handleCompositionEnd}
+      onfocus={handleFocus}
+      onblur={handleBlur}
       placeholder={effectivePlaceholder}
       rows="1"
       {disabled}

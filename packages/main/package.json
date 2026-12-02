@@ -43,6 +43,7 @@
     "@orpc/server": "^1.16.5",
     "@sanity/diff-match-patch": "^3.2.1",
     "adm-zip": "^0.6.1",
+    "agent-webtool": "^0.8.2",
     "ai": "^7.0.181",
     "apache-arrow": "^18.1.0",
     "better-sqlite3": "^13.2.0",

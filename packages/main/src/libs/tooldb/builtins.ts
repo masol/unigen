@@ -30,6 +30,8 @@ import {
 } from "./tools/meta-tools/rag.js";
 import { searchToolDef } from "./tools/meta-tools/search.js";
 import { fetchUrlTool } from "./tools/net/fetch_url.js";
+import { webFetchTool } from "./tools/net/web_fetch.js";
+import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
 import type { ToolDefinition } from "./type.js";
 
@@ -91,6 +93,8 @@ export function getBuiltinTools(): ToolDefinition<unknown, unknown>[] {
         createArchiveTool,
         extractArchiveTool,
         // 网络
+        webFetchTool,
+        webSearchTool,
         fetchUrlTool,
         // 进程
         execTool,

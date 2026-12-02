@@ -111,11 +111,10 @@ function builtinMetaToRow(meta: BuiltinMetaScalars): BuiltinSyncRow {
  * 检索表同步：
  *   - searchTools 走 searchsrv 的 tool 表（持久化 + hybrid 检索），
  *     而 register 原本只写内存 registry → 运行期注册的工具搜不到；
- *   - 现在 register / unregister / init 会在数据库已打开时**自动**把
- *     builtin 工具增量同步到检索表（单条 upsert / delete），
- *     从而不再依赖外部 `syncToolsToSearchDB()` 的调用时序；
- *   - initialize 未 open 时跳过；外部 `syncToolsToSearchDB()` 保留为
- *     全量 diff 兜底（清理陈旧行）。
+ *   - register / unregister 在数据库已打开时做单条增量同步；
+ *   - init 在数据库已打开时只补写检索表缺失的 builtin，不重写已存在行；
+ *   - 外部 `syncToolsToSearchDB()` 负责完整增量 diff（新增/变更/删除），
+ *     并应在每次启动、检索库打开后调用。
  *
  * 查询入口：
  *   - searchTools：检索 / 全量枚举（含 MCP，按 id 回表构造惰性包装器）；
@@ -175,14 +174,14 @@ export class GlobalToolDB {
     // ---------- 初始化 ----------
 
     /**
-     * 初始化：加载 builtins → 兜底注册元工具 → 同步到检索表（若已 open）。
+     * 初始化：加载 builtins → 兜底注册元工具 → 补写检索表缺失项（若已 open）。
      *
      * 本方法**不处理 MCP**：MCP 配置、连接、发现均由外部（mcp-sync）
      * 通过 `replaceMcpServerTools` / `removeMcpServerTools` 被动写入。
      *
-     * 关于同步：若 `getGlobalSearchDB().opened === true`，会把全部 builtin
-     * 一次性 upsert 至 tool 表；否则跳过，由外部 `syncToolsToSearchDB()`
-     * 在数据库打开后补一次。
+     * 关于同步：若 `getGlobalSearchDB().opened === true`，只补写 tool 表中
+     * 缺失的 builtin id；已存在行不重写。完整增量 diff（新增/变更/删除）
+     * 由外部 `syncToolsToSearchDB()` 在数据库打开后执行。
      */
     async init(options: InitOptions = {}): Promise<void> {
         return this.#enqueue(async () => {
@@ -199,7 +198,7 @@ export class GlobalToolDB {
             );
             this.#readyResolve();
 
-            await this.#syncAllBuiltinsToDbIfOpened();
+            await this.#syncMissingBuiltinsToDbIfOpened();
         });
     }
 
@@ -496,10 +495,14 @@ export class GlobalToolDB {
     }
 
     /**
-     * init 结束时一次性把全部 builtin（跳过 meta）upsert 至检索表。
+     * init 结束时把内存中**检索表尚未登记**的 builtin（跳过 meta）补写到检索表。
      * 检索库未打开则跳过，由外部 `syncToolsToSearchDB()` 在打开后补齐。
+     *
+     * 这里只补缺失 id，不重写已存在行：已存在行的描述/元数据变更由
+     * `syncToolsToSearchDB()` 做增量 diff，避免每次启动对全部 builtin
+     * 重新生成 embedding。
      */
-    async #syncAllBuiltinsToDbIfOpened(): Promise<void> {
+    async #syncMissingBuiltinsToDbIfOpened(): Promise<void> {
         const db = getGlobalSearchDB();
         if (!db.opened) return;
 
@@ -510,13 +513,19 @@ export class GlobalToolDB {
         if (rows.length === 0) return;
 
         try {
-            await db.tool.upsertTools(rows);
+            const existingIds = new Set(
+                await db.tool.listToolIds({ source: "builtin" }),
+            );
+            const missing = rows.filter((row) => !existingIds.has(row.id));
+            if (missing.length === 0) return;
+
+            await db.tool.upsertTools(missing);
             Logger.debug(
-                `[ToolDB] init 已同步 ${rows.length} 个 builtin 工具到检索表。`,
+                `[ToolDB] init 已增量补写 ${missing.length} 个新 builtin 工具到检索表。`,
             );
         } catch (error) {
             Logger.warn(
-                `[ToolDB] init 同步 builtin 工具到检索表失败：${error instanceof Error ? error.message : String(error)
+                `[ToolDB] init 增量同步 builtin 工具到检索表失败：${error instanceof Error ? error.message : String(error)
                 }`,
             );
         }

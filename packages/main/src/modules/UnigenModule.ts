@@ -1,3 +1,4 @@
+// packages/main/src/modules/UnigenModule.ts
 import { intereg } from '$libs/blueprint/index.js';
 import { codeRuntimeManager } from '$libs/coderuntime/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
@@ -33,8 +34,6 @@ async function initSearch(): Promise<void> {
     await Promise.all([
         db.syncSystemKC(),
         db.syncSystemSkills(),
-        syncToolsToSearchDB(),
-        // 调用tool的注册，把tool加入到检索中心去。
     ])
     stableConfig().set("search_inited", true);
 }
@@ -139,13 +138,30 @@ class UnigenModule implements AppModule {
         );
 
         // 阶段2初始化，依赖上面的初始化的，比如依赖GlobalSearch的tool注册。
-        report(STARTUP_TASK_ID, "search-sync", "正在同步系统索引...", 40);
+        report(
+            STARTUP_TASK_ID,
+            "search-sync",
+            "正在同步系统索引与工具注册表...",
+            40,
+        );
         await Promise.all([
-            initSearch()
+            initSearch(),
+            // 工具注册表同步必须每次启动执行：
+            // - search_inited 只门控系统知识库 / Skill 索引的首次全量导入；
+            // - 工具会随版本更新新增/变更，不能只在首次启动同步；
+            // - syncToolsToSearchDB 内部按 id 做增量 diff，只 upsert 新增/变更行，
+            //   未变化工具不会重复生成 embedding 或写表。
+            syncToolsToSearchDB(),
         ])
-        report(STARTUP_TASK_ID, "search-sync", "系统索引同步完成", 55);
+        report(
+            STARTUP_TASK_ID,
+            "search-sync",
+            "系统索引与工具注册表同步完成",
+            55,
+        );
 
-        // 与initSearch不并行的原因，是都要写tool表，不确认lancedb对同一张表的并行写入是否安全。
+        // 不与 syncToolsToSearchDB 并行的原因：两者都会写 tool 表，
+        // 不确认 LanceDB 对同一张表的并行写入是否安全。
         // MCP 配置初始化：每次启动都执行，保证 mcpRoute 持有当前配置；
         // 但 bootMcpTools 只对"持久化缺失 / 新增"的 server 做 discover，
         // 已持久化且未缺失的 server 不会建立连接，保持懒加载。
