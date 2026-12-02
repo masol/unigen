@@ -24,7 +24,7 @@ const TRIGGER_DEDUP_MS = 100;
 // 使用户按 Ctrl+W 完成绑定并立即 endRecording() 时，转发出队可能在
 // #recording 已变为 false 后才到达，从而误触发刚绑定的热键。
 // 此冷却期用于吞掉这段窗口内的转发出队，覆盖 10ms 定时器 + IPC 抖动。
-const RECORDING_COOLDOWN_MS = 200;
+const RECORDING_COOLDOWN_MS = 300;
 
 export class KeybindConfig {
     #saveBindingsDebounced = debounce(

@@ -107,7 +107,8 @@ export async function loadToolRefs(
     if (failed.length > 0) {
         prj.notify("toast", {
             type: "warning",
-            msg: `${basename(sourcePath)}: ${failed.length} 个工具加载失败，已跳过：${failed.join("、")}`,
+            msg: `${failed.length} 个工具加载失败：${failed.join("、")}`,
+            from: basename(sourcePath)
         });
     }
 

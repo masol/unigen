@@ -12,7 +12,6 @@ import {
 } from '$libs/searchsrv/index.js';
 import { configService } from '$libs/store/index.js';
 import { checkAndUpdateIsChina } from '$libs/store/ip.js';
-import { stableConfig } from '$libs/store/stable.js';
 import { initGlobalToolDB } from '$libs/tooldb/bootstrap.js';
 import { globalToolDB } from '$libs/tooldb/index.js';
 import { syncToolsToSearchDB } from '$libs/tooldb/search-sync.js';
@@ -25,18 +24,6 @@ import Logger from 'electron-log/main.js';
 import { ensureDir } from 'fs-extra';
 import type { AppModule } from '../AppModule.js';
 import { ModuleContext } from '../types/ModuleContext.js';
-
-async function initSearch(): Promise<void> {
-    if (stableConfig().get("search_inited")) {
-        return
-    }
-    const db = getGlobalSearchDB();
-    await Promise.all([
-        db.syncSystemKC(),
-        db.syncSystemSkills(),
-    ])
-    stableConfig().set("search_inited", true);
-}
 
 /** 从任意失败对象中提取人类可读的细节 */
 function formatFailure(failure: unknown): string | undefined {
@@ -144,13 +131,10 @@ class UnigenModule implements AppModule {
             "正在同步系统索引与工具注册表...",
             40,
         );
+        const searchDb = getGlobalSearchDB();
         await Promise.all([
-            initSearch(),
-            // 工具注册表同步必须每次启动执行：
-            // - search_inited 只门控系统知识库 / Skill 索引的首次全量导入；
-            // - 工具会随版本更新新增/变更，不能只在首次启动同步；
-            // - syncToolsToSearchDB 内部按 id 做增量 diff，只 upsert 新增/变更行，
-            //   未变化工具不会重复生成 embedding 或写表。
+            searchDb.syncSystemKC(),
+            searchDb.syncSystemSkills(),
             syncToolsToSearchDB(),
         ])
         report(
@@ -196,6 +180,7 @@ class UnigenModule implements AppModule {
             88,
         );
         // @TODO：builtin工具未剪枝(syncToolsToSearchDB({prune:true}))。出现找到无效工具的情况，后续可考虑在此处加上prune逻辑。
+        // 或者，上方syncToolsToSearchDB，将未找到的tool设置未disabled,而这里启用之--以做到绝对不会找到无效工具的承诺--等出现此现象时在考察，想不到会出现此情况的场合。
         void codeRuntimeManager.init().catch((error) => {
             Logger.error(
                 `[UnigenModule] code-runtime 初始化调度失败：${error instanceof Error ? error.message : String(error)}`,

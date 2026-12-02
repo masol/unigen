@@ -111,7 +111,7 @@ export abstract class SearchDbBase {
         try {
             this.#lance = await getLanceRuntime();
             await ensureDir(this.dbPath());
-            Logger.debug("dbpath=", this.dbPath());
+            // Logger.debug("dbpath=", this.dbPath());
             this.#db = await this.#lance.connect(this.dbPath(), {
                 storageOptions: { timeout: "10s" },
             });

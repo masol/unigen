@@ -108,8 +108,8 @@ export interface StableConfig {
      * 0 表示从未成功检测；用于实现 7 天缓存，不保存国家代码。
      */
     isChinaCheckedAt: number;
-    /** 在项目级 lancedb 成功创建一次之后，被设置为 true。 */
-    search_inited: boolean;
+    // /** 在项目级 lancedb 成功创建一次之后，被设置为 true。 */
+    // search_inited: boolean;
     /** 代码运行时 / 本机工具配置（用户意图，可备份恢复）。 */
     codeRuntime: CodeRuntimeConfig;
     /**

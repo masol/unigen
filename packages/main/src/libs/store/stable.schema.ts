@@ -140,10 +140,6 @@ export const stableSchema: Schema<StableConfig> = {
         type: 'number',
         default: 0,
     },
-    search_inited: {
-        type: 'boolean',
-        default: false,
-    },
     codeRuntime: {
         type: 'object',
         additionalProperties: true,

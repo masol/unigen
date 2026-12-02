@@ -4,26 +4,27 @@ import { toast } from "svelte-sonner";
 
 export function setupToaster() {
 
-    // @todo: 移动到专门的clarify处理模块来处理，而不是这里处理。
-    evtbus.on("toast", async ({ type, msg }) => {
+    // @todo: 服务器调用的 toast 事件。
+    evtbus.on("toast", async ({ type, msg, from }) => {
+        const finalMsg = from ? `${from}::${msg}` : msg;
         switch (type) {
             case 'error':
-                toast.error(msg);
+                toast.error(finalMsg);
                 break;
             case 'success':
-                toast.success(msg);
+                toast.success(finalMsg);
                 break;
             case 'info':
-                toast.info(msg);
+                toast.info(finalMsg);
                 break;
             case 'warning':
-                toast.warning(msg);
+                toast.warning(finalMsg);
                 break;
             case 'message':
-                toast.message(msg);
+                toast.message(finalMsg);
                 break;
             case 'loading':
-                toast.loading(msg);
+                toast.loading(finalMsg);
                 break;
             default:
                 Logger.warn("未支持的toast类型:", type, msg);

@@ -37,7 +37,7 @@ const FILE_CONCURRENCY = 8;
  *   - 单库增量：syncKnowledgeBaseFromDir / removeKnowledgeBase，只处理单个库，
  *     不 readdir 根目录、不触碰其它库。upsert / install / delete 走这里。
  *   - 启动差量：syncKnowledgeBases，由 syncSystemKC 调用；只重建「新增」或
- *     「meta 变化」的库，已存在且未变化的库只加载不重建。
+ *     「meta 变化」的库，并删除磁盘上已移除的库。
  *   - Embedding 全量：reindexCatalog，仅由 onEmbeddingChanged 调用；
  *     catalog 使用独立 schema，不能走 KbTable 通用重建路径。
  */
@@ -172,7 +172,7 @@ export class KbRegistry {
      * 检索侧 has(kbId) 为 false 而静默跳过。
      *
      * 只加载 catalog 中已登记的库，不扫描磁盘；磁盘上目录的新增 /
-     * 删除由 syncKnowledgeBases（首次启动）和 upsert / install API 处理。
+     * 删除由 syncKnowledgeBases（每次启动）和 upsert / install API 处理。
      *
      * 幂等：ensure 命中内存缓存时零成本；表实际不存在时 init 会自动
      * 创建空表（embedReady 时用 embedSize，否则占位维度），后续
@@ -238,21 +238,21 @@ export class KbRegistry {
     }
 
     /**
-     * 启动期差量同步：只重建「新增」或「meta 变化」的库。
+     * 启动期差量同步：只重建「新增」或「meta 变化」的库，并删除磁盘上
+     * 已移除的库。
      *
-     * 已存在且 name/description 完全一致的库直接跳过内容重建——它们的内容
-     * 在磁盘上没变（用户通过 upsert / install 修改后 catalog 已同步，
-     * 内容更新在对应接口中已写入 LanceDB），无需再次重建。
+     * 增量语义：
+     *   - 已存在且 name/description 完全一致的库：只 ensure 加载，不重建内容；
+     *   - 新增 / meta 变化：upsert 目录项，并重建该库 chunk 表（该库内所有
+     *     文件重新切分和 embedding，这是内容变更的必要成本）；
+     *   - 磁盘上已删除：删除目录项并 drop 对应 chunk 表。
      *
-     * 但“跳过重建”不等于“跳过加载”。此处对所有扫描到的知识库都 ensure，
-     * 保证本方法被任何调用路径触发后，KbRegistry.tables 覆盖全部扫描结果，
-     * 检索侧不会因 has(kbId) 为 false 而漏库。启动路径上通常已由
-     * restore 加载，这里的 ensure 会命中缓存，零成本。
+     * catalog 也改为逐条 upsert / delete，不再全量 syncCatalog，避免对未
+     * 变化的知识库目录项重复计算 embedding。
      *
-     * 这是修复"每次启动都全量重建所有 kb 表"的关键路径：
-     *   - 仅新增 / 删除 / meta 变化时触发 catalog.syncCatalog
-     *   - 仅对新增 / meta 变化的 kb 调用 syncKnowledgeBase（单库重建）
-     *   - 其它情况只加载表，不重建内容
+     * 注意：本方法只根据 name/description 判断 meta 变化。库内文件列表或
+     * 文件内容变化但 name/description 未变时不会自动重建；这类更新应通过
+     * upsert / install 接口触发，或修改描述后重启。
      */
     async syncKnowledgeBases(
         scanned: ScannedKnowledgeBase[],
@@ -262,8 +262,7 @@ export class KbRegistry {
         const existingById = new Map(existing.map((e) => [e.id, e]));
         const scannedIds = new Set(scanned.map((kb) => kb.id));
 
-        // 判断哪些需要重建：新增的、或 meta（name/description）变化的。
-        const toRebuild: ScannedKnowledgeBase[] = [];
+        const toUpsert: ScannedKnowledgeBase[] = [];
         for (const kb of scanned) {
             const current = existingById.get(kb.id);
             if (
@@ -271,35 +270,18 @@ export class KbRegistry {
                 current.name !== kb.name ||
                 current.description !== kb.description
             ) {
-                toRebuild.push(kb);
+                toUpsert.push(kb);
             }
         }
 
-        // catalog 是否需要整体同步：新增 / 删除 / 元信息变化。
-        // 三者都没有时跳过 syncCatalog，避免无谓的 catalog 全量重建。
-        const catalogChanged =
-            toRebuild.length > 0 ||
-            existing.length !== scanned.length ||
-            existing.some((e) => !scannedIds.has(e.id));
+        const toDelete = existing
+            .filter((e) => !scannedIds.has(e.id))
+            .map((e) => e.id);
 
-        if (catalogChanged) {
-            await catalog.syncCatalog(
-                scanned.map((kb) => ({
-                    id: kb.id,
-                    name: kb.name,
-                    description: kb.description,
-                })),
-            );
-        }
-
-        if (toRebuild.length > 0) {
+        if (toUpsert.length > 0 || toDelete.length > 0) {
             Logger.debug(
-                `[Search] 知识库启动同步: 总计=${scanned.length}, 需重建=${toRebuild.length}, ` +
-                `跳过内容重建=${scanned.length - toRebuild.length}`,
-            );
-        } else if (catalogChanged) {
-            Logger.debug(
-                `[Search] 知识库目录已同步（无内容重建需要）: 总计=${scanned.length}`,
+                `[Search] 知识库启动同步: 总计=${scanned.length}, 需新增/更新=${toUpsert.length}, ` +
+                `需删除=${toDelete.length}, 跳过=${scanned.length - toUpsert.length}`,
             );
         } else {
             Logger.debug(
@@ -313,7 +295,18 @@ export class KbRegistry {
             await this.ensure(kb.id);
         }
 
-        for (const kb of toRebuild) {
+        // 删除磁盘上已移除的知识库：drop chunk 表 + 删除目录项。
+        for (const id of toDelete) {
+            await this.removeKnowledgeBase(id);
+        }
+
+        // 新增 / meta 变化：增量 upsert 目录项，并重建该库 chunk。
+        for (const kb of toUpsert) {
+            await catalog.upsertCatalogEntry({
+                id: kb.id,
+                name: kb.name,
+                description: kb.description,
+            });
             await this.syncKnowledgeBase(kb);
         }
     }

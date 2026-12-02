@@ -91,6 +91,69 @@ export class SkillTable extends SearchTableBase<SkillRow> {
     }
 
     /**
+     * 增量同步 skill（启动期使用）。
+     *
+     * - 仅新增、或 name / description / path 变化的 skill 才会重新写入
+     *   （触发 embedding）；未变化的行完全跳过，避免每次启动重复计算向量。
+     * - 磁盘上已移除的 skill 会从检索库删除。
+     * - 正文变化不触发更新：正文不参与 embedding/FTS，且比较正文需要读取
+     *   metadata；如需强制刷新正文，请使用 syncSkills 全量同步或修改描述。
+     *
+     * 实现上先删除待更新 id，再一次性批量 add，避免逐个 addSkill 导致
+     * 多次索引重建。
+     */
+    async syncSkillsIncremental(items: SkillInput[]): Promise<void> {
+        const existing = await this.listSkillSummaries();
+        const existingById = new Map(existing.map((s) => [s.id, s]));
+        const incomingIds = new Set(items.map((item) => item.id));
+
+        for (const skill of existing) {
+            if (!incomingIds.has(skill.id)) {
+                await this.deleteSkill(skill.id);
+            }
+        }
+
+        const toUpsert: SkillInput[] = [];
+        for (const item of items) {
+            const current = existingById.get(item.id);
+            if (
+                !current ||
+                current.name !== item.name ||
+                current.description !== item.description ||
+                current.path !== item.path
+            ) {
+                toUpsert.push(item);
+            }
+        }
+
+        if (toUpsert.length === 0) return;
+
+        for (const item of toUpsert) {
+            await this.deleteSkill(item.id);
+        }
+
+        await this.add(toUpsert.map((item) => this.toRecord(item)));
+    }
+
+    /**
+     * 轻量列出全部 skill 的 id/name/description/path，不读取正文和 vector。
+     * 供启动期增量同步做 diff，避免全量读取大字段。
+     */
+    async listSkillSummaries(): Promise<
+        Array<{ id: string; name: string; description: string; path: string }>
+    > {
+        return (await this.ensureTable()
+            .query()
+            .select(["id", "name", "description", "path"])
+            .toArray()) as Array<{
+                id: string;
+                name: string;
+                description: string;
+                path: string;
+            }>;
+    }
+
+    /**
      * 单条写入 skill（upsert 语义：按 id 先删后加）。
      *
      * 原实现为纯 append，删除残留、重复安装、覆盖安装等场景会在

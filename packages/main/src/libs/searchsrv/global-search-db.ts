@@ -64,9 +64,10 @@ export class GlobalSearchDB extends SearchDbBase {
     public async syncSystemSkills(): Promise<void> {
         const skTable = this.skill;
 
-        // 合并多个技能根后再一次性 syncSkills（replaceAll），避免多次
-        // syncSkillsFromDirectory 之间互相覆盖（后者会清空前者）。
-        // 同一 id 时按顺序后者覆盖前者：data 目录（用户安装）优先于 res。
+        // 合并多个技能根后再一次性 syncSkillsIncremental：
+        // - 同一 id 时按顺序后者覆盖前者：data 目录（用户安装）优先于 res；
+        // - 增量方法只对新增 / name/description/path 变化的 skill 执行写入
+        //   （触发 embedding），并删除磁盘上已移除的 skill，避免每次启动全量重建。
         const dirs = [
             dataCenter.pathInRes(SkillsDirName),
             dataCenter.pathInData(SkillsDirName),
@@ -95,7 +96,7 @@ export class GlobalSearchDB extends SearchDbBase {
             `[Search] 系统 Skill 同步: 目录数=${dirs.length}, 合并后条目数=${merged.size}`,
         );
 
-        await skTable.syncSkills(Array.from(merged.values()));
+        await skTable.syncSkillsIncremental(Array.from(merged.values()));
     }
 
     /**
@@ -107,8 +108,9 @@ export class GlobalSearchDB extends SearchDbBase {
      *      syncKnowledgeBasesFromDirectory，每次都会 catalog.syncCatalog
      *      全量替换，导致 data 那次把 res 独有条目从目录中抹掉。
      *   2. KbRegistry.syncKnowledgeBases 内部做差量：只重建新增 /
-     *      meta 变化的库，已存在且未变化的库完全跳过内容重建——避免每次
-     *      启动都重建全部 kb 表（利用 LanceDB 跨进程持久化）。
+     *      meta 变化的库，删除磁盘上已移除的库，已存在且未变化的库完全
+     *      跳过内容重建——避免每次启动都重建全部 kb 表（利用 LanceDB
+     *      跨进程持久化）。
      *
      * 合并语义与 syncSystemSkills 一致：同一 id 时 data 覆盖 res。
      */

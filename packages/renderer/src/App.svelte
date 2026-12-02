@@ -157,7 +157,8 @@
   });
 </script>
 
-<Toaster position="bottom-right" richColors></Toaster>
+<Toaster position="bottom-right" closeButton richColors duration={2000}
+></Toaster>
 <ModeWatcher />
 <ImageZoom.Root gallery={false}>
   <Tour></Tour>

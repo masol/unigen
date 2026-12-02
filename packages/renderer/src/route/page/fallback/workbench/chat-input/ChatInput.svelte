@@ -107,7 +107,7 @@
 
     // 未聚焦 + 空输入：展示"开始对话"入口（热键 / 点击均可）
     if (!isFocused && !hasContent) {
-      if (beginHotkey) return `按 ${formatCombo(beginHotkey)} 开始对话`;
+      if (beginHotkey) return `按 ${formatCombo(beginHotkey)} 开始对话(或点击此处)`;
       return "未设置开始热键 · 点击此处开始对话";
     }
 
