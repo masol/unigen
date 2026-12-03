@@ -1,32 +1,41 @@
 import type { IProjectContext } from '$libs/project/type.js';
 import { throwUnprocessable } from '$libs/utils/err.js';
 import { knowledgeCenter } from '$libs/utils/kc.js';
-import { dataCenter } from '$libs/utils/sys/data.js';
-import { UI_clarify } from '$libs/utils/ui/clarify.js';
-import { type ProjectType, projectTypeSchema } from '$types/shared/template/prjtype.js';
+import {
+    type ProjectType,
+    projectTypeSchema,
+} from '$types/shared/template/prjtype.js';
+import type { InstallProjectTypeResult } from '$types/shared/template/project-type-meta.js';
 import { app } from 'electron';
 import Logger from 'electron-log/main.js';
 import { ensureDir, move, pathExists, remove } from 'fs-extra';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { join, posix } from 'node:path';
-import {
-    extractArchive,
-    listArchiveEntries,
-    safeInstallDirName,
-} from '../archive.js';
+import { extractArchive, listArchiveEntries } from '../archive.js';
+import { confirmProjectTypeOverwrite } from './confirm.js';
+import { ENTRY_FILE, TEMP_PREFIX, TYPE_FILE } from './constants.js';
+import { readProjectTypeEntry } from './entry.js';
+import { assertSafeProjectTypeId } from './id.js';
+import { findProjectTypeDirById, refreshTemplateCache } from './registry.js';
 
-const TEMP_PREFIX = '.install-';
+export type {
+    InstallProjectTypeResult,
+    ProjectTypeMeta,
+    PublishProjectTypeResult,
+    UpdateProjectTypeMetaInput
+} from '$types/shared/template/project-type-meta.js';
+export {
+    publishProjectTypeFromMeta,
+    readProjectTypeMeta,
+    updateProjectTypeMeta
+} from './project-meta.js';
 
 interface EntryInfo {
     meta: ProjectType;
     /** 需要剥离子路径前缀（entry.json 所在目录） */
     stripPrefix: string;
 }
-
-export type InstallProjectTypeResult =
-    | { canceled: true }
-    | { canceled: false; type: ProjectType };
 
 function normalizeEntryPath(p: string): string {
     return posix
@@ -37,14 +46,6 @@ function normalizeEntryPath(p: string): string {
 
 function pathDepth(p: string): number {
     return normalizeEntryPath(p).split('/').filter(Boolean).length;
-}
-
-function assertSafeId(id: string): string {
-    const normalized = id.trim();
-    if (!normalized || normalized !== safeInstallDirName(normalized)) {
-        throw new Error(`项目类型 id 非法: ${id}`);
-    }
-    return normalized;
 }
 
 /**
@@ -59,7 +60,7 @@ async function inspectArchive(zipPath: string): Promise<EntryInfo> {
         .map((e) => ({ entry: e, normalizedPath: normalizeEntryPath(e.path) }))
         .filter(
             ({ normalizedPath }) =>
-                posix.basename(normalizedPath).toLowerCase() === 'entry.json',
+                posix.basename(normalizedPath).toLowerCase() === ENTRY_FILE,
         )
         .sort(
             (a, b) =>
@@ -76,7 +77,7 @@ async function inspectArchive(zipPath: string): Promise<EntryInfo> {
         const p = normalizeEntryPath(e.path);
         return (
             !e.isDirectory &&
-            posix.basename(p).toLowerCase() === 'type.json' &&
+            posix.basename(p).toLowerCase() === TYPE_FILE &&
             posix.dirname(p) === entryDir
         );
     });
@@ -101,51 +102,10 @@ async function inspectArchive(zipPath: string): Promise<EntryInfo> {
     };
 }
 
-/**
- * 在指定根目录下按 id 查找项目类型目录。
- * 仅识别同时存在 entry.json、type.json 且 entry.json 合法的目录。
- */
-async function findProjectTypeDirById(
-    root: string,
-    id: string,
-): Promise<string | null> {
-    if (!(await pathExists(root))) {
-        return null;
-    }
-
-    const entries = await readdir(root, { withFileTypes: true });
-    for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        if (entry.name.startsWith(TEMP_PREFIX)) continue;
-
-        const dir = join(root, entry.name);
-        const entryJson = join(dir, 'entry.json');
-        const typeJson = join(dir, 'type.json');
-
-        if (!(await pathExists(entryJson)) || !(await pathExists(typeJson))) {
-            continue;
-        }
-
-        try {
-            const raw = JSON.parse(await readFile(entryJson, 'utf-8'));
-            const parsed = projectTypeSchema.safeParse(raw);
-            if (parsed.success && parsed.data.id === id) {
-                return dir;
-            }
-        } catch {
-            // 忽略非法 entry.json，继续扫描
-        }
-    }
-
-    return null;
-}
-
-async function refreshTemplateCache(): Promise<void> {
-    try {
-        await dataCenter.loadTplMetas(true);
-    } catch (err) {
-        Logger.warn('[ProjectType] 刷新模板缓存失败', err);
-    }
+async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
+    await remove(dir);
+    Logger.info(`[ProjectType] 已卸载 ${id} -> ${dir}`);
+    await refreshTemplateCache();
 }
 
 /**
@@ -164,7 +124,7 @@ export async function installProjectType(
     }
 
     const info = await inspectArchive(zipPath);
-    const id = assertSafeId(info.meta.id);
+    const id = assertSafeProjectTypeId(info.meta.id);
     const targetDir = join(knowledgeCenter.kcPath, id);
 
     const existingDir = await findProjectTypeDirById(
@@ -174,20 +134,7 @@ export async function installProjectType(
     const targetExists = await pathExists(targetDir);
 
     if (existingDir || targetExists) {
-        const answer = await UI_clarify.clarify(prj, {
-            question: `项目类型「${info.meta.name}」(${id}) 已存在，是否覆盖？`,
-            options: ['覆盖', '取消'],
-            mode: 'confirm',
-        });
-        const text = answer.user_response.trim().toLowerCase();
-        const confirmed = [
-            '覆盖',
-            '是',
-            'yes',
-            'y',
-            'confirm',
-            'ok',
-        ].includes(text);
+        const confirmed = await confirmProjectTypeOverwrite(prj, info.meta);
         if (!confirmed) {
             return { canceled: true };
         }
@@ -205,8 +152,8 @@ export async function installProjectType(
             stripPrefix: info.stripPrefix,
         });
 
-        const entryJsonPath = join(tempDir, 'entry.json');
-        const typeJsonPath = join(tempDir, 'type.json');
+        const entryJsonPath = join(tempDir, ENTRY_FILE);
+        const typeJsonPath = join(tempDir, TYPE_FILE);
         if (
             !(await pathExists(entryJsonPath)) ||
             !(await pathExists(typeJsonPath))
@@ -214,18 +161,10 @@ export async function installProjectType(
             throw new Error('安装包解压后缺少 entry.json 或 type.json');
         }
 
-        const raw = JSON.parse(await readFile(entryJsonPath, 'utf-8'));
-        const parsed = projectTypeSchema.safeParse(raw);
-        if (!parsed.success) {
+        const installedEntry = await readProjectTypeEntry(tempDir);
+        if (installedEntry.id !== id) {
             throw new Error(
-                `entry.json 格式非法: ${parsed.error.issues
-                    .map((i) => i.message)
-                    .join('; ')}`,
-            );
-        }
-        if (parsed.data.id !== id) {
-            throw new Error(
-                `安装包 entry.json id 不一致: ${parsed.data.id} !== ${id}`,
+                `安装包 entry.json id 不一致: ${installedEntry.id} !== ${id}`,
             );
         }
 
@@ -247,17 +186,11 @@ export async function installProjectType(
 
         await refreshTemplateCache();
 
-        return { canceled: false, type: parsed.data };
+        return { canceled: false, type: installedEntry };
     } catch (err) {
         await remove(tempDir).catch(() => undefined);
         throw err;
     }
-}
-
-async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
-    await remove(dir);
-    Logger.info(`[ProjectType] 已卸载 ${id} -> ${dir}`);
-    await refreshTemplateCache();
 }
 
 /**
@@ -268,7 +201,7 @@ async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
  * - 开发环境中忽略删除内置类型的请求并抛出异常，避免误删源码目录。
  */
 export async function uninstallProjectType(id: string): Promise<void> {
-    const safeId = assertSafeId(id);
+    const safeId = assertSafeProjectTypeId(id);
 
     const kcTargetDir = join(knowledgeCenter.kcPath, safeId);
     if (await pathExists(kcTargetDir)) {

@@ -19,10 +19,9 @@
 
   let isLoading = $state(true);
   let installed = $state<ProjectType[]>([]);
-  let deletingId = $state<string | null>(null); // 正在卸载中的 id
+  let deletingId = $state<string | null>(null);
   let openingDir = $state(false);
 
-  // 与原实现一致:本地搜索继续用定制的拼音 Fuse。
   const searcher = $derived(
     new PinyinFuseSearch(
       installed.map((t) => ({ id: t.id, text: `${t.name} ${t.description}` })),
@@ -48,18 +47,10 @@
   }
 
   async function handleUninstall(target: ProjectType) {
-    let confirmed;
-    try {
-      confirmed = await confirmStore.request({
-        title: "卸载项目类型?",
-        message: `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
-        confirmLabel: "卸载",
-        variant: "question",
-      });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-      return;
-    }
+    const confirmed = await confirmStore.request({
+      title: "卸载项目类型？",
+      message: `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
+    });
     if (!confirmed) return;
 
     deletingId = target.id;
@@ -101,7 +92,6 @@
 </script>
 
 <div class="flex h-full flex-col gap-4">
-  <!-- 工具条:数量 + 打开目录 + 刷新 -->
   <div class="flex shrink-0 items-center justify-between gap-2">
     <p class="text-xs text-muted-foreground">
       {#if isLoading}加载中…{:else}共 {filtered.length} 个项目类型{/if}
@@ -128,7 +118,6 @@
     </div>
   </div>
 
-  <!-- 可滚动网格 -->
   <div use:autoAnimate class="min-h-0 flex-1 overflow-y-auto pr-1">
     <ProjectTypeGrid
       {isLoading}

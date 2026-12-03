@@ -14,10 +14,16 @@ import { layoutStore } from '../layout.svelte';
 import type { IValueService } from './type';
 import { ValueService } from './value-service.svelte';
 
+/**
+ * 项目级活动容器。
+ *
+ * 注意：本类**不持有**可变的项目元信息（icon / title / detail）。
+ * 那些值统一由 `projectStore` 的 `$state` 字段持有，作为单一数据源。
+ * 这里只保留构造期快照（welcome / blueprintFilters / mediaFields / statusText）
+ * 和活动面板的注册逻辑，保证本身无状态、可被安全复用。
+ */
 export class ProjectActivity {
-    readonly icon: string;
     readonly statusText: string;
-    readonly header: { title: string, detail: string }
 
     readonly service: IValueService;
     readonly welcome: string | undefined;
@@ -35,7 +41,6 @@ export class ProjectActivity {
      * 空数组 = 不渲染素材下拉。UI 层通过 projectStore.activity?.mediaFields 读取。
      */
     readonly mediaFields: string[];
-
 
     /**
      * 为项目区添加内建activity.
@@ -70,10 +75,8 @@ export class ProjectActivity {
 
     constructor(data: ProjectActivityData) {
         this.clearTop();
-        this.icon = data.icon
-        this.statusText = data.statusText
-        this.header = data.header
-        this.welcome = data.welcome
+        this.statusText = data.statusText;
+        this.welcome = data.welcome;
 
         // ── 项目级配置：只做持有，不反向调用任何 UI/route store ──
         this.blueprintFilters = data.blueprintFilters;

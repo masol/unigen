@@ -74,7 +74,7 @@
     <StatusBarProject
       path={projectStore.path}
       {displayPath}
-      activityIcon={projectStore.activity?.icon}
+      activityIcon={projectStore.icon}
       activityStatusText={projectStore.activity?.statusText}
     />
   {:else}

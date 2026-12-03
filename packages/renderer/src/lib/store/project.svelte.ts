@@ -15,9 +15,23 @@ import { dialogStore } from "./ui/dialog.svelte";
 
 type LoadingAction = "open" | "new" | null;
 
+export type ProjectHeader = {
+    title: string;
+    detail: string;
+};
+
 class ProjectStore {
     // ── 私有状态 ──────────────────────────────────────────────
     #activity = $state.raw<ProjectActivity | null>(null)
+    /**
+     * 项目元信息（可编辑）：图标 / 名称 / 描述。
+     * 与 `#activity` 分离，作为唯一数据源；编辑后只更新这里，
+     * 所有派生 UI（WorkbenchHeader / EmptyState / StatusBar）自动跟随。
+     * 初始为空串，UI 层负责 fallback 展示。
+     */
+    #icon = $state<string>("");
+    #title = $state<string>("");
+    #detail = $state<string>("");
     /**
      * pluginId → PluginMeta
      * Map 整体替换触发顶层响应；Meta 内字段逐个修改触发细粒度响应
@@ -46,6 +60,27 @@ class ProjectStore {
         //     throw new Error(msg)
         // }
         return this.#activity;
+    }
+
+    get icon(): string {
+        return this.#icon;
+    }
+
+    get title(): string {
+        return this.#title;
+    }
+
+    get detail(): string {
+        return this.#detail;
+    }
+
+    setIcon(icon: string): void {
+        this.#icon = icon;
+    }
+
+    setHeader(header: Readonly<ProjectHeader>): void {
+        this.#title = header.title;
+        this.#detail = header.detail;
     }
 
     isBusy = $derived(this.loading !== null);
@@ -95,6 +130,9 @@ class ProjectStore {
                 message: status,
             });
         }
+        this.#icon = activityData.icon;
+        this.#title = activityData.header.title;
+        this.#detail = activityData.header.detail;
         this.#activity = new ProjectActivity(activityData);
     }
 
@@ -206,8 +244,11 @@ class ProjectStore {
         if (await safeApi().project.close() !== true) {
             return false;
         }
-        // 首先关闭项目。
+        // 首先关闭项目。清空项目元信息，避免残留旧项目图标/标题。
         this.#path = "";
+        this.#icon = "";
+        this.#title = "";
+        this.#detail = "";
         await this.gotoWorkbench();
         if (this.#activity) {
             setTimeout(() => {

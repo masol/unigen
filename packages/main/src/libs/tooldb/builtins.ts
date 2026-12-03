@@ -16,6 +16,7 @@ import { statTool } from "./tools/fs/stat.js";
 import { writeFileTool } from "./tools/fs/write_file.js";
 import { clarifyTool } from "./tools/interaction/clarify.js";
 import { notifyTool } from "./tools/interaction/notify_user.js";
+import { confirmTool } from "./tools/interaction/user_confirm.js";
 import { renderImageTool } from "./tools/media/renderimage.js";
 import { createCodeCapTool } from "./tools/memory/code_cap.js";
 import { dataStoreTool } from "./tools/memory/data.js";
@@ -103,6 +104,7 @@ export function getBuiltinTools(): ToolDefinition<unknown, unknown>[] {
         // 交互
         clarifyTool,
         notifyTool,
+        confirmTool,
         // 项目记忆 / 数据（新增）
         kvStoreTool,
     ] as ToolDefinition<unknown, unknown>[];

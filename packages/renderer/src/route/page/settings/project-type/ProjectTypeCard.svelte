@@ -6,42 +6,51 @@
   type Props = {
     type: ProjectType;
     deleting?: boolean;
+    disabled?: boolean;
     onUninstall?: () => void;
   };
-  let { type, deleting = false, onUninstall }: Props = $props();
+  let {
+    type,
+    deleting = false,
+    disabled = false,
+    onUninstall,
+  }: Props = $props();
+
+  const inactive = $derived(deleting || disabled);
 </script>
 
 <div
-  class="group relative flex h-full flex-col gap-3 rounded-2xl border border-border/50 bg-card
-           p-5 shadow-sm transition-all duration-200 hover:border-border hover:shadow-md
-           {deleting ? 'pointer-events-none opacity-40' : ''}"
+  class="group relative flex h-full flex-col gap-3 rounded-2xl border border-border/50 bg-card p-5 shadow-sm transition-all duration-200 hover:border-border hover:shadow-md {inactive
+    ? 'pointer-events-none opacity-40'
+    : ''}"
 >
-  <button
-    type="button"
-    onclick={onUninstall}
-    disabled={deleting}
-    aria-label="卸载 {type.name}"
-    class="absolute right-3 top-3 flex size-7 items-center justify-center rounded-lg
-               text-muted-foreground opacity-0 transition-all duration-200
-               hover:bg-destructive/10 hover:text-destructive focus-visible:opacity-100
-               focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring
-               group-hover:opacity-100"
+  <!-- 悬停/聚焦显示的卸载操作 -->
+  <div
+    class="absolute right-2 top-2 flex items-center opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100"
   >
-    {#if deleting}
-      <IconLoader2 class="size-4 animate-spin" />
-    {:else}
-      <IconTrash class="size-4" />
-    {/if}
-  </button>
+    <button
+      type="button"
+      onclick={onUninstall}
+      disabled={inactive}
+      aria-label="卸载 {type.name}"
+      title="卸载"
+      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {#if deleting}
+        <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+      {:else}
+        <IconTrash size={14} stroke={1.5} />
+      {/if}
+    </button>
+  </div>
 
   <div class="flex items-start gap-3">
     <span
-      class="flex size-12 shrink-0 items-center justify-center rounded-xl bg-muted
-                   text-muted-foreground"
+      class="flex size-12 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground"
     >
       <RuntimeIcon name={type.icon} size={24} />
     </span>
-    <div class="min-w-0 flex-1 space-y-0.5 pr-6">
+    <div class="min-w-0 flex-1 space-y-0.5 pr-14">
       <p class="truncate text-sm font-semibold text-foreground">{type.name}</p>
       {#if type.author}
         <p class="truncate text-xs text-muted-foreground">{type.author}</p>
@@ -56,7 +65,7 @@
   {#if type.version}
     <div class="mt-auto pt-1">
       <span
-        class="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground"
+        class="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
       >
         v{type.version}
       </span>

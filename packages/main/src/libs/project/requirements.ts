@@ -87,6 +87,7 @@ const ENGINE_LABELS: Record<CodeRuntimeEngineId, string> = {
     nodejs: "Node.js",
     aria2: "aria2",
     ffmpeg: "FFmpeg",
+    bash: "bash",
 };
 
 /** 判断配置值是否「已填」。空串 / 空数组 / null / undefined 视为未填。 */

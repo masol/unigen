@@ -5,14 +5,19 @@
   import { configStore } from "$lib/store/config.svelte";
   import autoAnimate from "@formkit/auto-animate";
   import {
+    IconBan,
+    IconCheck,
     IconChevronDown,
     IconCircuitBulb,
     IconWorldSearch,
+    IconX,
   } from "@tabler/icons-svelte";
   import SettingRow from "./SettingRow.svelte";
   import SettingsSection from "./SettingsSection.svelte";
 
   type Endpoint = { url: string; label: string };
+  type Option = Endpoint & { isClear?: boolean };
+
   const TELEMETRY_ENDPOINTS: Endpoint[] = [
     {
       url: "http://localhost:6006/v1/traces",
@@ -22,11 +27,7 @@
       url: "http://localhost:4318/v1/traces",
       label: "OTLP HTTP (本地 · 标准端口)",
     },
-    { url: "http://localhost:4317", label: "OTLP gRPC (本地 · 标准端口)" },
-    {
-      url: "http://127.0.0.1:6006/v1/traces",
-      label: "Arize Phoenix (127.0.0.1)",
-    },
+    { url: "http://localhost:4317", label: "OTLP gRPC (本地 · 标准端口)" },   
     { url: "http://localhost:16686/v1/traces", label: "Jaeger (本地)" },
     {
       url: "http://localhost:3100/otlp/v1/traces",
@@ -41,6 +42,13 @@
       label: "Arize Phoenix (云端)",
     },
   ];
+
+  // 显式的“清空”项，固定排在最前，不参与搜索过滤
+  const CLEAR_OPTION: Option = {
+    url: "",
+    label: "清空地址",
+    isClear: true,
+  };
 
   // 收集器地址:读只读 store,写 setConfig
   const telemetryProxy = {
@@ -57,16 +65,23 @@
   let telemetryOpen = $state(false);
   let telemetryDraft = $state("");
   let activeIndex = $state(-1);
+  let inputEl = $state<HTMLInputElement | null>(null);
 
+  // 打开时初始化草稿；关闭不再静默提交（显式提交：✓ / 回车 / 选择项）
   function openTelemetry(open: boolean) {
     telemetryOpen = open;
     if (open) {
       telemetryDraft = telemetryProxy.value;
       activeIndex = -1;
-    } else {
-      telemetryProxy.value = telemetryDraft;
     }
   }
+
+  // 打开后自动聚焦，减少一次点击
+  $effect(() => {
+    if (!telemetryOpen) return;
+    const id = requestAnimationFrame(() => inputEl?.focus());
+    return () => cancelAnimationFrame(id);
+  });
 
   const filteredEndpoints = $derived.by(() => {
     const q = telemetryDraft.trim().toLowerCase();
@@ -77,14 +92,30 @@
     );
   });
 
-  function pick(url: string) {
-    telemetryDraft = url;
-    telemetryProxy.value = url;
+  // 清空项始终在最前，统一键盘导航与点击逻辑
+  const visibleOptions = $derived([
+    CLEAR_OPTION,
+    ...filteredEndpoints,
+  ] as Option[]);
+
+  function pick(opt: Option) {
+    telemetryProxy.value = opt.isClear ? "" : opt.url;
     telemetryOpen = false;
   }
 
+  function confirm() {
+    telemetryProxy.value = telemetryDraft;
+    telemetryOpen = false;
+  }
+
+  function clearDraft() {
+    telemetryDraft = "";
+    activeIndex = -1;
+    inputEl?.focus();
+  }
+
   function onKeydown(e: KeyboardEvent) {
-    const list = filteredEndpoints;
+    const list = visibleOptions;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       activeIndex = list.length ? (activeIndex + 1) % list.length : -1;
@@ -94,12 +125,11 @@
         ? (activeIndex - 1 + list.length) % list.length
         : -1;
     } else if (e.key === "Enter") {
+      e.preventDefault();
       if (activeIndex >= 0 && list[activeIndex]) {
-        e.preventDefault();
-        pick(list[activeIndex].url);
+        pick(list[activeIndex]);
       } else {
-        telemetryProxy.value = telemetryDraft;
-        telemetryOpen = false;
+        confirm();
       }
     }
   }
@@ -135,7 +165,7 @@
   <!-- 遥测收集器地址 -->
   <SettingRow
     title="遥测收集器地址"
-    description="兼容 OTel 的收集器地址（如 arize-phoenix）。"
+    description="兼容 OTel 的收集器地址（如 arize-phoenix）。留空则不设置。"
   >
     {#snippet control()}
       <Popover.Root bind:open={telemetryOpen} onOpenChange={openTelemetry}>
@@ -148,7 +178,7 @@
               <span
                 class={`truncate ${telemetryProxy.value ? "text-foreground" : "text-muted-foreground"}`}
               >
-                {telemetryProxy.value || "http://localhost:6006/v1/traces"}
+                {telemetryProxy.value || "未设置"}
               </span>
               <IconChevronDown
                 size={16}
@@ -172,38 +202,82 @@
               class="absolute left-4 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
             />
             <input
+              bind:this={inputEl}
               value={telemetryDraft}
               oninput={(e) => {
                 telemetryDraft = e.currentTarget.value;
                 activeIndex = -1;
               }}
               onkeydown={onKeydown}
-              placeholder="http://localhost:6006/v1/traces"
+              placeholder="输入自定义 OTel 收集器地址…"
               autocomplete="off"
               spellcheck="false"
-              class="h-9 w-full rounded-lg bg-background pl-8 pr-3 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+              class="h-9 w-full rounded-lg bg-background pl-8 pr-20 text-sm text-foreground outline-none placeholder:text-muted-foreground"
             />
+
+            <!-- ✕：仅草稿非空时出现，只清空输入框；✓：把当前草稿应用为配置 -->
+            <div
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5"
+            >
+              {#if telemetryDraft}
+                <button
+                  type="button"
+                  onclick={clearDraft}
+                  title="清空输入"
+                  class="grid place-items-center size-7 rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                >
+                  <IconX size={14} stroke={1.5} />
+                </button>
+              {/if}
+              <button
+                type="button"
+                onclick={confirm}
+                title="应用"
+                class="grid place-items-center size-7 rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <IconCheck size={14} stroke={1.5} />
+              </button>
+            </div>
           </div>
 
           <div class="max-h-56 overflow-y-auto p-1" use:autoAnimate>
-            {#if filteredEndpoints.length > 0}
-              {#each filteredEndpoints as opt, i (opt.url)}
-                <button
-                  onclick={() => pick(opt.url)}
-                  onmouseenter={() => (activeIndex = i)}
-                  class={`w-full flex flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-all duration-200 ${i === activeIndex ? "bg-accent" : "hover:bg-accent"}`}
-                >
-                  <span class="text-sm text-foreground truncate w-full"
-                    >{opt.url}</span
+            {#each visibleOptions as opt, i (opt.isClear ? "__clear__" : opt.url)}
+              <button
+                onclick={() => pick(opt)}
+                onmouseenter={() => (activeIndex = i)}
+                class={`w-full flex flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-all duration-200 ${i === activeIndex ? "bg-accent" : "hover:bg-accent"}`}
+              >
+                {#if opt.isClear}
+                  <span
+                    class="flex items-center gap-1.5 text-sm text-foreground"
                   >
-                  <span class="text-xs text-muted-foreground truncate w-full"
-                    >{opt.label}</span
-                  >
-                </button>
-              {/each}
-            {:else}
+                    <IconBan
+                      size={14}
+                      stroke={1.5}
+                      class="text-muted-foreground"
+                    />
+                    {opt.label}
+                  </span>
+                  <span class="text-xs text-muted-foreground">
+                    移除当前收集器地址
+                  </span>
+                {:else}
+                  <span class="text-sm text-foreground truncate w-full">
+                    {opt.url}
+                  </span>
+                  <span class="text-xs text-muted-foreground truncate w-full">
+                    {opt.label}
+                  </span>
+                {/if}
+              </button>
+              {#if i === 0 && visibleOptions.length > 1}
+                <div class="my-1 h-px bg-border/50" ></div>
+              {/if}
+            {/each}
+
+            {#if filteredEndpoints.length === 0}
               <div class="px-3 py-4 text-center text-xs text-muted-foreground">
-                未匹配到预设端点,回车即可使用当前自定义地址。
+                未匹配到预设端点，回车即可使用当前自定义地址。
               </div>
             {/if}
           </div>

@@ -5,8 +5,8 @@
   import { projectStore } from "$lib/store/project.svelte";
 
   let welcome = $derived(projectStore.activity?.welcome);
-  let title = $derived(projectStore.activity?.header.title ?? "开始对话");
-  let icon = $derived(projectStore.activity?.icon ?? "IconMessageCircle");
+  let title = $derived(projectStore.title || "开始对话");
+  let icon = $derived(projectStore.icon || "IconMessageCircle");
 </script>
 
 <div
@@ -28,8 +28,8 @@
       <div class="space-y-2">
         <h2 class="text-lg font-medium text-foreground">{title}</h2>
         <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
-          {projectStore.activity?.header.detail
-            ? projectStore.activity?.header.detail
+          {projectStore.detail
+            ? projectStore.detail
             : "在下方输入框开始输入你的要求，会按照Agent的配置，规划并执行。"}
         </p>
       </div>

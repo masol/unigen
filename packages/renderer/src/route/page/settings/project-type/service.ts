@@ -13,8 +13,11 @@ export class FeatureNotSupportedError extends Error {
 }
 
 /** 读取本机已安装的项目类型(main 进程扫描插件目录)。 */
-export async function fetchInstalledProjectTypes(bForce?: boolean): Promise<ProjectType[]> {
-    return await safeApi().prjtype.list(bForce);
+export async function fetchInstalledProjectTypes(
+    bForce?: boolean,
+): Promise<ProjectType[]> {
+    const result = await safeApi().prjtype.list(bForce);
+    return (result ?? []) as ProjectType[];
 }
 
 /** 弹出文件选择框，选择项目类型 zip。取消或失败时返回 null。 */
@@ -34,7 +37,11 @@ export async function pickProjectTypeZip(): Promise<string | null> {
 export async function installProjectTypeFromZip(
     zipPath: string,
 ): Promise<{ canceled: boolean; type?: ProjectType }> {
-    return await safeApi().prjtype.install({ zipPath });
+    const result = await safeApi().prjtype.install({ zipPath });
+    return (result ?? { canceled: true }) as {
+        canceled: boolean;
+        type?: ProjectType;
+    };
 }
 
 /** 卸载指定项目类型。 */
@@ -57,6 +64,8 @@ export async function openInstallDirectory(): Promise<void> {
  * 远程检索——直接把关键词交给服务器处理。
  * 当前后端未实现,统一抛出 FeatureNotSupportedError。
  */
-export async function searchRemoteProjectTypes(_query: string): Promise<RemoteProjectType[]> {
+export async function searchRemoteProjectTypes(
+    _query: string,
+): Promise<RemoteProjectType[]> {
     throw new FeatureNotSupportedError('在线项目类型即将上线');
 }

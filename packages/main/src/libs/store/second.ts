@@ -59,6 +59,37 @@ class ConfigService {
         this.onUpdate();
     }
 
+    /**
+     * 仅更新最近项目列表中与 projectPath 完全匹配条目的 icon。
+     *
+     * - 不修改 time、path 等其它字段；
+     * - 通过重建 LRU 保持原有迭代顺序，避免 set(existingKey) 改变 LRU 淘汰顺序；
+     * - 不存在或 icon 未变化时直接返回。
+     */
+    updateProjectIcon(projectPath: string, icon: string): void {
+        // QuickLRU 只显式声明了 [Symbol.iterator] / keys / values，
+        // 没有 entries() 方法，这里通过迭代协议取 [key, value] 对。
+        const entries = Array.from(this.lru);
+        const index = entries.findIndex(([path]) => path === projectPath);
+        if (index < 0) {
+            return;
+        }
+
+        const current = entries[index][1];
+        if (current.icon === icon) {
+            return;
+        }
+
+        entries[index] = [projectPath, { ...current, icon }];
+
+        this.lru.clear();
+        for (const [path, recent] of entries) {
+            this.lru.set(path, recent);
+        }
+
+        this.onUpdate();
+    }
+
     get recents() {
         // quick-lru 内部的迭代器是从“最老”到“最新”
         // 用 reverse() 反转，让最新打开的任务排在最前面

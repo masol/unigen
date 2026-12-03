@@ -16,12 +16,6 @@ export const clarifyInputSchema = z.object({
         .array(z.string())
         .optional()
         .describe("可选的快速答案列表，供用户一键选择"),
-    mode: z
-        .string()
-        .optional()
-        .describe(
-            '可选的澄清模式。不传时为标准对话选择；传入 "confirm" 时表示仅询问是否(是/否)。'
-        ),
 });
 
 export const clarifyOutputSchema = z.object({
@@ -43,6 +37,10 @@ type PendingEntry = {
 type ClarifyParams = {
     question: string;
     options?: string[];
+    /**
+     * 内部 UI 协议字段，仅供 user_confirm 等系统级 UI 适配层使用。
+     * 不作为 clarify_user 工具的输入暴露给 agent。
+     */
     mode?: string;
 };
 
@@ -88,9 +86,11 @@ class UIClarify {
                 options?: string[];
             } = {
                 question: params.question,
-                mode: params.mode,
                 uuid,
             };
+            if (params.mode) {
+                payload.mode = params.mode;
+            }
             if (params.options) {
                 payload.options = params.options;
             }
@@ -134,7 +134,7 @@ class UIClarify {
             Logger.debug(`[Clarify] UUID ${uuid} 未找到或已处理，无法拒绝`);
             return false;
         }
-        const finalReason = reason || "用户取消追问";
+        const finalReason = reason || "用户取消";
         this.pendingClarifications.delete(uuid);
         entry.reject(finalReason);
         Logger.debug(`[Clarify] UUID ${uuid} 已拒绝，原因: ${finalReason}`);
@@ -142,7 +142,7 @@ class UIClarify {
     }
 }
 
-// 全局单例：与 UserClarifyTool 同文件，不独立成模块
+// 全局单例：供 clarify_user 工具与 confirm 适配层共享，不独立成模块
 const UI_CLARIFY_KEY = Symbol.for("unigen.singleton.UI_clarify");
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const UI_clarify: UIClarify = ((globalThis as any)[UI_CLARIFY_KEY] ??=
