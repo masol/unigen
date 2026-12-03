@@ -186,14 +186,14 @@ class SplashScreenModule implements AppModule {
         });
 
         (splash as unknown as Record<string, unknown>).__isSplashScreen = true;
-        splash.once("closed", () => Logger.debug("[Splash] native 'closed' event"));
-        splash.once("show", () => Logger.debug("[Splash] native 'show' event"));
+        // splash.once("closed", () => Logger.debug("[Splash] native 'closed' event"));
+        // splash.once("show", () => Logger.debug("[Splash] native 'show' event"));
 
         try {
             await splash.loadURL(
                 `data:text/html;charset=utf-8,${encodeURIComponent(buildSplashHtml())}`,
             );
-            Logger.debug("[Splash] loadURL resolved");
+            // Logger.debug("[Splash] loadURL resolved");
         } catch (e) {
             Logger.warn("[Splash] loadURL failed", e);
         }

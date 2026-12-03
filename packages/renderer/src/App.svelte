@@ -99,7 +99,11 @@
       // 初始化事件机制。唯一返回 windowsId 的机会。
       const wid = await setupEvt();
       windowStore.init(wid);
-      taskProgressStore.init();
+
+      // 订阅 task:update 并补拉历史快照（弥补主进程早期广播在
+      // renderer 订阅前已丢失的竞态，详见 taskProgressStore.init）。
+      // 需要 await，才能确保首帧渲染时 startup 快照已经进入 store。
+      await taskProgressStore.init();
 
       // 幂等注册：长时任务角标的数据源（按 task:update 的 id 前缀汇总）。
       // 前缀与主进程的 task id 一一对应，见各模块 task-ids 定义。

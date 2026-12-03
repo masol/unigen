@@ -367,6 +367,19 @@ class SessionStore {
         return this.#runningSessionIds.includes(id)
     }
 
+    /**
+     * 运行中会话数。
+     *
+     * 供左侧 activity「会话管理」入口的 badge 使用，与「对话设置」的
+     * `modelConfigStore.overrideCount` badge 风格一致（数字由 UI 层负责
+     * 0 隐藏与 99+ 折叠）。读取 `#runningSessionIds.length` 会追踪数组引用
+     * （`setSessionRunning` 每次整体替换），因此在响应式上下文（如 `$derived`
+     * 或模板内）中调用可自动响应会话运行状态切换。
+     */
+    get runningSessionCount(): number {
+        return this.#runningSessionIds.length
+    }
+
     setRunningOnly(value: boolean): void {
         this.#runningOnly = value
     }

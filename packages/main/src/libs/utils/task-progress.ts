@@ -19,6 +19,13 @@
 //
 // 权威状态的查询走各子系统的专有接口（如 `codeRuntimeManager.getState`），
 // `task:update` 事件只承担"变化通知"的角色。
+//
+// ── 短期缓存（详见下方 CACHE 注释）────────────────────────────
+// 由于 renderer 的订阅（setupEvt）通常晚于主进程启动任务（如 startup）
+// 的绝大部分执行，纯广播会导致早期快照被完全丢弃。因此保留一份
+// **短期 TTL 缓存**，供 renderer 在 init 阶段一次性拉取，弥补订阅
+// 竞态带来的信息缺口。缓存不改变"广播是唯一变化通知"的语义——
+// 它只是让客户端可以补历史，而不是替代实时通道。
 
 import type {
     TaskSnapshot,
@@ -30,16 +37,82 @@ import { broadcast } from "./rpcevt.js";
 export type { TaskSnapshot, TaskStatus, TaskWarning };
 
 /**
+ * 短期 TTL 缓存的结构。
+ *
+ * 用 `Symbol.for` + `globalThis` 单例承载，避免主进程多入口 / 多 chunk
+ * 加载本模块时各自持有一份 `CACHE` 引用导致"写一边读另一边"的问题。
+ * 参考仓库中 `Symbol.for("unigen.singleton.splashState")` 的既有做法。
+ */
+interface TaskProgressCache {
+    snapshots: Map<string, TaskSnapshot>;
+    timestamps: Map<string, number>;
+}
+
+const CACHE_KEY = Symbol.for("unigen.singleton.taskProgressCache");
+const CACHE_TTL_MS = 60_000;
+
+const g = globalThis as unknown as Record<
+    symbol,
+    TaskProgressCache | undefined
+>;
+
+function getCache(): TaskProgressCache {
+    return (g[CACHE_KEY] ??= {
+        snapshots: new Map(),
+        timestamps: new Map(),
+    });
+}
+
+function purgeExpired(cache: TaskProgressCache): void {
+    const now = Date.now();
+    for (const [id, ts] of cache.timestamps) {
+        if (now - ts > CACHE_TTL_MS) {
+            cache.snapshots.delete(id);
+            cache.timestamps.delete(id);
+        }
+    }
+}
+
+/**
  * 唯一出口：把一份任务快照广播给客户端。
  *
- * 幂等且无状态；本地不做任何缓存。
+ * 幂等；同时更新短期缓存，供 renderer 首帧补拉。
  */
 export function publishTask(snap: TaskSnapshot): void {
+    const cache = getCache();
+    cache.snapshots.set(snap.id, snap);
+    cache.timestamps.set(snap.id, Date.now());
+
     broadcast({
         name: "task:update",
         srcId: -1, //getCurrentProject()?.wid ?? -1,
         payload: snap,
     });
+
+    purgeExpired(cache);
+}
+
+/**
+ * 返回当前缓存中未过期的全部快照（供 rpc handler 使用）。
+ *
+ * 对外返回浅拷贝（含 warnings 数组），避免调用方意外修改到缓存本体。
+ * 只在启动期调用一次，拷贝开销可忽略。
+ */
+export function getAllTaskSnapshots(): TaskSnapshot[] {
+    const cache = getCache();
+    purgeExpired(cache);
+    return Array.from(cache.snapshots.values()).map((s) => ({
+        ...s,
+        warnings: [...s.warnings],
+    }));
+}
+
+/** 按 id 取当前缓存中的快照（供 rpc handler 使用；同样返回浅拷贝） */
+export function getTaskSnapshot(id: string): TaskSnapshot | undefined {
+    const cache = getCache();
+    purgeExpired(cache);
+    const s = cache.snapshots.get(id);
+    return s ? { ...s, warnings: [...s.warnings] } : undefined;
 }
 
 function clamp(n: number): number {

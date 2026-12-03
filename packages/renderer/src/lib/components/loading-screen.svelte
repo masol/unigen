@@ -8,6 +8,8 @@
   import { Motion } from "svelte-motion";
 
   // ── 启动任务 id ────────────────────────────────────────────
+  // 注意：这里必须与主进程的 STARTUP_TASK_ID 保持一致。
+  // 目前是硬编码字符串，如果两端不一致，界面会永远停留在 FALLBACK。
   const STARTUP_ID = "startup";
 
   /** 在首帧 store 尚未收到主进程快照前的兜底占位 */
@@ -182,7 +184,7 @@
       {progress.progress}%
     </div>
 
-    <!-- 警告列表：store 中 warnings 已在主进程去重，这里直接遍历 -->
+    <!-- 警告列表：store 中 warnings 已按 id 增量合并，这里直接遍历 -->
     {#if progress.warnings.length > 0}
       <Motion
         let:motion

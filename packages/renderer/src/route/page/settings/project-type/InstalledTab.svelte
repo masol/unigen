@@ -64,9 +64,10 @@
 
     deletingId = target.id;
     try {
-      await uninstallProjectType(target.id);
-      installed = installed.filter((t) => t.id !== target.id);
-      toast.success(`已卸载「${target.name}」`);
+      if (await uninstallProjectType(target.id)) {
+        installed = installed.filter((t) => t.id !== target.id);
+        toast.success(`已卸载「${target.name}」`);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {

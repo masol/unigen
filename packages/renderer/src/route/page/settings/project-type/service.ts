@@ -38,8 +38,8 @@ export async function installProjectTypeFromZip(
 }
 
 /** 卸载指定项目类型。 */
-export async function uninstallProjectType(id: string): Promise<void> {
-    await safeApi().prjtype.uninstall({ id });
+export async function uninstallProjectType(id: string): Promise<boolean> {
+    return await safeApi().prjtype.uninstall({ id });
 }
 
 /** 在系统文件管理器中打开本机插件目录。 */

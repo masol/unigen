@@ -103,11 +103,16 @@
   let effectivePlaceholder = $derived.by(() => {
     if (reloading) return "正在同步会话…";
     if (deleting) return "正在删除消息…";
+
+    if (aborting) return "正在终止任务…";
+    if (sending) return "工作中...(点击右下角按钮可停止任务)";
+
     if (placeholder) return placeholder;
 
     // 未聚焦 + 空输入：展示"开始对话"入口（热键 / 点击均可）
     if (!isFocused && !hasContent) {
-      if (beginHotkey) return `按 ${formatCombo(beginHotkey)} 开始对话(或点击此处)`;
+      if (beginHotkey)
+        return `按 ${formatCombo(beginHotkey)} 开始对话(或点击此处)`;
       return "未设置开始热键 · 点击此处开始对话";
     }
 

@@ -1,8 +1,10 @@
 import type { IProjectContext } from '$libs/project/type.js';
+import { throwUnprocessable } from '$libs/utils/err.js';
 import { knowledgeCenter } from '$libs/utils/kc.js';
 import { dataCenter } from '$libs/utils/sys/data.js';
 import { UI_clarify } from '$libs/utils/ui/clarify.js';
 import { type ProjectType, projectTypeSchema } from '$types/shared/template/prjtype.js';
+import { app } from 'electron';
 import Logger from 'electron-log/main.js';
 import { ensureDir, move, pathExists, remove } from 'fs-extra';
 import { randomUUID } from 'node:crypto';
@@ -100,11 +102,13 @@ async function inspectArchive(zipPath: string): Promise<EntryInfo> {
 }
 
 /**
- * 在 knowledgeCenter.kcPath 下按 id 查找已安装目录。
- * 只扫描 kcPath（用户可写目录），不扫描资源包内置目录。
+ * 在指定根目录下按 id 查找项目类型目录。
+ * 仅识别同时存在 entry.json、type.json 且 entry.json 合法的目录。
  */
-async function findInstalledDirById(id: string): Promise<string | null> {
-    const root = knowledgeCenter.kcPath;
+async function findProjectTypeDirById(
+    root: string,
+    id: string,
+): Promise<string | null> {
     if (!(await pathExists(root))) {
         return null;
     }
@@ -118,10 +122,7 @@ async function findInstalledDirById(id: string): Promise<string | null> {
         const entryJson = join(dir, 'entry.json');
         const typeJson = join(dir, 'type.json');
 
-        if (
-            !(await pathExists(entryJson)) ||
-            !(await pathExists(typeJson))
-        ) {
+        if (!(await pathExists(entryJson)) || !(await pathExists(typeJson))) {
             continue;
         }
 
@@ -137,6 +138,14 @@ async function findInstalledDirById(id: string): Promise<string | null> {
     }
 
     return null;
+}
+
+async function refreshTemplateCache(): Promise<void> {
+    try {
+        await dataCenter.loadTplMetas(true);
+    } catch (err) {
+        Logger.warn('[ProjectType] 刷新模板缓存失败', err);
+    }
 }
 
 /**
@@ -158,7 +167,10 @@ export async function installProjectType(
     const id = assertSafeId(info.meta.id);
     const targetDir = join(knowledgeCenter.kcPath, id);
 
-    const existingDir = await findInstalledDirById(id);
+    const existingDir = await findProjectTypeDirById(
+        knowledgeCenter.kcPath,
+        id,
+    );
     const targetExists = await pathExists(targetDir);
 
     if (existingDir || targetExists) {
@@ -233,11 +245,7 @@ export async function installProjectType(
         await move(tempDir, targetDir, { overwrite: false });
         Logger.info(`[ProjectType] 已安装 ${id} -> ${targetDir}`);
 
-        try {
-            await dataCenter.loadTplMetas(true);
-        } catch (err) {
-            Logger.warn('[ProjectType] 刷新模板缓存失败', err);
-        }
+        await refreshTemplateCache();
 
         return { canceled: false, type: parsed.data };
     } catch (err) {
@@ -246,23 +254,51 @@ export async function installProjectType(
     }
 }
 
+async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
+    await remove(dir);
+    Logger.info(`[ProjectType] 已卸载 ${id} -> ${dir}`);
+    await refreshTemplateCache();
+}
+
 /**
  * 卸载项目类型。
  *
- * 只删除 kcPath 下按 id 找到的用户安装目录；内置资源包中的类型不可卸载。
+ * - kcPath 下存在目标路径时直接删除；
+ * - 否则在非开发环境中允许删除 resourcePath 下的内置类型；
+ * - 开发环境中忽略删除内置类型的请求并抛出异常，避免误删源码目录。
  */
 export async function uninstallProjectType(id: string): Promise<void> {
-    const targetDir = await findInstalledDirById(id);
-    if (!targetDir) {
-        throw new Error(`项目类型不存在或为内置类型，无法卸载: ${id}`);
+    const safeId = assertSafeId(id);
+
+    const kcTargetDir = join(knowledgeCenter.kcPath, safeId);
+    if (await pathExists(kcTargetDir)) {
+        await removeProjectTypeDir(safeId, kcTargetDir);
+        return;
     }
 
-    await remove(targetDir);
-    Logger.info(`[ProjectType] 已卸载 ${id} -> ${targetDir}`);
-
-    try {
-        await dataCenter.loadTplMetas(true);
-    } catch (err) {
-        Logger.warn('[ProjectType] 刷新模板缓存失败', err);
+    const installedDir = await findProjectTypeDirById(
+        knowledgeCenter.kcPath,
+        safeId,
+    );
+    if (installedDir) {
+        await removeProjectTypeDir(safeId, installedDir);
+        return;
     }
+
+    if (!app.isPackaged) {
+        Logger.debug(
+            `[ProjectType] 开发环境忽略卸载内置项目类型请求: ${safeId}`,
+        );
+        throwUnprocessable(`开发环境不允许卸载内置项目类型: ${safeId}`);
+    }
+
+    const resourceDir = await findProjectTypeDirById(
+        knowledgeCenter.resourcePath,
+        safeId,
+    );
+    if (!resourceDir) {
+        throwUnprocessable(`项目类型不存在: ${safeId}`);
+    }
+
+    await removeProjectTypeDir(safeId, resourceDir);
 }

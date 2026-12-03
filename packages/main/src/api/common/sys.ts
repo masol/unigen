@@ -4,6 +4,7 @@ import { throwCancel } from '$libs/utils/err.js'
 import { getBuildinPath } from '$libs/utils/sys/dir.js'
 
 import { appLife } from '$libs/utils/tapable/applife.js'
+import { getAllTaskSnapshots } from "$libs/utils/task-progress.js"
 import { WindowService } from '$libs/utils/window.js'
 import { FileFilterPreset } from '$types/shared/api/sys.js'
 import {
@@ -442,10 +443,22 @@ const streamLogs = os
 
 const bootstrapped = os
     .input(z.void())
-    .output(z.void())
+    .output(z.boolean())
     .handler(async () => {
         await appLife.bootstrapped.promise
+        return true;
     })
+
+
+const getAllTS = os
+    .input(z.void())
+    .output(z.array(
+        z.looseRecord(z.string(), z.any())
+    ))
+    .handler(async () => {
+        return getAllTaskSnapshots()
+    })
+
 
 
 export default {
@@ -461,5 +474,7 @@ export default {
     getPath,
     streamLogs,
     version,
+    // 下面两个api只用于初始化阶段，是否应该移动到startup中？
     bootstrapped,
+    getAllTS, // 获取全部任务缓冲。
 }

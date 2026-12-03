@@ -30,9 +30,10 @@ const install = os
 
 const uninstall = os
     .input(uninstallInputSchema)
-    .output(z.void())
+    .output(z.boolean())
     .handler(async ({ input }) => {
         await uninstallProjectType(input.id);
+        return true;
     });
 
 

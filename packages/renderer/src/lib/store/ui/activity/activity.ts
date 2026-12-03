@@ -8,6 +8,7 @@ import ModelCfgManager from '$lib/components/leftside/model-config/model-config.
 import SessionHeader from '$lib/components/leftside/session/session.header.svelte';
 import SessionManager from '$lib/components/leftside/session/session.list.svelte';
 import { modelConfigStore } from '$lib/store/local/model-config.store.svelte';
+import { sessionStore } from '$lib/store/local/session.store.svelte';
 import type { BlueprintFilters, ProjectActivityData } from '@app/main/types';
 import { layoutStore } from '../layout.svelte';
 import type { IValueService } from './type';
@@ -46,6 +47,9 @@ export class ProjectActivity {
             label: "会话管理",
             component: SessionManager,
             header: SessionHeader,
+            // 运行中会话数：与「对话设置」的 overrideCount badge 风格一致
+            // （同一 layoutStore 机制），数字由 activity 条目组件负责 0 隐藏与 99+ 折叠。
+            badge: () => sessionStore.runningSessionCount,
         })
         layoutStore.addActivity({
             id: "model-config",
