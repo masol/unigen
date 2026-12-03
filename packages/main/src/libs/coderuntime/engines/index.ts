@@ -30,6 +30,7 @@
 import type { CodeRuntimeEngineId } from "$types/appconfig.js";
 import type { EngineRuntimeHandler } from "../types.js";
 import { Aria2Runtime } from "./aria2.js";
+import { BashRuntime } from "./bash.js";
 import { FfmpegRuntime } from "./ffmpeg.js";
 import { NodeRuntime } from "./nodejs.js";
 import { PythonRuntime } from "./python.js";
@@ -49,6 +50,7 @@ const ENGINE_CLASS_LIST = [
     PythonRuntime,
     Aria2Runtime,
     FfmpegRuntime,
+    BashRuntime,
 ] as const;
 
 /**

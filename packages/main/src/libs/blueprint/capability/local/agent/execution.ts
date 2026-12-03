@@ -313,7 +313,7 @@ export async function executeAgent(
         onToolExecutionStart: callbacks.onToolExecutionStart,
         onToolExecutionEnd: callbacks.onToolExecutionEnd,
         onError: (ev: { error: unknown }) => {
-            const msg = `[step=${stepPath}] 内部错误: ${getErrorMessage(ev.error)}`
+            const msg = `第[${stepPath}]步时发生内部错误: ${getErrorMessage(ev.error)}`
             const from = `${compiled.name}`;
             Logger.warn(from, msg);
             ctx.prj.notify("toast", {
@@ -354,14 +354,17 @@ export async function executeAgent(
                 usage = r.usage;
                 streamSuccess = true;
             } catch (streamErr) {
-                const errMsg = `[PAC][step=${stepPath}] 流式执行失败，回退到到非流式继续执行:${getErrorMessage(streamErr)}`;
-                Logger.warn(
-                    errMsg
-                );
-                ctx.prj.notify("toast", {
-                    type: "warning",
-                    msg: truncate(errMsg, 99),
-                });
+                if (!ctx.isAborted) {
+                    const errMsg = `第[${stepPath}]步，流式执行失败，回退到到非流式继续执行:${getErrorMessage(streamErr)}`;
+                    Logger.warn(
+                        errMsg
+                    );
+                    ctx.prj.notify("toast", {
+                        type: "warning",
+                        msg: truncate(errMsg, 99),
+                        from: compiled.name
+                    });
+                }
             }
 
             if (!streamSuccess) {

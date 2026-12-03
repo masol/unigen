@@ -23,10 +23,18 @@
 //     + `tool.execute`），保证测试与正式执行完全一致；
 //   - 工具类运行时（aria2 / ffmpeg）没有“代码”概念，测试统一跑各自版本
 //     命令（见 `UTILITY_VERSION_ARGV`），由同一张表扩展；
+//   - **bash 的测试需要特殊参数**：Windows 上可执行文件是
+//     `msys2_shell.cmd`，不能直接传 `--version`，因此单独走
+//     `buildMsys2ShellArgs()` 构造与工具层一致的命令；
 //   - 所有对外暴露的 `id` 字段**必须**使用 `runtimeIdSchema`（闭集枚举），
 //     否则 renderer 侧 `CodeRuntimeEntry.info.id` 的联合类型会退化为
 //     `string`，导致严格赋值失败。
+//
+// 类型来源：`CodeRuntimeEngineId` 等联合类型统一从
+// `$types/shared/env/code-runtime.ts` 引出（经 `$types/appconfig.js` 中转的
+// 场景除外），本文件不再自行声明同义别名。
 
+import { buildMsys2ShellArgs } from "$libs/coderuntime/engines/bash.js";
 import { codeRuntimeManager } from "$libs/coderuntime/index.js";
 import { stableConfig } from "$libs/store/stable.js";
 import type {
@@ -34,6 +42,7 @@ import type {
     CodeRuntimeEngineConfig,
     CodeRuntimeEngineStatus,
 } from "$types/appconfig.js";
+import type { CodeRuntimeEngineId } from "$types/shared/env/code-runtime.js";
 import { os } from "@orpc/server";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
@@ -45,7 +54,6 @@ import {
     isCodeRuntimeId,
     runtimeIdSchema,
     type CodeRuntimeId,
-    type RuntimeId
 } from "./code.cfg.js";
 
 // ── 配置归一化 ──────────────────────────────────────────────────
@@ -215,7 +223,10 @@ function toRuntimeState(
     }
 }
 
-function toRuntimeEntry(id: RuntimeId, cfg: CodeRuntimeConfig): RuntimeEntry {
+function toRuntimeEntry(
+    id: CodeRuntimeEngineId,
+    cfg: CodeRuntimeConfig,
+): RuntimeEntry {
     const info = RUNTIME_INFO[id];
 
     // 工具类入口目前只做 UI 预留；未托管到 codeRuntimeManager 之前始终展示 disabled。
@@ -430,6 +441,26 @@ async function executeTestCode(
     id: CodeRuntimeId,
     code: string,
 ): Promise<ExecutedOutput> {
+    if (id === "bash") {
+        const runtime = await codeRuntimeManager.assertReady("bash");
+        const msysArgs = await buildMsys2ShellArgs(
+            runtime.executablePath,
+            "bash --version",
+        );
+        const args = msysArgs ?? ["--version"];
+        const result = await execa(runtime.executablePath, args, {
+            reject: false,
+            windowsHide: true,
+            timeout: 15_000,
+        });
+        return {
+            exit_code:
+                typeof result.exitCode === "number" ? result.exitCode : -1,
+            stdout: result.stdout ?? "",
+            stderr: result.stderr ?? "",
+        };
+    }
+
     const versionArgv = UTILITY_VERSION_ARGV[id];
     if (versionArgv) {
         // 工具类运行时：`code` 入参在这里不使用（UI 传的是展示用的

@@ -65,6 +65,7 @@ const codeRuntimeEnginesSchema = {
         nodejs: codeRuntimeEngineSchema,
         aria2: codeRuntimeEngineSchema,
         ffmpeg: codeRuntimeEngineSchema,
+        bash: codeRuntimeEngineSchema,
     },
 };
 
@@ -171,6 +172,7 @@ export const stableSchema: Schema<StableConfig> = {
                     nodejs: codeRuntimeEngineStatusSchema,
                     aria2: codeRuntimeEngineStatusSchema,
                     ffmpeg: codeRuntimeEngineStatusSchema,
+                    bash: codeRuntimeEngineStatusSchema,
                 },
             },
             updatedAt: { type: 'number', default: 0 },

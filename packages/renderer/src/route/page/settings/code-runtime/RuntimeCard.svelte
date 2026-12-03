@@ -32,7 +32,7 @@
     task?: TaskSnapshot;
     /** 禁用中/安装中 → 禁用按钮，避免重复触发。 */
     busy?: boolean;
-    onToggle: (enabled: boolean) => void;
+    onToggle: (enabled: boolean) => Promise<boolean>;
   };
   let { info, runtimeState, task, busy = false, onToggle }: Props = $props();
 
@@ -107,13 +107,22 @@
    * 启停一律放行：主进程的 `disableEngine` 会通过 AbortSignal 中断进行中
    * 的安装（见 manager.ts），因此不再需要在“安装中不允许停用”上做 UI
    * 拦截。`busy`（API pending）仍然禁用按钮，避免双击产生并发请求。
+   *
+   * 这里采用乐观更新：先切换 expanded，若 onToggle 返回 false（safeApi
+   * 失败，已由 safeApi 报错），再回滚到之前的状态。
    */
   function handleCheckedChange(next: boolean): void {
     if (unavailable) return;
+    const previousExpanded = expanded;
+    const previousTestResult = testResult;
     expanded = next;
-    // 启停会改变运行环境，上一次的测试结果不再有参考意义。
     testResult = null;
-    onToggle(next);
+    void onToggle(next).then((ok) => {
+      if (!ok) {
+        expanded = previousExpanded;
+        testResult = previousTestResult;
+      }
+    });
   }
 
   function toggleExpanded(): void {
@@ -269,9 +278,9 @@
         >
           <span class="shrink-0 whitespace-nowrap">{statusText}</span>
           {#if versionText}
-            <span class="min-w-0 truncate font-mono tabular-nums opacity-80"
-              >· {versionText}</span
-            >
+            <span class="min-w-0 truncate font-mono tabular-nums opacity-80">
+              · {versionText}
+            </span>
           {/if}
         </span>
       {/if}
@@ -319,7 +328,11 @@
               message={displayMessage}
             />
             <p class="text-[11px] leading-relaxed text-muted-foreground/80">
-              首次启用需要下载约 {info.approximateDownloadMB ?? "少量"} MB，请稍候。
+              {#if info.approximateDownloadMB && info.approximateDownloadMB > 0}
+                首次启用需要下载约 {info.approximateDownloadMB} MB，请稍候。
+              {:else}
+                正在准备本机运行时，请稍候。
+              {/if}
               安装过程中随时可以关闭开关取消。
             </p>
           {:else if displayStatus === "failed"}
@@ -339,7 +352,7 @@
               variant="outline"
               size="sm"
               class="rounded-lg"
-              onclick={() => onToggle(true)}
+              onclick={() => void onToggle(true)}
               disabled={busy}
             >
               重新安装

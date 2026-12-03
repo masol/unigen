@@ -40,6 +40,7 @@ export const CODE_RUNTIME_ENGINE_IDS = [
     "nodejs",
     "aria2",
     "ffmpeg",
+    "bash",
 ] as const;
 
 export type CodeRuntimeEngineId = (typeof CODE_RUNTIME_ENGINE_IDS)[number];

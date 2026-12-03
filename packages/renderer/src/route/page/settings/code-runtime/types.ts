@@ -7,7 +7,7 @@
  *   - `packages/main/src/libs/coderuntime/engines/*.reg.ts` / engines / tools；
  *   - `packages/main/src/api/common/code.cfg.ts` 中的 `RUNTIME_IDS` 与 `RUNTIME_INFO`。
  */
-export type CodeRuntimeId = 'python' | 'nodejs' | 'aria2' | 'ffmpeg';
+export type CodeRuntimeId = 'python' | 'nodejs' | 'aria2' | 'ffmpeg' | 'bash';
 
 export type CodeRuntimeStatus = 'disabled' | 'preparing' | 'ready' | 'failed';
 

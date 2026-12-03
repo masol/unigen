@@ -9,7 +9,7 @@
 // 分支链。现在映射被外置到本目录：
 //
 //   - 每个引擎一个**小文件**（`./nodejs.js` / `./python.js` /
-//     `./aria2.js` / `./ffmpeg.js`），加工具只改对应小文件；
+//     `./aria2.js` / `./ffmpeg.js` / `./bash.js`），加工具只改对应小文件；
 //   - `manager.ts` 只调用 `loadEngineTools(engineId)`，不再持有会随工具
 //     数量增长的列表；
 //   - `ENGINE_TOOL_LOADERS` 使用 `Record<CodeRuntimeEngineId, …>`：
@@ -32,6 +32,7 @@
 
 import type { CodeRuntimeEngineId } from "$types/appconfig.js";
 import { aria2Tools } from "./aria2.js";
+import { bashTools } from "./bash.js";
 import { ffmpegTools } from "./ffmpeg.js";
 import { nodejsTools } from "./nodejs.js";
 import { pythonTools } from "./python.js";
@@ -54,6 +55,7 @@ const ENGINE_TOOL_LOADERS: Record<CodeRuntimeEngineId, EngineToolLoader> = {
     python: pythonTools,
     aria2: aria2Tools,
     ffmpeg: ffmpegTools,
+    bash: bashTools,
 };
 
 /**

@@ -45,22 +45,17 @@
   async function setEnabled(
     entry: CodeRuntimeEntry,
     enabled: boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const id = entry.info.id;
-    if (pending[id]) return;
+    if (pending[id]) return false;
     pending[id] = true;
     try {
       const updated = await safeApi().code.setRuntimeEnabled({ id, enabled });
-      if (updated) {
-        entries = entries.map((row) => (row.info.id === id ? updated : row));
-      } else {
-        await load(false);
-      }
-
-      // 启 / 停两个方向都由主进程推送的 `code-runtime:<id>` 终态事件驱动
-      // 后续刷新（见下方 $effect）：启用路径覆盖安装完成与「系统运行时
-      // 已就绪」快路径，停用路径由 `codeRuntimeManager.disableEngine()`
-      // 在注销工具后发送。这里不再用定时器猜测主进程的注销时机。
+      // safeApi 不会抛异常，失败时返回 null 且已经通过 toast 报错。
+      // 此时保持原样（不修改 entries、不触发额外刷新），由本地乐观状态回滚。
+      if (!updated) return false;
+      entries = entries.map((row) => (row.info.id === id ? updated : row));
+      return true;
     } finally {
       pending[id] = false;
     }
@@ -135,7 +130,7 @@
           runtimeState={entry.state}
           task={taskProgressStore.get(taskIdOf(entry.info.id))}
           busy={Boolean(pending[entry.info.id])}
-          onToggle={(enabled) => void setEnabled(entry, enabled)}
+          onToggle={(enabled) => setEnabled(entry, enabled)}
         />
       {/each}
     </div>
