@@ -1,8 +1,8 @@
 
 import { projectManager } from '$libs/project/manager.js';
-import { WindowService } from '$libs/utils/window.js';
+import { bringWindowToFront, WindowService } from '$libs/utils/window.js';
 import { ORPCError, os } from "@orpc/server";
-import { app, BrowserWindow, dialog } from 'electron';
+import { BrowserWindow, dialog } from 'electron';
 import { z } from 'zod';
 import { RpcContext } from '../type.js';
 // import { configService } from '$libs/store/index.js';
@@ -14,34 +14,11 @@ import { projectActivityDataSchema } from '$types/shared/template/project.js';
 import { COMMON_ORPC_ERROR_DEFS } from "@orpc/client";
 // import { PrjCreator } from '$libs/project/helper/create.js';
 
-function bringWindowToTop(prj: IProjectContext): never {
+async function bringWindowToTop(prj: IProjectContext): Promise<never> {
     // if (prj.wid !== ctx.project.wid) {
     const window = BrowserWindow.fromId(prj.wid)
     if (window) {
-        const wasAlwaysOnTop = window.isAlwaysOnTop();
-        const bringToFront = () => {
-            window.show();           // 隐藏状态也能显示
-            window.maximize();
-            window.setAlwaysOnTop(true);
-            window.moveTop();
-            window.focus();
-
-            window.once('focus', () => {
-                window.setAlwaysOnTop(wasAlwaysOnTop);
-
-                if (process.platform === 'darwin') {
-                    app.dock?.show();        // 确保 Dock 图标可见（使用可选链）
-                    app.focus({ steal: true }); // 强制应用获取焦点（Electron 9.0+）
-                }
-            });
-        };
-
-        if (window.isMinimized()) {
-            window.once('restore', bringToFront);
-            window.restore();
-        } else {
-            bringToFront();
-        }
+        await bringWindowToFront(window);
     }
     throw new ORPCError(COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.message, {
         status: COMMON_ORPC_ERROR_DEFS.TOO_MANY_REQUESTS.status,
@@ -74,7 +51,7 @@ const open = os
         const ctx = context as RpcContext;
         const prj = projectManager.getByPath(pathName);
         if (prj && prj.wid >= 0) {
-            bringWindowToTop(prj)
+            await bringWindowToTop(prj)
         }
         return await ctx.project.open(pathName);
     })

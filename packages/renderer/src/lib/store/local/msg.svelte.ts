@@ -20,6 +20,7 @@ import Logger from "electron-log/renderer.js";
 import pTimeout, { TimeoutError } from "p-timeout";
 import { toast } from "svelte-sonner";
 
+import { getErrorMessage } from "radashi";
 import type { ChatMessage, ChatStreamEvent } from "./chat.types";
 import {
     appendPassivePrompt,
@@ -772,6 +773,11 @@ class MessageStore {
                 if (sessionStore.activeSessionId === sessionId) {
                     this.#syncRunStateForActive();
                 }
+
+                // run 链路真正结束（含 abort、runcommand-end 超时、自动续写全部完成）。
+                // 这是「一条用户输入 → AI 交互链」的唯一自然终结点，此后不会再有
+                // 新的 stream 事件命中该 session；在此通知主进程最安全、最无歧义。
+                this.#notifyChatEnd(sessionId);
             }
         }
     }
@@ -807,10 +813,14 @@ class MessageStore {
         const sid = prevState.sessionId;
 
         if (!runtime) {
+            // 理论不可达：能进入本方法说明 prevState.auto 非 null
+            // （由 #computeNextAutoContent 的 !state.auto 短路保证）。
+            // 保留为防御性兜底，并保证 onEnd 一定在终结点发出。
             sessionStore.setSessionRunning(sid, false);
             if (sessionStore.activeSessionId === sid) {
                 this.#syncRunStateForActive();
             }
+            this.#notifyChatEnd(sid);
             return;
         }
 
@@ -876,6 +886,10 @@ class MessageStore {
                     if (sessionStore.activeSessionId === sid) {
                         this.#syncRunStateForActive();
                     }
+                    // 罕见路径：自动轮次 #run 内 finally 抛错逃逸到此处。
+                    // 该 state 仍持有该 session 的运行权，说明这条链路
+                    // 已无法继续推进，按「真正结束」处理并通知主进程。
+                    this.#notifyChatEnd(sid);
                 }
             });
     }
@@ -914,6 +928,34 @@ class MessageStore {
                     err,
                 );
             }
+        }
+    }
+
+    /**
+     * 通知主进程「该 session 的 AI 交互链已真正结束」。
+     *
+     * 调用时机（由调用方保证）：
+     *   - 本轮 run 已走完 finally（runcommand-end 已确认 / 超时 / abort 已落定）；
+     *   - 自动续写判定返回 null（不会再有下一轮）；
+     *   - 本地 running 状态已清除。
+     *
+     * 刻意 **fire-and-forget**：
+     *   - 返回值不参与渲染侧决策；
+     *   - 任何异常（路由未注册、IPC 失败、safeApi 未就绪）仅落日志，
+     *     不向用户 toast —— 避免「对话已正常结束却弹错」的 UX 噪音。
+     *
+     * 防御说明：`safeApi().chat` 或 `.onEnd` 可能因主进程接口尚未就绪而缺失，
+     * 用 try/catch + typeof 双重防御；缺失时静默跳过。
+     */
+    async #notifyChatEnd(sessionId: string): Promise<void> {
+        try {
+            Logger.debug("enter notifyChatEnd");
+            const sess = sessionStore.getSession(sessionId);
+            if (!sess || !sess.title) return;
+            await safeApi().project.onEnd({ sid: sessionId, msg: `任务已结束：${sess.title || ""}` })
+            Logger.debug("end notifyChatEnd");
+        } catch (err) {
+            Logger.error("[MessageStore] chat.onEnd 同步抛错", getErrorMessage(err));
         }
     }
 

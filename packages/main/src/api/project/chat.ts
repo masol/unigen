@@ -1,13 +1,54 @@
-
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { ProjectDbKeys } from "$libs/utils/db/dbkeys.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import { bringWindowToFront } from "$libs/utils/window.js";
 import { chatMessageSchema, chatSessionSchema, listMessagesParamsSchema, listSessionsParamsSchema, newChatMessageSchema } from "$types/shared/api/chat.js";
 import { os } from "@orpc/server";
+import { BrowserWindow, Notification } from 'electron';
+import Logger from "electron-log/main.js";
+import pingmeup from 'pingmeup';
 import { z } from 'zod';
 import { RpcContext } from '../type.js';
 
 // 任务参考图相关： @todo: 这属于video专有，应该使用tapable(hookable)将其改为插件实现！
+
+// ---------------------------------------------------------------------------
+// 通知路径选择
+//
+// pingmeup 的 host window 在 Wayland / WSLg（无 compositor）下无法可靠工作：
+// README「Platform support」只说 "attempt the overlay anyway"，实测在 WSLg 下
+// 会触发 X connection error，进而带走主进程。即使 fallbackToNative: true，
+// pingmeup 内部在 Wayland 上仍会触碰窗口相关逻辑，风险无法消除。
+//
+// 因此**在调用层直接决策**：
+//   - Wayland / 无 compositor → Electron 原生 Notification（走 D-Bus，整 body 可点）
+//   - 其它环境               → pingmeup toast（动画/主题/点击自动消失）
+// 这样 Wayland 下完全不会实例化 pingmeup host window，X 连接问题不可能被它触发。
+//
+// 判断采用两级：
+//   1) 环境变量硬判（XDG_SESSION_TYPE / WAYLAND_DISPLAY）——不依赖 pingmeup 探测
+//   2) pingmeup.platformInfo()——覆盖 X11 无 compositor 等无法用环变数判断的场景
+// 任一命中即走原生；探测抛错也保守走原生（宁可少一层动画，不要崩主进程）。
+// ---------------------------------------------------------------------------
+function shouldUseNativeNotification(): boolean {
+    if (process.platform !== 'linux') return false;
+
+    // 硬判断 1：Wayland 会话
+    if (process.env.XDG_SESSION_TYPE === 'wayland') return true;
+    if (process.env.WAYLAND_DISPLAY) return true;
+
+    // 硬判断 2：pingmeup 自身探测（覆盖 X11 无 compositor）
+    try {
+        const info = pingmeup.platformInfo();
+        if (info.wayland === true) return true;
+        if (info.transparency === false) return true;
+    } catch {
+        // 探测失败时保守走原生，避免"探测崩 → 通知路径崩 → 主进程崩"的连锁
+        return true;
+    }
+
+    return false;
+}
 
 const listSessions = os
     .input(listSessionsParamsSchema.optional())
@@ -43,8 +84,6 @@ const listSessions = os
         }
     });
 
-
-
 const deleteSession = os
     .input(z.string())
     .output(z.void())
@@ -53,7 +92,6 @@ const deleteSession = os
         const prjdb = PrjDB.ensure(ctx.project);
         prjdb.deleteSession(input);
     });
-
 
 const createSession = os
     .input(z.void())
@@ -70,7 +108,6 @@ const createSession = os
         return sess;
     });
 
-
 const updateSessionExtra = os
     .input(z.object({
         id: z.string(),
@@ -84,7 +121,6 @@ const updateSessionExtra = os
         return true;
     });
 
-
 const updateSessTitle = os
     .input(z.object({
         id: z.string(),
@@ -97,8 +133,6 @@ const updateSessTitle = os
         prjdb.updateSessionTitle(input.id, input.title);
     });
 
-
-
 const listMessage = os
     .input(listMessagesParamsSchema)
     .output(z.array(chatMessageSchema))
@@ -109,7 +143,6 @@ const listMessage = os
         return result;
     });
 
-
 const deleteMessage = os
     .input(z.string())
     .output(z.void())
@@ -118,8 +151,6 @@ const deleteMessage = os
         const prjdb = PrjDB.ensure(ctx.project);
         prjdb.deleteMessage(input);
     });
-
-
 
 const deleteMessagesAfter = os
     .input(z.object({
@@ -136,8 +167,6 @@ const deleteMessagesAfter = os
             prjdb.deleteMessagesAfter(input.sid, input.fromTs);
         }
     });
-
-
 
 const newMessage = os
     .input(newChatMessageSchema)
@@ -162,13 +191,120 @@ const pinSession = os
         return result;
     });
 
-
 const getReqModels = os
     .input(z.void())
     .output(z.array(z.string()))
     .handler(async ({ context }) => {
         const ctx = context as RpcContext;
         return ctx.project.agent?.getReqModels() ?? []
+    });
+
+/**
+ * 任务结束通知。
+ *
+ * 双路径：
+ *   - **Wayland / 无 compositor** → Electron 原生 Notification：
+ *     走 D-Bus，整 body 可点，最稳；不触碰 pingmeup 的 host window。
+ *   - **其它环境**（Windows / macOS / X11 有 compositor） → pingmeup toast：
+ *     动画、主题跟随、点击后自动消失。不用 actions 变体——避免 host window 的
+ *     额外复杂度，语义改成"整卡片点击 = 立即查看"，与原生路径一致。
+ *
+ * pingmeup 路径若抛错（peer 版本/安装异常等），onEnd 内立即降级到原生 Notification，
+ * 保证"任务结束"这个信息不丢。
+ *
+ * 返回值语义与旧实现一致：仅在"项目窗口存在、通知已发出"时返回 true。
+ */
+const onEnd = os
+    .input(z.object({
+        sid: z.string(),
+        msg: z.string()
+    }))
+    .output(z.boolean())
+    .handler(async ({ input, context }) => {
+        const ctx = context as RpcContext;
+        const window = BrowserWindow.fromId(ctx.project.wid);
+        if (!window || window.isDestroyed()) {
+            // 极端时序：主窗口已关、任务结束回调才到。没有可聚焦的目标，跳过通知。
+            Logger.debug('[chat:onEnd] 项目窗口不存在/已销毁，跳过通知');
+            return false;
+        }
+
+        if (window.isFocused()) {
+            Logger.debug("focused!!")
+        }
+
+        const title = `项目${ctx.project.path}`;
+        const body = input.msg || "...";
+
+        // 一次性 flag：防 onClick 与原生 click 在高频触发下重复执行（如用户
+        // 双击、系统重复触发 click 事件）。语义上"返回窗口"无需幂等，但
+        // bringWindowToFront 反复调用会有视觉抖动。
+        let handled = false;
+        const handleView = async (): Promise<void> => {
+            if (handled) return;
+            handled = true;
+            try {
+                await bringWindowToFront(window);
+            } catch (err) {
+                // 通知弹出后用户通过其它途径关闭了主窗口——bring 无意义。
+                Logger.warn('[chat:onEnd] 聚焦项目窗口失败（窗口可能已关闭）:', err);
+            }
+        };
+
+        // --------------------------------------------------------------
+        // 路径 A：原生 Notification
+        // --------------------------------------------------------------
+        const sendViaNative = (): boolean => {
+            try {
+                const notification = new Notification({ title, body });
+                // 原生通知的整个 body 就是可点击的（D-Bus / GNOME / KDE 均如此），
+                // 无需 actions 按钮。
+                notification.on('click', () => { void handleView(); });
+                notification.show();
+                Logger.debug('[chat:onEnd] 已通过原生 Notification 发送');
+                return true;
+            } catch (err) {
+                Logger.error('[chat:onEnd] 原生 Notification 发送失败:', err);
+                return false;
+            }
+        };
+
+        if (shouldUseNativeNotification()) {
+            return sendViaNative();
+        }
+
+        // --------------------------------------------------------------
+        // 路径 B：pingmeup toast
+        // --------------------------------------------------------------
+        let notifyId: string | undefined;
+        try {
+            notifyId = pingmeup.notify({
+                title,
+                body,
+                // toast 变体（默认）。不写 variant 亦可；显式写出以示"不是 actions"。
+                variant: 'toast',
+                type: 'success',
+                // 8s 比默认 5s 略长，给"任务结束"足够反应时间又不至于挡屏。
+                duration: 8000,
+                onClick: () => {
+                    void handleView();
+                    // 用户已"消费"这条通知，主动关闭，避免挂到 8s 结束。
+                    if (notifyId) {
+                        try {
+                            pingmeup.dismiss(notifyId);
+                        } catch {
+                            // dismiss 幂等，失败无害。
+                        }
+                    }
+                },
+            });
+            Logger.debug('[chat:onEnd] 已通过 pingmeup 发送');
+            return true;
+        } catch (err) {
+            Logger.error('[chat:onEnd] pingmeup 通知失败，降级为原生 Notification:', err);
+            // 保底：pingmeup 不可用时退回原生，通知不丢。
+            return sendViaNative();
+        }
     });
 
 export default {
@@ -183,4 +319,5 @@ export default {
     deleteMessagesAfter,
     newMessage,
     getReqModels,
+    onEnd,
 }

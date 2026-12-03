@@ -72,6 +72,7 @@
     "mitt": "^3.0.1",
     "p-map": "^7.1.1",
     "p-timeout": "^8.1.0",
+    "pingmeup": "^2.0.3",
     "quick-lru": "^5.1.1",
     "radashi": "^13.1.1",
     "remark-parse": "^11.0.0",

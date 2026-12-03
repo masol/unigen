@@ -7,12 +7,30 @@ import ModelCfgManager from '$lib/components/leftside/model-config/model-config.
 
 import SessionHeader from '$lib/components/leftside/session/session.header.svelte';
 import SessionManager from '$lib/components/leftside/session/session.list.svelte';
+import { configStore } from '$lib/store/config.svelte';
 import { modelConfigStore } from '$lib/store/local/model-config.store.svelte';
 import { sessionStore } from '$lib/store/local/session.store.svelte';
 import type { BlueprintFilters, ProjectActivityData } from '@app/main/types';
 import { layoutStore } from '../layout.svelte';
 import type { IValueService } from './type';
 import { ValueService } from './value-service.svelte';
+
+/**
+ * 左侧 Activity 与命令 ID 的映射。
+ *
+ * 这里不直接写死到 label 里，而是通过 getter 在读取 label 时动态查询
+ * KeybindConfig，从而在用户修改快捷键后，tooltip 能跟随更新。
+ */
+const ACTIVITY_HOTKEY_COMMANDS = {
+    'session-manager': 'appearance.showSession',
+    'model-config': 'appearance.showModelConfig',
+    'pac-editor': 'appearance.showPacEditor',
+} as const;
+
+function activityLabelWithHotkey(label: string, commandId: string): string {
+    const hotkey = configStore.keybinding.getHotkeyForCommand(commandId);
+    return hotkey ? `${label} (${hotkey})` : label;
+}
 
 /**
  * 项目级活动容器。
@@ -43,13 +61,15 @@ export class ProjectActivity {
     readonly mediaFields: string[];
 
     /**
-     * 为项目区添加内建activity.
+     * 为项目区添加内建 activity。
      */
     private addInternalActivity() {
         layoutStore.addActivity({
             id: "session-manager",
             icon: "IconMessageChatbot",
-            label: "会话管理",
+            get label() {
+                return activityLabelWithHotkey("会话管理", ACTIVITY_HOTKEY_COMMANDS["session-manager"]);
+            },
             component: SessionManager,
             header: SessionHeader,
             // 运行中会话数：与「对话设置」的 overrideCount badge 风格一致
@@ -59,7 +79,9 @@ export class ProjectActivity {
         layoutStore.addActivity({
             id: "model-config",
             icon: "IconMessageCircleCog",
-            label: "对话设置",
+            get label() {
+                return activityLabelWithHotkey("对话设置", ACTIVITY_HOTKEY_COMMANDS["model-config"]);
+            },
             component: ModelCfgManager,
             header: ModelCfgHeader,
             badge: () => modelConfigStore.overrideCount,
@@ -67,7 +89,9 @@ export class ProjectActivity {
         layoutStore.addActivity({
             id: "pac-editor",
             icon: "IconListDetails",
-            label: "AI的工作指南",
+            get label() {
+                return activityLabelWithHotkey("AI的工作指南", ACTIVITY_HOTKEY_COMMANDS["pac-editor"]);
+            },
             component: PacExplorerBody,
             header: PacExplorerHeader,
         })

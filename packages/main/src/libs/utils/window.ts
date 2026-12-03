@@ -1,6 +1,6 @@
 import { AppInitConfig } from "$types/AppInitConfig.js";
 import { WindowEventPayload, WindowEventType } from "$types/shared/rpcevt.js";
-import { BrowserWindow, Rectangle, nativeTheme, screen } from "electron";
+import { BrowserWindow, Rectangle, app, nativeTheme, screen } from "electron";
 import Logger from "electron-log/main.js";
 import { RpcContext } from "../../api/type.js";
 import { notify } from "./rpcevt.js";
@@ -18,6 +18,69 @@ function isVisibleOnAnyDisplay(bounds: Rectangle): boolean {
       bounds.y > area.y + area.height
     );
   });
+}
+
+/**
+ * 将窗口带到前台（显示、最大化、置顶、聚焦），
+ * 并在拿到焦点后恢复原来的 alwaysOnTop 状态。
+ * @param {Electron.BrowserWindow} win
+ * @returns {Promise<void>}
+ */
+export async function bringWindowToFront(win: BrowserWindow): Promise<void> {
+  if (!win || win.isDestroyed()) return;
+
+  const wasAlwaysOnTop = win.isAlwaysOnTop();
+
+  // 把 focus + 收尾逻辑封装成 Promise
+  const focusAndFinalize = () =>
+    new Promise((resolve) => {
+      win.show();                  // 隐藏状态也能显示
+      win.maximize();
+      win.setAlwaysOnTop(true);
+      win.moveTop();
+      win.focus();
+
+      let done = false;
+      let timer: NodeJS.Timeout | null = null;
+
+      const finalize = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+
+        win.setAlwaysOnTop(wasAlwaysOnTop);
+
+        if (process.platform === 'darwin') {
+          app.dock?.show();             // 确保 Dock 图标可见（可选链）
+          app.focus({ steal: true });   // 强制应用获取焦点（Electron 9.0+）
+        }
+
+        resolve(true);
+      };
+
+      // 关键：如果窗口已经是 focused 状态，once('focus') 不会再触发
+      if (win.isFocused()) {
+        finalize();
+        return;
+      }
+
+      win.once('focus', finalize);
+
+      // 兜底：某些平台/时序下 focus 可能不触发，避免永远挂起
+      timer = setTimeout(finalize, 900);
+    });
+
+  // 先等最小化恢复完成，再做前台操作
+  if (win.isMinimized()) {
+    await new Promise((resolve) => {
+      win.once('restore', () => {
+        resolve(true)
+      });
+      win.restore();
+    });
+  }
+
+  await focusAndFinalize();
 }
 
 // ─── 每窗口 reveal 状态 ─────────────────────────────────────────

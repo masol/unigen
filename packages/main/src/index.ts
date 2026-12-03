@@ -10,6 +10,7 @@ import { allowExternalUrls } from './modules/ExternalUrls.js';
 import { hardwareAccelerationMode } from './modules/HardwareAccelerationModule.js';
 import { loggerModule } from './modules/LoggerModule.js';
 import { orpcModule } from './modules/OrpcModule.js';
+import { pingMeUpModule } from './modules/PingMeUpModule.js';
 import { protocalModule, registerSchemes } from './modules/ProtocalModule.js';
 import { disallowMultipleAppInstance } from './modules/SingleInstanceApp.js';
 import { splashScreenModule } from './modules/SplashScreenModule.js';
@@ -74,6 +75,10 @@ export async function initApp(initConfig: AppInitConfig) {
       .init(protocalModule())
       .init(hardwareAccelerationMode())
       .init(createWindowManagerModule({ initConfig, openDevTools: import.meta.env.DEV }))
+      // pingmeup 初始化紧邻 WindowManager：两者都是"用户可见的 UI 能力"，
+      // 且 terminateAppOnLastWindowClose 依赖 pingmeup 已初始化这一前置事实
+      // （见 ApplicationTerminatorOnLastWindowClose 顶部说明）。
+      .init(pingMeUpModule())
       .init(terminateAppOnLastWindowClose())
       .init(autoUpdater())
       // Install DevTools extension if needed

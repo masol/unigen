@@ -78,6 +78,10 @@ class SessionStore {
     get isCreating() { return this.#isCreating }
     get isDeleting() { return this.#isDeleting }
     get isUpdating() { return this.#isUpdating }
+    /** 按 id 获取会话；不存在时返回 undefined。返回的是深层代理，调用方可直接读字段 */
+    getSession(id: string): ChatSession | undefined {
+        return this.#sessions.find((s) => s.id === id)
+    }
 
     // ── 派生状态 ──
 
