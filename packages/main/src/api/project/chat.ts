@@ -6,6 +6,7 @@ import { chatMessageSchema, chatSessionSchema, listMessagesParamsSchema, listSes
 import { os } from "@orpc/server";
 import { BrowserWindow, Notification } from 'electron';
 import Logger from "electron-log/main.js";
+import pTimeout from 'p-timeout';
 import pingmeup from 'pingmeup';
 import { z } from 'zod';
 import { RpcContext } from '../type.js';
@@ -209,18 +210,25 @@ const getReqModels = os
  *     动画、主题跟随、点击后自动消失。不用 actions 变体——避免 host window 的
  *     额外复杂度，语义改成"整卡片点击 = 立即查看"，与原生路径一致。
  *
- * pingmeup 路径若抛错（peer 版本/安装异常等），onEnd 内立即降级到原生 Notification，
+ * pingmeup 路径若抛错（peer 版本/安装异常等），立即降级到原生 Notification，
  * 保证"任务结束"这个信息不丢。
  *
- * 返回值语义与旧实现一致：仅在"项目窗口存在、通知已发出"时返回 true。
+ * 返回值语义：
+ *   - `true`  —— 用户点击了通知（窗口聚焦动作会在此之后异步执行）
+ *   - `false` —— 没有可通知的窗口 / 当前已是聚焦的激活 session /
+ *                用户未点击（通知超时或被关闭）/ 通知发送失败
+ *
+ * 注意：此 handler 会最长等待一个通知周期（约 8.5s）后才返回 `false`，
+ * 调用方需要把它当作"用户响应"来 await，而不是"通知已发出"。
  */
 const onEnd = os
     .input(z.object({
         sid: z.string(),
-        msg: z.string()
+        msg: z.string(),
+        current: z.boolean(), // 指示 sid 是否是当前激活 session。如果是且聚焦，则不通知用户。
     }))
     .output(z.boolean())
-    .handler(async ({ input, context }) => {
+    .handler(async ({ input, context }): Promise<boolean> => {
         const ctx = context as RpcContext;
         const window = BrowserWindow.fromId(ctx.project.wid);
         if (!window || window.isDestroyed()) {
@@ -229,82 +237,103 @@ const onEnd = os
             return false;
         }
 
-        if (window.isFocused()) {
-            Logger.debug("focused!!")
+        if (input.current && window.isFocused()) {
+            // Logger.debug('current && focused!!');
+            return false;
         }
 
         const title = `项目${ctx.project.path}`;
-        const body = input.msg || "...";
+        const body = input.msg || '...';
 
-        // 一次性 flag：防 onClick 与原生 click 在高频触发下重复执行（如用户
-        // 双击、系统重复触发 click 事件）。语义上"返回窗口"无需幂等，但
-        // bringWindowToFront 反复调用会有视觉抖动。
-        let handled = false;
-        const handleView = async (): Promise<void> => {
-            if (handled) return;
-            handled = true;
-            try {
-                await bringWindowToFront(window);
-            } catch (err) {
-                // 通知弹出后用户通过其它途径关闭了主窗口——bring 无意义。
-                Logger.warn('[chat:onEnd] 聚焦项目窗口失败（窗口可能已关闭）:', err);
+        // toast 默认 8s；原生通知的兜底窗口略长一点，避免点击落在边界外。
+        const TOAST_DURATION_MS = 8000;
+        const TIMEOUT_MS = TOAST_DURATION_MS + 500;
+
+        // 构造一个「用户响应」Promise：
+        //   click  → resolve(true)  （先异步聚焦窗口，再落定）
+        //   close  → resolve(false) （用户主动关掉通知）
+        // 超时兜底交给 pTimeout，无需手写 timer / settled。
+        const waitForUser = new Promise<boolean>((resolve) => {
+            let resolved = false;
+            const settle = (value: boolean) => {
+                if (resolved) return;
+                resolved = true;
+                resolve(value);
+            };
+
+            // 防抖：双击 / 系统重复 click 只聚焦一次，避免窗口抖动。
+            let focused = false;
+            const onUserClick = () => {
+                if (!focused) {
+                    focused = true;
+                    bringWindowToFront(window).catch((err) => {
+                        // 通知弹出后用户可能通过其它途径关闭了主窗口——bring 无意义。
+                        Logger.warn('[chat:onEnd] 聚焦项目窗口失败（窗口可能已关闭）:', err);
+                    });
+                }
+                settle(true);
+            };
+
+            // ----------------------------------------------------------
+            // 路径 A：原生 Notification
+            // ----------------------------------------------------------
+            const sendViaNative = (): void => {
+                try {
+                    const notification = new Notification({ title, body });
+                    // 原生通知的整个 body 就是可点击的（D-Bus / GNOME / KDE 均如此），
+                    // 无需 actions 按钮。
+                    notification.on('click', onUserClick);
+                    // 用户主动关闭 / 系统清理通知 → 未点击。
+                    notification.on('close', () => settle(false));
+                    notification.show();
+                    Logger.debug('[chat:onEnd] 已通过原生 Notification 发送');
+                } catch (err) {
+                    Logger.error('[chat:onEnd] 原生 Notification 发送失败:', err);
+                    settle(false);
+                }
+            };
+
+            if (shouldUseNativeNotification()) {
+                sendViaNative();
+                return;
             }
-        };
 
-        // --------------------------------------------------------------
-        // 路径 A：原生 Notification
-        // --------------------------------------------------------------
-        const sendViaNative = (): boolean => {
+            // ----------------------------------------------------------
+            // 路径 B：pingmeup toast
+            // ----------------------------------------------------------
+            let notifyId: string | undefined;
             try {
-                const notification = new Notification({ title, body });
-                // 原生通知的整个 body 就是可点击的（D-Bus / GNOME / KDE 均如此），
-                // 无需 actions 按钮。
-                notification.on('click', () => { void handleView(); });
-                notification.show();
-                Logger.debug('[chat:onEnd] 已通过原生 Notification 发送');
-                return true;
-            } catch (err) {
-                Logger.error('[chat:onEnd] 原生 Notification 发送失败:', err);
-                return false;
-            }
-        };
-
-        if (shouldUseNativeNotification()) {
-            return sendViaNative();
-        }
-
-        // --------------------------------------------------------------
-        // 路径 B：pingmeup toast
-        // --------------------------------------------------------------
-        let notifyId: string | undefined;
-        try {
-            notifyId = pingmeup.notify({
-                title,
-                body,
-                // toast 变体（默认）。不写 variant 亦可；显式写出以示"不是 actions"。
-                variant: 'toast',
-                type: 'success',
-                // 8s 比默认 5s 略长，给"任务结束"足够反应时间又不至于挡屏。
-                duration: 8000,
-                onClick: () => {
-                    void handleView();
-                    // 用户已"消费"这条通知，主动关闭，避免挂到 8s 结束。
-                    if (notifyId) {
-                        try {
-                            pingmeup.dismiss(notifyId);
-                        } catch {
-                            // dismiss 幂等，失败无害。
+                notifyId = pingmeup.notify({
+                    title,
+                    body,
+                    variant: 'toast',
+                    type: 'success',
+                    duration: TOAST_DURATION_MS,
+                    onClick: () => {
+                        // 先落定结果，再 dismiss，避免 dismiss 触发关闭事件竞争。
+                        onUserClick();
+                        if (notifyId) {
+                            try {
+                                pingmeup.dismiss(notifyId);
+                            } catch {
+                                // dismiss 幂等，失败无害。
+                            }
                         }
-                    }
-                },
-            });
-            Logger.debug('[chat:onEnd] 已通过 pingmeup 发送');
-            return true;
-        } catch (err) {
-            Logger.error('[chat:onEnd] pingmeup 通知失败，降级为原生 Notification:', err);
-            // 保底：pingmeup 不可用时退回原生，通知不丢。
-            return sendViaNative();
-        }
+                    },
+                });
+            } catch (err) {
+                Logger.error('[chat:onEnd] pingmeup 通知失败，降级为原生 Notification:', err);
+                // 保底：pingmeup 不可用时退回原生，通知不丢。
+                sendViaNative();
+            }
+        });
+
+        // 超时兜底：保证 RPC 不悬挂，超时视为「未点击」。
+        // 注：超时后若用户仍点击通知，onClick 依然会异步聚焦窗口，只是结果已固化为 false。
+        return pTimeout(waitForUser, {
+            milliseconds: TIMEOUT_MS,
+            fallback: () => false,
+        });
     });
 
 export default {

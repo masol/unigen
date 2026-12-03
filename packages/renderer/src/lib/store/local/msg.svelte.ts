@@ -952,7 +952,10 @@ class MessageStore {
             Logger.debug("enter notifyChatEnd");
             const sess = sessionStore.getSession(sessionId);
             if (!sess || !sess.title) return;
-            await safeApi().project.onEnd({ sid: sessionId, msg: `任务已结束：${sess.title || ""}` })
+            const doSwitch = await safeApi().project.onEnd({ sid: sessionId, msg: `任务已结束：${sess.title || ""}`, current: sessionId === sessionStore.activeSessionId });
+            if (doSwitch === true) {
+                await sessionStore.setActiveSession(sessionId);
+            }
             Logger.debug("end notifyChatEnd");
         } catch (err) {
             Logger.error("[MessageStore] chat.onEnd 同步抛错", getErrorMessage(err));
