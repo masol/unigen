@@ -51,8 +51,7 @@ export default defineConfig({
 
     rollupOptions: {
       external: [
-        "@app/main",
-        "@iconify-json/twemoji/icons.json",
+        "@app/main"
       ],
       output: {
         // 文件名添加 hash：文件变化才更新，静态资源强缓存
