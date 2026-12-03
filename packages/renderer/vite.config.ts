@@ -33,6 +33,7 @@ export default defineConfig({
       "shiki",
       "@shikijs/monaco",
       'monaco-editor/esm/vs/editor/editor.worker',
+      '@iconify-json/twemoji',
     ],
   },
   build: {
