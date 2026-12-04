@@ -134,7 +134,10 @@ export class PACFunctor implements ICapaFunctor {
 
     constructor(
         readonly type: string,
-        /** 入口文件相对项目根的分段路径；必须显式传入，不提供默认入口。 */
+        /**
+         * 入口文件分段路径。默认相对项目根；调用 compile(prj, pacRoot) 传入 pacRoot 时，
+         * 相对 pacRoot。必须显式传入，不提供默认入口。
+         */
         private entry: string[],
         /**
          * 是否以根 agent 身份运行。默认 true（与当前行为一致）。
@@ -177,12 +180,21 @@ export class PACFunctor implements ICapaFunctor {
 
     /**
      * 编译入口。entry 为定位入口文件的分段路径。
-     * - ready:    幂等返回
+     *
+     * pacRoot 可选：
+     * - 未提供：entry 相对项目根，沿用原有 prj.getPath 行为；
+     * - 提供：entry / userTemplatePath / 子 agent 等 PAC 定义文件统一以 pacRoot 为根解析，
+     *   支持全局命令、项目外 PAC 目录、Windows 跨磁盘等场景。
+     *
+     * pacRoot 只影响编译期定位 PAC 定义文件。
+     *
+     * 状态机：
+     * - ready:     幂等返回
      * - compiling: 返回同一 Promise
-     * - failed:   清空状态后重试
-     * - idle:     开始编译
+     * - failed:    清空状态后重试
+     * - idle:      开始编译
      */
-    compile(prj: IProjectContext): Promise<void> {
+    compile(prj: IProjectContext, pacRoot?: string): Promise<void> {
         switch (this.status) {
             case "ready":
                 return Promise.resolve();
@@ -198,7 +210,7 @@ export class PACFunctor implements ICapaFunctor {
                 break;
         }
 
-        this.inflight = this.doCompile(prj, this.entry);
+        this.inflight = this.doCompile(prj, this.entry, pacRoot);
         return this.inflight;
     }
 
@@ -206,7 +218,11 @@ export class PACFunctor implements ICapaFunctor {
         return this.status === "ready" && this.agent !== null;
     }
 
-    private async doCompile(prj: IProjectContext, entry: string[]): Promise<void> {
+    private async doCompile(
+        prj: IProjectContext,
+        entry: string[],
+        pacRoot?: string,
+    ): Promise<void> {
         this.status = "compiling";
         this.compileError = null;
 
@@ -214,7 +230,13 @@ export class PACFunctor implements ICapaFunctor {
         let nextError: string | null = null;
 
         try {
-            const compiled = await compilePacAgent(this.type, entry, undefined, prj);
+            const compiled = await compilePacAgent(
+                this.type,
+                entry,
+                undefined,
+                prj,
+                pacRoot,
+            );
             nextAgent = new PacAgent(compiled, this.isRootAgent);
 
             Logger.debug(

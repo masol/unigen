@@ -1,7 +1,6 @@
 import { RunnerContext } from "$libs/blueprint/context.js";
 import { CmdRunner } from "$libs/blueprint/runner/index.js";
-import { Cmd } from "$libs/cmd/index.js";
-import { CmdsDirName, MetaDirname } from "$libs/const.js";
+import { dropProjectCmd, projectCmd } from "$libs/cmd/pool.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
@@ -42,9 +41,6 @@ export class PrjRunner extends BaseProjectController {
     static readonly serviceKey = Symbol.for('project.controller.PrjRunner');
     #cmdRunners = new Map<number, ActiveCmd>();
     #unregisterBeforeQuit: (() => void) | null = null;
-
-    /** 项目级命令池；懒创建，close() 清空后下次 getCmd() 会按新项目路径重建。 */
-    #cmd: Cmd | null = null;
 
     constructor(ctx: IProjectContext) {
         super(ctx)
@@ -137,19 +133,16 @@ export class PrjRunner extends BaseProjectController {
     }
 
     /**
-     * 获取项目级 Cmd 实例（懒创建）。
+     * 获取项目级命令池（懒创建，按项目根路径缓存于 libs/cmd/pool）。
+     *
+     * 池的持有者下沉到 libs/cmd/pool，是为了让命令执行器
+     * （libs/cmd/executor）能共享同一个实例，而不必反向 import 本文件
+     * （那会与 blueprint/runner/index 形成静态循环依赖）。
      *
      * 项目未打开（ctx.path 为空）时返回 null，调用方需自行处理。
      */
-    getCmd(): Cmd | null {
-        if (!this.ctx.path) return null;
-        if (!this.#cmd) {
-            this.#cmd = new Cmd({
-                roots: [this.ctx.getPath([MetaDirname, CmdsDirName])],
-                isGlobal: false,
-            });
-        }
-        return this.#cmd;
+    getCmd() {
+        return projectCmd(this.ctx);
     }
 
     /**
@@ -175,9 +168,9 @@ export class PrjRunner extends BaseProjectController {
         if (!ok) {
             Logger.warn('[PrjRunner] close: forceQuit 超时，部分命令仍在后台收尾。');
         }
-        // 丢弃项目级命令缓存；下次 getCmd() 会按新项目路径重建
-        this.#cmd?.clear();
-        this.#cmd = null;
+        // 丢弃项目级命令池（含扫描缓存），并通过 pool 的钩子级联清理命令编译产物；
+        // 下次 getCmd() 会按新项目路径重建。
+        dropProjectCmd(this.ctx.path);
     }
 
     async runCommand(command: RunnerParam, fnReport: ((evt: ChatStreamEvent) => void) | null, signal?: AbortSignal | null): Promise<void> {

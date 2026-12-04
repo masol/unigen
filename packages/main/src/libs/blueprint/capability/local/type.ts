@@ -156,9 +156,15 @@ export interface CompiledPacAgent {
     /** 集中处理后的运行配置,见 settings.ts */
     settings: ResolvedSettings;
 
-    /** 当前 agent 源文件所在目录相对项目根的分段路径 */
+    /**
+     * 当前 agent 源文件所在目录，相对项目根（未提供 pacRoot）
+     * 或 pacRoot（提供 pacRoot）的分段路径。
+     */
     base: string[];
-    /** PAC 根目录相对项目根的分段路径 */
+    /**
+     * PAC 根目录，相对项目根（未提供 pacRoot）
+     * 或 pacRoot（提供 pacRoot）的分段路径。
+     */
     rootBase: string[];
     sourcePath: string;
 }
@@ -171,10 +177,20 @@ export interface CompiledPacAgent {
 export interface CompileCache {
     compiled: Map<string, CompiledPacAgent>;
     compiling: Set<string>;
-    /** PAC 根目录相对项目根的分段路径 */
+    /**
+     * PAC 根目录，相对项目根（未提供 pacRoot）
+     * 或 pacRoot（提供 pacRoot）的分段路径。
+     */
     rootBase: string[];
-    /** 顶层入口文件相对项目根的分段路径，用于识别"根 agent" */
+    /** 顶层入口文件相对同一根的分段路径，用于识别"根 agent" */
     rootEntry?: string[];
+    /**
+     * 可选 PAC 源文件根目录。
+     *
+     * 提供时，编译期通过 getPacFile 以该目录为根定位 PAC 定义文件；
+     * 不提供时沿用 prj.getPath。
+     */
+    pacRoot?: string;
 }
 
 /** Agent 运行时接口,与 BaseAgent 对齐 */

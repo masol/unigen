@@ -14,7 +14,7 @@ export const chatCommandBaseSchema = z.object({
     /** 命令说明文本（允许为空，缺省为 ""）。 */
     desc: z.string().default(""),
     //是否为开发专用命令。
-    dev: z.boolean().default(false)
+    dev: z.boolean().default(false).optional()
 });
 
 export type ChatCommandBase = z.infer<typeof chatCommandBaseSchema>;

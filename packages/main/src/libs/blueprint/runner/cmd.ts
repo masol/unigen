@@ -1,6 +1,7 @@
 // packages/main/src/libs/blueprint/runner/cmd.ts
 
 import { parseCommandWithBody } from "$libs/blueprint/cmd-parse.js";
+import { runExternalCmd } from "$libs/cmd/executor.js";
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
 import { ProjectDbKeys } from '$libs/utils/db/dbkeys.js';
 import { throwNotfound, throwPrecondition } from '$libs/utils/err.js';
@@ -74,6 +75,31 @@ export class CmdRunner extends BaseRunner {
     }
 
     /**
+     * default 分支的执行顺序（外部命令目录优先于 entry_xxx）：
+     *
+     *   1. 项目级命令池（.meta/cmds/<dir>）；
+     *   2. 全局命令池（resource / userData 下的 cmds）；
+     *   3. entry_xxx 指向的能力；
+     *   4. 项目默认 Agent。
+     *
+     * 命中外部命令时由 libs/cmd/executor 懒编译并以其 PACFunctor 执行，
+     * 返回该命令 Agent 的最终 message；未命中（null）才继续回落。
+     *
+     * 注意：命中即执行——即便执行结果为空串也不再回落，避免"明明调用了命令
+     * 却走了闲聊兜底"的语义混淆。
+     */
+    private async runExternalCmdOrFallback(ctx: IRunnerContext): Promise<string> {
+        const name = ctx.cmd.command?.trim() ?? "";
+        if (name) {
+            const result = await runExternalCmd(name, ctx);
+            if (result !== null) {
+                return result;
+            }
+        }
+        return await this.runEntryOrFallback(ctx);
+    }
+
+    /**
      * 分遣内部子命令。
      * 返回值约定：
      *   - `run` / `default`（入口 cap）：返回被调能力的最终 message；
@@ -106,7 +132,7 @@ export class CmdRunner extends BaseRunner {
                 await delay(10000, ctx.signal);
                 return "";
             default:
-                return await this.runEntryOrFallback(ctx);
+                return await this.runExternalCmdOrFallback(ctx);
         }
     }
 

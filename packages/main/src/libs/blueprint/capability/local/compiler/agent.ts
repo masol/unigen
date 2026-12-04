@@ -50,7 +50,7 @@ async function compileOne(
     prj: IProjectContext,
 ): Promise<CompiledPacAgent> {
     // Stage 1: 定位并读取源文件、抽取 front matter。
-    const sourcePath = getAbsPath(prj, sourceSegments);
+    const sourcePath = getAbsPath(prj, sourceSegments, cc.pacRoot);
     const { fm, body } = await extractFrontMatter(sourcePath);
 
     const isRoot = !!cc.rootEntry && sameSegments(sourceSegments, cc.rootEntry);
@@ -114,6 +114,7 @@ async function compileOne(
         sourcePath,
         taken,
         compileSubAgent,
+        cc.pacRoot,
     );
 
     // Stage 5: 工具目录。
@@ -124,7 +125,14 @@ async function compileOne(
         template: userTemplate,
         extraDefaults: utExtraDefaults,
         source: userTemplateSource,
-    } = await resolveUserTemplate(fm, cc.rootBase, prj, base, sourcePath);
+    } = await resolveUserTemplate(
+        fm,
+        cc.rootBase,
+        prj,
+        base,
+        sourcePath,
+        cc.pacRoot,
+    );
 
     const mainDefaults = resolveOwnDefaults(fm);
     for (const k of Object.keys(utExtraDefaults)) {

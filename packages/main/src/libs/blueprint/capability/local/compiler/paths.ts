@@ -1,6 +1,7 @@
 import type { IProjectContext } from "$libs/project/type.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
+import path from "node:path";
 import type { CompileCache } from "../type.js";
 
 function sanitizeToolKey(name: string): string {
@@ -49,8 +50,32 @@ function ensureInsideRoot(rootBase: string[], full: string[], original: string):
     }
 }
 
-export function getAbsPath(prj: IProjectContext, segments: string[]): string {
-    const abs = prj.getPath(segments);
+/**
+ * 将 PAC 相对分段路径解析为绝对路径。
+ *
+ * - pacRoot 未提供：沿用 prj.getPath，保持既有行为；
+ * - pacRoot 提供：以 pacRoot 为根拼接，支持 PAC 源文件位于项目外 / 跨磁盘。
+ *
+ * 该函数只用于定位 PAC 定义文件（agent md / userTemplate / 子 agent 等）。
+ * 运行期项目文件路径仍应通过 prj.getPath 解析。
+ */
+export function getPacFile(
+    prj: IProjectContext,
+    segments: string[],
+    pacRoot?: string,
+): string | undefined {
+    if (pacRoot) {
+        return path.resolve(path.join(pacRoot, ...segments));
+    }
+    return prj.getPath(segments);
+}
+
+export function getAbsPath(
+    prj: IProjectContext,
+    segments: string[],
+    pacRoot?: string,
+): string {
+    const abs = getPacFile(prj, segments, pacRoot);
     if (!abs) {
         throwPrecondition(`[PAC] 无法解析路径: ${segments.join("/")}`);
     }
@@ -93,7 +118,8 @@ function resolveSegments(
 }
 
 /**
- * 解析相对路径文件。只通过 prj.getPath 获取绝对路径，不检查存在。
+ * 解析相对路径文件。未提供 pacRoot 时通过 prj.getPath 获取绝对路径；
+ * 提供 pacRoot 时通过 getPacFile 以 pacRoot 为根解析。
  */
 export function resolveProjectPath(
     prj: IProjectContext,
@@ -101,10 +127,11 @@ export function resolveProjectPath(
     currentBase: string[],
     p: string,
     ext: string | null = ".md",
+    pacRoot?: string,
 ): { abs: string; segments: string[]; base: string[] } {
     const segments = resolveSegments(rootBase, currentBase, p, ext);
     return {
-        abs: getAbsPath(prj, segments),
+        abs: getAbsPath(prj, segments, pacRoot),
         segments,
         base: segments.slice(0, -1),
     };
@@ -115,10 +142,11 @@ export function resolveProjectDir(
     rootBase: string[],
     currentBase: string[],
     p: string,
+    pacRoot?: string,
 ): { abs: string; segments: string[] } {
     const segments = resolveSegments(rootBase, currentBase, p, null);
     return {
-        abs: getAbsPath(prj, segments),
+        abs: getAbsPath(prj, segments, pacRoot),
         segments,
     };
 }
@@ -126,8 +154,15 @@ export function resolveProjectDir(
 export function createCompileCache(
     rootBase: string[],
     rootEntry?: string[],
+    pacRoot?: string,
 ): CompileCache {
-    return { compiled: new Map(), compiling: new Set(), rootBase, rootEntry };
+    return {
+        compiled: new Map(),
+        compiling: new Set(),
+        rootBase,
+        rootEntry,
+        pacRoot,
+    };
 }
 
 /** 由 rootBase + 文件分段路径生成稳定 agent id(用作 HistoryStore 的子键) */

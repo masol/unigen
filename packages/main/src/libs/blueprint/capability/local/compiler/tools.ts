@@ -54,6 +54,7 @@ export async function loadToolRefs(
     sourcePath: string,
     taken: Set<string>,
     compileSubAgent: CompileSubAgent,
+    pacRoot?: string,
 ): Promise<ToolRef[]> {
     const refs: ToolRef[] = [];
     const failed: string[] = [];
@@ -62,7 +63,14 @@ export async function loadToolRefs(
         Logger.debug("cfg", cfg)
         try {
             if (cfg.type === "agent") {
-                const resolved = resolveProjectPath(prj, rootBase, currentBase, cfg.path, ".md");
+                const resolved = resolveProjectPath(
+                    prj,
+                    rootBase,
+                    currentBase,
+                    cfg.path,
+                    ".md",
+                    pacRoot,
+                );
                 const sub = await compileSubAgent(resolved.segments);
                 const key = uniqueKey(cfg.alias ?? sub.name, taken);
                 taken.add(key);

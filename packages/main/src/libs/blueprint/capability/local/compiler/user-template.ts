@@ -29,6 +29,7 @@ export async function resolveUserTemplate(
     prj: IProjectContext,
     currentBase: string[],
     sourcePath: string,
+    pacRoot?: string,
 ): Promise<ResolvedUserTemplate> {
     const inline = fm.userTemplate;
     const path = fm.userTemplatePath;
@@ -51,7 +52,14 @@ export async function resolveUserTemplate(
     }
 
     if (hasPath) {
-        const resolved = resolveProjectPath(prj, rootBase, currentBase, path as string, ".md");
+        const resolved = resolveProjectPath(
+            prj,
+            rootBase,
+            currentBase,
+            path as string,
+            ".md",
+            pacRoot,
+        );
         let raw: string;
         try {
             raw = await fs.readFile(resolved.abs, "utf-8");
