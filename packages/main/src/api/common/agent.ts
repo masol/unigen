@@ -1,5 +1,5 @@
 // packages/main/src/api/common/agent.ts
-// packages/main/src/api/common/agent.ts
+import { globalCmd } from '$libs/cmd/index.js';
 import { installKnowledgeBase as installKnowledgeBaseFromSource } from "$libs/loader/kb/install.js";
 import {
     deleteKnowledgeBase as deleteKnowledgeBaseFromLoader,
@@ -13,6 +13,8 @@ import {
 } from '$libs/loader/mcp/config-io.js';
 import { installSkill as installSkillFromSource } from "$libs/loader/skill/install.js";
 import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/uninstall.js";
+import { PrjRunner } from '$libs/project/controllers/runner.js';
+import type { ProjectContainer } from '$libs/project/project.js';
 import {
     openGlobalSearch,
     type SkillRow,
@@ -37,6 +39,12 @@ import {
     type BuiltinTool,
     type ToolSearchItem,
 } from "$types/shared/api/agent.js";
+import {
+    getCmdsInputSchema,
+    getCmdsOutputSchema,
+    type ChatCommand,
+    type ChatCommandBase,
+} from "$types/shared/api/cmds.js";
 import {
     knowledgeBaseDeleteInputSchema,
     knowledgeBaseDeleteOutputSchema,
@@ -155,6 +163,30 @@ function toKnowledgeBaseSearchItem(
         title: row.title,
         source: row.source,
     };
+}
+
+/** ChatCommand 派生全类 -> 基类（跨进程 DTO）。 */
+function toCommandBase(cmd: ChatCommand): ChatCommandBase {
+    return {
+        id: cmd.id,
+        label: cmd.label,
+        desc: cmd.desc,
+        dev: cmd.dev
+    };
+}
+
+/**
+ * 从 RpcContext 解析当前窗口对应的项目容器。
+ *
+ * ⚠️ 这里做出一个**最小假设**：`RpcContext` 暴露 `prj` 字段（指向
+ * `ProjectContainer`）。如果实际实现是通过 `wid` + `ProjectManager`
+ * 查找项目容器，请把本函数体改为对应逻辑；若 ctx 完全不含项目信息，
+ * 更合理的做法是把 `scope: 'project'` 下沉到项目级 RPC 路由。
+ */
+function resolveProjectFromContext(context: unknown): ProjectContainer | null {
+    if (!context || typeof context !== "object") return null;
+    const prj = (context as { prj?: ProjectContainer }).prj;
+    return prj ?? null;
 }
 
 const searchTools = os
@@ -540,6 +572,40 @@ const exportMcpServerConfig = os
         };
     });
 
+/**
+ * 获取命令清单。
+ *
+ * - `scope: 'global'`：系统/全局命令，来自 `<userData|resources>/data/cmds`；
+ * - `scope: 'project'`：项目级命令，来自 `<project>/meta/cmds`；
+ *   需要当前窗口已打开项目，否则返回空数组。
+ *
+ * 返回基类（不含 path / isGlobal）。
+ */
+const getCmds = os
+    .input(getCmdsInputSchema)
+    .output(getCmdsOutputSchema)
+    .handler(async ({ input, context }) => {
+        if (input.scope === 'global') {
+            if (!globalCmd.ready) {
+                await globalCmd.init();
+            }
+            const commands = await globalCmd.get().getCommands();
+            return { items: commands.map(toCommandBase) };
+        }
+
+        // scope === 'project'
+        const prj = resolveProjectFromContext(context);
+        if (!prj || !prj.path) {
+            return { items: [] };
+        }
+        const runner = prj.getService(PrjRunner);
+        if (!runner) {
+            return { items: [] };
+        }
+        const commands = await runner.getCommands();
+        return { items: commands.map(toCommandBase) };
+    });
+
 export default {
     searchTools,
     loadBuildin,
@@ -553,4 +619,5 @@ export default {
     installKnowledgeBase,
     importMcpConfig,
     exportMcpServerConfig,
+    getCmds,
 };

@@ -106,6 +106,30 @@ class DataCenter {
     }
 
     /**
+     * 按优先级查找 data 目录下的某个文件的**绝对路径**：
+     *   - userData/data 优先；
+     *   - resources/data 兜底；
+     *   - 两者都不存在时返回 null。
+     *
+     * 与 readFile 的区别：只做存在性检查并返回路径，不读内容，避免大文件浪费。
+     * 供 `$libs/cmd` 之类的"按优先级加载、后者覆盖前者"场景使用。
+     */
+    public async getFile(...subPaths: string[]): Promise<string | null> {
+        // 顺序即优先级：userData 高，resource 低
+        const candidates: string[] = [
+            join(this.dataPath, ...subPaths),
+            join(this.resourcePath, ...subPaths),
+        ];
+
+        for (const fullPath of candidates) {
+            if (await pathExists(fullPath)) {
+                return fullPath;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 加载模板元信息（ProjectType）。
      *
      * 现在从 KnowledgeCenter 的插件系统中加载，

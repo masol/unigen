@@ -1,9 +1,12 @@
 import { RunnerContext } from "$libs/blueprint/context.js";
 import { CmdRunner } from "$libs/blueprint/runner/index.js";
+import { Cmd } from "$libs/cmd/index.js";
+import { CmdsDirName, MetaDirname } from "$libs/const.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ChatStreamEvent, RunnerParam } from "$types/index.js";
+import type { ChatCommand } from "$types/shared/api/cmds.js";
 import { AsyncLocalStorage } from "async_hooks";
 import Logger from "electron-log/main.js";
 import pTimeout from "p-timeout";
@@ -40,6 +43,9 @@ export class PrjRunner extends BaseProjectController {
     #cmdRunners = new Map<number, ActiveCmd>();
     #unregisterBeforeQuit: (() => void) | null = null;
 
+    /** 项目级命令池；懒创建，close() 清空后下次 getCmd() 会按新项目路径重建。 */
+    #cmd: Cmd | null = null;
+
     constructor(ctx: IProjectContext) {
         super(ctx)
         // 通过 tapPromise 注册，保存 unregister 函数以便任务级注销
@@ -70,6 +76,9 @@ export class PrjRunner extends BaseProjectController {
 
     /**
      * 任务销毁时调用，注销 beforeQuit 钩子，释放内存。
+     *
+     * 与 close() 的区别：dispose() 在容器真正销毁时调用，释放全部资源；
+     * close() 只清空"上一项目"的数据，保留跨项目存在的钩子。
      */
     dispose(): void {
         this.#unregisterBeforeQuit?.();
@@ -125,6 +134,50 @@ export class PrjRunner extends BaseProjectController {
         }
 
         return await this.waitFinish(timeoutMs);
+    }
+
+    /**
+     * 获取项目级 Cmd 实例（懒创建）。
+     *
+     * 项目未打开（ctx.path 为空）时返回 null，调用方需自行处理。
+     */
+    getCmd(): Cmd | null {
+        if (!this.ctx.path) return null;
+        if (!this.#cmd) {
+            this.#cmd = new Cmd({
+                roots: [this.ctx.getPath([MetaDirname, CmdsDirName])],
+                isGlobal: false,
+            });
+        }
+        return this.#cmd;
+    }
+
+    /**
+     * 便捷访问：获取项目级命令列表；项目未打开时返回空数组。
+     *
+     * @param force 为 true 时强制重扫磁盘
+     */
+    async getCommands(force = false): Promise<ChatCommand[]> {
+        const cmd = this.getCmd();
+        if (!cmd) return [];
+        return cmd.getCommands(force);
+    }
+
+    /**
+     * 关闭项目时调用：清空运行任务与项目级命令缓存。
+     *
+     * 与 dispose() 的区别：
+     * - close() 只清空"上一项目"数据，保留跨项目存在的资源（beforeQuit 钩子）；
+     * - dispose() 在容器真正销毁时调用，释放全部资源。
+     */
+    async close(): Promise<void> {
+        const ok = await this.forceQuit();
+        if (!ok) {
+            Logger.warn('[PrjRunner] close: forceQuit 超时，部分命令仍在后台收尾。');
+        }
+        // 丢弃项目级命令缓存；下次 getCmd() 会按新项目路径重建
+        this.#cmd?.clear();
+        this.#cmd = null;
     }
 
     async runCommand(command: RunnerParam, fnReport: ((evt: ChatStreamEvent) => void) | null, signal?: AbortSignal | null): Promise<void> {

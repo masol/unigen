@@ -1,7 +1,6 @@
 // 轻量DI容器，未使用轻量DI框架(如awilix)，因为其还是太重，本DI不涉及外部扩展代码的问题。
 
 import { PACFunctor } from "$libs/blueprint/capability/local/index.js";
-import type { ICapaFunctor } from "$libs/blueprint/capability/type.js";
 import { AgentDirName, CmdsDirName, KcDirName, MetaDirname, SkillsDirName } from "$libs/const.js";
 import { configService } from "$libs/store/index.js";
 import { secondConfig } from "$libs/store/second.js";
@@ -100,15 +99,6 @@ export class ProjectContainer implements IProjectContext {
         });
         this.#compilePromise = compilePromise;
         return compilePromise;
-    }
-
-    getCmd(cmdName: string): ICapaFunctor | null {
-        void (cmdName);
-        return null;
-    }
-
-    async reloadCmd(cmdName?: string): Promise<void> {
-        void (cmdName);
     }
 
     // 1. 严格限制 Map 的键只能是符合约束的构造函数，值是对应的实例

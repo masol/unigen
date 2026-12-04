@@ -1,5 +1,6 @@
 // packages/main/src/modules/UnigenModule.ts
 import { intereg } from '$libs/blueprint/index.js';
+import { globalCmd } from '$libs/cmd/index.js';
 import { codeRuntimeManager } from '$libs/coderuntime/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
 import { mcpRoute } from '$libs/mcp/index.js';
@@ -128,7 +129,7 @@ class UnigenModule implements AppModule {
         report(
             STARTUP_TASK_ID,
             "search-sync",
-            "正在同步系统索引与工具注册表...",
+            "正在同步系统索引、工具注册表与命令索引...",
             40,
         );
         const searchDb = getGlobalSearchDB();
@@ -136,11 +137,14 @@ class UnigenModule implements AppModule {
             searchDb.syncSystemKC(),
             searchDb.syncSystemSkills(),
             syncToolsToSearchDB(),
+            // 全局命令池初始化：扫描 <userData|resources>/data/cmds。
+            // 与检索同步并行；若扫描失败不影响整体启动（Cmd 内部已兜底单目录/单文件错误）。
+            globalCmd.init(),
         ])
         report(
             STARTUP_TASK_ID,
             "search-sync",
-            "系统索引与工具注册表同步完成",
+            "系统索引、工具注册表与命令索引同步完成",
             55,
         );
 

@@ -2,7 +2,7 @@
 import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
 import { contextInfoTool } from "./tools/context/info.js";
-import { runCapTool } from "./tools/context/run.js";
+import { runAgentTool } from "./tools/context/run.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
 import { copyTool } from "./tools/fs/copy.js";
 import { diffTool } from "./tools/fs/diff.js";
@@ -61,7 +61,7 @@ export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
         createCodeCapTool,
         // 上下文（新增）
         contextInfoTool,
-        runCapTool,
+        runAgentTool,
     ] as ToolDefinition<unknown, unknown>[];
 }
 

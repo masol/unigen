@@ -1,19 +1,15 @@
 // packages/renderer/src/lib/store/local/commands.store.svelte.ts
 import { configStore } from "$lib/store/config.svelte";
+import { safeApi } from "$lib/utils/api";
 import { hooks } from "$lib/utils/hook";
+import type { ChatCommandBase as ChatCommand } from "@app/main/types";
 import { default as log } from "electron-log/renderer";
 
-export type ChatCommand = {
-    id: string;
-    /** 插入到输入框的文本前缀，例如 "/translate" */
-    label: string;
-    desc: string;
-};
-
-const COMMON_COMMANDS: ChatCommand[] = [
+const BUILTIN_COMMANDS: ChatCommand[] = [
     {
         id: '导出项目类型',
         label: '/export',
+        dev: true,
         desc: `将工作指南导出为项目类型，支持如下参数:
 
 --dir=<路径>    指定源目录（缺省为 meta）。目录内容将作为 pac/ 打包。
@@ -27,11 +23,11 @@ const COMMON_COMMANDS: ChatCommand[] = [
 
 注意：默认不附带任何 存储 内容；--entry / --res / --cap / --metag 需显式开启以追加导出。`,
     },
-];
-
-const DEV_COMMANDS: ChatCommand[] = [
     {
-        id: "plan", label: "/plan", desc: `给出输入/输出(如从剧本生成视频)，规划工作流。支持如下参数：
+        id: "plan",
+        label: "/plan",
+        dev: true,
+        desc: `给出输入/输出(如从剧本生成视频)，规划工作流。支持如下参数：
 --cap: 指定根能力，而不是当前项目类型。new或uuid,new表示新建。
 --rounds: 最大轮次，默认6.
 --expand-depth: 最大展开的层级，默认6.
@@ -40,29 +36,44 @@ const DEV_COMMANDS: ChatCommand[] = [
 --no-codegen: 规划完毕即退出，不执行代码生成。可设置为true或on,默认off。
 ` },
     {
-        id: "aigc", label: "/aigc", desc: `执行指定的AGIC,测试并验证当前配置:
+        id: "aigc",
+        label: "/aigc",
+        dev: true,
+        desc: `执行指定的AGIC,测试并验证当前配置:
 --type: text|image|video|tts|asr|bgm|mt
 --size: 1024x1024  指定生成图像尺寸  480p 指定生成视频尺寸。
 --duration: 1 指定生成视频/音频时长，单位秒。
 ` },
     {
-        id: "run", label: "/run", desc: `执行指定ID的capa，默认直接执行当前任务的入口：
+        id: "run",
+        label: "/run",
+        dev: true,
+        desc: `执行指定ID的capa，默认直接执行当前任务的入口：
 --plan: 执行规划结果.
 --cap: 执行指定的能力.
 ` },
     {
-        id: "prism", label: "/prism", desc: `使用prism方法回答你的问题--无上下文，支持如下参数：
+        id: "prism",
+        dev: true,
+        label: "/prism",
+        desc: `使用prism方法回答你的问题--无上下文，支持如下参数：
 --facets: 最大视角数，默认5.
 --rounds: 最大轮次，默认2.
 --kind:   日志中的名称。
 ` },
     {
-        id: "preprism", label: "/preprism", desc: `使用preprism方法回答你的问题--无上下文，支持如下参数：
+        id: "preprism",
+        dev: true,
+        label: "/preprism",
+        desc: `使用preprism方法回答你的问题--无上下文，支持如下参数：
 --facets: 最大维度数，默认5.
 --kind:   日志中的名称。`},
-    { id: "clear", label: "/clear", desc: "清空当前对话记录" },
     {
-        id: "kv", label: "/kv", desc: `维护项目术语表，支持如下参数:
+        id: "clear",
+        dev: true, label: "/clear", desc: "清空当前对话记录"
+    },
+    {
+        id: "kv", dev: true, label: "/kv", desc: `维护项目术语表，支持如下参数:
 --rm pattern: 删除pattern通配符的全部key.
 --ls pattern: 列出pattern通配符的全部key.
 ` },
@@ -82,6 +93,9 @@ export function filterCommands(
 }
 
 class CommandsStore {
+    /** 全局/系统级命令（来自 API `scope: 'global'`） */
+    #globalCommands = $state<ChatCommand[]>([]);
+    /** 项目级命令（来自 API `scope: 'project'`） */
     #projectCommands = $state<ChatCommand[]>([]);
     #isLoading = $state(false);
     #error = $state<string | null>(null);
@@ -98,30 +112,59 @@ class CommandsStore {
     get error() { return this.#error; }
 
     /**
-     * 当前可用命令：
-     * - showDevUI 为 true 时合并开发命令与项目命令；
-     * - 否则仅返回当前项目类型加载到的命令。
+     * 当前可用命令（用于 UI 展示与过滤）。
+     * 顺序：项目级 ≻ 全局 ≻ 内置。
+     * 非 DevUI 模式下会过滤掉所有 `dev: true` 的命令。
      */
-    readonly commands = $derived.by((): ChatCommand[] =>
-        this.getAvailableCommands(),
-    );
+    readonly commands = $derived.by((): ChatCommand[] => this.getAvailableCommands());
 
     readonly hasCommands = $derived(this.commands.length > 0);
 
     private getAvailableCommands(): ChatCommand[] {
-        return configStore.showDevUI
-            ? [...this.#projectCommands, ...COMMON_COMMANDS, ...DEV_COMMANDS]
-            : [...this.#projectCommands, ...COMMON_COMMANDS];
+        const all: ChatCommand[] = [
+            ...this.#projectCommands,
+            ...this.#globalCommands,
+            ...BUILTIN_COMMANDS,
+        ];
+        return configStore.showDevUI ? all : all.filter((c) => !c.dev);
     }
 
+    /**
+     * 初始化：拉取系统/全局命令。
+     *
+     * 由应用启动时调用一次；幂等（重复调用仅刷新全局命令，不清空项目级命令）。
+     * 若全局命令拉取失败，只清空全局命令并记录错误，不影响其它状态。
+     */
+    async init(): Promise<void> {
+        try {
+            const res = await safeApi().agent.getCmds({ scope: "global" });
+            this.#globalCommands = res.items;
+            log.info(
+                `[CommandsStore] loaded ${res.items.length} global commands`,
+            );
+        } catch (err) {
+            this.#globalCommands = [];
+            log.error("[CommandsStore] init() failed", err);
+        }
+    }
+
+    /**
+     * 加载/刷新项目级命令。
+     *
+     * 先清空上一项目的命令，避免切换/拉取失败时残留；
+     * 再向主进程请求最新项目级命令，失败不抛出（转存到 #error）。
+     */
     private async reload(): Promise<void> {
+        // 清空上一项目残留
+        this.#projectCommands = [];
         this.#isLoading = true;
         this.#error = null;
 
         try {
-            this.#projectCommands = await this.loadAvailableCommands();
+            const res = await safeApi().agent.getCmds({ scope: "project" });
+            this.#projectCommands = res.items;
             log.info(
-                `[CommandsStore] loaded ${this.#projectCommands.length} project commands`,
+                `[CommandsStore] loaded ${res.items.length} project commands`,
             );
         } catch (err) {
             this.#projectCommands = [];
@@ -130,11 +173,6 @@ class CommandsStore {
         } finally {
             this.#isLoading = false;
         }
-    }
-
-    /** 预留：按当前项目类型加载可用命令；暂时返回空数组。 */
-    private async loadAvailableCommands(): Promise<ChatCommand[]> {
-        return [];
     }
 }
 

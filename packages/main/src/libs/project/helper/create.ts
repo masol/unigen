@@ -10,6 +10,7 @@ import { emptyDir } from "fs-extra";
 import { ProjectDbKeys } from "../../utils/db/dbkeys.js";
 import { PrjDB } from "../controllers/drizzle/index.js";
 import { LanceDB } from "../controllers/lance/index.js";
+import { PrjRunner } from "../controllers/runner.js";
 import { IProjectContext } from "../type.js";
 
 
@@ -38,6 +39,12 @@ export async function closeProject(prj: IProjectContext): Promise<void> {
     pdb.close();
     const lance = LanceDB.ensure(prj);
     lance.close();
+    // 1) 先关闭 runner：终止运行中命令 + 清空项目级命令缓存。
+    //    runner 是跨项目持久存在的，close() 只清数据、保留 beforeQuit 钩子。
+    const runner = PrjRunner.ensure(prj);
+    if (runner) {
+        await runner.close();
+    }
 }
 
 
