@@ -1,6 +1,6 @@
 ---
 name: pac-agent-authoring
-description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段（name、description、inputs/outputs、tools、skills、knowledgeBases、useTemplate、history、maxSteps 等）、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/history/fullHistory/input/tool/setting helper、子 agent 挂载、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper，或要求按 PAC 说明书生成/检查 .md agent 时加载。
+description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段（name、description、inputs/outputs、tools、skills、knowledgeBases、useTemplate、history、maxSteps 等）、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/history/fullHistory/input/tool/setting/isTruthyFlag helper、子 agent 挂载、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper、isTruthyFlag，或要求按 PAC 说明书生成/检查 .md agent 时加载。
 ---
 
 # PAC 定义文件说明书
@@ -142,23 +142,28 @@ audience: 技术团队 # ← 非保留字段（自定义）
 
 ## 4. Handlebars Helper 完整清单
 
-每次渲染时由 `template.ts` 通过闭包注入，按 run / 按 agent 隔离。
+分两类：
 
-| Helper         | 语法                                                                          | 返回值             | 用途                                                                             |
-| -------------- | ----------------------------------------------------------------------------- | ------------------ | -------------------------------------------------------------------------------- |
-| `input`        | `{{{input}}}`                                                                 | `string`           | 用户当前录入（结构化 inputs 序列化为 JSON，或根 agent 的 `ctx.cmd.body`）        |
-| `storage`      | `{{{storage "key"}}}`<br>`{{{storage "key" "fallback"}}}`                     | `JsonValue`        | 读 PrjDB KV 存储；缺失时回退 `setDefault` → fallback → 空串。**key 是 bare-key** |
-| `fileContent`  | `{{{fileContent "path"}}}`                                                    | `string`           | 读文件为 UTF-8；失败时**错误信息串**替换该处，不中断渲染。见 §4.3                |
-| `skillContent` | `{{{skillContent "skill-id"}}}`<br>`{{{skillContent "skill-id" "path"}}}`     | `string`           | 把 Skill 正文 / 扩展文件直接注入提示词。见 §4.4                                  |
-| `history`      | `{{{history}}}`<br>`{{{history "root"}}}`<br>`{{{history "<sub-agent-id>"}}}` | `ModelMessage[]`   | 见 §4.1                                                                          |
-| `fullHistory`  | `{{{fullHistory}}}`<br>`{{{fullHistory "root"}}}`                             | `ModelMessage[]`   | 从 PrjDB 读全量历史，assistant 内容替换为 transcript。见 §4.2                    |
-| `tool`         | `{{{tool}}}`                                                                  | `string`           | 编译期生成的工具目录（描述 / 参数 / 返回要点），供 LLM 阅读                      |
-| `setting`      | `{{setting.maxSteps}}`（路径访问）<br>`{{#with setting}}...{{/with}}`         | `ResolvedSettings` | 当前 agent 归一化后的运行设置对象（§2.5 各字段）                                 |
+- `input` / `storage` / `fileContent` / `skillContent` / `history` / `fullHistory` / `tool` / `setting` 由 `template.ts` 每次渲染时通过闭包注入，**按 run / 按 agent 隔离**；
+- `isTruthyFlag` 注册在 Handlebars 全局（`local/helpers.ts`），**对所有模板可见**，不依赖运行期 ctx / state / compiled。
+
+| Helper         | 语法                                                                          | 返回值             | 用途                                                                                                                                                |
+| -------------- | ----------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `input`        | `{{{input}}}`                                                                 | `string`           | 用户当前录入（结构化 inputs 序列化为 JSON，或根 agent 的 `ctx.cmd.body`）                                                                           |
+| `storage`      | `{{{storage "key"}}}`<br>`{{{storage "key" "fallback"}}}`                     | `JsonValue`        | 读 PrjDB KV 存储；缺失时回退 `setDefault` → fallback → 空串。**key 是 bare-key**                                                                    |
+| `fileContent`  | `{{{fileContent "path"}}}`                                                    | `string`           | 读文件为 UTF-8；失败时**错误信息串**替换该处，不中断渲染。见 §4.3                                                                                   |
+| `skillContent` | `{{{skillContent "skill-id"}}}`<br>`{{{skillContent "skill-id" "path"}}}`     | `string`           | 把 Skill 正文 / 扩展文件直接注入提示词。见 §4.4                                                                                                     |
+| `history`      | `{{{history}}}`<br>`{{{history "root"}}}`<br>`{{{history "<sub-agent-id>"}}}` | `ModelMessage[]`   | 见 §4.1                                                                                                                                             |
+| `fullHistory`  | `{{{fullHistory}}}`<br>`{{{fullHistory "root"}}}`                             | `ModelMessage[]`   | 从 PrjDB 读全量历史，assistant 内容替换为 transcript。见 §4.2                                                                                       |
+| `tool`         | `{{{tool}}}`                                                                  | `string`           | 编译期生成的工具目录（描述 / 参数 / 返回要点），供 LLM 阅读                                                                                         |
+| `setting`      | `{{setting.maxSteps}}`（路径访问）<br>`{{#with setting}}...{{/with}}`         | `ResolvedSettings` | 当前 agent 归一化后的运行设置对象（§2.5 各字段）                                                                                                    |
+| `isTruthyFlag` | `{{{isTruthyFlag value}}}`<br>`{{#if (isTruthyFlag x)}}`                      | `boolean`          | 严格布尔归一化（见 §4.5）：`"true"` / `"yes"` / 非 0 数字 / boolean true → `true`；`"false"` / `"no"` / `0` / 空串 / `null` / `undefined` → `false` |
 
 **关键区别**：
 
 - `input` / `history`（无参）/ `fullHistory`（无参）/ `tool` / `setting` 这些**无参 helper** 的值**同时**被预计算并放入 context 根，因此既能以 helper 语法调用，也能直接路径访问。写 `{{setting.maxSteps}}` 与 `{{#with setting}}{{maxSteps}}{{/with}}` 效果一致。
 - `storage` / `fileContent` / `skillContent` 是**纯 helper**，没有 context 兜底。它们必须按 helper 语法使用（带参形式 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}`）。**不要**写 `{{storage}}` 期望它返回什么——无参时抛错并渲染为空串。
+- `isTruthyFlag` 是**全局纯函数 helper**（注册在 Handlebars 全局，非按 run 注入；见 §4.5）。没有 context 兜底：必须通过 helper 语法调用（`{{#if (isTruthyFlag x)}}` / `{{#if (isTruthyFlag (storage "k"))}}`）。`{{#if isTruthyFlag}}`（无括号）走路径查找，**不会**调用 helper。
 
 ### 4.1 `history` 的三种 scope
 
@@ -282,6 +287,46 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 # 可选的其他 Skill（按需加载） 如需处理参考文献格式，可用 `load_locskill` 加载 `skill:citation-style`。
 ```
 
+### 4.5 `isTruthyFlag`：严格布尔归一化
+
+用于把"值可能是 boolean / 数字 / 字符串"的输入归一化为严格布尔。**典型场景：判断 `storage` 中持久化的开关。**
+
+`storage` 写入的布尔常以字符串 `"true"` / `"false"` 落盘。`{{#if (storage "flag")}}` 会把 `"false"` 判为 truthy（非空字符串），从而误判为"功能开启"。改用 `isTruthyFlag` 归一化：
+
+```hbs
+{{#if (isTruthyFlag (storage "feature_flag"))}}
+  ...功能开启分支...
+{{else}}
+  ...功能关闭分支...
+{{/if}}
+```
+
+**归一化规则**（按优先级）：
+
+1. `boolean` → 原样返回；
+2. `number` → `值 !== 0`（`0` 为 false，其余为 true）；
+3. `string` → 去首尾空白 + 忽略大小写：
+   - `"true"` / `"yes"` → `true`（优先匹配）；
+   - `"false"` / `"no"` → `false`；
+   - 其他非空字符串 → `true`（遵循 JS「非空字符串为 truthy」的默认）；
+   - 空字符串 → `false`；
+4. `null` / `undefined` → `false`；
+5. `object` / `array` / `function` → `true`（JS 默认 truthiness）。
+
+**判断"真假" vs 判断"是否提供"**：
+
+- 判断"开关是否开启"（如 `storage` 里持久化的 `enable_xxx`）→ 用 `isTruthyFlag`；
+- 判断"字段是否有值 / 是否提供"（如 `inputs.draft` 是否传了草稿）→ 用 `{{#if inputs.draft}}`（JS truthiness 即可，"空字符串"和"未提供"都视为无值）。
+
+**不要**：
+
+- ❌ `{{#if (storage "flag")}}` —— 字符串 `"false"` 会误判为真；
+- ❌ `{{#compare (storage "flag") "true"}}` / 字符串比较 —— 大小写 / 空白差异会漏判；
+- ❌ `{{#if storage.flag}}` —— `storage` 是 helper，不是 context 对象，路径访问拿不到值；
+- ✅ `{{#if (isTruthyFlag (storage "flag"))}}`。
+
+**返回值也可直接输出**（调试用）：`{{isTruthyFlag x}}` 输出 `"true"` / `"false"`。
+
 ---
 
 ## 5. Helper 与访问语法（**重要**）
@@ -299,20 +344,21 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 {{#each (history)}} ... {{/each}}
 {{#each (history "agents/critic")}} ... {{/each}}
 {{#each (fullHistory)}} ... {{/each}}
-{{#if (storage "feature_flag")}} ... {{/if}}
+{{#if (isTruthyFlag (storage "feature_flag"))}} ... {{/if}}
 ```
 
 - 路径访问（如 `{{#if inputs.draft}}`、`{{#each inputs.issues}}`）不调用 helper，**不需要**括号。
 - `{{#if history}}` 也能工作，是因为 `history` 在 context 里有预计算值，走的是路径查找而非 helper 调用。但为了意图清晰，仍然推荐 `{{#if (history)}}`（显式 subexpression）。
 - `{{#if storage "x"}}` 是**非法**语法（`#if` 只接受一个条件参数，其余会被静默丢弃）——必须写 `{{#if (storage "x")}}`。
+- **布尔语义**：`{{#if (storage "flag")}}` 不区分字符串 `"false"` 与 `false`——非空字符串 `"false"` 会被判为 truthy。需要真假判定时，请写成 `{{#if (isTruthyFlag (storage "flag"))}}`（见 §4.5）。
 
 ### 5.3 路径 vs helper 调用
 
 - `{{inputs.foo}}` —— `inputs` 是对象，`foo` 是其字段。**走 context 路径**。
 - `{{#each inputs}}{{@key}}={{this}}{{/each}}` —— 迭代对象字段。
-- 路径访问**不会调用 helper**。若某个值只以 helper 形式提供（`storage` / `fileContent` / `skillContent`），必须显式调用：
-  - 独立输出：`{{{storage "key"}}}`
-  - 作为另一 helper 的参数：`{{#if (storage "key")}}`
+- 路径访问**不会调用 helper**。若某个值只以 helper 形式提供（`storage` / `fileContent` / `skillContent` / `isTruthyFlag`），必须显式调用：
+  - 独立输出：`{{{storage "key"}}}`、`{{isTruthyFlag x}}`
+  - 作为另一 helper 的参数：`{{#if (storage "key")}}`、`{{#if (isTruthyFlag (storage "k"))}}`
   - **错误**：~~`{{(storage "key")}}`~~（subexpression 只在 helper 参数位置才合法，不能单独作为输出）。
 
 ---
@@ -668,9 +714,10 @@ inputs:
 
 - [ ] body 里用了任何 `{{...}}` / `{{{...}}}`（包括纯路径访问 `{{inputs.topic}}`）→ `useTemplate: true`。
 - [ ] `fileContent` / `skillContent` 的字符串参数**加引号**（`"$style.md"`、`"skill:xxx"`）。
-- [ ] helper 作参数用了 subexpression 括号：`{{#each ( history "agents/critic" )}}`、`{{#each ( fullHistory )}}`、`{{#if ( storage "flag" )}}`。
-- [ ] 路径访问没写成 helper 调用：写 `{{inputs.foo}}`、`{{#each inputs.issues}}`；但 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}` 必须 helper 语法。
-- [ ] 没有写 `{{(storage "key")}}` 这种非法输出语法；作参数用 `( storage "key" )`（**在别的 helper 参数位置**），独立输出用 `{{{storage "key"}}}`。
+- [ ] helper 作参数用了 subexpression 括号：`{{#each ( history "agents/critic" )}}`、`{{#each ( fullHistory )}}`、`{{#if ( storage "flag" )}}`、`{{#if ( isTruthyFlag ( storage "flag" ) )}}`。
+- [ ] 判断 `storage` 里持久化的开关（尤其是 `"true"` / `"false"` 字符串）时，用了 `{{#if (isTruthyFlag (storage "flag"))}}`，而不是 `{{#if (storage "flag")}}` 或字符串比较。
+- [ ] 路径访问没写成 helper 调用：写 `{{inputs.foo}}`、`{{#each inputs.issues}}`；但 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}` / `{{isTruthyFlag x}}` 必须 helper 语法。
+- [ ] 没有写 `{{(storage "key")}}` / `{{(isTruthyFlag x)}}` 这种非法输出语法；作参数用 `( storage "key" )` / `( isTruthyFlag x )`（**在别的 helper 参数位置**），独立输出用 `{{{storage "key"}}}` / `{{isTruthyFlag x}}`。
 - [ ] 若在模板里需要引用 `name` / `description` / `inputs` 等被保留字段，改用自定义 fm 字段（如 `displayName`），或从预置根变量 `{{inputs}}` / `{{setting}}` / `{{command}}` 取（**不要**写 `{{name}}`——被 strip 掉，渲染为空）。
 
 **用户模板（默认不写）**

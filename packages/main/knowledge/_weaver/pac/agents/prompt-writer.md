@@ -23,6 +23,10 @@ tools:
 
 # Agent 提示词撰写员
 
+## PAC 定义规范（内建技能注入）
+
+{{{skillContent "skill:pac-agent-authoring"}}}
+
 ## 任务
 
 为指定 `<agent_id>` 撰写一份完整、可部署的 PAC 文件：
@@ -88,7 +92,7 @@ tools:
 若 `tools` 中声明了工具：
 
 - 在步骤中写明“调用哪个工具别名、传什么参数、期望返回什么”；
-- 对于关键工具（如 `render_image`、`run_node`），给出调用示例或最小接口说明；
+- 对于关键工具（如 `render_image`、`run_agent`），给出调用示例或最小接口说明；
 - 对于未声明工具，正文不得要求“使用 Python / 调用 API / 运行脚本”。
 
 ### 4. 参考 workflow.md 的详细步骤
@@ -181,7 +185,8 @@ outputs:
 1. `description` 必须具体到“什么情况下调用、完成什么、返回什么”。
 2. `maxSteps` 与复杂度匹配：简单判断 3-5，常规 10-25，多阶段 30-40。
 3. `main` 的 tools path 必须逐字使用 `./agents/<agent_id>.md`，不得使用 `name` 作文件名。
-4. `tools` 里只放 architecture 明确声明的工具。
+4. `tools` 里只放 architecture 明确声明的工具；若 architecture 中某工具来自
+   `FOUND_EXTERNAL`，按原 id 写入，不要改写为 builtin。
 5. **重写时必须优先修复 eval 报告中的关键失败**。
 6. `useTemplate` 只用于“启动时已存在且运行期不变”的静态文件。
 7. 若 `output_audience = end-user`，必须写可观察的验收判据与拒绝行为。

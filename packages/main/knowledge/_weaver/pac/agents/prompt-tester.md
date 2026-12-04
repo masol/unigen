@@ -74,7 +74,7 @@ tools:
 ### 路径 1：`agent_id = main`
 
 - 多 Agent 系统默认写 `NOT_TESTABLE`，原因“编排器型 main 默认不测试”。
-- 单 Agent 或明确要求时使用文本模拟；不要默认调用 `run_cap`。
+- 单 Agent 或明确要求时使用文本模拟；不要默认调用 `run_agent`。
 
 ### 路径 2：`agent_id = A<n>`
 
@@ -126,7 +126,7 @@ verdict: PASS | FAIL | NOT_TESTABLE
 
 ## 测试路径
 
-- 使用路径：文本模拟 / run_cap / 未执行
+- 使用路径：文本模拟 / run_agent / 未执行
 - output_format：
 - output_audience：
 - 理由：
@@ -190,7 +190,7 @@ verdict: PASS | FAIL | NOT_TESTABLE
 - 不伪造证据。
 - `main` 默认不测试；单 Agent 或明确要求时才测试，且优先文本模拟。
 - **追加 `test-cases.md` 必须使用 `append: true`，严禁覆盖。**
-- **默认不使用 `run_cap`**；不得对子 Agent 调用 `run_cap`。
+- **默认不使用 `run_agent`；不得对子 Agent 调用 `run_agent`。**
 - eval 文件首行必须是 `verdict:`；写入后必须自检。
 
 ---

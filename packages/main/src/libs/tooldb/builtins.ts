@@ -1,6 +1,7 @@
 // packages/main/src/libs/tooldb/builtins.ts
 import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
+import { installAgentTool } from "./tools/context/index.js";
 import { contextInfoTool } from "./tools/context/info.js";
 import { runAgentTool } from "./tools/context/run.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
@@ -62,6 +63,7 @@ export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
         // 上下文（新增）
         contextInfoTool,
         runAgentTool,
+        installAgentTool
     ] as ToolDefinition<unknown, unknown>[];
 }
 

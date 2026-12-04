@@ -21,6 +21,7 @@ import {
     loadInputVar, loadSkillContent, loadStorageValue,
     readFileContent, resolveContentPath,
 } from "./context/index.js";
+import { PAC_GLOBAL_HELPERS } from "./helpers.js";
 import type { CompiledPacAgent, JsonValue } from "./type.js";
 
 /* ------------------------------------------------------------------ *
@@ -436,6 +437,24 @@ async function buildRenderBundle(
 /**
  * 渲染单个模板为字符串。
  *
+ * **Helpers 合并策略**：
+ *   Handlebars 4.7 的 `runtime.js` 在 `options.helpers` 存在时，会把
+ *   `container.helpers` 整体替换为 `extend({}, container.helpers, options.helpers)`
+ *   的副本 —— 而 `container.helpers` 在首次 `_setup` 不显式带上
+ *   `env.helpers`（即 `Handlebars.helpers`）。其后果是：
+ *     - 内置 block helper（`if` / `unless` / `each` / `with` / `lookup`）失效，
+ *       `{{#if}}` 退化为 `blockHelperMissing`、`{{#each}}` 只调用一次 block；
+ *     - 仅存在于 `Handlebars.helpers` 的 helper 完全不在作用域内。
+ *
+ *   因此这里**显式三层合并**（后者覆盖前者）：
+ *     1. `Handlebars.helpers`：内置 helper 底座（if / each / with / lookup / ...）；
+ *     2. `PAC_GLOBAL_HELPERS`：helpers.ts 中定义的纯函数 helper（isTruthyFlag）；
+ *     3. `helpers`：本次渲染专属的业务 helper（storage / history / fileContent ...）。
+ *
+ *   per-render 业务 helper 拥有最高优先级，同时内置 helper 与 PAC 全局 helper
+ *   始终可见。PAC 全局 helper 通过显式合并而非 `registerHelper` 注入，避免
+ *   模块加载期副作用与 tree-shake 下的重复注册。
+ *
  * Handlebars 4.7 是同步模板引擎，因此这里只负责同步渲染；占位符替换由
  * `resolveAsyncPlaceholders` 在渲染完成后执行。
  */
@@ -444,7 +463,15 @@ function renderTemplate(
     context: Record<string, unknown>,
     helpers: Record<string, HelperDelegate>,
 ): string {
-    const rendered = delegate(context, { helpers }) as unknown;
+    const merged: Record<string, HelperDelegate> = {
+        // 必须显式展开内置 helper，否则 block helper 在 options.helpers 存在时失效。
+        ...(Handlebars.helpers as Record<string, HelperDelegate>),
+        // PAC 全局纯函数 helper（isTruthyFlag 等）：显式合并，不做全局注册。
+        ...PAC_GLOBAL_HELPERS,
+        // per-render 业务 helper，拥有最高优先级。
+        ...helpers,
+    };
+    const rendered = delegate(context, { helpers: merged }) as unknown;
     return typeof rendered === "string" ? rendered : String(rendered ?? "");
 }
 
@@ -531,6 +558,8 @@ export async function renderPrompts(
  *                  `{{tool}}` `{{setting}}`
  *                  `{{storage "key" "default"}}` `{{fileContent "path"}}`
  *                  `{{skillContent "skill-id"}}` `{{skillContent "skill-id" "path"}}`
+ *   全局 helper  : `{{isTruthyFlag value}}`（见 helpers.ts 的 PAC_GLOBAL_HELPERS，
+ *                  随每次渲染合并，对所有 agent / 所有模板可见）
  *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等
  *
  * **调用注意**:helper 作为另一个 helper 的参数时必须用 subexpression 括号,

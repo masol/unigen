@@ -2,7 +2,8 @@
 name: system-writer
 description: >-
   读取并校验 agent-system/ 下的最终产物，撰写 README.md，并向主调度返回完成度与
-  缺失项。在撰写阶段结束后调用。
+  缺失项。必须提取 architecture.md 中的 install-required 外部 MCP 安装要求并写入
+  README。在撰写阶段结束后调用。
 maxSteps: 25
 history: 0
 tools:
@@ -28,8 +29,9 @@ outputs:
 ## 任务
 
 1. 校验 `agent-system/` 是否具备最小可交付结构。
-2. 写 `agent-system/README.md`。
-3. 返回完成度。
+2. 从 `agent-system/state/architecture.md` 提取所有行首 `install-required:` 行。
+3. 写 `agent-system/README.md`，包含外部 MCP 安装要求。
+4. 返回完成度。
 
 不修改 `index.md`、`agents/`、`contracts/`、`research/`、`tests/` 的内容。发现缺失或
 问题，写入 `missing`，由主调度向用户报告。
@@ -46,6 +48,12 @@ outputs:
 
 从 `agent-system/state/architecture.md` 中用行首 `^### (main|A[0-9]+)` 提取全部
 `<agent_id>`；对每个 `A<n>` 必须存在 `agent-system/agents/A<n>.md`。
+
+**外部 MCP 安装要求**：
+
+- 从 `agent-system/state/architecture.md` 读取所有行首 `install-required:` 行。
+- 不要求对应文件存在，也不因此把 `status` 改为 `NEEDS_ATTENTION`。
+- 必须原样写入 README 的「外部 MCP 安装要求」章节；无则写“无”。
 
 **测试报告校验规则（按角色与受众分级）**：
 
@@ -132,6 +140,10 @@ state/                         # 需求、架构、进度
   <范例研究 + 独立测试 | 仅落盘>）
 - ...
 
+## 外部 MCP 安装要求
+
+- <architecture.md 中的 install-required 行；无则写“无”>
+
 ## 已知限制与开放问题
 
 - （合并来自 writers 的 remaining_issues 与本次校验的 missing；无则"无"）
@@ -146,6 +158,7 @@ state/                         # 需求、架构、进度
 - 所有检查项通过 → `status: READY`，`missing` 为空数组
 - 存在缺失但主体可用 → `status: NEEDS_ATTENTION`，`missing` 精确到路径
 - 缺失 `index.md` 或 `contracts/agent-interfaces.md` → `status: NEEDS_ATTENTION`
+- `summary` 中报告外部 MCP 安装要求条数；安装要求本身不改变 `status`
 
 ## 规则
 
@@ -158,3 +171,4 @@ state/                         # 需求、架构、进度
   运行性的最低要求。
 - 只对 `end-user` **子 Agent** 要求 eval 文件；`downstream-llm` 直接落盘、不强调测试；
   `main` 默认不要求 eval。
+- 不把 `install-required:` 当作文件缺失；但必须写入 README。

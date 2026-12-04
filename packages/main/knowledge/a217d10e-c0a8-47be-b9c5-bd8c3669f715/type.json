@@ -1,8 +1,0 @@
-{
-    "icon": "IconRobot",
-    "statusText": "product-ad-image-generator-main",
-    "header": {
-        "title": "product-ad-image-generator-main",
-        "detail": "Orchestrates the generation of marketing ad images. Triggered when a user provides product details (name and key selling points).  Validates input, delegates pr…"
-    }
-}

@@ -60,6 +60,8 @@ outputs:
   - `downstream-llm` 子 Agent：撰写 → 文本模拟测试（重点检查执行步骤、契约），
     FAIL 则重写一次。
 - 若系统是单 Agent（只有 `main`），`main` 按 end-user 产物 Agent 处理，允许轻量测试。
+- 若 architecture 中存在 `install-required:`，必须纳入 `remaining_issues`，但不得阻断
+  生产。
 
 ## 输入（获取方式必须严格区分）
 
@@ -121,9 +123,17 @@ outputs:
 ### 2.5 工具声明兜底校验（条件触发）
 
 1. 读取完整 architecture。
-2. 收集每个 `### A<n>` 下的 `工具 / 能力` 与 `tool-scout 记录`。
-3. 对非豁免 builtin / MCP 且无 `tool-scout:` 记录的 A<n>，调用 `tools-scout` 兜底。
-4. 根据返回追加 `remaining_issues`，不阻断。
+2. 从 architecture 中收集所有行首 `install-required:` 行（去重）追加到
+   `remaining_issues`。
+3. 收集每个 `### A<n>` 下的 `工具 / 能力` 与 `tool-scout 记录`。
+4. 对非豁免 builtin / MCP 且无 `tool-scout:` 记录的 A<n>，调用 `tools-scout` 兜底。
+5. 根据返回处理：
+   - `FOUND`：若 architecture 未记录该 tool-scout 结果，追加 issue，不阻断。
+   - `FOUND_EXTERNAL`：把返回的 `install_hint` / `source_url` 整理成
+     `install-required: ...` 追加到 `remaining_issues`；若 architecture 未记录，
+     另追加 issue `architecture.md 缺少 install-required 记录`。不阻断。
+   - `NOT_FOUND` / `SEARCH_UNAVAILABLE`：追加 issue，不阻断。
+6. 兜底校验只追加 issue，不阻断生产；同一 `install-required` 不要重复追加。
 
 ### 3. 生产循环
 
@@ -158,12 +168,12 @@ b. 轻量自检（前 30 行）：
 3.  含 `inputs:` 与 `outputs:` 段头。
 4.  `tools` 中 agent path 存在。
 5.  若 `useTemplate: true`，含至少一个 `{{{fileContent "..."}}}`。
-6.  若正文出现 `Pillow` / `Python` / `shell`，且 tools 只有 `builtin::run_cap`
+6.  若正文出现 `Pillow` / `Python` / `shell`，且 tools 只有 `builtin::run_agent`
     或无真实代码执行工具 → 失败。
-7.  **新增：执行步骤检查**：正文必须包含至少 5 个 `### 步骤` 或编号步骤；
+7.  **执行步骤检查**：正文必须包含至少 5 个 `### 步骤` 或编号步骤；
     不得以“作为…专家”大段角色描述为主体；不得要求“自行规划整体方案”。
     c. 若自检失败 → 记 issue，重试 `prompt-writer` 一次；仍失败则停止该 agent。
-    d. **新增：对 downstream-llm 做文本模拟测试**（轻量，最多 2 轮）：
+    d. 对 downstream-llm 做文本模拟测试（轻量，最多 2 轮）：
 
 - 调用 `prompt-tester({ agent_id })`；
 - 读取 `eval-<agent_id>.md` 前 10 行取 verdict；
@@ -206,6 +216,7 @@ b. 若 `has_subagents == true`：
 ## 遗留问题
 
 - <剩余 issue 与 tool-scout 兜底附注>
+- 外部 MCP 安装要求：<install-required 行，或“无”>
 ```
 
 ### 5. 返回状态
@@ -214,7 +225,8 @@ b. 若 `has_subagents == true`：
   轻量自检且测试非 FAIL，`main` 轻量自检通过，且 `remaining_issues` 为空 →
   `status: SUCCEEDED`
 - 有 Agent 达到重试上限仍未 PASS、或部分未测试、或 tools 路径校验失败、或兜底
-  校验发现 id 不可见、或轻量自检失败，但主体文件存在 → `status: PARTIAL`
+  校验发现 id 不可见、或轻量自检失败，或存在 `install-required:` 但主体文件存在 →
+  `status: PARTIAL`
 - 关键文件缺失无法继续，或 architecture `status: BLOCKED` 且未生成可交付系统 →
   `status: FAILED`
 
@@ -224,6 +236,8 @@ b. 若 `has_subagents == true`：
 - 每轮只针对失败项驱动下一轮；不要无依据重跑已 PASS 的 agent。
 - 不要自己改写兜底文件，不要伪造 `verdict: PASS`。
 - 步骤 2.5 只追加 issue、不阻断。
+- `tools-scout` 返回 `FOUND_EXTERNAL` 时，不得视为 BLOCKED；必须把
+  `install-required` 记入 `remaining_issues`，并继续生产。
 - `main` 默认不测试；多 Agent 系统中只做轻量自检。
 - **所有 `downstream-llm` 子 Agent 必须执行一次文本模拟测试**；若测试器不可用，
   至少执行步骤审查（A.b.7）。
@@ -232,6 +246,7 @@ b. 若 `has_subagents == true`：
 - 不向用户直接输出；调用方是主调度。
 - `main` 必须最后处理。
 - architecture `status: BLOCKED` 时不得继续生产。
+- 禁止把 `builtin::run_agent` 当通用代码执行器。
 
 ---
 

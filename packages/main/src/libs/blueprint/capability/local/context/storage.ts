@@ -2,7 +2,6 @@
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
-import Logger from "electron-log/main.js";
 import type { JsonValue } from "../type.js";
 
 /**
@@ -40,8 +39,8 @@ export function loadStorageValue(
         return fallback;
     }
 
-    Logger.debug(
-        `[PAC] storage "${key}" 未在存储中,且无 setDefault / fallback,渲染为空串`,
-    );
+    // Logger.debug(
+    //     `[PAC] storage "${key}" 未在存储中,且无 setDefault / fallback,渲染为空串`,
+    // );
     return "";
 }

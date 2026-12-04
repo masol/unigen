@@ -1,8 +1,8 @@
 ---
 name: deliverable-checker
 description: >-
-  对 agent-system/index.md 做交付前静态检查；默认不执行 run_cap 冒烟，避免重负载。
-  仅当显式传入 run_smoke=true 时，才用 run_cap + user_message 做一次最小启动级冒烟。
+  对 agent-system/index.md 做交付前静态检查；默认不执行 run_agent 冒烟，避免重负载。
+  仅当显式传入 run_smoke=true 时，才用 run_agent + user_message 做一次最小启动级冒烟。
   写出 agent-system/tests/smoke-main.md，并返回严格 JSON（smoke/detail/side_effects）。
   在 system-writer 之后、交付前调用。
 maxSteps: 20
@@ -13,12 +13,12 @@ inputs:
     run_smoke:
       type: boolean
       default: false
-      description: 是否执行真实 run_cap 冒烟；默认 false，仅做静态检查。
+      description: 是否执行真实 run_agent 冒烟；默认 false，仅做静态检查。
   additionalProperties: false
 tools:
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::read_file_range", alias: read_file_range }
-  - { type: builtin, id: "builtin::run_cap", alias: run_cap }
+  - { type: builtin, id: "builtin::run_agent", alias: run_agent }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
 outputs:
   type: object
@@ -37,12 +37,16 @@ outputs:
 
 # 交付前检查（静态优先，可选冒烟）
 
+## PAC 定义规范（内建技能注入）
+
+{{{skillContent "skill:pac-agent-authoring"}}}
+
 ## 任务
 
 对最终交付的 **`agent-system/index.md`** 做交付前检查：
 
-- **默认**：只做静态检查，不调用 `run_cap`。
-- **可选**：仅当 `inputs.run_smoke === true` 时，才做一次启动级 `run_cap` 冒烟。
+- **默认**：只做静态检查，不调用 `run_agent`。
+- **可选**：仅当 `inputs.run_smoke === true` 时，才做一次启动级 `run_agent` 冒烟。
 - 输出：`agent-system/tests/smoke-main.md`，首行 `smoke: PASS | FAIL | SKIPPED`
 - **最终回复必须是严格 JSON**，供主调度直接消费。
 
@@ -51,7 +55,7 @@ outputs:
 - 不模拟完整业务链路（不追求把新系统全流程跑通）
 - 不评估业务质量（那是 prompt-tester 的职责）
 - 不做压力测试
-- 默认不调用 `run_cap`
+- 默认不调用 `run_agent`
 
 ## 输入
 
@@ -79,7 +83,7 @@ outputs:
 5. 若静态检查失败：写报告 `smoke: FAIL`，最终 JSON `smoke: FAIL`，结束。
 6. 若静态检查通过且 `run_smoke !== true`：
    - 写报告 `smoke: SKIPPED`，`detail` 写
-     `静态检查通过；未执行 run_cap（默认轻量模式）`；
+     `静态检查通过；未执行 run_agent（默认轻量模式）`；
    - 最终 JSON `smoke: SKIPPED`，`side_effects` 包含报告路径，结束。
 
 ## 步骤 2：可选运行冒烟（仅 run_smoke=true）
@@ -99,25 +103,28 @@ outputs:
 
 4. 调用：
    ```
-   run_cap({
-     capaId: "#localtype::agent-system/index.md",
+   run_agent({
+     path: "agent-system/index.md",
      user_message: "<上面构造的 MOCK 输入>"
    })
    ```
-5. 若 `run_cap` 直接报错说 `user_message` 或 `#localtype` 不被支持 →
+5. 若 `run_agent` 直接报错说 `path` 或 `user_message` 不被支持 →
    `smoke: SKIPPED`，在 `detail` 写清失败原因和最小恢复条件，结束。
 6. 否则检查返回：
-   - **编译通过检查**：返回内容非空，且不是 passthrough 的典型标志
+   - **启动检查**：返回内容非空，且不是 passthrough 的典型标志
      （如"未找到入口文件""直通模式"等字样）。
    - **响应合理检查**：回复中有针对用户消息的合理回应；不要求业务正确。
    - **未触发严重副作用**：不产生抛错；若产生了文件，记录到 `side_effects`。
+7. 若失败信息明确指向“未安装外部 MCP 工具”，且注入的 architecture.md 中存在
+   `install-required:`：在 `detail` 中写清“需先安装外部 MCP”，仍按失败记录，
+   不要把它误判为提示词语法缺陷。
 
 ## 判定
 
 - `smoke: PASS`：仅 `run_smoke=true` 且运行冒烟三项全部通过。
-- `smoke: FAIL`：静态检查失败，或 `run_smoke=true` 时编译未通过、响应空、回复明显
+- `smoke: FAIL`：静态检查失败，或 `run_smoke=true` 时启动检查未通过、响应空、回复明显
   与用户消息无关，或运行时异常抛出。
-- `smoke: SKIPPED`：静态检查通过但未执行 run_cap；或 `run_cap` / `user_message`
+- `smoke: SKIPPED`：静态检查通过但未执行 run_agent；或 `run_agent` / `user_message`
   不可用；或无法构造冒烟输入。
 
 ## 输出
@@ -138,9 +145,9 @@ smoke: PASS | FAIL | SKIPPED
 MOCK
 <...> 或 "未执行（静态检查模式）"
 
-## run_cap 调用
+## run_agent 调用
 
-- capaId: #localtype::agent-system/index.md
+- path: agent-system/index.md
 - 是否成功返回：是 / 否 / 不支持 / 未执行
 
 ## main 实际回复
@@ -149,7 +156,7 @@ MOCK
 
 ## 判定
 
-- 编译通过：通过 / 未通过 / 无法判定 / 未执行
+- 启动检查：通过 / 未通过 / 无法判定 / 未执行
 - 响应合理：通过 / 未通过 / 无法判定 / 未执行
 - 副作用：<side_effects 列表，或"无">
 
@@ -184,17 +191,17 @@ MOCK
 ## 规则
 
 - 不修改 `index.md`、`agents/`、`contracts/`。
-- 默认**只做静态检查**，不调用 `run_cap`。
+- 默认**只做静态检查**，不调用 `run_agent`。
 - 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度"不是交付物"。
 - 冒烟失败**不等于**交付失败；只是记录一个"接手后首次运行会出问题"的信号。
-- architecture `status: BLOCKED` 时，直接 `smoke: FAIL`，不执行 run_cap。
+- architecture `status: BLOCKED` 时，直接 `smoke: FAIL`，不执行 `run_agent`。
 
 ---
 
 ## 注入的上游材料（useTemplate 生成，每次调起前求值）
 
 > 以下文件由框架在每次调起前实时注入，无需 `read_file`。`index.md` 不在注入范围
-> （`run_cap` 会直接运行它）。`input.md` 也不注入（体积不可控），按上文用
+> （`run_agent` 会直接运行它）。`input.md` 也不注入（体积不可控），按上文用
 > `read_file_range` 只读前 40 行。
 
 ### architecture.md — 用于确认 main 的既有职责与 status

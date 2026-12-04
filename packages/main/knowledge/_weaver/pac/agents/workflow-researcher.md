@@ -10,8 +10,8 @@ useTemplate: true
 tools:
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
-  - { type: builtin, id: "builtin::fetch_url", alias: fetch_url }
-  - { type: mcp, id: "mcp::web-search::search", alias: search }
+  - { type: builtin, id: "builtin::web_search", alias: web_search }
+  - { type: builtin, id: "builtin::web_fetch", alias: web_fetch }
 ---
 
 # 流程研究员
@@ -42,14 +42,15 @@ tools:
 
 ## 联网能力（重要）
 
-你声明了 `mcp::web-search::search` 与 `builtin::fetch_url`，但它们**可能不存在，也可能
+你声明了 `builtin::web_search` 与 `builtin::web_fetch`，但它们**可能不存在，也可能
 调用失败**。
 
-- 先检查工具列表。若 `search` 不在列，进入未联网模式。
-- 若 `search` 返回 `isError: true`、错误文本、空结果，立即进入未联网模式。
-- **默认使用 `mcp::web-search::search`**。不要为了“更全”反复重试。
-- 对搜索到的关键来源，若 `fetch_url` 可用，应调用 `fetch_url({ url, convert: "on" })`
-  获取全文；`fetch_url` 不可用或失败时，只依据摘要，并在来源中注明“未获取全文”。
+- 先检查工具列表。若 `web_search` 不在列，进入未联网模式。
+- 若 `web_search` 返回 `isError: true`、错误文本、空结果，立即进入未联网模式。
+- **默认使用 `web_search({ query, limit: 8 })`**。不要为了“更全”反复重试。
+- 对搜索到的关键来源，若 `web_fetch` 可用，应调用
+  `web_fetch({ url, format: "markdown" })` 获取全文；`web_fetch` 不可用或失败时，
+  只依据摘要，并在来源中注明“未获取全文”。
 - **未联网模式**：在 `workflow.md` 开头写 `> 未联网研究，来源缺失`；用通用领域知识
   产出流程草稿；所有未验证结论集中写入「不确定性与边界」。
 - 严格禁止伪造引用、作者、日期、链接、搜索结果。
@@ -198,7 +199,7 @@ tools:
 - 必须包含「技术路线对比」小节；若只找到一种可行路线，也要明确说明“为何没有其他
   可行候选”。
 - 搜索失败/空结果/无效 API key 时，必须走未联网模式，不得伪造来源。
-- 使用 `fetch_url` 获取全文时，只提取与流程/步骤/质量检查相关的内容，不要大段复制。
+- 使用 `web_fetch` 获取全文时，只提取与流程/步骤/质量检查相关的内容，不要大段复制。
 
 ---
 

@@ -7,27 +7,45 @@
     },
     "requirements": [
         {
-            "type": "anyOf",
-            "severity": "error",
-            "impact": "无法检索互联网信息（优先使用 web-search）",
-            "of": [
-                {
-                    "type": "mcp",
-                    "id": "web-search"
-                },
-                {
-                    "type": "mcp",
-                    "id": "anysearch-mcp-se"
-                }
-            ]
-        },
-        {
             "type": "embedding",
             "impact": "检索退化为全文检索，召回质量下降"
         },
         {
             "type": "rerank",
             "impact": "召回结果无法重排与截断"
+        }
+    ],
+    "activities": [
+        {
+            "id": "spec-setting",
+            "label": "后续处理",
+            "icon": "IconPackage",
+            "panel": {
+                "type": "panel",
+                "children": [
+                    {
+                        "type": "select",
+                        "binding": {
+                            "key": "not_install_agent"
+                        },
+                        "label": "安装",
+                        "icon": "IconPackageExport",
+                        "fallback": "false",
+                        "options": [
+                            {
+                                "value": "false",
+                                "label": "安装生成的Agent",
+                                "sub": "安装新Agent"
+                            },
+                            {
+                                "value": "true",
+                                "label": "不安装",
+                                "sub": "需手动安装"
+                            }
+                        ]
+                    }
+                ]
+            }
         }
     ]
 }

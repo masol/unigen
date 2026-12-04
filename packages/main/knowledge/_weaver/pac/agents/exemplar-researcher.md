@@ -19,8 +19,8 @@ inputs:
 tools:
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::write_file", alias: write_file }
-  - { type: builtin, id: "builtin::fetch_url", alias: fetch_url }
-  - { type: mcp, id: "mcp::web-search::search", alias: search }
+  - { type: builtin, id: "builtin::web_search", alias: web_search }
+  - { type: builtin, id: "builtin::web_fetch", alias: web_fetch }
 ---
 
 # 范例与质量画像研究员
@@ -52,11 +52,11 @@ tools:
 
 ## 联网能力
 
-你声明了 `mcp::web-search::search` 与 `builtin::fetch_url`，它们可能不可用。
+你声明了 `builtin::web_search` 与 `builtin::web_fetch`，它们可能不可用。
 
-- `search` 不在列 / 返回错误 / 空结果 → 进入未联网模式，不重试刷查询。
-- 对搜索到的关键来源，若 `fetch_url` 可用，调用
-  `fetch_url({ url, convert: "on" })` 获取全文；失败则只用摘要。
+- `web_search` 不在列 / 返回错误 / 空结果 → 进入未联网模式，不重试刷查询。
+- 对搜索到的关键来源，若 `web_fetch` 可用，调用
+  `web_fetch({ url, format: "markdown" })` 获取全文；失败则只用摘要。
 - 未联网模式：文档开头写 `> 未联网研究，范例缺失，仅提供通用质量标准`。
 - 禁止伪造任何来源、作者、日期、链接。
 
