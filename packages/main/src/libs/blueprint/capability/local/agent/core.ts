@@ -79,6 +79,7 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
             const prjdb = PrjDB.ensure(ctx.prj);
             const runAsRoot = this.runAsRoot;
             const traceCtx = options?.traceCtx;
+            const sink = options?.traceSink;
 
             // persist 语义：
             // - traceCtx 存在时沿用父 run 的 persist（与普通 subAgent 一致地落库）；
@@ -103,12 +104,17 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
                 persist,
             };
 
-            // traceCtx 存在 → 正常转发 trace.*（会挂到父 tool 节点下）；
-            // traceCtx 不存在且 isRoot=false → 屏蔽 trace.* IPC，避免客户端
-            // 收到孤立 messageId 的 trace 事件后刷 "node not found"。
-            const effectiveCtx = runAsRoot || traceCtx
-                ? ctx
-                : withoutTraceReport(ctx, this.compiled.name);
+            // trace 事件通道选择：
+            // - 有 traceCtx 或 runAsRoot=true：正常转发（客户端能看到）；
+            //   若提供 sink，则额外收集，不改变原转发路径；
+            // - 否则：屏蔽 trace.* IPC，避免客户端 node not found；
+            //   若提供 sink，sink 仍会被调用（收集到本地），但不会被转发出去。
+            let effectiveCtx: IRunnerContext;
+            if (runAsRoot || traceCtx) {
+                effectiveCtx = sink ? withTraceSink(ctx, sink) : ctx;
+            } else {
+                effectiveCtx = withoutTraceReport(ctx, this.compiled.name, sink);
+            }
 
             const result = await executeAgent(
                 this.compiled,
@@ -216,7 +222,7 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
 }
 
 /**
- * 屏蔽 trace.* 事件的 IPC 转发包装。
+ * 屏蔽 trace.* 事件的 IPC 转发包装（并可选地同步到 sink）。
  *
  * 背景：
  * - PacAgent.run() 是"独立 run"入口（与 runSubAgent 走的 runWithInputs 相对）。
@@ -224,7 +230,8 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
  * - 当 isRoot=false 且无 traceCtx 时，本 run 没有父 message 承载 trace 树：
  *   客户端从未收到 message.start，trace.* 事件按 messageId 查找一律失败，
  *   产生 "trace.detail.delta: node not found" 噪音。
- * - traceCtx 存在时本投影不启用（父子结构已知，正常下发）。
+ * - 提供 sink 时（returnFullInfo 场景），trace.* 事件仍然能被本地收集，
+ *   只是不转发给客户端；message.* 事件收集后原样转发（无副作用）。
  *
  * 实现取舍：
  * - 用 Proxy 而非属性拷贝。IRunnerContext 实现可能带 getter/setter，
@@ -237,9 +244,20 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
 function withoutTraceReport(
     ctx: IRunnerContext,
     agentName: string,
+    sink?: (evt: ChatStreamEvent) => void,
 ): IRunnerContext {
     const originalReport = ctx.report.bind(ctx);
     const suppressedReport = (evt: ChatStreamEvent): void => {
+        // 先交给 sink 收集，再按原有语义处理转发 / 屏蔽。
+        // 顺序固定：sink 失败也要保证不影响后续行为（sink 内部已 catch）。
+        if (sink) {
+            try {
+                sink(evt);
+            } catch (e) {
+                Logger.warn(`[PAC] traceSink 处理事件失败: ${evt.type}`, e);
+            }
+        }
+
         if (evt.type.startsWith("trace.")) {
             Logger.debug(
                 `[PAC] 独立子 agent run(${agentName}) 不转发 trace 事件: ${evt.type}`,
@@ -252,6 +270,39 @@ function withoutTraceReport(
     return new Proxy(ctx, {
         get(target, prop) {
             if (prop === "report") return suppressedReport;
+            return Reflect.get(target, prop, target);
+        },
+        set(target, prop, value) {
+            return Reflect.set(target, prop, value, target);
+        },
+    });
+}
+
+/**
+ * 转发 trace.* 到原 ctx 的同时把事件同步给 sink 的包装。
+ *
+ * 用于 isRoot=true 或 traceCtx 存在的正常 tracing 路径：客户端看到完整过程，
+ * 同时 sink 也能获得同一份事件流用于拼装 transcript。
+ *
+ * 与 withoutTraceReport 保持一致的 Proxy 结构与 receiver 语义。
+ */
+function withTraceSink(
+    ctx: IRunnerContext,
+    sink: (evt: ChatStreamEvent) => void,
+): IRunnerContext {
+    const originalReport = ctx.report.bind(ctx);
+    const reportWithSink = (evt: ChatStreamEvent): void => {
+        try {
+            sink(evt);
+        } catch (e) {
+            Logger.warn(`[PAC] traceSink 处理事件失败: ${evt.type}`, e);
+        }
+        originalReport(evt);
+    };
+
+    return new Proxy(ctx, {
+        get(target, prop) {
+            if (prop === "report") return reportWithSink;
             return Reflect.get(target, prop, target);
         },
         set(target, prop, value) {

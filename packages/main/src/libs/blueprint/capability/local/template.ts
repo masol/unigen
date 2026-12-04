@@ -8,13 +8,17 @@ import Handlebars, {
 } from "handlebars";
 import { randomUUID } from "node:crypto";
 import { getErrorMessage } from "radashi";
-import { buildHistoriesMap, loadHistoryForTemplate } from "./agent/history.js";
+import {
+    buildHistoriesMap,
+    loadFullHistoryFromPrjDB,
+    loadHistoryForTemplate,
+} from "./agent/history.js";
 import type { PacRunState } from "./agent/types.js";
 import {
     FILE_CONTENT_HELPER,
     HISTORY_VAR, INPUT_VAR,
-    SETTING_VAR, STORAGE_HELPER, TOOL_DOC_VAR,
-    loadInputVar, loadStorageValue,
+    SETTING_VAR, SKILL_CONTENT_HELPER, STORAGE_HELPER, TOOL_DOC_VAR,
+    loadInputVar, loadSkillContent, loadStorageValue,
     readFileContent, resolveContentPath,
 } from "./context/index.js";
 import type { CompiledPacAgent, JsonValue } from "./type.js";
@@ -48,8 +52,9 @@ function getDelegates(c: CompiledPacAgent) {
  *
  * 背景：Handlebars 4.7 是**同步**模板引擎。helper 一旦返回 Promise，会被
  * 直接 `String(promise)` 化为 "[object Promise]" 并进入最终文本——外层无法
- * 通过 thenable 检测补救。但有些 helper（典型是 `{{fileContent}}`）天然是
- * 异步的 I/O，若为了兼容模板引擎而同步读盘，会阻塞 Electron 主进程。
+ * 通过 thenable 检测补救。但有些 helper（典型是 `{{fileContent}}` 与
+ * `{{skillContent}}`）天然是异步的 I/O，若为了兼容模板引擎而同步读盘 / 读库，
+ * 会阻塞 Electron 主进程。
  *
  * 方案：
  *   1. helper 被调用时立即生成唯一占位符（前缀 + UUID + 后缀）并**同步返回**；
@@ -114,7 +119,26 @@ async function resolveAsyncPlaceholders(
  * 渲染上下文 / helper 构建
  * ------------------------------------------------------------------ */
 
-/** FM 中已被框架消费的字段,渲染时不再暴露到模板上下文根。 */
+/**
+ * FM 中已被框架消费的字段,渲染时不再暴露到模板上下文根。
+ *
+ * **必须 strip 的原因（按字段）**：
+ *  - `inputs` / `outputs`：`renderContext` 里已有同名的运行期字段
+ *    （`inputs` = 结构化输入值；`outputs` = 编译期 schema）。若不 strip，
+ *    `...stripReserved(fm)` 会以 fm 原始 schema 覆盖运行期输入值，
+ *    这是真实的数据丢失 bug。
+ *  - settings 字段（maxSteps / streaming / reasoning / persist / history /
+ *    timeout / temperature / maxOutputTokens / toolCallConcurrency / strict）：
+ *    已由 `resolveSettings` 归一化，直接 expose 原始 fm 值会让"模板作者看到的值"
+ *    与"运行期实际使用的值"不一致；应统一通过 `{{setting}}` 访问。
+ *  - `name` / `description` / `tools` / `skills` / `knowledgeBases` /
+ *    `userTemplate` / `userTemplatePath` / `useTemplate` / `setDefault` /
+ *    `requireModel` / `model`：编译期 / 运行期配置，暴露给模板容易误导
+ *    （例如 `{{tools}}` 期望是工具描述，实际是原始数组）。
+ *
+ * 若未来要让 `name` / `description` 可直接引用，建议**显式**加入 renderContext
+ * （如 `[NAME_VAR]: c.name`），而不是取消 strip。
+ */
 const RESERVED = new Set([
     "name", "description", "inputs", "outputs",
     "tools", "skills", "knowledgeBases", "maxSteps",
@@ -136,8 +160,9 @@ function stripReserved(fm: Record<string, unknown>): Record<string, unknown> {
  * 单次模板渲染专属的 helpers + pending 占位符队列。
  *
  * system 与 user 模板各自调用一次 `createHelpers()`，两边的异步占位符队列
- * 相互隔离：`fileContent` 在 system 里返回的 token 只在 system 的 pending 中，
- * 替换时互不干扰，也避免"用一个模板的 pending 去替换另一个模板正文"的荒谬。
+ * 相互隔离：`fileContent` / `skillContent` 在 system 里返回的 token 只在
+ * system 的 pending 中，替换时互不干扰，也避免"用一个模板的 pending 去替换
+ * 另一个模板正文"的荒谬。
  */
 interface RenderHelpers {
     helpers: Record<string, HelperDelegate>;
@@ -146,8 +171,9 @@ interface RenderHelpers {
 
 /**
  * 跨两份模板共享的渲染资源：一次 `buildRenderBundle` 只产生一份 context，
- * 其中 I/O（`loadInputVar` / `loadHistoryForTemplate` / `buildHistoriesMap`）
- * 只发生一次。system / user 各自 `createHelpers()` 得到独立的 pending。
+ * 其中 I/O（`loadInputVar` / `loadHistoryForTemplate` / `buildHistoriesMap` /
+ * `loadFullHistoryFromPrjDB`）只发生一次。system / user 各自 `createHelpers()`
+ * 得到独立的 pending。
  */
 interface RenderBundle {
     context: Record<string, unknown>;
@@ -166,6 +192,8 @@ function isUseTemplate(c: CompiledPacAgent): boolean {
     return c.settings.useTemplate;
 }
 
+const FULL_HISTORY_HELPER = "fullHistory";
+
 /**
  * 构建一次模板渲染所需的共享资源（context）与 helpers 工厂。
  *
@@ -175,12 +203,18 @@ function isUseTemplate(c: CompiledPacAgent): boolean {
  *     不依赖 Handlebars 的任何异步路径。
  *  2. **history 支持 scope 参数**：预计算阶段已把「当前历史」「全部 histories 快照」
  *     准备好，helper 仅做按 key 分派。
- *  3. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
+ *  3. **fullHistory 惰性预计算**：仅当模板源码里出现 `fullHistory` 字面量时，
+ *     才读 PrjDB withTraces；否则保持空数组，避免每次渲染都多一次慢查询。
+ *     该判断为字符串匹配（可能有 false positive，但 false positive 只是多读
+ *     一次数据，不影响正确性）。
+ *  4. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
  *     helper 直接返回 JsonValue。
- *  4. **fileContent 异步占位符**：路径解析为同步，失败直接返回错误字符串；读取
- *     走异步 I/O，先同步返回占位符并推入当前渲染的 pending，渲染完成后统一替换。
- *     每个模板渲染用独立 pending（见 `RenderHelpers`）。
- *  5. 同时把预计算值放入 context（同名键），作为极端情况下 helper 未注册的
+ *  5. **fileContent / skillContent 异步占位符**：
+ *     - 路径解析 / 参数校验为同步，失败直接返回错误字符串；
+ *     - 读取走异步 I/O，先同步返回占位符并推入当前渲染的 pending，
+ *       渲染完成后统一替换；
+ *     - 每个模板渲染用独立 pending（见 `RenderHelpers`）。
+ *  6. 同时把预计算值放入 context（同名键），作为极端情况下 helper 未注册的
  *     兜底（例如模板作者使用了 `{{#with input}}` 而非 subexpression 调用）。
  *
  * 编译期**不再**扫描模板变量：helper 是运行期被动调用的；未定义变量在
@@ -210,6 +244,20 @@ async function buildRenderBundle(
     // 供 `{{history "root"}}` / `{{history "sub/foo"}}` 使用。
     const historiesMap = await buildHistoriesMap(ctx, state);
 
+    // fullHistory 惰性预计算：仅当两份模板源码都未出现 "fullHistory" 字面量时
+    // 跳过 PrjDB withTraces 读；出现则读一次，供 system / user 复用。
+    const needFullHistory =
+        c.systemTemplate.includes(FULL_HISTORY_HELPER) ||
+        c.userTemplate.includes(FULL_HISTORY_HELPER);
+    const fullHistoryVal = needFullHistory
+        ? await loadFullHistoryFromPrjDB(
+            ctx,
+            [ctx.msgId, state.messageId].filter(
+                (id): id is string => typeof id === "string" && id.length > 0,
+            ),
+        )
+        : [];
+
     const toolDocVal = c.toolDoc;
     const settingVal = c.settings;
 
@@ -230,6 +278,25 @@ async function buildRenderBundle(
         return historiesMap[scope] ?? [];
     };
 
+    /**
+     * `{{fullHistory}}` / `{{fullHistory "root"}}` 的运行时实现。
+     *
+     * 语义：
+     *   - 无参 / "root"：全量会话历史（assistant 已替换为 transcript）；
+     *   - 其它 scope：暂不支持，返回空数组（未来如需支持从 subAgentHistories
+     *     生成 transcript，可在此扩展）。
+     *
+     * 注意：即使模板中未出现 fullHistory，本 helper 也注册；返回空数组是安全
+     * 的（用 {{#each}} 遍历空数组没有输出）。
+     */
+    const fullHistoryHelper: HelperDelegate = (...args: unknown[]) => {
+        void args.pop(); // 丢弃 HelperOptions
+        const rawScope = args.length > 0 ? args[0] : undefined;
+        const scope = typeof rawScope === "string" ? rawScope.trim() : "";
+        if (!scope || scope === "root") return fullHistoryVal;
+        return [];
+    };
+
     const renderContext: Record<string, unknown> = {
         project: ctx.prj,
         command: ctx.cmd,
@@ -238,6 +305,7 @@ async function buildRenderBundle(
         // 预计算值入 context：既可被 helper 覆盖，又能在 helper 缺失时兜底。
         [INPUT_VAR]: inputVal,
         [HISTORY_VAR]: currentHistory,
+        [FULL_HISTORY_HELPER]: fullHistoryVal,
         [TOOL_DOC_VAR]: toolDocVal,
         [SETTING_VAR]: settingVal,
         ...stripReserved(fm),
@@ -305,14 +373,58 @@ async function buildRenderBundle(
             return token;
         };
 
+        /**
+         * `{{skillContent "skill-id" ["path"]}}`。
+         *
+         * 与 `fileContent` 同构：先同步返回占位符，渲染完成后回填。
+         * 第一个参数是 Skill id（带 / 不带 `skill:` 前缀均可）；第二个参数可选，
+         * 是 Skill 目录内的扩展文件相对路径。
+         *
+         * 语义与 `load_skill` 工具对齐：
+         *   - 只传 id → 返回「名称 + 描述 + 正文」；
+         *   - id + path → 返回该扩展文件的 Markdown 内容。
+         */
+        const skillContentHelper: HelperDelegate = (...args: unknown[]) => {
+            void args.pop(); // 丢弃 HelperOptions
+
+            const rawId = args[0];
+            if (typeof rawId !== "string" || rawId.trim().length === 0) {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${SKILL_CONTENT_HELPER}}} 缺少 id 参数或参数不是字符串字面量,渲染为空串。` +
+                    `正确写法示例: {{${SKILL_CONTENT_HELPER} "skill:my-skill"}}（id 必须加引号）`,
+                );
+                return "";
+            }
+
+            const rawPathArg = args[1];
+            const relativePath =
+                typeof rawPathArg === "string" && rawPathArg.trim().length > 0
+                    ? rawPathArg.trim()
+                    : undefined;
+
+            const skillId = rawId.trim();
+            const token = makeAsyncToken();
+            const promise = loadSkillContent(skillId, relativePath).catch((e) => {
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${SKILL_CONTENT_HELPER} "${skillId}"${relativePath ? ` "${relativePath}"` : ""}}} 读取失败`,
+                    e,
+                );
+                return `[skillContent 错误: ${getErrorMessage(e)}]`;
+            });
+            pending.push({ token, promise });
+            return token;
+        };
+
         return {
             helpers: {
                 [INPUT_VAR]: () => inputVal,
                 [HISTORY_VAR]: historyHelper,
+                [FULL_HISTORY_HELPER]: fullHistoryHelper,
                 [TOOL_DOC_VAR]: () => toolDocVal,
                 [SETTING_VAR]: () => settingVal,
                 [STORAGE_HELPER]: storageHelper,
                 [FILE_CONTENT_HELPER]: fileContentHelper,
+                [SKILL_CONTENT_HELPER]: skillContentHelper,
             },
             pending,
         };
@@ -357,7 +469,7 @@ async function renderWithBundle(
  *
  * 与分别调用 `renderSystemPrompt` + `buildUserPrompt` 相比：
  * - 只构建一次 render bundle（`loadInputVar` / `loadHistoryForTemplate` /
- *   `buildHistoriesMap` 这些 I/O 只做一次）；
+ *   `buildHistoriesMap` / `loadFullHistoryFromPrjDB` 这些 I/O 只做一次）；
  * - system 与 user 各自持有独立的 `pending` 占位符队列，互不干扰；
  * - `useTemplate=false` 时按短路语义直接返回，不构建 render bundle ——
  *   该路径下 user 若为兜底 `{{input}}`，直接调用 `loadInputVar` 注入输入值。
@@ -415,8 +527,10 @@ export async function renderPrompts(
  *   纯数据       : `{{project}}` `{{command}}` `{{inputs}}` `{{outputs}}`
  *                  + front matter 非保留字段(自动成为 context 根成员)
  *   PAC helper   : `{{input}}` `{{history}}` `{{history "root"}}`
- *                  `{{history "sub/foo"}}` `{{tool}}` `{{setting}}`
+ *                  `{{history "sub/foo"}}` `{{fullHistory}}` `{{fullHistory "root"}}`
+ *                  `{{tool}}` `{{setting}}`
  *                  `{{storage "key" "default"}}` `{{fileContent "path"}}`
+ *                  `{{skillContent "skill-id"}}` `{{skillContent "skill-id" "path"}}`
  *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等
  *
  * **调用注意**:helper 作为另一个 helper 的参数时必须用 subexpression 括号,

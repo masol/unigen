@@ -6,7 +6,7 @@
  * 内置能力统一以 Handlebars helper 形式提供，helper 名称即函数名：
  *   - 无参 helper：`{{input}}`、`{{history}}`、`{{tool}}`、`{{setting}}`；
  *   - 带参 helper：`{{history "root"}}`、`{{storage "key" "default"}}`、
- *     `{{fileContent "path"}}`；
+ *     `{{fileContent "path"}}`、`{{skillContent "skill-id" ["path"]}}`；
  *   - 所有 helper 通过闭包捕获 ctx / state / compiled，按 run / 按 agent 隔离。
  *
  * 本系统为全新系统，无历史模板需要兼容——因此统一使用裸名称，不保留
@@ -27,6 +27,10 @@
  *                                     $xxx → 项目根；#xxx → PAC 根；
  *                                     /xxx → 文件系统绝对路径；
  *                                     xxx  → 相对当前 agent 源文件目录
+ *   {{{skillContent "skill-id"}}}    直接装载指定 Skill 的完整内容
+ *                                    (名称 + 描述 + 正文)到提示词
+ *   {{{skillContent "skill-id" "path"}}}
+ *                                    装载 Skill 目录下扩展文件的内容
  *
  * ── 调用注意事项(重要)──────────────────────────────────────────────────
  * 1) helper 作为另一个 helper 的参数时，**必须**使用 subexpression 括号:
@@ -56,6 +60,8 @@ export const SETTING_VAR = "setting";
 export const STORAGE_HELPER = "storage";
 /** 文件内容读取 helper:`{{fileContent "path"}}` */
 export const FILE_CONTENT_HELPER = "fileContent";
+/** Skill 内容读取 helper:`{{skillContent "skill-id" ["path"]}}` */
+export const SKILL_CONTENT_HELPER = "skillContent";
 
 // /**
 //  * PAC 内置 helper 名集合(不包含 Handlebars 内置 helper)。
@@ -65,7 +71,7 @@ export const FILE_CONTENT_HELPER = "fileContent";
 //  */
 // const PAC_HELPERS: ReadonlySet<string> = new Set([
 //     INPUT_VAR, HISTORY_VAR, TOOL_DOC_VAR, SETTING_VAR,
-//     STORAGE_HELPER, FILE_CONTENT_HELPER,
+//     STORAGE_HELPER, FILE_CONTENT_HELPER, SKILL_CONTENT_HELPER,
 // ]);
 
 // /**

@@ -10,7 +10,7 @@
 // - 纯文本 user_message → 作用域 ctx.cmd.body 即为该文本；/cmd 前缀时，args 进入 inputs，
 //   body 进入 ctx.cmd.body。两条路径都可用。
 //
-// traceCtx 语义：
+// traceCtx / returnFullInfo 语义：
 // - tool.execute 的第二参数 opts（AI SDK ToolCallOptions）携带 toolCallId；
 // - 从 trace-context 注册表按 toolCallId 查得本次调用对应的父 tool trace 上下文；
 // - 塞进 CapaRunInput 后随 PACFunctor.run 一路传到 PacAgent.run，使被调起的
@@ -18,6 +18,10 @@
 // - 若 AI SDK 未把 opts 送入 execute（老版本 / builder.ts 未透传），
 //   traceCtx 为 undefined，PACFunctor.run 走原路径，PacAgent.run 会用
 //   withoutTraceReport 屏蔽 trace.* IPC，客户端不再刷 node not found。
+//
+// - return_full_trace=true 时，额外通过改写 report 拦截本次运行的全部 trace
+//   事件，返回 transcript 格式（参考 renderer/.../transcript.ts）的文本；
+//   不依赖持久化，persist=false 时同样可用。返回值体积会显著增大，请按需使用。
 
 import { PACFunctor } from "$libs/blueprint/capability/local/index.js";
 import type { CapaRunInput } from "$libs/blueprint/capability/type.js";
@@ -48,6 +52,15 @@ const inputSchema = z.object({
         .describe(
             "可选。作为本次子 agent 运行的附件路径列表；省略时为空附件。仅作用于本次调用。"
         ),
+    return_full_trace: z
+        .boolean()
+        .optional()
+        .describe(
+            "默认 false：只返回最终文本；" +
+            "设为 true：返回本次子 agent 运行的完整过程（思考、工具调用、子 agent 轨迹），" +
+            "格式与客户端转录（transcript）一致，便于你审查推理与执行路径。" +
+            "注意：返回内容可能较长，仅在需要审查过程时开启。"
+        ),
 });
 
 export type RunAgentInput = z.infer<typeof inputSchema>;
@@ -64,9 +77,13 @@ export const runAgentTool: ToolDefinition<RunAgentInput, RunAgentOutput> = {
         "path：相对项目根目录的 Markdown 文件路径，例如 `pac/agents/foo.md`。文件正文是系统提示词（可使用模板），front-matter 定义 agent 的可用工具等；详细格式见创建 agent/skill 的说明。\n" +
         "user_message：本次子 agent 运行的用户消息（允许空字符串）。\n" +
         "files：可选附件路径列表。\n" +
-        "user_message 与 files 仅作用于本次调用，不影响外层会话。",
+        "return_full_trace：可选。默认 false 只返回最终文本；设为 true 返回包含思考/工具调用的完整执行过程（transcript 格式）。\n" +
+        "user_message / files / return_full_trace 仅作用于本次调用，不影响外层会话。",
     inputSchema,
-    execute: async ({ path: agentPath, user_message, files }, opts) => {
+    execute: async (
+        { path: agentPath, user_message, files, return_full_trace },
+        opts,
+    ) => {
         const ctx = getRunnerContext();
 
         // 只接受 Markdown agent 定义文件路径；直接构造 PACFunctor，
@@ -87,12 +104,14 @@ export const runAgentTool: ToolDefinition<RunAgentInput, RunAgentOutput> = {
         //   `_BI_input` 可以直接读它，把 user_message（含纯文本）送达目标 agent。
         // files ?? [] —— 省略 files 即空附件，而非回退到外层 ctx.files。
         // traceCtx —— 存在时携带父 tool 节点上下文，使子 agent 挂到 tool 下。
+        // returnFullInfo —— 是否返回 transcript 格式的全过程信息；默认 false。
         const runInput: CapaRunInput & { traceCtx?: TraceContext } = {
             input: user_message,
             files: files ?? [],
             isRoot: false,
             allowBodyFallback: true,
             traceCtx,
+            returnFullInfo: return_full_trace === true,
         };
         const result = await functor.run(ctx, runInput);
         return { path: agentPath, result };

@@ -2,6 +2,7 @@
 
 import type { TraceContext } from "$libs/blueprint/trace-context.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
+import type { ChatStreamEvent } from "$types/shared/chat.js";
 import type { ModelMessage } from "ai";
 import { randomUUID } from "node:crypto";
 import type { LocalMcpClient } from "../mcp.js";
@@ -125,6 +126,20 @@ export interface RunOptions {
      * trace.* IPC，避免客户端收到孤立 messageId 的 trace 事件。
      */
     traceCtx?: TraceContext;
+    /**
+     * 可选的事件收集钩子（`returnFullInfo` 场景使用）。
+     *
+     * 在 ctx.report 的基础上额外捕获本次运行会产生的事件，用于：
+     *  - run_agent 返回全运行信息（transcript 格式）；
+     *  - 与 withoutTraceReport 组合时，trace.* 事件仍能被本地收集，
+     *    而不会被"屏蔽 trace.* IPC"兜底一并吞掉。
+     *
+     * 语义：
+     *  - 提供时，原 ctx.report 会被包一层：先调用 sink，再按原有路径处理
+     *    （有 traceCtx / isRoot 时照常转发；无 traceCtx 且 isRoot=false 时屏蔽 trace.* IPC）。
+     *  - 未提供时全部走既有行为，零侵入。
+     */
+    traceSink?: (evt: ChatStreamEvent) => void;
 }
 
 export interface StreamResult {

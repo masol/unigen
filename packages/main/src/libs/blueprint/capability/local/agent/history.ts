@@ -35,6 +35,7 @@
 //   - `{{history}}`               → loadHistoryForTemplate（当前 agent，受 settings.history 约束）
 //   - `{{history "root"}}`        → buildHistoriesMap().root（根会话，不受 settings.history 约束）
 //   - `{{history "<compiled.id>"}}` → buildHistoriesMap()[compiled.id]（子 agent 快照）
+//   - `{{fullHistory}}`           → loadFullHistoryFromPrjDB（带 trace 的 transcript 化历史）
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
@@ -42,6 +43,7 @@ import type { ChatMessage } from "$types/shared/chat.js";
 import type { ModelMessage } from "ai";
 import Logger from "electron-log/main.js";
 import type { CompiledPacAgent } from "../type.js";
+import { buildMessageTranscript } from "./transcript.js";
 import type { PacRunState } from "./types.js";
 
 /**
@@ -253,6 +255,80 @@ export async function loadHistoryForTemplate(
 
     const limit = resolveSubAgentHistoryLimit(settings.history);
     return loadSubAgentPriorMessages(state, compiled.id, limit);
+}
+
+/**
+ * 为 `{{fullHistory}}` helper 加载"带 trace（思考 / 工具调用 / 子 agent 轨迹）"
+ * 的会话历史。
+ *
+ * 与 `loadHistoryForTemplate` 的关键差异：
+ *   - 每条消息都要求 PrjDB 一次性返回 traces（withTraces:true），
+ *     再对 assistant 消息调用 `buildMessageTranscript` 转成 transcript 文本；
+ *   - user 消息保持原样（用户输入没有 trace，转 transcript 反而不便）；
+ *   - 保留过滤器（mode=cmd 跳过、isError 换 SYSTEM_FAILURE_MARKER、空 assistant 跳过）。
+ *
+ * 作用域语义：
+ *   - 一律以 ctx.sessId 从 PrjDB 读取；不受 settings.history 截断（"全量"）；
+ *   - 排除 ctx.msgId / state.messageId（通常为本轮 user 与 assistant 占位），
+ *     与 `{{history}}` 的"不含本轮"语义保持一致；
+ *   - 仅根会话或有持久化（persist=true）的会话才有数据；persist=false 时返回空数组。
+ *
+ * 不在此处对子 agent 的 subAgentHistories 做 transcript 化：
+ *   - 子 agent 的 trace 数据不在内存 ModelMessage 里（只有 role/content），
+ *     无法从内存还原"思考/工具调用"信息；
+ *   - 需要带 trace 的完整历史时，一律从 PrjDB 读（仅根会话有持久化）。
+ */
+export async function loadFullHistoryFromPrjDB(
+    ctx: IRunnerContext,
+    excludeMessageIds: readonly string[] = [],
+): Promise<ModelMessage[]> {
+    let raw: ChatMessage[];
+    try {
+        const prjdb = PrjDB.ensure(ctx.prj);
+        raw = prjdb.listMessages({
+            sessionId: ctx.sessId,
+            withTraces: true,
+            orderDir: "asc",
+        });
+    } catch (e) {
+        Logger.warn("[PAC] fullHistory 读取历史失败:", e);
+        return [];
+    }
+
+    const excl = new Set(excludeMessageIds.filter(Boolean));
+    const out: ModelMessage[] = [];
+
+    for (const m of raw) {
+        if (m.mode === "cmd") continue;
+        if (excl.has(m.id)) continue;
+
+        if (m.role === "user") {
+            out.push({ role: "user", content: m.content });
+            continue;
+        }
+
+        // assistant
+        const hasTraces = Array.isArray(m.traces) && m.traces.length > 0;
+        if (!m.content && !hasTraces) continue; // 仍未落内容的占位
+        if (m.isError) {
+            out.push({ role: "assistant", content: SYSTEM_FAILURE_MARKER });
+            continue;
+        }
+
+        // transcript 化：assistant 的 content 替换为完整转录，让 LLM 看到
+        // 思考 / 工具调用 / 子 agent 轨迹等；user 消息保持原样。
+        const transcript = buildMessageTranscript({
+            ...m,
+            traces: m.traces ?? [],
+        });
+        out.push({ role: "assistant", content: transcript });
+    }
+
+    if (out.length > 0 && out[out.length - 1].role === "user") {
+        out.push({ role: "assistant", content: SYSTEM_FAILURE_MARKER });
+    }
+
+    return out;
 }
 
 /**

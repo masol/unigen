@@ -6,6 +6,7 @@ import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 import { scopeRunnerContext } from "../run-env.js";
 import type { CapaRunInput, ICapaFunctor } from "../type.js";
+import { RunTraceCollector } from "./agent/collector.js";
 import { PacAgent } from "./agent/index.js";
 import { compilePacAgent } from "./compiler/index.js";
 import type { CompiledPacAgent } from "./type.js";
@@ -44,13 +45,15 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *     {{{history}}}                    当前 agent 历史 ModelMessage[]
  *     {{{history "root"}}}             根会话完整历史(排除本轮 user / assistant)
  *     {{{history "sub/foo"}}}          指定子 agent 的内存历史快照
+ *     {{{fullHistory}}}                带 trace(思考/工具)信息的会话全量历史转录
+ *     {{{fullHistory "root"}}}         目前与 {{{fullHistory}}} 等价
  *     {{{tool}}}                       工具目录(编译期生成)
  *     {{{setting}}}                    当前 agent 的 ResolvedSettings
  *     {{{storage "key"}}}              读 KV 存储 key(缺省回退 setDefault)
  *     {{{storage "key" "default"}}}    都缺失时使用 default
  *     {{{fileContent "path"}}}         读取文件内容
- *        $xxx      → 相对项目根
- *        #xxx      → 相对 PAC 根
+ *        $xxx      → 项目根
+ *        #xxx      → PAC 根
  *        /xxx      → 文件系统绝对路径
  *        xxx       → 相对当前 agent 源文件所在目录
  *
@@ -61,6 +64,10 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *
  * **fileContent 的异步语义**:模板引擎是同步的，`{{fileContent}}` 在渲染时
  * 先返回占位符，渲染完成后由 `template.ts` 统一 await 异步读取并替换。
+ *
+ * **fullHistory 的语义**:从 PrjDB 读全量历史（withTraces），把 assistant
+ * 消息的 content 换成 transcript 格式（参考 renderer/.../transcript.ts）。仅
+ * 有持久化的会话才有数据；未启用 persist 时返回空数组。token 消耗大，慎用。
  *
  * **路径机制**:入口由 entry 分段路径显式定位;所有相对路径文件统一通过
  * prj.getPath([...base, ...relPaths]) 解析;prj.getPath 只返回路径,不检查存在性。
@@ -113,6 +120,10 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   input.traceCtx 显式提供时（典型由 run_cap 从 toolCallId 查表的 trace 上下文），
  *   子能力 agent 节点会挂到对应 tool 节点下，形成 "tool → agent" 的层级；
  *   若未提供，则独立 run 且屏蔽 trace.* IPC，避免客户端噪音。
+ *
+ *   input.returnFullInfo 显式提供且为 true 时，通过改写 ctx.report 拦截本次 run
+ *   产生的全部 trace 事件，组装为 transcript 格式的纯文本返回；不依赖持久化，
+ *   persist=false 时也能在内存级收集。详见 agent/collector.ts。
  */
 export class PACFunctor implements ICapaFunctor {
     private status: CompileStatus = "idle";
@@ -245,18 +256,29 @@ export class PACFunctor implements ICapaFunctor {
         // input 为空时直接返回原 ctx；有 input 时得到作用域视图。
         const scopedCtx = scopeRunnerContext(ctx, input);
 
+        // 全信息收集：默认不启用，零侵入；仅在 returnFullInfo=true 时启动。
+        // sink 通过 RunOptions.traceSink 传入 PacAgent.run，由 PacAgent 内部
+        // 决定是"包装原 report 并转发+同步 sink"还是"屏蔽 trace.* IPC + 同步 sink"，
+        // 二者都不会干扰既有 trace 转发路径。
+        const collector = input?.returnFullInfo ? new RunTraceCollector() : undefined;
+
         try {
             // traceCtx 通过 CapaRunInput 的交叉扩展字段进入（见 run_cap.execute）：
             // - 不改 CapaRunInput 定义，保持"非侵入式"；
-            // - 未提供时走原逻辑，向后兼容（PacAgent.run 会用 withoutTraceReport 兜底）。
+            // - 未提供时走原逻辑，向后兼容。
             const traceCtx = (input as { traceCtx?: TraceContext } | undefined)?.traceCtx;
 
             const result = await this.agent.run(scopedCtx, {
                 allowBodyFallback: input?.allowBodyFallback,
                 traceCtx,
+                traceSink: collector?.onEvent,
             });
 
             ctx.debug(`[PAC] 运行结果(${this.type}):`, result);
+
+            if (collector) {
+                return collector.buildTranscript(scopedCtx, result);
+            }
             return result;
         } catch (e) {
             if (!this.isRootAgent) throw e;
@@ -286,9 +308,9 @@ export { buildAgentId, compilePacAgent, createCompileCache, resolveProjectPath }
 export {
     FILE_CONTENT_HELPER,
     HISTORY_VAR, INPUT_VAR,
-    loadInputVar, loadStorageValue,
+    loadInputVar, loadSkillContent, loadStorageValue,
     readFileContent, resolveContentPath,
-    SETTING_VAR, STORAGE_HELPER, TOOL_DOC_VAR
+    SETTING_VAR, SKILL_CONTENT_HELPER, STORAGE_HELPER, TOOL_DOC_VAR
 } from "./context/index.js";
 export { loadExternalTools } from "./loader.js";
 export { connectLocalMcp, probeMcpMetadata, type LocalMcpClient } from "./mcp.js";

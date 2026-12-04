@@ -61,6 +61,17 @@ export interface CapaRunInput {
      * 而非外层会话，不存在幽灵上下文问题。
      */
     allowBodyFallback?: boolean;
+    /**
+     * 可选：是否在返回值中包含本次运行的完整过程信息（思考 / 工具调用 / 子 agent 轨迹）。
+     *
+     * - 默认 false：返回最终文本，与既有行为一致；
+     * - true：拦截本次运行产生的全部 trace 事件（不依赖持久化，persist=false 时也能
+     *   在内存中收集），组装为与客户端 message transcript 同格式的纯文本返回。
+     *
+     * 该选项与 isRoot / allowBodyFallback 正交；仅供确实需要"看过程"的调用方
+     * （典型是 run_agent 面向 LLM 的反思 / 审查场景）使用。会使返回值体积显著增大。
+     */
+    returnFullInfo?: boolean;
 }
 
 export interface ICapaFunctor {
@@ -69,11 +80,13 @@ export interface ICapaFunctor {
      * 执行能力并返回本次运行的"最终 message"。
      *
      * @param ctx 外层运行上下文
-     * @param input 可选覆盖：input / files 覆盖数据；isRoot / allowBodyFallback 覆盖语义。
+     * @param input 可选覆盖：input / files 覆盖数据；isRoot / allowBodyFallback 覆盖语义；
+     *              returnFullInfo 控制返回值是否为完整运行过程信息。
      *              未提供时完全沿用 ctx 与构造期默认（与旧版一致）。
      *
      * 约定：无可供调用方消费的文本时返回空字符串 ""，
      * 不使用 undefined / null 以免调用方增加额外的判空分支。
+     * 当 input.returnFullInfo=true 时，返回 transcript 格式的纯文本。
      */
     run(ctx: IRunnerContext, input?: CapaRunInput): Promise<string>;
 }
