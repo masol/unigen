@@ -1,3 +1,4 @@
+// packages/main/src/types/shared/template/project-type-meta.ts
 import { z } from 'zod';
 import { projectTypeSchema } from './prjtype.js';
 import { projectActivityDataSchema } from './project.js';
@@ -55,3 +56,36 @@ export const publishProjectTypeResultSchema = projectTypeMutationResultSchema;
 
 export type InstallProjectTypeResult = ProjectTypeMutationResult;
 export type PublishProjectTypeResult = ProjectTypeMutationResult;
+
+/**
+ * 卸载项目类型的结果。
+ *
+ * 语义：返回**删除后重新可见**的项目类型。
+ *
+ * - 删除的是 kcPath 下的用户安装版本且 resourcePath 无同 id ⇒ 空数组；
+ * - 删除的是 kcPath 下的用户安装版本且 resourcePath 有同 id ⇒ 返回内置版本，
+ *   客户端应把“重新显示的”内置类型补回列表；
+ * - 删除的是 resourcePath 内置版本 ⇒ 空数组。
+ */
+export const uninstallProjectTypeResultSchema = z.array(projectTypeSchema);
+
+export type UninstallProjectTypeResult = z.infer<
+    typeof uninstallProjectTypeResultSchema
+>;
+
+/**
+ * 导出项目类型为 zip 的结果。
+ *
+ * - 用户在系统 **保存** 对话框中取消 ⇒ `{ success: false, canceled: true }`；
+ * - 保存并压缩成功 ⇒ `{ success: true, canceled: false, filePath }`；
+ * - 压缩失败（磁盘写入错误、目录缺失等）⇒ 抛异常，由调用方 toast 处理。
+ */
+export const exportProjectTypeResultSchema = z.object({
+    success: z.boolean(),
+    canceled: z.boolean(),
+    filePath: z.string().optional(),
+});
+
+export type ExportProjectTypeResult = z.infer<
+    typeof exportProjectTypeResultSchema
+>;

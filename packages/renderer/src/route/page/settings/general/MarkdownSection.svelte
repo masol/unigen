@@ -2,6 +2,7 @@
 <script lang="ts">
   import * as Select from "$lib/components/ui/select";
   import { Separator } from "$lib/components/ui/separator";
+  import { Switch } from "$lib/components/ui/switch";
   import { configStore } from "$lib/store/config.svelte";
   import type { MarkdownFontFamily } from "@app/main/types";
   import {
@@ -10,6 +11,7 @@
     IconColumnInsertRight,
     IconFoldDown,
     IconLetterCase,
+    IconNotification,
     IconTypography,
   } from "@tabler/icons-svelte";
   import SectionCard from "./SectionCard.svelte";
@@ -71,9 +73,19 @@
       family as MarkdownFontFamily,
     );
   }
+
+  // 硬件加速:读写定向
+  const disableAutoNoty = {
+    get value() {
+      return configStore.noAutoNoty;
+    },
+    set value(newValue: boolean) {
+      configStore.setConfig("noAutoNoty", newValue);
+    },
+  };
 </script>
 
-<SectionCard title="对话区设置">
+<SectionCard title="对话设置">
   <div
     class="rounded-2xl border border-border/50 bg-card shadow-sm overflow-hidden transition-all duration-200 hover:shadow-lg hover:border-border"
   >
@@ -324,6 +336,31 @@
           {/each}
         </Select.Content>
       </Select.Root>
+    </div>
+
+    <Separator class="bg-border/30" />
+
+    <div
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 p-6"
+    >
+      <div class="flex items-center gap-4 min-w-0">
+        <div
+          class="flex items-center justify-center size-9 rounded-lg bg-muted shrink-0"
+        >
+          <IconNotification
+            size={20}
+            stroke={1.5}
+            class="text-muted-foreground"
+          />
+        </div>
+        <div class="min-w-0">
+          <p class="text-sm font-medium text-foreground">禁用结束通知</p>
+          <p class="text-xs text-muted-foreground mt-0.5">
+            禁用未聚焦任务结束后的自动通知
+          </p>
+        </div>
+      </div>
+      <Switch bind:checked={disableAutoNoty.value} class="shrink-0" />
     </div>
   </div>
 </SectionCard>

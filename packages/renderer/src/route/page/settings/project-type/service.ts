@@ -1,7 +1,12 @@
+// packages/renderer/src/route/page/settings/project-type/service.ts
 // 说明:本地能力通过 orpc 调用 Electron main 进程。
 // client 的实际导入路径以你项目为准(常见为 $lib/orpc)。
-// 各 procedure 名称(install / uninstall)请与 router 对齐。
+// 各 procedure 名称(install / uninstall / exportZip)请与 router 对齐。
 import { safeApi } from '$lib/utils/api';
+import type {
+    ExportProjectTypeResult,
+    UninstallProjectTypeResult,
+} from '@app/main/types';
 import type { ProjectType, RemoteProjectType } from './types';
 
 /** 远程能力尚未开放时抛出,供 UI 呈现「即将上线」。 */
@@ -44,9 +49,32 @@ export async function installProjectTypeFromZip(
     };
 }
 
-/** 卸载指定项目类型。 */
-export async function uninstallProjectType(id: string): Promise<boolean> {
+/**
+ * 卸载指定项目类型。
+ *
+ * 返回**删除后重新可见**的项目类型（通常是被 kcPath 版本遮蔽的 resourcePath
+ * 内置版本）；调用方应把返回值补回当前列表。
+ */
+export async function uninstallProjectType(
+    id: string,
+): Promise<UninstallProjectTypeResult | null> {
     return await safeApi().prjtype.uninstall({ id });
+}
+
+/**
+ * 导出（写入）本机已安装的项目类型为 zip。
+ *
+ * 保存位置由主进程 `dialog.showSaveDialog` 决定（Electron 中没有可用的
+ * `<input type="file">` save dialog，`webUtils.getPathForFile` 只能读）。
+ * 用户取消时 `canceled: true`，不触发压缩。
+ *
+ * **注意**：这是**导出**语义（本地写文件），不是“下载”。
+ */
+export async function exportProjectTypeToZip(
+    id: string,
+    name: string
+): Promise<ExportProjectTypeResult> {
+    return await safeApi().prjtype.exportZip({ id, name });
 }
 
 /** 在系统文件管理器中打开本机插件目录。 */

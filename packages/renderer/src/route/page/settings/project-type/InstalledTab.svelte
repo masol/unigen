@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/settings/project-type/InstalledTab.svelte -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
@@ -8,6 +9,7 @@
   import { toast } from "svelte-sonner";
   import ProjectTypeGrid from "./ProjectTypeGrid.svelte";
   import {
+    exportProjectTypeToZip,
     fetchInstalledProjectTypes,
     openInstallDirectory,
     uninstallProjectType,
@@ -20,6 +22,7 @@
   let isLoading = $state(true);
   let installed = $state<ProjectType[]>([]);
   let deletingId = $state<string | null>(null);
+  let exportingId = $state<string | null>(null);
   let openingDir = $state(false);
 
   const searcher = $derived(
@@ -55,14 +58,44 @@
 
     deletingId = target.id;
     try {
-      if (await uninstallProjectType(target.id)) {
-        installed = installed.filter((t) => t.id !== target.id);
+      const restored = await uninstallProjectType(target.id);
+      if (!restored) return;
+      installed = installed.filter((t) => t.id !== target.id);
+
+      if (restored.length > 0) {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity
+        const byId = new Map(installed.map((t) => [t.id, t]));
+        for (const type of restored) {
+          byId.set(type.id, type);
+        }
+        installed = [...byId.values()];
+        toast.success(`已移除「${target.name}」的自定义版本`);
+      } else {
         toast.success(`已卸载「${target.name}」`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       deletingId = null;
+    }
+  }
+
+  async function handleExport(target: ProjectType) {
+    if (exportingId || deletingId) return;
+
+    exportingId = target.id;
+    try {
+      const result = await exportProjectTypeToZip(target.id, target.name);
+      if (result.success && result.filePath) {
+        toast.success(`已导出「${target.name}」`, {
+          description: result.filePath,
+        });
+      }
+      // 用户在保存对话框中取消：无需提示。
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      exportingId = null;
     }
   }
 
@@ -124,7 +157,9 @@
       items={filtered}
       hasQuery={trimmed.length > 0}
       {deletingId}
+      {exportingId}
       onUninstall={handleUninstall}
+      onExport={handleExport}
     >
       {#snippet emptyAction()}
         {#if !trimmed}

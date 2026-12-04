@@ -2,7 +2,7 @@
   import { Button } from "$lib/components/ui/button";
   import * as UnderlineTabs from "$lib/components/ui/underline-tabs";
   import { IconFileZip, IconLoader2 } from "@tabler/icons-svelte";
-  import { debounce } from "radashi";
+  import { debounce, getErrorMessage } from "radashi";
   import { toast } from "svelte-sonner";
   import InstalledTab from "./InstalledTab.svelte";
   import OnlineTab from "./OnlineTab.svelte";
@@ -40,7 +40,7 @@
       refreshKey += 1;
       activeTab = "installed";
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(getErrorMessage(err));
     } finally {
       installLoading = false;
     }
@@ -85,8 +85,9 @@
     class="flex min-h-0 flex-1 flex-col"
   >
     <UnderlineTabs.List>
-      <UnderlineTabs.Trigger value="installed">本机已安装</UnderlineTabs.Trigger
-      >
+      <UnderlineTabs.Trigger value="installed">
+        本机已安装
+      </UnderlineTabs.Trigger>
       <UnderlineTabs.Trigger value="online">在线获取</UnderlineTabs.Trigger>
     </UnderlineTabs.List>
 

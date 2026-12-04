@@ -50,6 +50,10 @@ export const configSchema: Schema<AppConfig> = {
         type: 'boolean',
         default: false,
     },
+    noAutoNoty: {
+        type: 'boolean',
+        default: false,
+    },
     embed_model: {
         type: 'string',
         default: ""

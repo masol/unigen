@@ -1,4 +1,6 @@
+// packages/main/src/api/common/prjtype.ts
 import {
+    exportProjectType,
     installProjectType,
     publishProjectTypeFromMeta,
     readProjectTypeMeta,
@@ -6,16 +8,22 @@ import {
     updateProjectTypeMeta,
 } from '$libs/loader/project-type/index.js';
 import { configService } from '$libs/store/index.js';
+import { truncate } from '$libs/utils/str.js';
 import { dataCenter } from '$libs/utils/sys/data.js';
 import { nextIncrementalName } from '$libs/utils/sys/fs.js';
+import { WindowService } from '$libs/utils/window.js';
 import { projectTypeSchema } from '$types/shared/template/prjtype.js';
 import {
+    exportProjectTypeResultSchema,
     installProjectTypeResultSchema,
     projectTypeMetaSchema,
     publishProjectTypeResultSchema,
+    uninstallProjectTypeResultSchema,
     updateProjectTypeMetaInputSchema,
 } from '$types/shared/template/project-type-meta.js';
 import { os } from '@orpc/server';
+import { app, dialog } from 'electron';
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { RpcContext } from '../type.js';
 
@@ -25,6 +33,11 @@ const installInputSchema = z.object({
 
 const uninstallInputSchema = z.object({
     id: z.string().min(1, '项目类型 id 不能为空'),
+});
+
+const exportZipInputSchema = z.object({
+    id: z.string().min(1, '项目类型 id 不能为空'),
+    name: z.string(), // 项目类型的可读名称。 
 });
 
 const install = os
@@ -37,10 +50,48 @@ const install = os
 
 const uninstall = os
     .input(uninstallInputSchema)
-    .output(z.boolean())
+    .output(uninstallProjectTypeResultSchema)
     .handler(async ({ input }) => {
-        await uninstallProjectType(input.id);
-        return true;
+        return await uninstallProjectType(input.id);
+    });
+
+/**
+ * 把本机已安装的项目类型 **导出**（写入）为用户指定的 zip。
+ *
+ * 保存路径由主进程 `showSaveDialog` 决定（Electron 中 `<input type="file">`
+ * 无法实现 save dialog，`webUtils.getPathForFile` 也只能读、不能写）。默认位置
+ * 为系统「下载」目录下的 `<id>.zip`，用户可以改目录、改文件名，系统对话框
+ * 自带覆盖确认。用户在对话框中取消时返回 `canceled: true`，不触发压缩。
+ */
+const exportZip = os
+    .input(exportZipInputSchema)
+    .output(exportProjectTypeResultSchema)
+    .handler(async ({ input, context }) => {
+        const ctx = context as RpcContext;
+        const defaultPath = join(app.getPath('downloads'), `${input.id}.zip`);
+
+        const { canceled, filePath } = await WindowService.instance.withModalWindow(
+            ctx,
+            (parent) =>
+                dialog.showSaveDialog(parent, {
+                    title: `导出项目类型“${truncate(input.name, 9)}”`,
+                    message: `导出项目类型:${input.name}`,
+                    defaultPath,
+                    filters: [{ name: 'Zip', extensions: ['zip'] }],
+                    properties: [
+                        'showOverwriteConfirmation',
+                        'createDirectory',
+                        'dontAddToRecent',
+                    ],
+                }),
+        );
+
+        if (canceled || !filePath) {
+            return { success: false, canceled: true };
+        }
+
+        await exportProjectType(input.id, filePath);
+        return { success: true, canceled: false, filePath };
     });
 
 // 获取系统当前安装的所有项目类型。
@@ -91,6 +142,7 @@ const publishProjectMeta = os
 export default {
     install,
     uninstall,
+    exportZip,
     list,
     validTaskName,
     readProjectMeta,

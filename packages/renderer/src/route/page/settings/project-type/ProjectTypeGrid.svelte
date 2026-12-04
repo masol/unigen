@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/settings/project-type/ProjectTypeGrid.svelte -->
 <script lang="ts">
   import { Skeleton } from "$lib/components/ui/skeleton";
   import type { Snippet } from "svelte";
@@ -11,7 +12,9 @@
     items: ProjectType[];
     hasQuery: boolean;
     deletingId?: string | null;
+    exportingId?: string | null;
     onUninstall?: (type: ProjectType) => void;
+    onExport?: (type: ProjectType) => void;
     emptyAction?: Snippet;
   };
   let {
@@ -19,7 +22,9 @@
     items,
     hasQuery,
     deletingId = null,
+    exportingId = null,
     onUninstall,
+    onExport,
     emptyAction,
   }: Props = $props();
 
@@ -48,7 +53,9 @@
       <ProjectTypeCard
         {type}
         deleting={deletingId === type.id}
+        exporting={exportingId === type.id}
         onUninstall={() => onUninstall?.(type)}
+        onExport={() => onExport?.(type)}
       />
     {/each}
   </div>

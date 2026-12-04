@@ -28,16 +28,16 @@ export interface IRunnerContext {
      * timestamp : 用户调用时传入的timestamp,属于用户消息的timestamp--user messsage在客户端创建.
      */
     readonly store: Record<string, unknown>;
-    readonly msgId: string; // 此变量是否移入store?
-    readonly files: string[]; // 此变量是否移入store?
-    readonly mode: CmdMode; // 此变量是否移入store?
+    readonly msgId: string; // 触发此次任务的用户消息id,此变量是否移入store?
+    readonly files: string[]; // 此次任务用户附加的附件，此变量是否移入store?
+    readonly mode: CmdMode; // 此次任务的执行模式，此变量是否移入store?
     readonly timestamp: number; // 客户端消息的创建时间，此变量是否移入store?
-    readonly settings: Partial<ResolvedSettings>;
-    readonly skills: string[];
-    readonly tools: string[];
+    readonly settings: Partial<ResolvedSettings>; // 用户提供的，可覆盖pac的设置项。
+    readonly skills: string[]; // 用户提供的，额外的技能名数组。
+    readonly tools: string[];  // 用户提供的，额外的工具名数组。
 
     /** 快照检查点：判断当前工作流是否已经被终止 */
-    readonly isAborted: boolean;
+    readonly isAborted: boolean; // 是否任务已被终止。
 
     readonly prj: IProjectContext;
     cmd: CommandInfo;

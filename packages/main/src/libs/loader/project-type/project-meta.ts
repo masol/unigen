@@ -1,3 +1,4 @@
+// packages/main/src/libs/loader/project-type/project-meta.ts
 import { MetaDirname } from '$libs/const.js';
 import type { IProjectContext } from '$libs/project/type.js';
 import { secondConfig } from '$libs/store/second.js';
@@ -29,7 +30,10 @@ import { dirname, join } from 'node:path';
 import { confirmProjectTypeOverwrite } from './confirm.js';
 import { ENTRY_FILE, TEMP_PREFIX, TYPE_FILE, TYPE_TXT } from './constants.js';
 import { readProjectTypeEntry } from './entry.js';
-import { assertSafeProjectTypeId } from './id.js';
+import {
+    assertProjectTypeIdNotReserved,
+    assertSafeProjectTypeId,
+} from './id.js';
 import {
     readJsonFile,
     writeFileAtomic,
@@ -225,23 +229,31 @@ export async function updateProjectTypeMeta(
  * - 发布目标目录为 kcPath/<id>；
  * - 仅落盘动态生成的 entry.json、校验后的 type.json、以及 meta/pac/（若存在）；
  *   其它项目级文件忽略，避免把非项目类型资产带入 kc；
- * - 若同 id 已存在则通过 UI_clarify 询问是否覆盖。
+ * - 若 kcPath 或 resourcePath 下已存在同 id，则通过 UI_clarify 询问是否覆盖；
+ *   写入始终只写 kcPath，不修改 resourcePath。
+ * - `blank` 为保留 id，禁止发布覆盖。
  */
 export async function publishProjectTypeFromMeta(
     prj: IProjectContext,
 ): Promise<PublishProjectTypeResult> {
     const id = await readProjectTypeId(prj);
+    assertProjectTypeIdNotReserved(id);
+
     const type = await readProjectActivityData(prj);
     const entry = projectTypeFromActivityData(id, type);
 
     const targetDir = join(knowledgeCenter.kcPath, id);
-    const existingDir = await findProjectTypeDirById(
+    const existingKcDir = await findProjectTypeDirById(
         knowledgeCenter.kcPath,
+        id,
+    );
+    const existingResourceDir = await findProjectTypeDirById(
+        knowledgeCenter.resourcePath,
         id,
     );
     const targetExists = await pathExists(targetDir);
 
-    if (existingDir || targetExists) {
+    if (existingKcDir || existingResourceDir || targetExists) {
         const confirmed = await confirmProjectTypeOverwrite(prj, entry);
         if (!confirmed) {
             return { canceled: true };
@@ -279,8 +291,8 @@ export async function publishProjectTypeFromMeta(
         await readProjectActivityDataAt(join(tempDir, TYPE_FILE));
 
         const dirsToRemove = new Set<string>();
-        if (existingDir) {
-            dirsToRemove.add(existingDir);
+        if (existingKcDir) {
+            dirsToRemove.add(existingKcDir);
         }
         if (targetExists) {
             dirsToRemove.add(targetDir);

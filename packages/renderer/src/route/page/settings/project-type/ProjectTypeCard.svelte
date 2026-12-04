@@ -1,22 +1,27 @@
+<!-- packages/renderer/src/route/page/settings/project-type/ProjectTypeCard.svelte -->
 <script lang="ts">
   import { RuntimeIcon } from "$lib/components/runtimeicon";
-  import { IconLoader2, IconTrash } from "@tabler/icons-svelte";
+  import { IconFileExport, IconLoader2, IconTrash } from "@tabler/icons-svelte";
   import type { ProjectType } from "./types";
 
   type Props = {
     type: ProjectType;
     deleting?: boolean;
+    exporting?: boolean;
     disabled?: boolean;
     onUninstall?: () => void;
+    onExport?: () => void;
   };
   let {
     type,
     deleting = false,
+    exporting = false,
     disabled = false,
     onUninstall,
+    onExport,
   }: Props = $props();
 
-  const inactive = $derived(deleting || disabled);
+  const inactive = $derived(deleting || exporting || disabled);
 </script>
 
 <div
@@ -24,10 +29,25 @@
     ? 'pointer-events-none opacity-40'
     : ''}"
 >
-  <!-- 悬停/聚焦显示的卸载操作 -->
+  <!-- 悬停/聚焦显示的导出与卸载操作 -->
   <div
-    class="absolute right-2 top-2 flex items-center opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100"
+    class="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100"
   >
+    <button
+      type="button"
+      onclick={onExport}
+      disabled={inactive}
+      aria-label="导出 {type.name} 为 zip"
+      title="导出为 zip"
+      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {#if exporting}
+        <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+      {:else}
+        <IconFileExport size={14} stroke={1.5} />
+      {/if}
+    </button>
+
     <button
       type="button"
       onclick={onUninstall}

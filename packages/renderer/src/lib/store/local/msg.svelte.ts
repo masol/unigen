@@ -21,6 +21,7 @@ import pTimeout, { TimeoutError } from "p-timeout";
 import { toast } from "svelte-sonner";
 
 import { getErrorMessage } from "radashi";
+import { configStore } from "../config.svelte";
 import type { ChatMessage, ChatStreamEvent } from "./chat.types";
 import {
     appendPassivePrompt,
@@ -949,6 +950,7 @@ class MessageStore {
      */
     async #notifyChatEnd(sessionId: string): Promise<void> {
         try {
+            if (configStore.noAutoNoty) return;
             const sess = sessionStore.getSession(sessionId);
             if (!sess || !sess.title) return;
             const doSwitch = await safeApi().project.onEnd({ sid: sessionId, msg: `任务已结束：${sess.title || ""}`, current: sessionId === sessionStore.activeSessionId });

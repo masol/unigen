@@ -57,6 +57,7 @@ export interface AppConfig {
     fontSize: number;
     lineHeight: number;
     lineNumbers: boolean;
+    noAutoNoty: boolean; // 禁用非聚焦消息结束时的自动通知。
     rmblueprint: boolean; // 是否允许删除blueprint三表中的成员，默认false.
     showDevUI: boolean; // 是否显示开发用界面.
     keybindings: Record<string, string[]>;
