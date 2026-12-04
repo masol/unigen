@@ -69,7 +69,11 @@
           byId.set(type.id, type);
         }
         installed = [...byId.values()];
-        toast.success(`已移除「${target.name}」的自定义版本`);
+
+        const restoredLabel = restored.map((type) => type.name).join("、");
+        toast.warning(`已卸载「${target.name}」的自定义版本`, {
+          description: `内置项目类型「${restoredLabel}」已恢复显示。`,
+        });
       } else {
         toast.success(`已卸载「${target.name}」`);
       }

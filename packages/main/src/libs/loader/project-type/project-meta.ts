@@ -230,6 +230,7 @@ export async function updateProjectTypeMeta(
  * - 仅落盘动态生成的 entry.json、校验后的 type.json、以及 meta/pac/（若存在）；
  *   其它项目级文件忽略，避免把非项目类型资产带入 kc；
  * - 若 kcPath 或 resourcePath 下已存在同 id，则通过 UI_clarify 询问是否覆盖；
+ *   覆盖内置版本时明确提示“卸载自定义版本后可恢复”；
  *   写入始终只写 kcPath，不修改 resourcePath。
  * - `blank` 为保留 id，禁止发布覆盖。
  */
@@ -253,8 +254,15 @@ export async function publishProjectTypeFromMeta(
     );
     const targetExists = await pathExists(targetDir);
 
-    if (existingKcDir || existingResourceDir || targetExists) {
-        const confirmed = await confirmProjectTypeOverwrite(prj, entry);
+    const replacingExisting = Boolean(existingKcDir || targetExists);
+    const shadowsBuiltin = Boolean(existingResourceDir);
+
+    if (replacingExisting || shadowsBuiltin) {
+        const confirmed = await confirmProjectTypeOverwrite(prj, entry, {
+            action: 'publish',
+            replacingExisting,
+            shadowsBuiltin,
+        });
         if (!confirmed) {
             return { canceled: true };
         }
@@ -309,7 +317,11 @@ export async function publishProjectTypeFromMeta(
 
         await refreshTemplateCache();
 
-        return { canceled: false, type: installedEntry };
+        return {
+            canceled: false,
+            type: installedEntry,
+            ...(shadowsBuiltin ? { shadowedBuiltin: true } : {}),
+        };
     } catch (err) {
         await remove(tempDir).catch(() => undefined);
         throw err;

@@ -5,6 +5,7 @@
 import { safeApi } from '$lib/utils/api';
 import type {
     ExportProjectTypeResult,
+    InstallProjectTypeResult,
     UninstallProjectTypeResult,
 } from '@app/main/types';
 import type { ProjectType, RemoteProjectType } from './types';
@@ -38,15 +39,18 @@ export async function pickProjectTypeZip(): Promise<string | null> {
     }
 }
 
-/** 安装指定 zip 项目类型。main 进程会在同名冲突时通过 UI_clarify 询问覆盖。 */
+/**
+ * 安装指定 zip 项目类型。
+ *
+ * main 进程会在同名冲突或覆盖内置版本时通过 UI_clarify 询问；
+ * 返回结果中的 `shadowedBuiltin` 为 true 时，UI 应使用 warning 提示
+ * “已覆盖内置项目类型，卸载自定义版本后可恢复”。
+ */
 export async function installProjectTypeFromZip(
     zipPath: string,
-): Promise<{ canceled: boolean; type?: ProjectType }> {
+): Promise<InstallProjectTypeResult> {
     const result = await safeApi().prjtype.install({ zipPath });
-    return (result ?? { canceled: true }) as {
-        canceled: boolean;
-        type?: ProjectType;
-    };
+    return (result ?? { canceled: true }) as InstallProjectTypeResult;
 }
 
 /**

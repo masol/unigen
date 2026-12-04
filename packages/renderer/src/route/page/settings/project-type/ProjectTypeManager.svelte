@@ -36,7 +36,14 @@
       const result = await installProjectTypeFromZip(zipPath);
       if (result.canceled) return;
 
-      toast.success("项目类型安装成功");
+      if (result.shadowedBuiltin) {
+        toast.warning(`已安装「${result.type.name}」，但覆盖了内置项目类型`, {
+          description: "内置版本已暂时不可见；卸载该自定义版本后将恢复。",
+        });
+      } else {
+        toast.success(`已安装项目类型「${result.type.name}」`);
+      }
+
       refreshKey += 1;
       activeTab = "installed";
     } catch (err) {

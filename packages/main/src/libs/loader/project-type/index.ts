@@ -125,7 +125,8 @@ async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
  *
  * - 从 zip 中提取 entry.json 所在目录，剥离该前缀后解压到 kcPath/<id>；
  * - 保留 id（如 `blank`）直接拒绝，不允许通过 zip 覆盖；
- * - 若同 id 已存在（或目标目录已存在），通过 UI_clarify(confirm) 询问是否覆盖；
+ * - 若同 id 已存在（或目标目录已存在），或该 id 在内置目录中存在，通过
+ *   UI_clarify(confirm) 询问是否覆盖；覆盖内置版本时明确提示“卸载自定义版本后可恢复”；
  * - 先解压到临时目录并复验，再原子地移动到目标目录，避免半安装状态。
  */
 export async function installProjectType(
@@ -146,10 +147,21 @@ export async function installProjectType(
         knowledgeCenter.kcPath,
         id,
     );
+    const existingResourceDir = await findProjectTypeDirById(
+        knowledgeCenter.resourcePath,
+        id,
+    );
     const targetExists = await pathExists(targetDir);
 
-    if (existingDir || targetExists) {
-        const confirmed = await confirmProjectTypeOverwrite(prj, info.meta);
+    const replacingExisting = Boolean(existingDir || targetExists);
+    const shadowsBuiltin = Boolean(existingResourceDir);
+
+    if (replacingExisting || shadowsBuiltin) {
+        const confirmed = await confirmProjectTypeOverwrite(prj, info.meta, {
+            action: 'install',
+            replacingExisting,
+            shadowsBuiltin,
+        });
         if (!confirmed) {
             return { canceled: true };
         }
@@ -201,7 +213,11 @@ export async function installProjectType(
 
         await refreshTemplateCache();
 
-        return { canceled: false, type: installedEntry };
+        return {
+            canceled: false,
+            type: installedEntry,
+            ...(shadowsBuiltin ? { shadowedBuiltin: true } : {}),
+        };
     } catch (err) {
         await remove(tempDir).catch(() => undefined);
         throw err;

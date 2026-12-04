@@ -313,7 +313,7 @@ export async function executeAgent(
         onToolExecutionStart: callbacks.onToolExecutionStart,
         onToolExecutionEnd: callbacks.onToolExecutionEnd,
         onError: (ev: { error: unknown }) => {
-            const msg = `第[${stepPath}]步时发生内部错误: ${getErrorMessage(ev.error)}`
+            const msg = `发生内部错误(第[${stepPath}]步): ${getErrorMessage(ev.error)}`
             const from = `${compiled.name}`;
             Logger.warn(from, msg);
             ctx.prj.notify("toast", {
