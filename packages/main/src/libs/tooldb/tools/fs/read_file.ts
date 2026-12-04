@@ -252,9 +252,13 @@ export const fileMarkdownToolDef: ToolDefinition<
                 value: [
                     { type: "text", text: textHeader },
                     {
-                        type: "image-data",
-                        data: `data:${mediaType};base64,${bytes.toString("base64")}`,
+                        type: "file", // v7 维护中的 file 类型
                         mediaType,
+                        filename, // 可选，加上有助于模型理解文件来源
+                        data: {
+                            type: "data", // 标记为内联数据
+                            data: bytes.toString("base64"), // 纯 base64，不带 data: 前缀
+                        },
                     },
                 ],
             };
