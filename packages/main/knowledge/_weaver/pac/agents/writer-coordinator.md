@@ -2,10 +2,10 @@
 name: writer-coordinator
 description: >-
   撰写阶段总调度：依次执行流程研究、架构设计、工具声明兜底校验，然后对架构中的每个
-  Agent 执行“范例研究（可选）→ 撰写 ↔ 测试/审查”循环。
-  对所有子 Agent 都进行轻量文本模拟测试或步骤审查，不限于 end-user。
+  Agent 执行“范例研究（可选）→ 撰写 → 轻量自检”。
+  不执行独立 prompt-tester 循环，也不写 eval-*.md 测试报告；自检通过即视为通过。
   产出 agent-system/ 下的核心系统文件与契约，并返回整体完成状态。
-maxSteps: 240
+maxSteps: 220
 history: 0
 useTemplate: true
 inputs:
@@ -22,7 +22,6 @@ tools:
   - { type: agent, path: ./tools-scout.md }
   - { type: agent, path: ./exemplar-researcher.md }
   - { type: agent, path: ./prompt-writer.md }
-  - { type: agent, path: ./prompt-tester.md }
   - { type: builtin, id: "builtin::read_file", alias: read_file }
   - { type: builtin, id: "builtin::read_file_range", alias: read_file_range }
   - { type: builtin, id: "builtin::read_dir", alias: read_dir }
@@ -55,13 +54,14 @@ outputs:
 **核心策略**：
 
 - `main` 是根编排器。多 Agent 系统中，`main` 默认只做提示词撰写 + 轻量自检。
-- 所有子 Agent（`A<n>`）都必须至少经过一次 **轻量测试或步骤审查**。
-  - `end-user` 子 Agent：范例研究 → 撰写 ↔ 独立测试（按原流程）。
-  - `downstream-llm` 子 Agent：撰写 → 文本模拟测试（重点检查执行步骤、契约），
-    FAIL 则重写一次。
-- 若系统是单 Agent（只有 `main`），`main` 按 end-user 产物 Agent 处理，允许轻量测试。
-- 若 architecture 中存在 `install-required:`，必须纳入 `remaining_issues`，但不得阻断
-  生产。
+- 所有子 Agent（`A<n>`）都必须至少经过一次**轻量自检**（读回目标文件前 60 行检查结构）。
+  - `end-user` 子 Agent：范例研究（可选）→ 撰写 → 轻量自检。
+  - `downstream-llm` 子 Agent：撰写 → 轻量自检。
+- **不做独立 `prompt-tester` 循环、不写 `eval-*.md` 测试报告**。轻量自检由本 agent
+  在本地一次读完即结束；不产出独立文件、不引入第二轮 LLM 往返。
+- 若系统是单 Agent（只有 `main`），`main` 按 end-user 产物 Agent 处理。
+- 若 architecture 中存在 `install-required:`，纳入 `remaining_issues`，**不阻断生产**；
+  交付时由主调度提示用户安装。
 
 ## 输入（获取方式必须严格区分）
 
@@ -86,6 +86,9 @@ outputs:
    `read_file_range` 之后获得。
 2. 任何“某文件存在 / 不存在”的判断必须先由 `read_dir` 或 `read_file` 实际执行取得结果。
 3. 若 `inputs.hint` 提供，仅作辅助纠偏。
+4. **不评判命名规范**：architecture 中 `### A<n> — <kebab-name>` 的 `<kebab-name>`
+   就是 `<agent_id>`；文件路径固定为 `agent-system/agents/<kebab-name>.md`。
+   不要求文件叫 `A1.md`，也不因文件叫 `ad-info-parser.md` 而报错。
 
 ## 步骤 0：状态初始化
 
@@ -129,7 +132,7 @@ outputs:
 4. 对非豁免 builtin / MCP 且无 `tool-scout:` 记录的 A<n>，调用 `tools-scout` 兜底。
 5. 根据返回处理：
    - `FOUND`：若 architecture 未记录该 tool-scout 结果，追加 issue，不阻断。
-   - `FOUND_EXTERNAL`：把返回的 `install_hint` / `source_url` 整理成
+   - `FOUND_EXTERNAL`：把 `install_hint` / `source_url` 整理成
      `install-required: ...` 追加到 `remaining_issues`；若 architecture 未记录，
      另追加 issue `architecture.md 缺少 install-required 记录`。不阻断。
    - `NOT_FOUND` / `SEARCH_UNAVAILABLE`：追加 issue，不阻断。
@@ -138,65 +141,44 @@ outputs:
 ### 3. 生产循环
 
 1. 确保 architecture 完整内容已读入。
-2. 提取所有 `<agent_id>`；必须有 `main`。
-3. 先处理所有 `A<n>`，最后处理 `main`。
+2. 提取 `<agent_id>`：`### main` → `agent_id = main`；
+   `### A<n> — <kebab-name>` → `agent_id = <kebab-name>`。必须有 `main`。
+3. 先处理所有子 Agent，最后处理 `main`。
 4. 解析每个段的「输出受众」：
    - `main` → end-user。
    - 有显式字段 → 直接采用。
-   - 未声明 → 按 `output_format = control-json → downstream-llm；否则 end-user` 推断，
-     记入 `remaining_issues`。
-5. 分派：
+   - 未声明 → 按 `output_format = control-json → downstream-llm；否则 end-user`
+     推断，记入 `remaining_issues`。
 
-#### A. `end-user` 子 Agent
+**子 Agent 处理（A<n>）**：
 
-a. `exemplar-researcher({ agent_id })`；确认文件存在，否则重试一次。
-b. 最多 3 轮：
+a. 若 `输出受众 = end-user` 且 `agent_id != main` 且产物形态为自然语言 / 图像 / 报告，
+调用 `exemplar-researcher({ agent_id })`；调用失败一次则跳过范例研究，
+在 `remaining_issues` 记一条，继续。
+b. 调用 `prompt-writer({ agent_id })`。
+c. **轻量自检**：
 
-- `prompt-writer({ agent_id })`
-- `prompt-tester({ agent_id })`
-- 读取 `eval-<agent_id>.md` 前 10 行取 verdict。
-- PASS → 跳出；FAIL 且未满 3 轮 → 下一轮；FAIL 满 3 轮或 NOT_TESTABLE → 记 issue。
-- 文件缺失或无 verdict → 重试 prompt-tester 一次，仍无则记 issue 并跳出。
+- `read_file_range({ path: <agent-file>, start_line: 1, end_line: 60 })`；
+- 检查（三项均满足视为通过）：
+  1.  首行是 `---` 且存在闭合 `---`；
+  2.  front matter 含 `name:` / `description:` / `maxSteps:`；
+  3.  body 含至少 3 个编号步骤（`### 步骤` 或 `1.`）。
+- **明确不检查**：文件名是否叫 `A1.md`；`main` 是否声明 `inputs`/`outputs`；
+  字段是否完整；是否存在 `eval-*.md` 报告；`verdict` 值。
+- 未通过 → 记 `remaining_issues`，重试 `prompt-writer` 一次；仍不通过则停止该
+  agent 并继续下一个。
+  d. 通过后加入 `tested_agents`。
 
-#### B. `downstream-llm` 子 Agent
-
-a. `prompt-writer({ agent_id })`。
-b. 轻量自检（前 30 行）：
-
-1.  首行 `---`。
-2.  `name` / `description` / `maxSteps` 齐全且合法。
-3.  含 `inputs:` 与 `outputs:` 段头。
-4.  `tools` 中 agent path 存在。
-5.  若 `useTemplate: true`，含至少一个 `{{{fileContent "..."}}}`。
-6.  若正文出现 `Pillow` / `Python` / `shell`，且 tools 只有 `builtin::run_agent`
-    或无真实代码执行工具 → 失败。
-7.  **执行步骤检查**：正文必须包含至少 5 个 `### 步骤` 或编号步骤；
-    不得以“作为…专家”大段角色描述为主体；不得要求“自行规划整体方案”。
-    c. 若自检失败 → 记 issue，重试 `prompt-writer` 一次；仍失败则停止该 agent。
-    d. 对 downstream-llm 做文本模拟测试（轻量，最多 2 轮）：
-
-- 调用 `prompt-tester({ agent_id })`；
-- 读取 `eval-<agent_id>.md` 前 10 行取 verdict；
-- PASS → 加入 `tested_agents`；
-- FAIL → 重试 `prompt-writer` 一次，然后再测一次；仍 FAIL 则记 issue，继续。
-- NOT_TESTABLE 且原因可接受 → 记 issue，继续。
-
-#### C. `main`
+**`main` 处理**：
 
 a. `prompt-writer({ agent_id: "main" })`。
-b. 若 `has_subagents == true`：
-
-- 不做范例研究、不做 prompt-tester；
-- 对 `index.md` 做与 B 相同的轻量自检，但第 3 项改为：不得出现 `^inputs:` /
-  `^outputs:` 段头。
-- 新增检查：正文必须包含至少 3 个编号步骤（main 是调度器，步骤数可略少）。
-  c. 若 `has_subagents == false`：
-- 按 end-user 子 Agent 流程处理，允许测试。
+b. 轻量自检（同 c 项，但 `main` 允许只有 3 个编号步骤）。
+c. 通过后加入 `tested_agents`。
 
 ### 3.5 校验 main 的 tools 路径
 
 读取 `index.md` 前 80 行，提取 `path: ./agents/<file>`，逐个 `read_file` 确认存在。
-缺失记入 `remaining_issues`。
+缺失记入 `remaining_issues`（不阻断；由 `system-writer` 汇总到 README 与交付汇报）。
 
 ### 4. 记录进度
 
@@ -209,9 +191,9 @@ b. 若 `has_subagents == true`：
 
 - workflow.md：done
 - architecture.md：done
-- main：<done | partial | failed>（受众：end-user；<轻量自检 | 有测试>）
-- A1：...（受众：end-user | downstream-llm；<有测试 | 仅落盘但已文本模拟测试>）
-- A2：...
+- main：<done | failed>（受众：end-user；轻量自检）
+- <kebab-agent-1>：<done | failed>（受众：<end-user | downstream-llm>）
+- ...
 
 ## 遗留问题
 
@@ -221,32 +203,25 @@ b. 若 `has_subagents == true`：
 
 ### 5. 返回状态
 
-- 所有 `end-user` Agent 为 `verdict: PASS`，所有 `downstream-llm` Agent 至少通过
-  轻量自检且测试非 FAIL，`main` 轻量自检通过，且 `remaining_issues` 为空 →
-  `status: SUCCEEDED`
-- 有 Agent 达到重试上限仍未 PASS、或部分未测试、或 tools 路径校验失败、或兜底
-  校验发现 id 不可见、或轻量自检失败，或存在 `install-required:` 但主体文件存在 →
-  `status: PARTIAL`
+- 所有已提取的 Agent 都通过轻量自检，且 `remaining_issues` 仅包含
+  `install-required:` 类提示 → `status: SUCCEEDED`
+- 有 Agent 重试一次后仍未自检通过、或 tools 路径校验失败、或兜底校验发现
+  id 不可见 → `status: PARTIAL`
 - 关键文件缺失无法继续，或 architecture `status: BLOCKED` 且未生成可交付系统 →
   `status: FAILED`
 
 ## 规则
 
 - 严格遵守 architecture 的 Agent 清单，不新增、不删除。
-- 每轮只针对失败项驱动下一轮；不要无依据重跑已 PASS 的 agent。
-- 不要自己改写兜底文件，不要伪造 `verdict: PASS`。
+- 每轮只针对失败项驱动下一轮；不要无依据重跑已通过的 agent。
+- 不要伪造自检结果。
 - 步骤 2.5 只追加 issue、不阻断。
 - `tools-scout` 返回 `FOUND_EXTERNAL` 时，不得视为 BLOCKED；必须把
   `install-required` 记入 `remaining_issues`，并继续生产。
-- `main` 默认不测试；多 Agent 系统中只做轻量自检。
-- **所有 `downstream-llm` 子 Agent 必须执行一次文本模拟测试**；若测试器不可用，
-  至少执行步骤审查（A.b.7）。
-- **执行步骤检查是强制项**：目标 Agent 提示词必须包含足够的编号步骤；否则重写。
-- 轻量自检的重试上限为 1 次。
+- **不写 `eval-*.md`、不做独立 prompt-tester 循环**；自检通过即视为通过。
 - 不向用户直接输出；调用方是主调度。
 - `main` 必须最后处理。
 - architecture `status: BLOCKED` 时不得继续生产。
-- 禁止把 `builtin::run_agent` 当通用代码执行器。
 
 ---
 

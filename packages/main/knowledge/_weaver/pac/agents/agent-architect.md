@@ -29,10 +29,18 @@ Markdown 正文**：
 - `front matter` 声明 `name` / `description` / `maxSteps` / `tools` / `inputs` /
   `outputs`。
 - `正文` 就是系统提示词（systemTemplate）。
-- 上游 Agent 通过 `tools: [{ type: agent, path: ./agents/A1.md }]` 把下游挂为可调用工具；
-  调用时由上游按下游 `inputs` schema 传字段。
-- **根 Agent（`main`）**是用户直接对话的入口，**不声明 `inputs` / `outputs`**。
-- **子 Agent（`A1`、`A2`…）** 必须声明 `inputs` / `outputs`（JSON Schema）。
+- 上游 Agent 通过 `tools: [{ type: agent, path: ./agents/<kebab-name>.md }]` 把下游
+  挂为可调用工具；调用时由上游按下游 `inputs` schema 传字段。
+- **根 Agent（`main`）**是用户直接对话的入口，**不强制**声明 `inputs` / `outputs`
+  （声明了编译器 warn 并忽略，不影响运行）。
+- **子 Agent（A1、A2…）** 必须声明 `inputs` / `outputs`（JSON Schema）。
+
+**文件命名约定**：
+
+- `### A1 — <kebab-name>` 中的 `<kebab-name>` 就是该 Agent 的 `agent_id`。
+- 文件路径固定为 `agent-system/agents/<kebab-name>.md`。
+- 文件名**不一定是** `A1.md`；使用语义化命名（如 `ad-info-parser.md`）是允许的，
+  下游只按 `path` 与 `agent_id` 匹配，**不检查文件名前缀**。
 
 **子 Agent 的最终回复格式按产物性质二选一**：
 
@@ -46,7 +54,7 @@ Markdown 正文**：
 字段，如果它是该 Agent 的唯一输出，应直接输出文本，不要用 JSON 包裹。
 
 **子 Agent 还必须声明「输出受众」**：`end-user` 或 `downstream-llm`。它决定
-`writer-coordinator` 是否对该 Agent 做范例研究 + 独立测试。
+`writer-coordinator` 是否对该 Agent 做范例研究。
 
 ## 你的任务
 
@@ -124,9 +132,10 @@ Markdown 正文**：
 
 8. 说明哪些工作是并行、哪些必须等上游；给出失败回退路径。
 
-9. `main` 必须是**第一个条目**；其余 Agent 用 `A1`、`A2`… 命名，并给出 kebab-case
-   的 `name`。文件路径固定为 `agent-system/agents/<agent_id>.md`，`main` 调用时
-   使用 `./agents/<agent_id>.md`。
+9. `main` 必须是**第一个条目**；其余 Agent 用 `A1`、`A2`… 编号，每个都给出一个
+   kebab-case 名称作为 `agent_id`。文件路径固定为
+   `agent-system/agents/<kebab-name>.md`，`main` 调用时使用
+   `./agents/<kebab-name>.md`。
 
 10. **禁止在最终文件中保留占位符**：`<name>`、`<...>`、`TODO` 等不得出现。
 
@@ -138,12 +147,11 @@ Markdown 正文**：
     - `mcp::<serverId>::<tool>`：已安装 MCP 可直接使用；未安装但由 `tools-scout`
       返回 `FOUND_EXTERNAL` 的 id 可作为外部依赖写入，但必须在 architecture 中记录
       `install-required`。
-    - `./agents/<agent_id>.md`：只能引用本 architecture 中真实存在的 A<n>。
+    - `./agents/<kebab-name>.md`：只能引用本 architecture 中真实存在的子 Agent。
 
     **若某 A<n> 的职责依赖外部能力**，**必须先调用 `tools-scout`**：
     - 对于生成图像类任务，必须至少检索一次“直接生成图像”能力；
-    - 对于需要网页渲染的任务，检索“HTML 渲染为图片”能力；
-    - 不要只检索一个能力就停止。
+    - 对于需要网页渲染的任务，检索“HTML 渲染为图片”能力。
 
     按 `tools-scout.status` 处理：
     - `FOUND`：从返回的 `tools` 中挑最贴合该职责的 1~3 个（`install_required=false`）。
@@ -227,8 +235,8 @@ status: READY
 - 职责：
 - 负责事项：
 - 明确排除：
-- 输入：用户在 main 处直接输入的内容（自然语言；**不**在 front matter 声明 inputs）
-- 输出：直接回复用户的内容（自然语言；**不**在 front matter 声明 outputs）
+- 输入：用户在 main 处直接输入的内容（自然语言；**不强制**在 front matter 声明 inputs）
+- 输出：直接回复用户的内容（自然语言；**不强制**在 front matter 声明 outputs）
 - 调用下游：A1、A2、…
 - 输出受众：end-user
 - 验收标准：<可观察的判定>
@@ -236,7 +244,8 @@ status: READY
 ### A1 — 实际 kebab-case 名称
 
 - 目的：
-- 文件：agent-system/agents/A1.md（main 调用时 path 写 ./agents/A1.md）
+- 文件：agent-system/agents/<kebab-name>.md（main 调用时 path 写 ./agents/<kebab-name>.md）
+- agent_id（用于跨文件引用与历史查找）：<kebab-name>
 - 职责：
 - 输入字段：<每个字段：名 — 类型/约束 — 缺失处理>
 - **输出类型**：控制类（JSON） / 产物类（自然语言，`outputs = {type: string}`）
@@ -280,12 +289,12 @@ status: READY
 
 - 入口：用户原始输入（自然语言）
 - 出口：自然语言回复
-- 调用：A1（用途：…；path: ./agents/A1.md）、A2（…）
+- 调用：A1（用途：…；path: ./agents/<kebab-name-1>.md）、A2（…）
 
 ## A1
 
-- name: <kebab-case>
-- file: agent-system/agents/A1.md
+- name: <kebab-name>
+- file: agent-system/agents/<kebab-name>.md
 - description: <何时调用>
 - output_format: control-json | product-natural
 - output_audience: end-user | downstream-llm
@@ -311,7 +320,8 @@ status: READY
 - `main` 不写字段块；子 Agent 必须写清每个字段。
 - 不为凑数量而拆；不把互不相关的职责合并。
 - `architecture.md` 与 `contracts/agent-interfaces.md` 的字段名、字段类型必须一致。
-- 每个子 Agent 必须给出 `file: agent-system/agents/<agent_id>.md`。
+- 每个子 Agent 必须给出 `file: agent-system/agents/<kebab-name>.md`，`<kebab-name>`
+  必须与 `### A<n> — <kebab-name>` 一致。
 - **`tools` 里出现的每个 id / path 必须真实可解析，或来自 tools-scout 的
   `FOUND_EXTERNAL` 且已记录 install-required**。
 - 字段类型必须使用 JSON Schema 可表达的类型。

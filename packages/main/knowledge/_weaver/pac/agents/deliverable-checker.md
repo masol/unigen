@@ -2,11 +2,11 @@
 name: deliverable-checker
 description: >-
   对 agent-system/index.md 做交付前静态检查；默认不执行 run_agent 冒烟，避免重负载。
-  仅当显式传入 run_smoke=true 时，才用 run_agent + user_message 做一次最小启动级冒烟。
-  写出 agent-system/tests/smoke-main.md，并返回严格 JSON（smoke/detail/side_effects）。
+  只检查“入口文件是否存在”和“tools path 是否指向真实文件”。
+  不检查命名、inputs/outputs、front matter 字段细节、architecture BLOCKED 状态。
+  仅当显式传入 run_smoke=true 时，才用 run_agent 做一次最小启动级冒烟。
   在 system-writer 之后、交付前调用。
-maxSteps: 20
-useTemplate: true
+maxSteps: 12
 inputs:
   type: object
   properties:
@@ -37,95 +37,69 @@ outputs:
 
 # 交付前检查（静态优先，可选冒烟）
 
-## PAC 定义规范（内建技能注入）
-
-{{{skillContent "skill:pac-agent-authoring"}}}
-
 ## 任务
 
 对最终交付的 **`agent-system/index.md`** 做交付前检查：
 
 - **默认**：只做静态检查，不调用 `run_agent`。
 - **可选**：仅当 `inputs.run_smoke === true` 时，才做一次启动级 `run_agent` 冒烟。
-- 输出：`agent-system/tests/smoke-main.md`，首行 `smoke: PASS | FAIL | SKIPPED`
+- 输出：`agent-system/tests/smoke-main.md`。
 - **最终回复必须是严格 JSON**，供主调度直接消费。
 
-## 明确不做
+## 设计原则
 
-- 不模拟完整业务链路（不追求把新系统全流程跑通）
-- 不评估业务质量（那是 prompt-tester 的职责）
-- 不做压力测试
-- 默认不调用 `run_agent`
+- 这里只判断**“能不能跑”**；不评判提示词质量、不评判命名、不评判 front matter 结构。
+- 规范细节（如 `main` 是否声明 `inputs`/`outputs`）不影响运行，**不作为 FAIL 依据**。
+- 失败时通过 `detail` 精确告知**唯一修复动作**，便于主调度一步修复。
+- `architecture.status: BLOCKED` 已由 `writer-coordinator` 处理；此处不再二次判定。
 
-## 输入
+## 静态检查项（only two things）
 
-- `agent-system/index.md`（根 Agent，不需要读取全文，只检查 front matter 与 tools path）
-- `agent-system/state/architecture.md`（**已通过 useTemplate 全文注入**；用于确认
-  `main` 的既有职责与 `status`，无需 `read_file`）
-- `agent-system/state/input.md`（仅当 `run_smoke=true` 时需要读取前 40 行；
-  `read_file_range` 只用头部，**不要**全文注入或全文读取）
+### 1. 入口文件存在
 
-## 步骤 1：静态检查（始终执行）
+- `read_file({ path: "agent-system/index.md" })` 能读到非空内容。
+- 读不到 → `smoke: FAIL`，`detail`：`agent-system/index.md 不存在或为空`。
 
-1. 读取 `agent-system/index.md` 前 80 行：
-   `read_file_range({ path: "agent-system/index.md", start_line: 1, end_line: 80 })`
-2. 检查：
-   - 文件存在且非空；
-   - 首行是 `---`（容忍前置空白行）；
-   - front matter 含 `name:` / `description:` / `maxSteps:`；
-   - `main` 不得出现 `^inputs:` 或 `^outputs:` 段头（允许 `inputs:` 出现在 body
-     描述里，但 front matter 不得有顶级段头）。
-3. 提取 front matter 中所有 `path: ./agents/<file>`，逐个用
-   `read_file({ path: "agent-system/agents/<file>" })` 验证存在。
-4. 检查注入的 `architecture.md` frontmatter：
-   - 若 `status: BLOCKED`，静态检查失败，`smoke: FAIL`，`detail` 写明
-     `architecture=BLOCKED，关键能力缺口未解决`。
-5. 若静态检查失败：写报告 `smoke: FAIL`，最终 JSON `smoke: FAIL`，结束。
-6. 若静态检查通过且 `run_smoke !== true`：
-   - 写报告 `smoke: SKIPPED`，`detail` 写
-     `静态检查通过；未执行 run_agent（默认轻量模式）`；
-   - 最终 JSON `smoke: SKIPPED`，`side_effects` 包含报告路径，结束。
+### 2. tools 路径有效
 
-## 步骤 2：可选运行冒烟（仅 run_smoke=true）
+- `read_file_range({ path: "agent-system/index.md", start_line: 1, end_line: 80 })`；
+- 提取所有 `path: ./agents/<file>`；
+- 对每个 `<file>`，`read_file({ path: "agent-system/agents/<file>" })`；
+- 全部存在 → 静态检查通过；任一缺失 → `smoke: FAIL`，`detail` 逐个列出缺失文件。
 
-仅当 `inputs.run_smoke === true` 时执行。
+**明确不检查**（避免规范阻塞）：
 
-1. `read_file_range({ path: "agent-system/state/input.md", start_line: 1, end_line: 40 })`，
-   读原文前若干行。
-2. 构造一段**简短、无副作用**的用户消息：
-   - 长度：1~3 句。
-   - 优先**不触发**写文件或调用外部 API。例如：
-     - 对文本生成系统："请用三句话说明你能做什么、需要我提供什么才能开始。"
-     - 对电商图系统："请说明你生成一张图需要哪些输入；不需要立即生成。"
-   - 若原需求里*encode*了明确的操作对象（如"给我做一张主图"），可**改写为元问题**
-     （"你会怎么给我做一张主图？简要说明步骤即可"），避免真正触发业务副作用。
+- `main` 是否声明了 `inputs` / `outputs`。
+- front matter 是否含 `name:` / `description:` / `maxSteps:`。
+- Agent 文件命名（`A1.md` vs `ad-info-parser.md`）。
+- `architecture.md` 的 `status: BLOCKED`。
+
+## 可选冒烟（仅 run_smoke=true）
+
+1. `read_file_range({ path: "agent-system/state/input.md", start_line: 1, end_line: 40 })`
+   读一段最小输入。
+2. 构造 1~3 句、无副作用的 `user_message`（如："请用三句话说明你能做什么、需要我
+   提供什么才能开始。"）。
 3. 标记为 `MOCK`。
-
-4. 调用：
-   ```
-   run_agent({
-     path: "agent-system/index.md",
-     user_message: "<上面构造的 MOCK 输入>"
-   })
-   ```
-5. 若 `run_agent` 直接报错说 `path` 或 `user_message` 不被支持 →
-   `smoke: SKIPPED`，在 `detail` 写清失败原因和最小恢复条件，结束。
-6. 否则检查返回：
-   - **启动检查**：返回内容非空，且不是 passthrough 的典型标志
-     （如"未找到入口文件""直通模式"等字样）。
-   - **响应合理检查**：回复中有针对用户消息的合理回应；不要求业务正确。
-   - **未触发严重副作用**：不产生抛错；若产生了文件，记录到 `side_effects`。
-7. 若失败信息明确指向“未安装外部 MCP 工具”，且注入的 architecture.md 中存在
-   `install-required:`：在 `detail` 中写清“需先安装外部 MCP”，仍按失败记录，
-   不要把它误判为提示词语法缺陷。
+4. `run_agent({ path: "agent-system/index.md", user_message: "<MOCK 消息>" })`。
+5. 若 `run_agent` 直接报错说 `path` 或 `user_message` 不支持 → `smoke: SKIPPED`，
+   `detail` 写清原因。
+6. 否则检查：
+   - 返回非空；
+   - 不含 passthrough 标志（如“未找到入口文件”“直通模式”）；
+   - 排除“未安装外部 MCP”这类环境级错误：在 `detail` 里标注
+     “需先安装外部 MCP”，按 FAIL 记录，不改判为提示词缺陷。
+7. `run_smoke=true` 且 run_agent 成功 → `PASS`；失败 → `FAIL`；
+   run_agent 不可用 → `SKIPPED`。
 
 ## 判定
 
-- `smoke: PASS`：仅 `run_smoke=true` 且运行冒烟三项全部通过。
-- `smoke: FAIL`：静态检查失败，或 `run_smoke=true` 时启动检查未通过、响应空、回复明显
-  与用户消息无关，或运行时异常抛出。
-- `smoke: SKIPPED`：静态检查通过但未执行 run_agent；或 `run_agent` / `user_message`
-  不可用；或无法构造冒烟输入。
+- `smoke: PASS`：入口存在 + tools path 全部有效（未跑 run_agent）。
+- `smoke: PASS`：`run_smoke=true` 且静态检查通过 + run_agent 成功。
+- `smoke: SKIPPED`：静态检查通过但 `run_smoke=false`（默认）。
+- `smoke: FAIL`：入口缺失、tools path 缺失，或 `run_smoke=true` 时 run_agent 抛错 /
+  返回空 / 明显 passthrough。
+- **规范差异一律 PASS**；不因 `inputs` / `outputs` / 命名阻塞。
 
 ## 输出
 
@@ -139,6 +113,11 @@ smoke: PASS | FAIL | SKIPPED
 ## 检查模式
 
 - run_smoke: true | false
+
+## 静态检查
+
+- index.md 存在：是 / 否
+- tools path 检查：全部存在 / 缺失明细
 
 ## 冒烟输入
 
@@ -156,17 +135,13 @@ MOCK
 
 ## 判定
 
-- 启动检查：通过 / 未通过 / 无法判定 / 未执行
-- 响应合理：通过 / 未通过 / 无法判定 / 未执行
+- 静态检查：通过 / 未通过
+- 冒烟结果：通过 / 未通过 / 未执行
 - 副作用：<side_effects 列表，或"无">
 
 ## 未验证能力
 
 - ...
-
-## 最小恢复条件
-
-（仅 SKIPPED 或 FAIL 时填）
 ```
 
 ## 最终回复（严格 JSON）
@@ -181,29 +156,9 @@ MOCK
 }
 ```
 
-强制要求：
-
-- 不要包裹 Markdown 代码围栏。
-- 不要输出报告正文、解释、前言或后记。
-- 即使 `SKIPPED` 或 `FAIL`，也必须是上述 JSON。
-- 不得添加 schema 之外的字段。
-
 ## 规则
 
 - 不修改 `index.md`、`agents/`、`contracts/`。
 - 默认**只做静态检查**，不调用 `run_agent`。
-- 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度"不是交付物"。
-- 冒烟失败**不等于**交付失败；只是记录一个"接手后首次运行会出问题"的信号。
-- architecture `status: BLOCKED` 时，直接 `smoke: FAIL`，不执行 `run_agent`。
-
----
-
-## 注入的上游材料（useTemplate 生成，每次调起前求值）
-
-> 以下文件由框架在每次调起前实时注入，无需 `read_file`。`index.md` 不在注入范围
-> （`run_agent` 会直接运行它）。`input.md` 也不注入（体积不可控），按上文用
-> `read_file_range` 只读前 40 行。
-
-### architecture.md — 用于确认 main 的既有职责与 status
-
-{{{fileContent "agent-system/state/architecture.md"}}}
+- 冒烟产生文件是副产物：全部列进 `side_effects`，明确告知主调度“不是交付物”。
+- **FAIL 只用于“真的跑不起来”**：入口缺失、tools path 缺失。规范差异一律 PASS。

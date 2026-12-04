@@ -11,7 +11,7 @@ import z from "zod";
 export const clarifyInputSchema = z.object({
     question: z
         .string()
-        .describe('具体的追问内容，例如："请问报告的主题和用途是什么？"'),
+        .describe('具体的追问内容，markdown格式，长度不限。例如："请问报告的主题和用途是什么？"'),
     options: z
         .array(z.string())
         .optional()
