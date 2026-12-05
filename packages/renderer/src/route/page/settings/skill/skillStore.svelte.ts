@@ -1,14 +1,22 @@
 import { safeApi } from '$lib/utils/api';
 import type { SkillSearchItem } from '@app/main/types';
+import Logger from 'electron-log/renderer.js';
+
+/**
+ * 技能来源筛选维度。
+ *
+ * 命名与卡片徽章、筛选器文案严格共用同一套词汇（全部 / 内置 / 我的），
+ * 用户不需要在两套语言之间做心智映射。
+ */
+export type SkillScope = 'all' | 'builtin' | 'user';
 
 const PAGE_SIZE = 100;
 
 /**
  * 搜索防抖延迟。
  *
- * 200ms 对齐 Algolia 对“type-ahead / autocomplete”的推荐值：
- * 低于 200ms 仍可能感受到内容闪烁，高于 300ms 开始明显迟钝。
- * 搜索按钮与 Enter 键会绕过此防抖，立即触发。
+ * 200ms 对齐 Algolia 对 type-ahead 的推荐值：低于 200ms 仍可能感到内容闪烁，
+ * 高于 300ms 开始明显迟钝。Enter 与「立即搜索」路径会绕过防抖。
  */
 const SEARCH_DEBOUNCE_MS = 200;
 
@@ -33,8 +41,10 @@ class SkillStore {
     searchHasMore = $state(false);
     installing = $state(false);
     removingIds = $state<string[]>([]);
+    exportingIds = $state<string[]>([]);
 
     #query = $state('');
+    #scope = $state<SkillScope>('all');
     #requestSeq = 0;
     #searchSeq = 0;
     #searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -42,10 +52,9 @@ class SkillStore {
     /**
      * 通过 getter/setter 触发搜索。
      *
-     * 不用 $effect.root 的原因：skillStore 是模块顶层单例，构造时
-     * 没有稳定的组件 owner，$effect 在部分运行时会静默失效。
-     * setter 方案不依赖 effect 生命周期，每次 bind:query 赋值都会
-     * 走 #scheduleSearch，可靠且与 Svelte 响应式无缝协作。
+     * 不用 $effect.root 的原因：skillStore 是模块顶层单例，构造时没有稳定的
+     * 组件 owner，$effect 在部分运行时会静默失效。setter 方案不依赖 effect
+     * 生命周期，每次 bind:query 赋值都会走 #scheduleSearch。
      */
     get query(): string {
         return this.#query;
@@ -57,15 +66,47 @@ class SkillStore {
     }
 
     /**
+     * 来源筛选。
+     *
+     * 传入 undefined 时回落为 'all'：单选 ToggleGroup 允许用户再次点击已选项
+     * 取消选中，若不兜底会出现「三个都没选中、列表却全是内置技能」的歧义态。
+     */
+    get scope(): SkillScope {
+        return this.#scope;
+    }
+    set scope(next: SkillScope | undefined) {
+        const value: SkillScope =
+            next === 'builtin' || next === 'user' ? next : 'all';
+        if (this.#scope === value) return;
+        this.#scope = value;
+    }
+
+    /** 是否处于「搜索或筛选」态：决定 UI 是否展示匹配计数与清除入口。 */
+    get filtering(): boolean {
+        return this.#query.trim().length > 0 || this.#scope !== 'all';
+    }
+
+    /**
      * 当前应展示的列表。
      *
      * 关键：搜索进行中返回「上一份权威结果」，而不是本地即时过滤。
-     * 这样输入时列表完全冻结，只在服务端返回后整体切换，配合父级
-     * 遮罩与 autoAnimate 补间，彻底消除中途闪烁。
+     * 这样输入时列表完全冻结，只在服务端返回后整体切换，配合父级遮罩与
+     * autoAnimate 补间，彻底消除中途闪烁。
+     *
+     * 来源筛选是纯客户端过滤（服务端契约暂不支持 scope 参数）。这与分页
+     * 语义存在张力：已加载集合之外的数据需要继续翻页才能被筛出来，
+     * 因此 SkillGrid 在「筛选结果为空但 canLoadMore」时必须保留分页哨兵，
+     * 否则会卡死在「该分类暂无技能」的假空态。
      */
     filteredItems = $derived.by(() => {
-        if (!this.#query.trim()) return this.items;
-        return this.searchResults ?? this.items;
+        const base = this.#query.trim()
+            ? (this.searchResults ?? this.items)
+            : this.items;
+
+        if (this.#scope === 'all') return base;
+
+        const wantUser = this.#scope === 'user';
+        return base.filter((item) => item.userSkill === wantUser);
     });
 
     /** 当前模式（搜索态 / 浏览态）是否还有更多可加载。 */
@@ -87,6 +128,7 @@ class SkillStore {
             });
 
             if (seq !== this.#requestSeq) return;
+            if (result === null) return;
 
             this.items = result.items;
             this.hasMore = result.hasMore;
@@ -127,6 +169,7 @@ class SkillStore {
 
             const stale = q ? seq !== this.#searchSeq : seq !== this.#requestSeq;
             if (stale) return;
+            if (result === null) return;
 
             if (q) {
                 this.searchResults = [
@@ -143,8 +186,7 @@ class SkillStore {
                 ? seq === this.#searchSeq
                 : seq === this.#requestSeq;
             if (current) {
-                this.error =
-                    err instanceof Error ? err.message : '加载更多失败';
+                this.error = err instanceof Error ? err.message : '加载更多失败';
             }
         } finally {
             // 同一时刻只允许一个 loadMore，无条件复位即可。
@@ -155,7 +197,7 @@ class SkillStore {
     /**
      * 立即触发搜索，绕过防抖。
      *
-     * 用于搜索按钮点击与 Enter 键：用户显式提交时不应再等 200ms。
+     * 用于 Enter 键：用户显式提交时不应再等 200ms。
      * 同时取消尚未触发的防抖计时器，避免稍后重复请求。
      */
     searchNow(): void {
@@ -178,13 +220,22 @@ class SkillStore {
         void this.#runSearch(q, seq);
     }
 
+    /** 一次性恢复到「全部来源 + 空查询」的默认视图。 */
+    resetFilters(): void {
+        // query 走 setter，会自动取消防抖并清空 searchResults。
+        this.query = '';
+        this.scope = 'all';
+    }
+
     /**
      * 安装技能。
      *
-     * 来源选择与解压安装都由主进程完成；安装成功后由客户端主动刷新列表。
+     * 来源选择与解压安装都由主进程完成（打开本地 zip 选择框）；
+     * 安装成功后由客户端主动刷新列表。
      *
-     * @returns 是否真正完成安装；用户取消时返回 false。
-     * @throws 安装失败时抛出错误，供调用方 toast 展示。
+     * safeApi 不抛错，失败时返回 null；此处按失败静默处理，不额外抛错。
+     *
+     * @returns 是否真正完成安装；用户取消或失败时返回 false。
      */
     async install(): Promise<boolean> {
         if (this.installing) return false;
@@ -192,13 +243,7 @@ class SkillStore {
         this.installing = true;
         try {
             const result = await safeApi().agent.installSkill();
-
-            // 防御：API 层在业务失败场景下可能返回 null，
-            // 不能直接访问 result.canceled。
-            if (!result) {
-                throw new Error('技能安装失败');
-            }
-
+            if (result === null) return false;
             if (result.canceled) return false;
 
             await this.load();
@@ -217,20 +262,48 @@ class SkillStore {
         }
     }
 
-    async remove(id: string): Promise<void> {
-        if (this.removingIds.includes(id)) return;
+    async remove(id: string): Promise<boolean> {
+        if (this.removingIds.includes(id)) {
+            return false;
+        }
 
         this.removingIds = [...this.removingIds, id];
         try {
-            await safeApi().agent.deleteSkill({ id });
-            this.items = this.items.filter((item) => item.id !== id);
-            if (this.searchResults) {
-                this.searchResults = this.searchResults.filter(
-                    (item) => item.id !== id,
-                );
+            const result = await safeApi().agent.deleteSkill({ id });
+            if (result === null) return false;
+
+            Logger.debug('delete skill result=', result);
+            if (result) {
+                this.items = this.items.filter((item) => item.id !== id);
+                if (this.searchResults) {
+                    this.searchResults = this.searchResults.filter(
+                        (item) => item.id !== id,
+                    );
+                }
+                return true;
             }
+            return false;
         } finally {
             this.removingIds = this.removingIds.filter((item) => item !== id);
+        }
+    }
+
+    async exportSkill(id: string): Promise<boolean> {
+        if (this.exportingIds.includes(id)) {
+            return false;
+        }
+
+        this.exportingIds = [...this.exportingIds, id];
+        try {
+            const result = await safeApi().agent.exportSkill({ id });
+            if (result === null) return false;
+            if (result.canceled) return false;
+
+            return true;
+        } finally {
+            this.exportingIds = this.exportingIds.filter(
+                (item) => item !== id,
+            );
         }
     }
 
@@ -238,8 +311,16 @@ class SkillStore {
         return this.removingIds.includes(id);
     }
 
-    async openDirectory(): Promise<void> {
-        await safeApi().system.showItemInFolder({ path: '::global-skill' });
+    isExporting(id: string): boolean {
+        return this.exportingIds.includes(id);
+    }
+
+    async openDirectory(): Promise<boolean> {
+        const result = await safeApi().system.showItemInFolder({
+            path: '::global-skill',
+        });
+
+        return result !== null;
     }
 
     #scheduleSearch(next: string): void {
@@ -274,6 +355,7 @@ class SkillStore {
             });
 
             if (seq !== this.#searchSeq) return;
+            if (result === null) return;
 
             this.searchResults = result.items;
             this.searchHasMore = result.hasMore;
@@ -282,7 +364,7 @@ class SkillStore {
             if (seq !== this.#searchSeq) return;
 
             // 失败时保留上一份结果（冻结内容），仅在顶部提示错误，
-            // 避免列表被清空成「未找到匹配的技能」造成误导。
+            // 避免列表被清空成「没有匹配的技能」造成误导。
             this.error = err instanceof Error ? err.message : '技能检索失败';
         } finally {
             if (seq === this.#searchSeq) {

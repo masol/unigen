@@ -58,7 +58,7 @@ export async function uninstallSkill(id: string): Promise<void> {
         isAbsolute(rel)
     ) {
         throwUnprocessable(
-            `不允许删除非用户安装目录的 Skill: ${row.path}`,
+            `禁止删除内建技能: ${id}`,
         );
     }
 

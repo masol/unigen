@@ -6,7 +6,15 @@ import { globalSkillDir } from "$libs/utils/sys/dir.js";
 import Logger from "electron-log/main.js";
 import { ensureDir, move, pathExists, remove } from "fs-extra";
 import { randomUUID } from "node:crypto";
-import { basename, join, posix } from "node:path";
+import {
+    basename,
+    isAbsolute,
+    join,
+    posix,
+    relative,
+    resolve,
+    sep,
+} from "node:path";
 import {
     entryDirName,
     extractArchive,
@@ -30,6 +38,50 @@ function archiveBaseName(filePath: string): string {
     return stripped || fileName;
 }
 
+function isPathInside(root: string, target: string): boolean {
+    const rel = relative(resolve(root), resolve(target));
+
+    return (
+        rel === "" ||
+        (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+    );
+}
+
+/**
+ * 安装前校验：禁止用户安装的技能与内置技能同名。
+ *
+ * 只拦截内置技能；用户已有同名技能仍按原有覆盖语义处理。
+ */
+async function assertNoBuiltinNameConflict(
+    skillName: string,
+    userRoot: string,
+): Promise<void> {
+    const name = skillName.trim();
+    if (!name) {
+        throwUnprocessable("Skill 名称不能为空");
+    }
+
+    const db = await openGlobalSearch();
+    if (!db.opened) {
+        throwUnprocessable("全局检索库未就绪，无法校验技能名称");
+    }
+
+    const rows = await db.skill.searchSkills(name, {
+        limit: 100,
+        offset: 0,
+    });
+
+    const conflict = rows.find(
+        (row) =>
+            row.name.trim() === name &&
+            !isPathInside(userRoot, row.path),
+    );
+
+    if (conflict) {
+        throwUnprocessable(`已存在同名内置技能，无法安装: ${name}`);
+    }
+}
+
 /**
  * 安装 Skill。
  *
@@ -45,6 +97,8 @@ function archiveBaseName(filePath: string): string {
  * 覆盖语义：目标目录已存在时**静默覆盖**（旧目录先备份，成功后清理，
  * 失败则回滚），不再抛「Skill 已存在」。历史删除残留目录因此可以被
  * 一次正常安装自动修复。
+ *
+ * 内置保护：如果待安装技能与已有内置技能同名，在触碰目标目录前直接抛错。
  */
 export async function installSkill(source: string): Promise<InstalledSkill> {
     const trimmed = source.trim();
@@ -104,9 +158,22 @@ async function installSkillFromArchive(
         if (!(await pathExists(join(tempDir, "SKILL.md")))) {
             throw new Error("归档解压后缺少 SKILL.md");
         }
+
+        // 在移动/覆盖任何正式目录前完成解析与内置同名校验。
+        const staged = await parseSkillFile(
+            join(tempDir, "SKILL.md"),
+            root,
+        );
+        if (!staged) {
+            throwUnprocessable(
+                "安装的 Skill 无效（缺少 name/description 或正文）",
+            );
+        }
+
+        await assertNoBuiltinNameConflict(staged.name, root);
     } catch (error) {
         Logger.warn(
-            `[Skill] 解压失败，已清理临时目录: ${tempDir}`,
+            `[Skill] 临时安装目录处理失败，已清理: ${tempDir}`,
             error,
         );
         await remove(tempDir).catch(() => undefined);

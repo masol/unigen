@@ -19,7 +19,7 @@
       <h3 class="text-lg font-medium">常见技能市场</h3>
     </div>
     <p class="text-sm text-muted-foreground">
-      需要安装技能？可以从以下市场发现和安装。
+      浏览以下市场下载技能包，然后回到此页使用「本地安装」导入。
     </p>
   </div>
 

@@ -29,7 +29,9 @@ export { SearchTableBase } from "./search-table-base.js";
 export { KbRegistry } from "./tables/kb-registry.js";
 export { KbTable } from "./tables/kb-table.js";
 export { SkillTable } from "./tables/skill-table.js";
-export { ToolTable } from "./tables/tool-table.js";
+export {
+    extractServerId, parseToolMetadata, ToolTable
+} from "./tables/tool-table.js";
 
 export {
     EMBEDDING_REINDEX_TASK_ID,
@@ -41,6 +43,11 @@ export {
     SKILL_DIR_META_KEY,
     ZERO_VECTOR_META_KEY
 } from "./metadata-keys.js";
+
+export {
+    TOOL_NO_SERVER_ID,
+    TOOL_SERVER_ID_FIELD
+} from "./schema.js";
 
 export type {
     SearchMode,
@@ -72,6 +79,7 @@ export type {
 export type { SkillInput, SkillRow } from "./tables/skill-table.js";
 export type {
     ToolInput,
+    ToolListOptions,
     ToolRow,
     ToolScope
 } from "./tables/tool-table.js";
@@ -95,18 +103,43 @@ export async function openGlobalSearch(): Promise<GlobalSearchDB> {
 }
 
 /**
+ * FTS 重建任务锁的跨模块句柄。
+ *
+ * 通过 `Symbol.for` + `globalThis` 持有：多个模块副本（tree-shake 分离 /
+ * 多次打包 / 热更残留）共享同一把锁，避免并发触发多次整库重建。
+ *
+ * 状态用一个对象包住 Promise，便于将来扩展（例如记录触发原因）。
+ */
+const FTS_REINDEX_STATE_KEY = Symbol.for(
+    "unigen.singleton.searchsrv.ftsReindex",
+);
+
+interface FtsReindexState {
+    pending: Promise<void> | null;
+}
+
+function getFtsReindexState(): FtsReindexState {
+    const g = globalThis as unknown as Record<
+        symbol,
+        FtsReindexState | undefined
+    >;
+    return (g[FTS_REINDEX_STATE_KEY] ??= { pending: null });
+}
+
+/**
  * 全文检索索引重设任务的稳定 id。
  *
  * 任务 id 定义见 ./task-ids.ts。
  */
 export function recreateFtsIndexes(): Promise<void> {
-    ftsReindexPromise ??= runFtsReindex().finally(() => {
-        ftsReindexPromise = null;
-    });
-    return ftsReindexPromise;
+    const state = getFtsReindexState();
+    if (!state.pending) {
+        state.pending = runFtsReindex().finally(() => {
+            state.pending = null;
+        });
+    }
+    return state.pending;
 }
-
-let ftsReindexPromise: Promise<void> | null = null;
 
 async function runFtsReindex(): Promise<void> {
     report(

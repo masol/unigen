@@ -12,7 +12,7 @@ import { truncate } from '$libs/utils/str.js';
 import { dataCenter } from '$libs/utils/sys/data.js';
 import { nextIncrementalName } from '$libs/utils/sys/fs.js';
 import { WindowService } from '$libs/utils/window.js';
-import { projectTypeSchema } from '$types/shared/template/prjtype.js';
+import { clientProjectTypeSchema } from '$types/shared/template/prjtype.js';
 import {
     exportProjectTypeResultSchema,
     installProjectTypeResultSchema,
@@ -97,7 +97,7 @@ const exportZip = os
 // 获取系统当前安装的所有项目类型。
 const list = os
     .input(z.boolean().optional())
-    .output(z.array(projectTypeSchema))
+    .output(z.array(clientProjectTypeSchema))
     .handler(async ({ input }) => {
         return dataCenter.loadTplMetas(input);
     });

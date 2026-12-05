@@ -5,10 +5,8 @@
   import { Skeleton } from "$lib/components/ui/skeleton";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { dialogStore } from "$lib/store/ui/dialog.svelte";
-  import { getErrorMsg, safeApi } from "$lib/utils/api";
+  import { safeApi } from "$lib/utils/api";
   import type { SkillSearchItem } from "@app/main/types";
-  import Logger from "electron-log/renderer.js";
-  import { getErrorMessage } from "radashi";
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
   import SkillCard from "./SkillCard.svelte";
@@ -26,16 +24,15 @@
   /** 搜索遮罩是否可见（延迟出现，避免快速往返闪烁）。 */
   let overlayVisible = $state(false);
 
+  /**
+   * 遮罩延迟必须大于防抖延迟（200ms）。
+   * 若小于防抖，任何一次停顿都会先亮起遮罩、再瞬间消失，形成无意义的闪屏；
+   * 只有「请求真的慢」时才值得遮挡旧内容。
+   */
+  const OVERLAY_DELAY_MS = 260;
+
   onMount(() => {
     void skillStore.load();
-  });
-
-  // 技能不足 2 个时排序无意义：隐藏排序 UI 并清理残留意图，
-  // 避免列表被不可见的搜索态继续过滤。
-  $effect(() => {
-    if (totalCount < 2 && skillStore.query) {
-      skillStore.query = "";
-    }
   });
 
   $effect(() => {
@@ -46,39 +43,29 @@
 
     const timer = setTimeout(() => {
       overlayVisible = true;
-    }, 180);
+    }, OVERLAY_DELAY_MS);
 
     return () => clearTimeout(timer);
   });
 
   async function openExternal(url: string) {
-    try {
-      await safeApi().system.openExternal({ url });
-    } catch (err) {
-      toast.error(getErrorMessage(err));
-    }
+    const result = await safeApi().system.openExternal({ url });
+    if (result === null) return;
   }
 
-  async function openInstall() {
-    try {
-      const installed = await skillStore.install();
-      if (installed) toast.success("技能安装成功");
-    } catch (err) {
-      const errMsg = getErrorMsg(err);
-      Logger.error("技能安装失败:", errMsg);
-      // toast.error(err instanceof Error ? err.message : "技能安装失败");
-    }
+  /** 本地安装：主进程打开 zip 选择框并完成解压。 */
+  async function installLocal() {
+    const installed = await skillStore.install();
+    if (installed) toast.success("技能安装成功");
   }
 
-  async function openDirectory() {
-    try {
-      await skillStore.openDirectory();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "打开技能目录失败");
-    }
-  }
-
-  async function showMarketGuide() {
+  /**
+   * 浏览技能市场。
+   *
+   * 当前主进程不支持直接按 URL 安装，因此这里只打开市场指引；
+   * 用户下载技能包后，再回到本页使用「本地安装」完成安装。
+   */
+  async function browseMarket() {
     await dialogStore.safeShow(
       SkillMarketGuideDialog,
       {
@@ -88,7 +75,13 @@
     );
   }
 
+  async function openDirectory() {
+    await skillStore.openDirectory();
+  }
+
   async function handleRemove(skill: SkillSearchItem) {
+    if (!skill.userSkill) return;
+
     const confirmed = await confirmStore.request({
       title: "卸载技能",
       message: `卸载「${skill.name}」后无法恢复，且 Agent 将立即失去该技能能力。确定继续吗？`,
@@ -97,11 +90,14 @@
 
     if (!confirmed) return;
 
-    try {
-      await skillStore.remove(skill.id);
+    if (await skillStore.remove(skill.id)) {
       toast.success("技能已卸载");
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "卸载技能失败");
+    }
+  }
+
+  async function handleExport(skill: SkillSearchItem) {
+    if (await skillStore.exportSkill(skill.id)) {
+      toast.success("技能已导出");
     }
   }
 </script>
@@ -111,13 +107,16 @@
     <SkillHeader
       {totalCount}
       {visibleCount}
+      complete={!skillStore.canLoadMore}
       bind:query={skillStore.query}
+      scope={skillStore.scope}
+      onScopeChange={(next) => (skillStore.scope = next)}
       installing={skillStore.installing}
       searching={skillStore.searching}
       onSearch={() => skillStore.searchNow()}
-      onInstall={openInstall}
+      onInstallLocal={installLocal}
+      onBrowseMarket={browseMarket}
       onOpenDirectory={openDirectory}
-      onShowMarkets={showMarketGuide}
     />
 
     <Separator />
@@ -138,30 +137,35 @@
       </div>
     {/if}
 
-    {#if skillStore.loading && skillStore.items.length === 0}
+    {#if skillStore.loading && totalCount === 0}
       <div class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
         {#each Array(6) as _, index (index)}
           <Skeleton class="h-56 rounded-2xl" />
         {/each}
       </div>
-    {:else if visibleCount === 0 && skillStore.query.trim() && !skillStore.searching}
-      <SkillEmptyState
-        variant="filtered"
-        onAction={() => (skillStore.query = "")}
-      />
-    {:else if totalCount === 0 && !skillStore.query.trim() && !skillStore.loading}
+    {:else if totalCount === 0}
       <SkillEmptyState
         variant="empty"
         installing={skillStore.installing}
-        onAction={openInstall}
+        onAction={installLocal}
         onOpenMarket={(url) => void openExternal(url)}
+      />
+    {:else if visibleCount === 0 && !skillStore.canLoadMore}
+      <!--
+        只有「确实没有更多数据可加载」时才判定为空态。
+        否则会在一页之外还有匹配项时错误地宣告「暂无技能」，用户永远滚不到。
+      -->
+      <SkillEmptyState
+        variant={skillStore.query.trim() ? "filtered" : "scope"}
+        scope={skillStore.scope}
+        onAction={() => skillStore.resetFilters()}
       />
     {:else}
       <SkillGrid
         items={skillStore.filteredItems}
         itemKey={(skill) => skill.id}
         blocking={overlayVisible}
-        message="正在按相关性排序…"
+        message="正在检索技能…"
         canLoadMore={skillStore.canLoadMore}
         loadingMore={skillStore.loadingMore}
         totalLoaded={visibleCount}
@@ -172,7 +176,9 @@
           <SkillCard
             {skill}
             removing={skillStore.isRemoving(skill.id)}
+            exporting={skillStore.isExporting(skill.id)}
             onRemove={() => void handleRemove(skill)}
+            onExport={() => void handleExport(skill)}
           />
         {/snippet}
       </SkillGrid>

@@ -8,6 +8,7 @@ import type {
     InstallProjectTypeResult,
     UninstallProjectTypeResult,
 } from '@app/main/types';
+import Logger from 'electron-log/renderer.js';
 import type { ProjectType, RemoteProjectType } from './types';
 
 /** 远程能力尚未开放时抛出,供 UI 呈现「即将上线」。 */
@@ -23,6 +24,7 @@ export async function fetchInstalledProjectTypes(
     bForce?: boolean,
 ): Promise<ProjectType[]> {
     const result = await safeApi().prjtype.list(bForce);
+    Logger.debug("fetchInstalledProjectTypes result=", result);
     return (result ?? []) as ProjectType[];
 }
 

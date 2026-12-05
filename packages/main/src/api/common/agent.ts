@@ -1,5 +1,6 @@
 // packages/main/src/api/common/agent.ts
 import { globalCmd } from '$libs/cmd/index.js';
+import { createArchive } from "$libs/loader/archive.js";
 import { installKnowledgeBase as installKnowledgeBaseFromSource } from "$libs/loader/kb/install.js";
 import {
     deleteKnowledgeBase as deleteKnowledgeBaseFromLoader,
@@ -31,6 +32,7 @@ import {
 } from "$libs/tooldb/tools/meta-tools/rag.js";
 import { isMetaToolId } from "$libs/tooldb/tools/meta-tools/registry.js";
 import { throwPrecondition } from "$libs/utils/err.js";
+import { globalSkillDir } from '$libs/utils/sys/dir.js';
 import { WindowService } from '$libs/utils/window.js';
 import {
     builtinToolsOutputSchema,
@@ -59,7 +61,6 @@ import {
 } from "$types/shared/api/kb.js";
 import {
     skillDeleteInputSchema,
-    skillDeleteOutputSchema,
     skillInstallInputSchema,
     skillInstallOutputSchema,
     skillSearchInputSchema,
@@ -70,6 +71,7 @@ import { mcpServerConfigSchema } from '$types/shared/mcp.js';
 import { os } from "@orpc/server";
 import { dialog } from 'electron';
 import Logger from "electron-log/main.js";
+import { basename } from "node:path";
 import { z } from "zod";
 import type { RpcContext } from '../type.js';
 
@@ -94,6 +96,15 @@ function readRerankScore(value: unknown): number | undefined {
     return typeof value === "number" && Number.isFinite(value)
         ? value
         : undefined;
+}
+
+function sanitizeExportFileName(name: string): string {
+    const cleaned = name
+        .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
+        .replace(/[. ]+$/g, "")
+        .trim();
+
+    return cleaned || "skill";
 }
 
 /**
@@ -126,7 +137,7 @@ function toToolSearchItem(meta: ToolMeta): ToolSearchItem {
  *
  * skill 正文不跨进程传输；只返回检索/展示所需字段。
  */
-function toSkillSearchItem(row: SkillRow): SkillSearchItem {
+function toSkillSearchItem(row: SkillRow, userSkilldir: string): SkillSearchItem {
     const rerankScore = readRerankScore(row.rerankScore);
 
     return {
@@ -134,6 +145,7 @@ function toSkillSearchItem(row: SkillRow): SkillSearchItem {
         name: row.name,
         description: row.description,
         path: row.path,
+        userSkill: row.path.startsWith(userSkilldir),
         metadata: parseMetadata(row.metadata),
         ...(rerankScore !== undefined ? { rerankScore } : {}),
     };
@@ -297,10 +309,11 @@ const searchSkills = os
             offset: input.offset,
         });
 
+        const userSkilldir = globalSkillDir();
         const hasMore = rows.length > input.limit;
         const items = rows
             .slice(0, input.limit)
-            .map((row) => toSkillSearchItem(row));
+            .map((row) => toSkillSearchItem(row, userSkilldir));
 
         Logger.debug(
             `[Agent] Skill 检索完成: query=${JSON.stringify(
@@ -446,10 +459,98 @@ const installSkill = os
 
 const deleteSkill = os
     .input(skillDeleteInputSchema)
-    .output(skillDeleteOutputSchema)
+    .output(z.boolean())
     .handler(async ({ input }) => {
         await uninstallSkillFromSource(input.id);
-        return { success: true as const };
+        return true;
+    });
+
+const skillExportInputSchema = z.object({
+    id: z.string().min(1),
+});
+
+const skillExportOutputSchema = z.union([
+    z.object({
+        canceled: z.literal(true),
+    }),
+    z.object({
+        canceled: z.literal(false),
+        filePath: z.string(),
+    }),
+]);
+
+/**
+ * 导出单个技能。
+ *
+ * 主进程按技能目录原结构打包为 zip，并保存到用户选择路径。
+ * zip 内部保留技能目录内的相对结构，不把技能目录再额外包一层。
+ */
+const exportSkill = os
+    .input(skillExportInputSchema)
+    .output(skillExportOutputSchema)
+    .handler(async ({ input, context }) => {
+        const id = input.id.trim();
+        if (!id) {
+            throwPrecondition("Skill id 不能为空");
+        }
+
+        const db = await openGlobalSearch();
+        if (!db.opened) {
+            throwPrecondition("全局检索库未就绪，无法导出 Skill");
+        }
+
+        const row = await db.skill.getById(id);
+        if (!row) {
+            throwPrecondition(`Skill 不存在: ${id}`);
+        }
+
+        if (!row.path) {
+            throwPrecondition(`Skill 缺少目录路径，无法导出: ${id}`);
+        }
+
+        const defaultBaseName = sanitizeExportFileName(
+            basename(row.path) || row.name || "skill",
+        );
+
+        const { canceled, filePath } =
+            await WindowService.instance.withModalWindow(
+                context as RpcContext,
+                (parent) =>
+                    dialog.showSaveDialog(parent, {
+                        title: "导出技能",
+                        defaultPath: `${defaultBaseName}.zip`,
+                        filters: [
+                            {
+                                name: "ZIP",
+                                extensions: ["zip"],
+                            },
+                        ],
+                        properties: ["showOverwriteConfirmation"],
+                    }),
+            );
+
+        if (canceled || !filePath) {
+            return { canceled: true as const };
+        }
+
+        const targetPath = filePath.toLowerCase().endsWith(".zip")
+            ? filePath
+            : `${filePath}.zip`;
+
+        await createArchive({
+            outputPath: targetPath,
+            sourcePath: row.path,
+        });
+
+        Logger.debug(
+            `[Agent] Skill 导出完成: id=${JSON.stringify(id)}, ` +
+            `source=${JSON.stringify(row.path)}, target=${JSON.stringify(targetPath)}`,
+        );
+
+        return {
+            canceled: false as const,
+            filePath: targetPath,
+        };
     });
 
 const installKnowledgeBase = os
@@ -616,6 +717,7 @@ export default {
     deleteKnowledgeBase,
     installSkill,
     deleteSkill,
+    exportSkill,
     installKnowledgeBase,
     importMcpConfig,
     exportMcpServerConfig,

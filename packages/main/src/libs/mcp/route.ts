@@ -32,8 +32,15 @@ export {
  *
  * 生命周期：构造时注册 `appLife.beforeQuit`，应用退出时自动 `close()`，
  * 清理所有连接与 idle 计时器。使用 Symbol 标记保证同一实例只注册一次。
+ *
+ * 标记使用 `Symbol.for` 全局注册：
+ * - 只在单个模块副本内有效的话，tree-shake 后可能出现两份模块、
+ *   各自持有一份 `Symbol()`，导致同一 McpRoute 实例被重复注册 hook；
+ * - `Symbol.for` 让所有副本共享同一 key。
  */
-const LIFECYCLE_HOOKED = Symbol("unigen.mcpRoute.lifecycleHooked");
+const LIFECYCLE_HOOKED = Symbol.for(
+    "unigen.mcpRoute.lifecycleHooked",
+);
 
 export class McpRoute {
     readonly #pool: McpConnectionPool;

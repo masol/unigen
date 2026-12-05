@@ -5,6 +5,7 @@ export const skillSearchItemSchema = z.object({
     id: z.string(),
     name: z.string(),
     description: z.string(),
+    userSkill: z.boolean(), // 指示是否是用户安装的skill,false指示系统内建skill.
     path: z.string(),
     metadata: z.record(z.string(), z.unknown()),
     rerankScore: z.number().optional(),
@@ -39,14 +40,9 @@ export const skillDeleteInputSchema = z.object({
     id: z.string().trim().min(1),
 });
 
-export const skillDeleteOutputSchema = z.object({
-    success: z.literal(true),
-});
-
 export type SkillInstallInput = z.infer<typeof skillInstallInputSchema>;
 export type SkillInstallOutput = z.infer<typeof skillInstallOutputSchema>;
 export type SkillSearchInput = z.infer<typeof skillSearchInputSchema>;
 export type SkillSearchItem = z.infer<typeof skillSearchItemSchema>;
 export type SkillSearchOutput = z.infer<typeof skillSearchOutputSchema>;
 export type SkillDeleteInput = z.infer<typeof skillDeleteInputSchema>;
-export type SkillDeleteOutput = z.infer<typeof skillDeleteOutputSchema>;

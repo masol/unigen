@@ -92,6 +92,7 @@ export const RUNTIME_INFO: Record<CodeRuntimeEngineId, RuntimeInfo> = {
         // 描述保持笼统：语言本身做的事太多、不同用户场景差异巨大，
         // 唯一稳定让用户理解的价值就是「让 AI 可以使用这门语言、并调用其生态」。
         tagline: "让 AI 使用 Python 工作，并利用 Python 生态。",
+        badge: "开发",
         icon: "IconBrandPython",
         approximateDownloadMB: 120,
         testSnippet: "print(1 + 1)",
@@ -100,6 +101,7 @@ export const RUNTIME_INFO: Record<CodeRuntimeEngineId, RuntimeInfo> = {
         id: "nodejs",
         name: "Node.js",
         kind: "language",
+        badge: "开发",
         tagline: "让 AI 使用 Node.js 工作，并利用 npm 生态。",
         icon: "IconBrandNodejs",
         approximateDownloadMB: 60,

@@ -65,8 +65,10 @@ export class KbRegistry {
             return `${this.prefix}${hash}`;
         }
 
-        // 目录名作为知识库 id 时可能包含中文等非 ASCII 字符。
-        // 纯 ASCII 合法名保持原表名；含非 ASCII 时追加短 hash 防冲突。
+        // 目录名作为知识库 id 时可能包含 [a-z0-9_] 之外的任意字符
+        // （中文、连字符、点、空格等）。所有非 [a-z0-9_] 字符都追加短 hash，
+        // 避免不同目录被 normalize 后碰撞到同一表名。
+        // 纯 ASCII 且仅含 [a-z0-9_] 的合法名保持原表名。
         if (/[^a-z0-9_]/.test(normalized)) {
             const hash = createHash("sha1")
                 .update(collection)

@@ -4,14 +4,14 @@ import { KnowlegeDirName } from '$libs/const.js';
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
 import { IProjectContext } from '$libs/project/type.js';
 import { configService } from '$libs/store/index.js';
-import { type ProjectType, projectTypeSchema } from '$types/shared/template/prjtype.js';
+import { clientProjectTypeSchema, projectTypeSchema, type clientProjectType } from '$types/shared/template/prjtype.js';
 import { app } from 'electron';
 import Logger from 'electron-log/main.js';
 import fg from 'fast-glob';
 import { pathExists } from 'fs-extra';
 import { mkdir, readFile, writeFile } from 'fs/promises';
 import pMap from 'p-map';
-import { basename, dirname, extname, join, posix } from 'path';
+import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } from 'path';
 import { getErrorMessage } from 'radashi';
 import { fileURLToPath } from 'url';
 import { throwUnprocessable } from './err.js';
@@ -41,7 +41,7 @@ class KnowledgeCenter {
     public readonly resourcePath: string;
 
     /** 类型缓存，null 表示尚未加载 */
-    private types: ProjectType[] | null = null;
+    private types: clientProjectType[] | null = null;
 
     constructor() {
         this.kcPath = join(app.getPath('userData'), KnowlegeDirName);
@@ -146,20 +146,22 @@ class KnowledgeCenter {
      * 流程：
      * 1. 扫描 resourcePath 与 kcPath 下的所有一级子目录；
      * 2. 对每个子目录检查是否同时存在 type.json 和 entry.json；
-     * 3. 读取 entry.json，用 zod 校验为 ProjectType，不合法则报警废弃；
-     * 4. 以 id 去重，kcPath 覆盖 resourcePath（后者优先级低）；
+     * 3. 读取 entry.json，用 projectTypeSchema 校验基础 ProjectType，不合法则报警废弃；
+     * 4. 补全客户端字段 path/system，再用 clientProjectTypeSchema 校验最终 clientProjectType；
+     *    system 的判定规则：path 在 kcPath 下为 false，否则为 true；
+     * 5. 以 id 去重，kcPath 覆盖 resourcePath（后者优先级低）；
      *    同一目录内 id 重复则报警并以后扫描到的覆盖。
      *
      * @param bForce 为 false 且缓存有效时直接返回缓存；为 true 强制重新加载
-     * @returns 去重后的 ProjectType 数组
+     * @returns 去重后的 clientProjectType 数组
      */
-    public async loadPlugins(bForce: boolean = false): Promise<ProjectType[]> {
+    public async loadPlugins(bForce: boolean = false): Promise<clientProjectType[]> {
         if (!bForce && this.types !== null) {
             return this.types;
         }
 
         // id -> { meta, root }；后写入的覆盖先写入的
-        const merged = new Map<string, { meta: ProjectType; root: string }>();
+        const merged = new Map<string, { meta: clientProjectType; root: string }>();
 
         // 顺序即优先级：resource 低，kcPath 高（后者覆盖前者）
         const roots: string[] = [this.resourcePath, this.kcPath];
@@ -204,7 +206,22 @@ class KnowledgeCenter {
                     Logger.warn('[KnowledgeCenter] 插件 entry.json 格式非法，废弃', entryJsonPath, parsed.error.issues);
                     continue;
                 }
-                const meta = parsed.data;
+
+                // entry.json 只描述基础元数据；path/system 由知识中心按实际来源补全。
+                const clientParsed = clientProjectTypeSchema.safeParse({
+                    ...parsed.data,
+                    path: subDirPath,
+                    system: !this.isUnderKcPath(subDirPath),
+                });
+                if (!clientParsed.success) {
+                    Logger.warn(
+                        '[KnowledgeCenter] 插件最终元数据格式非法，废弃',
+                        entryJsonPath,
+                        clientParsed.error.issues,
+                    );
+                    continue;
+                }
+                const meta = clientParsed.data;
 
                 // 同一 root 内 id 重复：报警并以后扫描到的覆盖
                 const existing = merged.get(meta.id);
@@ -221,6 +238,12 @@ class KnowledgeCenter {
         Logger.log(`[KnowledgeCenter] loadPlugins：共加载 ${this.types.length} 个插件`);
 
         return this.types;
+    }
+
+    /** 判断目标路径是否位于 kcPath 下（包含 kcPath 自身）。 */
+    private isUnderKcPath(targetPath: string): boolean {
+        const rel = relative(this.kcPath, targetPath);
+        return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
     }
 
     // ────────────────────────── 收集 & 分类 ──────────────────────────

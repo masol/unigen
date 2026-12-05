@@ -38,6 +38,15 @@ const GAP_MIN_TOP_K = 2;
 const GAP_ABS_MULTIPLIER = 2;
 const GAP_REL_RATIO = 0.2;
 
+/**
+ * 写入后合并增量数据 / 更新 FTS 索引的 debounce 延迟（毫秒）。
+ *
+ * 500ms 覆盖"批量 add 一次"的典型场景；连续写入会重置计时器，
+ * 只在静默后触发一次 optimize。表越大越需要 debounce，
+ * 因为 `optimize()` 会全量合并小文件、清理旧版本。
+ */
+const OPTIMIZE_DELAY_MS = 500;
+
 const RENAME_UNSUPPORTED_KEY = Symbol.for(
     "unigen.singleton.renameTableUnsupported",
 );
@@ -57,6 +66,23 @@ function getRenameTableState(): RenameTableState {
 type RenameableConnection = {
     renameTable?: (from: string, to: string) => Promise<void>;
 };
+
+/**
+ * 判断是否应执行 debug 日志。
+ *
+ * electron-log v5 的 `level` 是字符串：`"debug" | "silly"` 会打开 debug 输出。
+ * 读 level 是同步属性访问，开销极小；但参数里的 `JSON.stringify` 等
+ * 高成本表达式必须在这里门控后才能延迟构造。
+ *
+ * 若将来 electron-log 改 API，此函数返回 false 时最多"少打日志"，
+ * 不影响功能。
+ */
+function isDebugEnabled(): boolean {
+    const level = String(
+        (Logger as unknown as { level?: unknown }).level ?? "",
+    ).toLowerCase();
+    return level === "debug" || level === "silly";
+}
 
 export abstract class SearchTableBase<
     T extends Record<string, unknown> = Record<string, unknown>,
@@ -81,6 +107,15 @@ export abstract class SearchTableBase<
      */
     #alignPending = false;
 
+    /** optimize 的 debounce 定时器（每实例一个）。 */
+    #optimizeTimer: ReturnType<typeof setTimeout> | null = null;
+    /** 是否有 optimize 正在执行。 */
+    #optimizeRunning = false;
+    /** optimize 期间又收到新写入，需要在当前次完成后重跑一次。 */
+    #optimizeAgain = false;
+    /** 一旦发现当前 LanceDB 不支持 optimize()，后续不再尝试。 */
+    #optimizeUnsupported = false;
+
     constructor(
         protected readonly host: SearchDbBase,
         name: string,
@@ -95,6 +130,13 @@ export abstract class SearchTableBase<
     }
 
     close(): void {
+        if (this.#optimizeTimer) {
+            clearTimeout(this.#optimizeTimer);
+            this.#optimizeTimer = null;
+        }
+        // 不强行重置 #optimizeRunning：正在执行的 optimize 会在自己的
+        // finally 里复位；close 后 ensureTable() 抛错被 catch，一次 warn 即可。
+
         if (!this.table) return;
         try {
             this.table.close();
@@ -191,7 +233,7 @@ export abstract class SearchTableBase<
         }
     }
 
-    private async readVectorSize(table: Table): Promise<number> {
+    protected async readVectorSize(table: Table): Promise<number> {
         try {
             const schema = await table.schema();
             const field = schema.fields.find((f) => f.name === "vector");
@@ -205,12 +247,25 @@ export abstract class SearchTableBase<
         }
     }
 
-    private async resolveVectorSize(): Promise<number> {
+    protected async resolveVectorSize(): Promise<number> {
         if (this.#vecSize !== null && this.#vecSize > 0) {
             return this.#vecSize;
         }
         this.#vecSize = await this.readVectorSize(this.ensureTable());
         return this.#vecSize;
+    }
+
+    /**
+     * 按当前 schema 重建表，保留表名、清空数据。
+     *
+     * 用于 schema 迁移（如 ToolTable 增加 server_id 列）：调用方负责在
+     * 重建后**原生**写入数据（绕过 embed 流程，保留已有 vector），
+     * 然后按需对齐维度。
+     */
+    protected async rebuildTableWithSchema(vecSize: number): Promise<void> {
+        await this.drop();
+        this.#vecSize = vecSize;
+        this.table = await this.createTableNamed(this.name, vecSize);
     }
 
     ensureTable(): Table {
@@ -311,12 +366,7 @@ export abstract class SearchTableBase<
         );
 
         if (rows.length === 0) {
-            await this.drop();
-            this.#vecSize = this.host.embedSize;
-            this.table = await this.createTableNamed(
-                this.name,
-                this.host.embedSize,
-            );
+            await this.rebuildTableWithSchema(this.host.embedSize);
             Logger.debug(
                 `[Search] 表 [${this.name}] 已按 ${this.host.embedSize} 重建为空表。`,
             );
@@ -408,13 +458,83 @@ export abstract class SearchTableBase<
             useEmbedding,
         });
 
-        Logger.debug(
-            `[Search] 表 [${this.name}] 追加写入 ${records.length} 行，` +
-            `vecSize=${vecSize}，requestedEmbedding=${useEmbedding}。`,
-        );
+        if (isDebugEnabled()) {
+            Logger.debug(
+                `[Search] 表 [${this.name}] 追加写入 ${records.length} 行，` +
+                `vecSize=${vecSize}，requestedEmbedding=${useEmbedding}。`,
+            );
+        }
 
         await this.ensureTable().add(records);
-        await this.ensureIndexes();
+
+        // 增量写入不再重建 FTS 索引：新数据落到未索引段，可被查询到，
+        // 只是索引暂时 stale。`optimize()` 会在 debounce 后合并增量 + 更新索引。
+        // 首次建表时 ensureIndexes 已建好索引；replaceAll 走 staging 也已建。
+        this.scheduleOptimize();
+    }
+
+    /**
+     * 排一次 debounce 后的 optimize()。
+     *
+     * - 连续写入会重置计时器：批量 add 一次，只 optimize 一次；
+     * - timer 已 unref，不会阻止进程退出；进程退出时若仍有 pending，
+     *   下次启动的首次写入或检索会继续补上；
+     * - optimize 失败只 warn，不阻塞写入。
+     */
+    protected scheduleOptimize(delayMs: number = OPTIMIZE_DELAY_MS): void {
+        if (this.#optimizeUnsupported) return;
+
+        if (this.#optimizeTimer) {
+            clearTimeout(this.#optimizeTimer);
+        }
+
+        const timer = setTimeout(() => {
+            this.#optimizeTimer = null;
+            void this.#runOptimize();
+        }, delayMs);
+        timer.unref?.();
+        this.#optimizeTimer = timer;
+    }
+
+    async #runOptimize(): Promise<void> {
+        if (this.#optimizeUnsupported) return;
+        if (this.#optimizeRunning) {
+            this.#optimizeAgain = true;
+            return;
+        }
+
+        this.#optimizeRunning = true;
+        try {
+            do {
+                this.#optimizeAgain = false;
+                const table = this.ensureTable();
+                const optimizer = (
+                    table as unknown as {
+                        optimize?: () => Promise<unknown>;
+                    }
+                ).optimize;
+
+                if (typeof optimizer !== "function") {
+                    this.#optimizeUnsupported = true;
+                    Logger.warn(
+                        `[Search] 表 [${this.name}] 当前 LanceDB 版本不支持 optimize()，已跳过增量合并。`,
+                    );
+                    return;
+                }
+
+                try {
+                    await optimizer.call(table);
+                } catch (error) {
+                    Logger.warn(
+                        `[Search] 表 [${this.name}] optimize 失败，已忽略本次调度。`,
+                        error,
+                    );
+                    break;
+                }
+            } while (this.#optimizeAgain);
+        } finally {
+            this.#optimizeRunning = false;
+        }
     }
 
     async replaceAll(items: SearchRow[]): Promise<void> {
@@ -431,9 +551,7 @@ export abstract class SearchTableBase<
                 Logger.debug(
                     `[Search] 表 [${this.name}] 空数组 replaceAll：表维度与 embedSize 不一致，按 ${vecSize} 重建空表。`,
                 );
-                await this.drop();
-                this.#vecSize = vecSize;
-                this.table = await this.createTableNamed(this.name, vecSize);
+                await this.rebuildTableWithSchema(vecSize);
                 return;
             }
 
@@ -604,12 +722,14 @@ export abstract class SearchTableBase<
             ? Math.max(limit, limit * RERANK_CANDIDATE_MULTIPLIER)
             : limit;
 
-        Logger.debug(
-            `[Search] 表 [${this.name}] 检索开始: query=${JSON.stringify(
-                queryText,
-            )}, limit=${limit}, rerankEnabled=${rerankEnabled}, ` +
-            `rerankStatus=${rerank.status}, candidateLimit=${candidateLimit}`,
-        );
+        if (isDebugEnabled()) {
+            Logger.debug(
+                `[Search] 表 [${this.name}] 检索开始: query=${JSON.stringify(
+                    queryText,
+                )}, limit=${limit}, rerankEnabled=${rerankEnabled}, ` +
+                `rerankStatus=${rerank.status}, candidateLimit=${candidateLimit}`,
+            );
+        }
 
         const query = await this.buildQuery(queryText, {
             ...opts,
@@ -617,9 +737,11 @@ export abstract class SearchTableBase<
         });
         const rows = (await query.toArray()) as T[];
 
-        Logger.debug(
-            `[Search] 表 [${this.name}] 检索候选完成: rows=${rows.length}`,
-        );
+        if (isDebugEnabled()) {
+            Logger.debug(
+                `[Search] 表 [${this.name}] 检索候选完成: rows=${rows.length}`,
+            );
+        }
 
         // 未启用 Rerank：没有可靠的跨查询相关度信号。
         // 按候选数截断，不做"明显不相关"判断（_distance 不可比，不上浮）。
@@ -711,12 +833,14 @@ export abstract class SearchTableBase<
             );
         }
 
-        Logger.debug(
-            `[Search] 表 [${this.name}] 模式解析: requested=${mode}, effective=${effectiveMode}, ` +
-            `embedReady=${this.host.embedReady}, rebuilding=${this.host.rebuilding}, ` +
-            `vecSize=${vecSize ?? "n/a"}, ` +
-            `embedSize=${this.host.embedReady ? this.host.embedSize : "n/a"}`,
-        );
+        if (isDebugEnabled()) {
+            Logger.debug(
+                `[Search] 表 [${this.name}] 模式解析: requested=${mode}, effective=${effectiveMode}, ` +
+                `embedReady=${this.host.embedReady}, rebuilding=${this.host.rebuilding}, ` +
+                `vecSize=${vecSize ?? "n/a"}, ` +
+                `embedSize=${this.host.embedReady ? this.host.embedSize : "n/a"}`,
+            );
+        }
 
         const ftsColumns = ftsColumn ? [ftsColumn] : this.ftsColumns();
 

@@ -1,4 +1,4 @@
-import { type ProjectType } from '$types/shared/template/prjtype.js';
+import { type clientProjectType } from '$types/shared/template/prjtype.js';
 import { app } from 'electron';
 import Logger from 'electron-log/main.js';
 import { pathExists } from 'fs-extra';
@@ -21,7 +21,7 @@ class DataCenter {
     public readonly resourcePath: string;
 
     /** 模板元信息缓存，null 表示尚未加载 */
-    private tplMetas: ProjectType[] | null = null;
+    private tplMetas: clientProjectType[] | null = null;
 
     constructor() {
         this.dataPath = join(app.getPath('userData'), DataDirName);
@@ -37,7 +37,7 @@ class DataCenter {
         }
     }
 
-    public findType(type: string): ProjectType | null {
+    public findType(type: string): clientProjectType | null {
         if (!type) return null;
         return this.tplMetas?.find((tpl) => tpl.id == type) || null;
     }
@@ -138,7 +138,7 @@ class DataCenter {
      * @param bForce 为 false 且缓存有效时直接返回缓存；为 true 强制重新加载
      * @returns 去重后的 ProjectType 数组
      */
-    public async loadTplMetas(bForce: boolean = false): Promise<ProjectType[]> {
+    public async loadTplMetas(bForce: boolean = false): Promise<clientProjectType[]> {
         if (!bForce && this.tplMetas !== null) {
             return this.tplMetas;
         }

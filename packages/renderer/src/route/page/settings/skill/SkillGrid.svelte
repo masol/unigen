@@ -35,7 +35,6 @@
     BlockUi 包裹网格，遮罩只覆盖网格区域（非全屏）。
     - blocking=false 时完全不渲染遮罩，不影响正常浏览。
     - blocking=true 时冻结旧内容，服务端返回后由 autoAnimate 补间切换。
-    - opacity 越高遮挡越强；blur 强调“背后内容即将变化”。
   -->
   <BlockUi {blocking} {message} opacity={50} blur>
     <div
@@ -52,7 +51,13 @@
     </div>
   </BlockUi>
 
-  {#if items.length > 0}
+  <!--
+    注意条件里的 `|| canLoadMore`：
+    客户端来源筛选可能把已加载的一页全部过滤掉，此时 items.length === 0
+    但服务端仍有下一页。若这里只判 items.length，分页哨兵会消失，
+    用户将永远无法继续加载去「筛出」后面的技能。
+  -->
+  {#if items.length > 0 || canLoadMore}
     <SkillPaginationFooter
       {canLoadMore}
       {loadingMore}

@@ -16,6 +16,16 @@ export const SKILL_TABLE = "skill";
 export const KB_PREFIX = "kb_";
 export const KB_CATALOG_TABLE = "kb_catalog";
 
+/**
+ * tool 表上 "所属 MCP server" 的列名。
+ *
+ * 非 MCP 工具（builtin / 其它）使用 `TOOL_NO_SERVER_ID`（空串）占位。
+ * 列 + btree 索引后，`WHERE server_id = ?` 走索引；空串表示"不属于任何
+ * serverId"，与某个真实 serverId 恰好叫 "builtin" 的 MCP 区分干净。
+ */
+export const TOOL_SERVER_ID_FIELD = "server_id";
+export const TOOL_NO_SERVER_ID = "";
+
 function vectorField(vecSize: number): Field {
     return new Field(
         "vector",
@@ -34,6 +44,9 @@ export function getToolSchema(vecSize: number): Schema {
         new Field("metadata", new Utf8(), false),
         new Field("created_at", new Utf8(), false),
         new Field("updated_at", new Utf8(), false),
+        // 追加在末尾：与 LanceDB addColumns 追加语义一致，
+        // 避免旧表迁移路径与新表创建路径产生不同的物理列序。
+        new Field(TOOL_SERVER_ID_FIELD, new Utf8(), false),
     ]);
 }
 

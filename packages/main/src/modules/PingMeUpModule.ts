@@ -122,10 +122,10 @@ class PingMeUpModule implements AppModule {
                 });
             }
 
-            if (import.meta.env.DEV && info) {
-                // 排查"通知外观/位置异常"时，这条日志是第一现场。
-                Logger.info('[PingMeUp] platformInfo:', info);
-            }
+            // if (import.meta.env.DEV && info) {
+            //     // 排查"通知外观/位置异常"时，这条日志是第一现场。
+            //     Logger.info('[PingMeUp] platformInfo:', info);
+            // }
         } catch (err) {
             Logger.warn('[PingMeUp] pingmeup.configure 失败，富通知将不可用:', err);
         }
