@@ -19,7 +19,7 @@ export type Events = {
     "sys:usedark": boolean; // 更改了操作系统的深色/浅色模式。
     "lang:changed": string; // 更新了语言设置。
     "task_finished": { success: boolean; reason?: string; seq: number }; // 任务结束，启动时间。
-    "clarify": { uuid: string; question: string; mode?: string; options?: string[] }; // 请求用户澄清,在projectStore处理。
+    "clarify": { uuid: string; question: string; mode?: string; options?: string[], sid?: string }; // 请求用户澄清,在projectStore处理。
     "runcommand-end": { suc: boolean; seq: number };
     "toast": { type: string; msg: string, from?: string }; // 显示toast消息
     "recent:projects": RecentProject[];

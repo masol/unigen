@@ -953,7 +953,7 @@ class MessageStore {
             if (configStore.noAutoNoty) return;
             const sess = sessionStore.getSession(sessionId);
             if (!sess || !sess.title) return;
-            const doSwitch = await safeApi().project.onEnd({ sid: sessionId, msg: `任务已结束：${sess.title || ""}`, current: sessionId === sessionStore.activeSessionId });
+            const doSwitch = await safeApi().project.notify_user({ sid: sessionId, msg: `任务已结束：${sess.title || ""}`, current: sessionId === sessionStore.activeSessionId });
             if (doSwitch === true) {
                 await sessionStore.setActiveSession(sessionId);
             }

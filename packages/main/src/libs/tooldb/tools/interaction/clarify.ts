@@ -36,7 +36,7 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
         input: ClarifyInput,
         ctx: IRunnerContext,
     ): Promise<ClarifyOutput> {
-        return UI_clarify.clarify(ctx.prj, input);
+        return UI_clarify.clarify(ctx.prj, { ...input, sid: ctx.sessId });
     }
 
     /** @deprecated 请改用 UI_clarify.resolve；保留以兼容既有调用方。 */

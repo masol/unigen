@@ -5,7 +5,10 @@
     DialogOverlay,
   } from "$lib/components/ui/dialog";
   // import { ScrollArea } from "$lib/components/ui/scroll-area";
-  import { dialogStore, DIALOG_SIZE_CLASSES } from "$lib/store/ui/dialog.svelte";
+  import {
+    DIALOG_SIZE_CLASSES,
+    dialogStore,
+  } from "$lib/store/ui/dialog.svelte";
   import { IconX } from "@tabler/icons-svelte";
 
   const dialogs = $derived(dialogStore.dialogs);
@@ -36,6 +39,7 @@
   {@const isTop = index === dialogs.length - 1}
   {@const zIndex = 50 + index * 2}
   {@const isFull = dialog.size === "full"}
+  {@const interactOutsideBehavior = dialog.persistent ? "ignore" : "close"}
   {@const sizeClass = dialog.contentClass ?? DIALOG_SIZE_CLASSES[dialog.size]}
 
   <Dialog
@@ -64,6 +68,7 @@
     "
       style="z-index: {zIndex + 1};"
       showCloseButton={false}
+      {interactOutsideBehavior}
     >
       <div
         class="

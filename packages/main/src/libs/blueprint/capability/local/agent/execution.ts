@@ -268,7 +268,8 @@ export async function executeAgent(
         `(isRoot=${isRoot}, tools=${Object.keys(tools).length}, shouldStream=${shouldStream}, ` +
         `reasoning=${settings.reasoning}, history=${prior.length}, ` +
         `maxSteps=${settings.maxSteps}, timeout=${JSON.stringify(settings.timeout)}, ` +
-        `persist=${persist})`,
+        `persist=${persist})` +
+        `useTemplate=${settings.useTemplate}`,
         { inputs },
     );
 

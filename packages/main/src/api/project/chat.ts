@@ -221,11 +221,13 @@ const getReqModels = os
  * 注意：此 handler 会最长等待一个通知周期（约 8.5s）后才返回 `false`，
  * 调用方需要把它当作"用户响应"来 await，而不是"通知已发出"。
  */
-const onEnd = os
+const notify_user = os
     .input(z.object({
         sid: z.string(),
         msg: z.string(),
         current: z.boolean(), // 指示 sid 是否是当前激活 session。如果是且聚焦，则不通知用户。
+        duration: z.number().min(1000).default(8000).optional(), // 通知持续时间。
+        title: z.string().optional(),
     }))
     .output(z.boolean())
     .handler(async ({ input, context }): Promise<boolean> => {
@@ -242,11 +244,11 @@ const onEnd = os
             return false;
         }
 
-        const title = `项目${ctx.project.path}`;
+        const title = input.title || `项目${ctx.project.path}`;
         const body = input.msg || '...';
 
         // toast 默认 8s；原生通知的兜底窗口略长一点，避免点击落在边界外。
-        const TOAST_DURATION_MS = 8000;
+        const TOAST_DURATION_MS = input.duration || 8000;
         const TIMEOUT_MS = TOAST_DURATION_MS + 500;
 
         // 构造一个「用户响应」Promise：
@@ -348,5 +350,5 @@ export default {
     deleteMessagesAfter,
     newMessage,
     getReqModels,
-    onEnd,
+    notify_user,
 }

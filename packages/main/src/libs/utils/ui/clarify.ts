@@ -42,6 +42,7 @@ type ClarifyParams = {
      * 不作为 clarify_user 工具的输入暴露给 agent。
      */
     mode?: string;
+    sid?: string; // 指示发送消息的Agent,所属SID.
 };
 
 const CLARIFY_TIMEOUT_MS = 2 * 60 * 60 * 1000;
@@ -84,12 +85,16 @@ class UIClarify {
                 uuid: string;
                 mode?: string;
                 options?: string[];
+                sid?: string;
             } = {
                 question: params.question,
                 uuid,
             };
             if (params.mode) {
                 payload.mode = params.mode;
+            }
+            if (params.sid) {
+                payload.sid = params.sid;
             }
             if (params.options) {
                 payload.options = params.options;

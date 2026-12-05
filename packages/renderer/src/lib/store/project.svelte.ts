@@ -52,6 +52,17 @@ class ProjectStore {
         return this.#runState;
     }
 
+    get name(): string {
+        const path = this.#path;
+        if (!path) return '';
+        // 去掉末尾的所有分隔符
+        const trimmed = path.replace(/[\\/]+$/, '');
+        if (!trimmed) return '';
+        // 找到最后一个分隔符
+        const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        return trimmed.slice(idx + 1);
+    }
+
     get activity(): ProjectActivity | null {
         // if (!this.#activity) {
         //     const msg = "当前没有有效的项目级活动信息，哪里的时序出问题了？"
