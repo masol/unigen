@@ -85,7 +85,9 @@ function makeAsyncToken(): string {
  * 用占位符对应的异步结果替换正文。
  *
  * - 无占位符时零成本短路；
- * - 任一 Promise 失败也不阻断整次渲染：错误信息取代占位符；
+ * - `pending` 里的每个 promise 都在 helper 内部 `.catch` 过（失败时返回
+ *   `[xxx 错误: ...]` 字符串），因此这里不需要再包一层 try/catch，也不需要
+ *   把内层 map 写成 async；直接 `Promise.all` 等待全部完成即可。
  * - 使用 split/join 而非 `replaceAll`，避免替换值中的 `$&` / `$1` 触发正则替换语义。
  */
 async function resolveAsyncPlaceholders(
@@ -94,24 +96,18 @@ async function resolveAsyncPlaceholders(
 ): Promise<string> {
     if (pending.length === 0 || rendered.length === 0) return rendered;
 
-    const resolved = await Promise.all(
-        pending.map(async ({ token, promise }) => {
-            let value: string;
-            try {
-                value = await promise;
-            } catch (e) {
-                // helper 内部已 catch 过；此分支纯属兜底，绝不外抛。
-                value = `[异步替换失败: ${getErrorMessage(e)}]`;
-            }
-            return [token, value] as const;
-        }),
+    Logger.debug(
+        `[PAC] resolveAsyncPlaceholders: pending=${pending.length}, rendered.length=${rendered.length}`,
     );
 
+    const values = await Promise.all(pending.map((p) => p.promise));
+
     let out = rendered;
-    for (const [token, value] of resolved) {
+    for (let i = 0; i < pending.length; i++) {
+        const token = pending[i].token;
         // 正常情况占位符只出现一次；若因某种极端情况出现多次，也全部替换。
         if (!out.includes(token)) continue;
-        out = out.split(token).join(value);
+        out = out.split(token).join(values[i]);
     }
     return out;
 }
@@ -362,6 +358,9 @@ async function buildRenderBundle(
             }
 
             // 异步读取：立即返回占位符，稍后统一替换。
+            Logger.debug(
+                `[PAC] ${c.sourcePath}: fileContent 占位符注入: path="${rawPath}"`,
+            );
             const token = makeAsyncToken();
             const promise = readFileContent(rawPath, c, ctx.prj).catch((e) => {
                 Logger.warn(
@@ -377,7 +376,7 @@ async function buildRenderBundle(
         /**
          * `{{skillContent "skill-id" ["path"]}}`。
          *
-         * 与 `fileContent` 同构：先同步返回占位符，渲染完成后回填。
+         * 与 `fileContent` 完全同构：先同步返回占位符，渲染完成后回填。
          * 第一个参数是 Skill id（带 / 不带 `skill:` 前缀均可）；第二个参数可选，
          * 是 Skill 目录内的扩展文件相对路径。
          *
@@ -404,13 +403,20 @@ async function buildRenderBundle(
                     : undefined;
 
             const skillId = rawId.trim();
+
+            Logger.debug(
+                `[PAC] ${c.sourcePath}: skillContent 占位符注入: id="${skillId}"` +
+                `${relativePath ? `, path="${relativePath}"` : ""}`,
+            );
+
             const token = makeAsyncToken();
             const promise = loadSkillContent(skillId, relativePath).catch((e) => {
+                const msg = getErrorMessage(e);
                 Logger.warn(
-                    `[PAC] ${c.sourcePath}: {{${SKILL_CONTENT_HELPER} "${skillId}"${relativePath ? ` "${relativePath}"` : ""}}} 读取失败`,
+                    `[PAC] ${c.sourcePath}: {{${SKILL_CONTENT_HELPER} "${skillId}"${relativePath ? ` "${relativePath}"` : ""}}} 读取失败: ${msg}`,
                     e,
                 );
-                return `[skillContent 错误: ${getErrorMessage(e)}]`;
+                return `[skillContent 错误: ${msg}]`;
             });
             pending.push({ token, promise });
             return token;
@@ -477,14 +483,22 @@ function renderTemplate(
 
 /**
  * 在共享 bundle 上渲染一个具体模板：分配独立 pending，渲染，替换占位符。
+ *
+ * 注意：这里是**同步渲染 + 异步替换**的边界。`renderTemplate` 同步返回带占位符
+ * 的字符串，`resolveAsyncPlaceholders` 异步回填真实内容。`await` 只应该出现在
+ * 后者，不应在渲染内部额外 await —— 模板引擎本身是同步的。
  */
 async function renderWithBundle(
     delegate: TemplateDelegate,
     bundle: RenderBundle,
+    label: "system" | "user",
 ): Promise<string> {
     const { helpers, pending } = bundle.createHelpers();
     const rendered = renderTemplate(delegate, bundle.context, helpers);
-    return await resolveAsyncPlaceholders(rendered, pending);
+    Logger.debug(
+        `[PAC] renderWithBundle(${label}): rendered.length=${rendered.length}, pending=${pending.length}`,
+    );
+    return resolveAsyncPlaceholders(rendered, pending);
 }
 
 /* ------------------------------------------------------------------ *
@@ -501,6 +515,11 @@ async function renderWithBundle(
  * - `useTemplate=false` 时按短路语义直接返回，不构建 render bundle ——
  *   该路径下 user 若为兜底 `{{input}}`，直接调用 `loadInputVar` 注入输入值。
  *
+ * **同步渲染 + 异步替换**：`renderWithBundle` 内 `renderTemplate` 是同步的；
+ * 两段模板的 `resolveAsyncPlaceholders` 互不依赖，可并行等待以减少总耗时。
+ * 二者共享的只有只读的 `bundle.context`，各自的 `createHelpers()` 产生的
+ * pending 独立，因此并行安全。
+ *
  * 建议新代码用本入口；`renderSystemPrompt` / `buildUserPrompt` 保留给外部
  * 单独需要某一份模板的场景（内部会走相同的构建流程，但仅用于那一份）。
  */
@@ -513,6 +532,14 @@ export async function renderPrompts(
     isRoot: boolean,
     allowBodyFallback: boolean,
 ): Promise<{ system: string; user: string }> {
+    // 判定 useTemplate 的真实值 —— 排查 `useTemplate: "true"`（字符串被
+    // parseBoolean 忽略回落默认 false）导致 {{xxx}} 原样进 prompt 的典型事故。
+    Logger.debug(
+        `[PAC] renderPrompts: agent="${c.name}", useTemplate=${isUseTemplate(c)}, ` +
+        `systemTemplate.length=${c.systemTemplate.length}, ` +
+        `userTemplate.length=${c.userTemplate.length}, userTemplateSource=${c.userTemplateSource}`,
+    );
+
     // useTemplate=false：模板原文直接送入 LLM，完全不进入 Handlebars。
     // 兜底模板 `{{input}}` 由 loadInputVar 精确注入输入，显式声明的
     // inline/file 模板尊重作者关闭模板的选择，原样返回。
@@ -529,18 +556,21 @@ export async function renderPrompts(
         c, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
     );
 
-    const system = delegates.system
-        ? await renderWithBundle(delegates.system, bundle)
-        : "";
+    const systemPromise = delegates.system
+        ? renderWithBundle(delegates.system, bundle, "system")
+        : Promise.resolve("");
 
-    let user: string;
-    if (delegates.user) {
-        user = await renderWithBundle(delegates.user, bundle);
-    } else {
-        Logger.warn(`[PAC] ${c.sourcePath}: userTemplate 为空,返回空用户提示词`);
-        user = "";
-    }
+    const userPromise = (async (): Promise<string> => {
+        if (!delegates.user) {
+            Logger.warn(`[PAC] ${c.sourcePath}: userTemplate 为空,返回空用户提示词`);
+            return "";
+        }
+        return renderWithBundle(delegates.user, bundle, "user");
+    })();
 
+    // system / user 只在异步占位符回填阶段等待；同步渲染部分按调用顺序直接跑完。
+    // 二者共享的 bundle.context 只读、pending 独立，并行 await 是安全的。
+    const [system, user] = await Promise.all([systemPromise, userPromise]);
     return { system, user };
 }
 

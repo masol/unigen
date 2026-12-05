@@ -19,8 +19,14 @@
 // 前缀回退：
 //   - 与 context-tools.ts 的 resolveSkillRef 行为保持一致的候选回退，
 //     允许作者写 `{{skillContent "foo"}}` 而不是每次都写 `skill:foo`。
+//
+// 定位/占位符：
+//   - 本函数是"异步 I/O 底层"；占位符填充由 helper 层（template.ts 的
+//     skillContentHelper）负责，与 `{{fileContent}}` 共用同一套机制。
+//     因此这里只需按正常 async 函数实现，不需要在函数内部处理占位符。
 
 import { loadSkillById } from "$libs/tooldb/tools/meta-tools/rag.js";
+import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 
 /** 与 context-tools.ts 保持一致的 id 候选回退：带 / 不带 `skill:` 前缀。 */
@@ -51,13 +57,26 @@ export async function loadSkillContent(
 ): Promise<string> {
     const candidates = skillIdCandidates(skillId);
     if (candidates.length === 0) {
+        Logger.warn(`[PAC] skillContent: 空 id 参数,无法解析 ("${skillId}")`);
         throw new Error("skillContent 的 id 参数为空");
     }
+
+    Logger.debug(
+        `[PAC] skillContent: id="${skillId}", ` +
+        `path="${relativePath ?? "<none>"}", ` +
+        `candidates=${JSON.stringify(candidates)}`,
+    );
 
     let lastError: string | undefined;
     for (const candidate of candidates) {
         try {
             const result = await loadSkillById(candidate, relativePath);
+
+            Logger.debug(
+                `[PAC] skillContent candidate="${candidate}" ` +
+                `found=${result.found}` +
+                `${result.error ? `, error="${result.error}"` : ""}`,
+            );
 
             if (result.found) {
                 if (relativePath) {
@@ -74,11 +93,19 @@ export async function loadSkillContent(
 
             if (result.error) lastError = result.error;
         } catch (e) {
-            // 单个 candidate 抛错时继续尝试下一个 candidate；
-            // 所有候选都失败时由外层 try/catch 统一转成错误字符串。
             lastError = getErrorMessage(e);
+            // 单个 candidate 抛错时继续尝试下一个 candidate；
+            // 所有候选都失败时由外层统一转成错误字符串。
+            Logger.warn(
+                `[PAC] skillContent candidate="${candidate}" 抛错: ${lastError}`,
+                e,
+            );
         }
     }
 
+    Logger.warn(
+        `[PAC] skillContent: 全部候选失败 id="${skillId}", ` +
+        `lastError="${lastError ?? "<none>"}"`,
+    );
     throw new Error(lastError ?? `本地技能不存在: ${skillId}`);
 }
