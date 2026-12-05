@@ -11,6 +11,7 @@
   import { setup as setupEvtHanle } from "$lib/evthandle";
   import { configStore } from "$lib/store/config.svelte";
   import { i18nStore } from "$lib/store/i18n.svelte";
+  import { commandsStore } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { pluginStore } from "$lib/store/plugin.svelte";
   import { projectStore } from "$lib/store/project.svelte";
@@ -140,7 +141,7 @@
       });
 
       // 系统自举完成，数据就绪，开始初始化依赖数据的部分。
-      await Promise.all([messageStore.init()]);
+      await Promise.all([messageStore.init(), commandsStore.init()]);
 
       await windowStore.maximize();
 

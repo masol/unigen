@@ -17,8 +17,9 @@ import type { PacRunState } from "./agent/types.js";
 import {
     FILE_CONTENT_HELPER,
     HISTORY_VAR, INPUT_VAR,
+    PACKCODE_HELPER,
     SETTING_VAR, SKILL_CONTENT_HELPER, STORAGE_HELPER, TOOL_DOC_VAR,
-    loadInputVar, loadSkillContent, loadStorageValue,
+    loadInputVar, loadPackCode, loadSkillContent, loadStorageValue,
     readFileContent, resolveContentPath,
 } from "./context/index.js";
 import { PAC_GLOBAL_HELPERS } from "./helpers.js";
@@ -157,9 +158,9 @@ function stripReserved(fm: Record<string, unknown>): Record<string, unknown> {
  * 单次模板渲染专属的 helpers + pending 占位符队列。
  *
  * system 与 user 模板各自调用一次 `createHelpers()`，两边的异步占位符队列
- * 相互隔离：`fileContent` / `skillContent` 在 system 里返回的 token 只在
- * system 的 pending 中，替换时互不干扰，也避免"用一个模板的 pending 去替换
- * 另一个模板正文"的荒谬。
+ * 相互隔离：`fileContent` / `skillContent` / `packcode` 在 system 里返回的
+ * token 只在 system 的 pending 中，替换时互不干扰，也避免"用一个模板的
+ * pending 去替换另一个模板正文"的荒谬。
  */
 interface RenderHelpers {
     helpers: Record<string, HelperDelegate>;
@@ -206,7 +207,7 @@ const FULL_HISTORY_HELPER = "fullHistory";
  *     一次数据，不影响正确性）。
  *  4. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
  *     helper 直接返回 JsonValue。
- *  5. **fileContent / skillContent 异步占位符**：
+ *  5. **fileContent / skillContent / packcode 异步占位符**：
  *     - 路径解析 / 参数校验为同步，失败直接返回错误字符串；
  *     - 读取走异步 I/O，先同步返回占位符并推入当前渲染的 pending，
  *       渲染完成后统一替换；
@@ -422,6 +423,42 @@ async function buildRenderBundle(
             return token;
         };
 
+        /**
+         * `{{packcode}}` / `{{packcode "path"}}`。
+         *
+         * 与 `fileContent` / `skillContent` 同构：同步返回占位符，渲染完成后回填。
+         * 无参时扫描默认 PAC 目录（meta/pac），有参时扫描项目根下的指定相对路径。
+         */
+        const packcodeHelper: HelperDelegate = (...args: unknown[]) => {
+            void args.pop(); // 丢弃 HelperOptions
+
+            let relativePath: string | undefined;
+            if (args.length > 0) {
+                const raw = args[0];
+                if (typeof raw !== "string") {
+                    Logger.warn(
+                        `[PAC] ${c.sourcePath}: {{${PACKCODE_HELPER}}} 的参数必须是字符串字面量,渲染为空串。` +
+                        `正确写法示例: {{${PACKCODE_HELPER} "some/path"}}`,
+                    );
+                    return "";
+                }
+                const trimmed = raw.trim();
+                relativePath = trimmed.length > 0 ? trimmed : undefined;
+            }
+
+            const token = makeAsyncToken();
+            const promise = loadPackCode(relativePath, ctx.prj).catch((e) => {
+                const msg = getErrorMessage(e);
+                Logger.warn(
+                    `[PAC] ${c.sourcePath}: {{${PACKCODE_HELPER}${relativePath ? ` "${relativePath}"` : ""}}} 执行失败: ${msg}`,
+                    e,
+                );
+                return `[packcode 错误: ${msg}]`;
+            });
+            pending.push({ token, promise });
+            return token;
+        };
+
         return {
             helpers: {
                 [INPUT_VAR]: () => inputVal,
@@ -432,6 +469,7 @@ async function buildRenderBundle(
                 [STORAGE_HELPER]: storageHelper,
                 [FILE_CONTENT_HELPER]: fileContentHelper,
                 [SKILL_CONTENT_HELPER]: skillContentHelper,
+                [PACKCODE_HELPER]: packcodeHelper,
             },
             pending,
         };
@@ -588,6 +626,7 @@ export async function renderPrompts(
  *                  `{{tool}}` `{{setting}}`
  *                  `{{storage "key" "default"}}` `{{fileContent "path"}}`
  *                  `{{skillContent "skill-id"}}` `{{skillContent "skill-id" "path"}}`
+ *                  `{{packcode}}` `{{packcode "path"}}`
  *   全局 helper  : `{{isTruthyFlag value}}`（见 helpers.ts 的 PAC_GLOBAL_HELPERS，
  *                  随每次渲染合并，对所有 agent / 所有模板可见）
  *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等

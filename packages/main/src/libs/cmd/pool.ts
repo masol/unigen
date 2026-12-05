@@ -37,7 +37,8 @@ class GlobalCmdHolder {
                 isGlobal: true,
             });
         }
-        await this.#cmd.getCommands(force);
+        const cmds = await this.#cmd.getCommands(force);
+        Logger.debug("load cmds:", cmds)
     }
 
     /** 获取全局 Cmd 实例；未初始化时抛错。 */

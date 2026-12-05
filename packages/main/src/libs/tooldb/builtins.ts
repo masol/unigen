@@ -3,12 +3,14 @@ import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
 import { installAgentTool } from "./tools/context/index.js";
 import { contextInfoTool } from "./tools/context/info.js";
+import { reloadAgentTool } from "./tools/context/reload.js";
 import { runAgentTool } from "./tools/context/run.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
 import { copyTool } from "./tools/fs/copy.js";
 import { diffTool } from "./tools/fs/diff.js";
 import { editFileTool } from "./tools/fs/edit_file.js";
 import { grepTool } from "./tools/fs/grep.js";
+import { packCodebaseToolDef } from "./tools/fs/pack_codebase.js";
 import { readDirTool } from "./tools/fs/read_dir.js";
 import { fileMarkdownToolDef } from "./tools/fs/read_file.js";
 import { readFileRangeTool } from "./tools/fs/read_file_range.js";
@@ -63,7 +65,8 @@ export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
         // 上下文（新增）
         contextInfoTool,
         runAgentTool,
-        installAgentTool
+        installAgentTool,
+        reloadAgentTool
     ] as ToolDefinition<unknown, unknown>[];
 }
 
@@ -92,6 +95,7 @@ export function getBuiltinTools(): ToolDefinition<unknown, unknown>[] {
         grepTool,
         diffTool,
         applyPatchTool,
+        packCodebaseToolDef,
         // 归档
         createArchiveTool,
         extractArchiveTool,
