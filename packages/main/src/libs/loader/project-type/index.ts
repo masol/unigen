@@ -23,7 +23,7 @@ import {
 } from '../archive.js';
 import { confirmProjectTypeOverwrite } from './confirm.js';
 import { ENTRY_FILE, TEMP_PREFIX, TYPE_FILE } from './constants.js';
-import { readProjectTypeEntry } from './entry.js';
+import { readProjectTypeEntry, toClientProjectType } from './entry.js';
 import {
     assertProjectTypeIdNotReserved,
     assertSafeProjectTypeId,
@@ -213,9 +213,15 @@ export async function installProjectType(
 
         await refreshTemplateCache();
 
+        const clientType = toClientProjectType(
+            installedEntry,
+            targetDir,
+            false,
+        );
+
         return {
             canceled: false,
-            type: installedEntry,
+            type: clientType,
             ...(shadowsBuiltin ? { shadowedBuiltin: true } : {}),
         };
     } catch (err) {
@@ -284,7 +290,9 @@ async function readResourceProjectTypeOrEmpty(
     if (!resourceDir) {
         return [];
     }
-    return [await readProjectTypeEntry(resourceDir)];
+
+    const entry = await readProjectTypeEntry(resourceDir);
+    return [toClientProjectType(entry, resourceDir, true)];
 }
 
 /**

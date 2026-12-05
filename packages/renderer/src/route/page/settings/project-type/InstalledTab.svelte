@@ -1,9 +1,7 @@
-<!-- packages/renderer/src/route/page/settings/project-type/InstalledTab.svelte -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { PinyinFuseSearch } from "$lib/utils/fuse";
-  import autoAnimate from "@formkit/auto-animate";
   import { IconFolderOpen, IconRefresh } from "@tabler/icons-svelte";
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
@@ -14,13 +12,23 @@
     openInstallDirectory,
     uninstallProjectType,
   } from "./service";
-  import type { ProjectType } from "./types";
+  import type { clientProjectType, ScopeFilter } from "./types";
 
-  type Props = { query: string; refreshKey?: number };
-  let { query, refreshKey = 0 }: Props = $props();
+  type Props = {
+    /** 与 ProjectTypeManager 双向绑定，用于父级统计「内置 / 我的」个数。 */
+    installed?: clientProjectType[];
+    query: string;
+    scope?: ScopeFilter;
+    refreshKey?: number;
+  };
+  let {
+    installed = $bindable<clientProjectType[]>([]),
+    query,
+    scope = "all",
+    refreshKey = 0,
+  }: Props = $props();
 
   let isLoading = $state(true);
-  let installed = $state<ProjectType[]>([]);
   let deletingId = $state<string | null>(null);
   let exportingId = $state<string | null>(null);
   let openingDir = $state(false);
@@ -32,10 +40,33 @@
   );
 
   const trimmed = $derived(query.trim());
-  const filtered = $derived.by<ProjectType[]>(() => {
-    if (!trimmed) return installed;
+  const filtered = $derived.by<clientProjectType[]>(() => {
+    let items = installed;
+    if (scope === "builtin") items = items.filter((t) => t.system);
+    else if (scope === "user") items = items.filter((t) => !t.system);
+
+    if (!trimmed) return items;
     const ids = new Set(searcher.search(trimmed) as Array<string | number>);
-    return installed.filter((t) => ids.has(t.id));
+    return items.filter((t) => ids.has(t.id));
+  });
+
+  const emptyTitle = $derived.by(() => {
+    if (trimmed) {
+      if (scope === "builtin") return "没有匹配的内置项目类型";
+      if (scope === "user") return "没有匹配的我的项目类型";
+      return "没有匹配的项目类型";
+    }
+    if (scope === "builtin") return "暂无内置项目类型";
+    if (scope === "user") return "还没有添加我的项目类型";
+    return "尚未安装任何项目类型";
+  });
+
+  const emptyDescription = $derived.by(() => {
+    if (trimmed) return "换个关键词试试。";
+    if (scope === "builtin") return "内置项目类型随应用提供。";
+    if (scope === "user")
+      return "把项目类型 zip 放入插件目录，或点击上方「安装项目类型」导入。";
+    return "在「在线获取」中浏览安装，或把插件放入插件目录后点击刷新。";
   });
 
   async function load(bForce?: boolean) {
@@ -49,10 +80,13 @@
     }
   }
 
-  async function handleUninstall(target: ProjectType) {
+  async function handleUninstall(target: clientProjectType) {
+    const isBuiltin = target.system === true;
     const confirmed = await confirmStore.request({
       title: "卸载项目类型？",
-      message: `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
+      message: isBuiltin
+        ? `将从本机移除内置类型「${target.name}」——它由应用提供，删除后可通过重新安装应用或从在线获取恢复。已用该类型创建的项目不受影响。`
+        : `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
     });
     if (!confirmed) return;
 
@@ -84,7 +118,7 @@
     }
   }
 
-  async function handleExport(target: ProjectType) {
+  async function handleExport(target: clientProjectType) {
     if (exportingId || deletingId) return;
 
     exportingId = target.id;
@@ -155,18 +189,19 @@
     </div>
   </div>
 
-  <div use:autoAnimate class="min-h-0 flex-1 overflow-y-auto pr-1">
+  <div class="min-h-0 flex-1 overflow-y-auto pr-1">
     <ProjectTypeGrid
       {isLoading}
       items={filtered}
-      hasQuery={trimmed.length > 0}
+      {emptyTitle}
+      {emptyDescription}
       {deletingId}
       {exportingId}
       onUninstall={handleUninstall}
       onExport={handleExport}
     >
       {#snippet emptyAction()}
-        {#if !trimmed}
+        {#if !trimmed && scope !== "builtin"}
           <Button
             variant="outline"
             size="sm"

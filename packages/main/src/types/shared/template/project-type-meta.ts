@@ -1,6 +1,6 @@
 // packages/main/src/types/shared/template/project-type-meta.ts
 import { z } from 'zod';
-import { projectTypeSchema } from './prjtype.js';
+import { clientProjectTypeSchema, projectTypeSchema } from './prjtype.js';
 import { projectActivityDataSchema } from './project.js';
 import { projectRequirementSchema } from './requirement.js';
 
@@ -50,7 +50,7 @@ export const projectTypeMutationResultSchema = z.discriminatedUnion('canceled', 
     z.object({ canceled: z.literal(true) }),
     z.object({
         canceled: z.literal(false),
-        type: projectTypeSchema,
+        type: clientProjectTypeSchema,
         shadowedBuiltin: z.boolean().optional(),
     }),
 ]);
@@ -78,7 +78,7 @@ export type PublishProjectTypeResult = ProjectTypeMutationResult;
  * 返回非空数组表示内置版本重新可见；调用方应以 warning 方式提示
  * “自定义版本已卸载，内置版本已恢复”。
  */
-export const uninstallProjectTypeResultSchema = z.array(projectTypeSchema);
+export const uninstallProjectTypeResultSchema = z.array(clientProjectTypeSchema);
 
 export type UninstallProjectTypeResult = z.infer<
     typeof uninstallProjectTypeResultSchema

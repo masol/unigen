@@ -1,28 +1,31 @@
-<!-- packages/renderer/src/route/page/settings/project-type/ProjectTypeGrid.svelte -->
 <script lang="ts">
   import { Skeleton } from "$lib/components/ui/skeleton";
+  import autoAnimate from "@formkit/auto-animate";
   import type { Snippet } from "svelte";
   import EmptyState from "./EmptyState.svelte";
   import ProjectTypeCard from "./ProjectTypeCard.svelte";
   import { SKELETON_COUNT } from "./constants";
-  import type { ProjectType } from "./types";
+  import type { clientProjectType } from "./types";
 
   type Props = {
     isLoading: boolean;
-    items: ProjectType[];
-    hasQuery: boolean;
+    items: clientProjectType[];
     deletingId?: string | null;
     exportingId?: string | null;
-    onUninstall?: (type: ProjectType) => void;
-    onExport?: (type: ProjectType) => void;
+    /** 空状态文案由调用方按 scope + query 计算，Grid 不再猜测语义。 */
+    emptyTitle: string;
+    emptyDescription: string;
+    onUninstall?: (type: clientProjectType) => void;
+    onExport?: (type: clientProjectType) => void;
     emptyAction?: Snippet;
   };
   let {
     isLoading,
     items,
-    hasQuery,
     deletingId = null,
     exportingId = null,
+    emptyTitle,
+    emptyDescription,
     onUninstall,
     onExport,
     emptyAction,
@@ -30,25 +33,26 @@
 
   const GRID =
     "grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
+
+  // skeleton / empty / cards 三态复用同一个容器，autoAnimate 才能捕获
+  // 状态切换与单卡增删；empty 分支需保证有最小高度让 EmptyState 居中。
+  const containerClass = $derived(
+    isLoading || items.length > 0
+      ? GRID
+      : "flex min-h-40 items-center justify-center",
+  );
 </script>
 
-{#if isLoading}
-  <div class={GRID}>
+<div use:autoAnimate class={containerClass}>
+  {#if isLoading}
     {#each Array(SKELETON_COUNT) as _, i (i)}
       <Skeleton class="h-36 rounded-2xl" />
     {/each}
-  </div>
-{:else if items.length === 0}
-  <EmptyState
-    title={hasQuery ? "没有匹配的项目类型" : "尚未安装任何项目类型"}
-    description={hasQuery
-      ? "换个关键词试试。"
-      : "在「在线获取」中浏览安装，或把插件放入插件目录后点击刷新。"}
-  >
-    {#if emptyAction}{@render emptyAction()}{/if}
-  </EmptyState>
-{:else}
-  <div class={GRID}>
+  {:else if items.length === 0}
+    <EmptyState title={emptyTitle} description={emptyDescription}>
+      {#if emptyAction}{@render emptyAction()}{/if}
+    </EmptyState>
+  {:else}
     {#each items as type (type.id)}
       <ProjectTypeCard
         {type}
@@ -58,5 +62,5 @@
         onExport={() => onExport?.(type)}
       />
     {/each}
-  </div>
-{/if}
+  {/if}
+</div>

@@ -1,14 +1,19 @@
-<!-- packages/renderer/src/route/page/settings/project-type/ProjectTypeCard.svelte -->
 <script lang="ts">
   import { RuntimeIcon } from "$lib/components/runtimeicon";
-  import { IconFileExport, IconLoader2, IconTrash } from "@tabler/icons-svelte";
-  import type { ProjectType } from "./types";
+  import { Badge } from "$lib/components/ui/badge";
+  import {
+    IconBox,
+    IconFileExport,
+    IconLoader2,
+    IconTrash,
+    IconUser,
+  } from "@tabler/icons-svelte";
+  import type { clientProjectType } from "./types";
 
   type Props = {
-    type: ProjectType;
+    type: clientProjectType;
     deleting?: boolean;
     exporting?: boolean;
-    disabled?: boolean;
     onUninstall?: () => void;
     onExport?: () => void;
   };
@@ -16,20 +21,28 @@
     type,
     deleting = false,
     exporting = false,
-    disabled = false,
     onUninstall,
     onExport,
   }: Props = $props();
 
-  const inactive = $derived(deleting || exporting || disabled);
+  const inactive = $derived(deleting || exporting);
+
+  /** system: true => 内置(随应用提供)；false => 我的(用户安装)。 */
+  const isBuiltin = $derived(type.system === true);
+  const originLabel = $derived(isBuiltin ? "内置" : "我的");
+  const originHint = $derived(
+    isBuiltin ? "内置项目类型：随应用提供" : "我的项目类型：由你安装",
+  );
 </script>
 
 <div
-  class="group relative flex h-full flex-col gap-3 rounded-2xl border border-border/50 bg-card p-5 shadow-sm transition-all duration-200 hover:border-border hover:shadow-md {inactive
+  class="group relative flex h-full flex-col gap-3 rounded-2xl border p-5 shadow-sm transition-all duration-200 ease-out {isBuiltin
+    ? 'border-primary/20 bg-primary/3 hover:border-primary/35 hover:bg-primary/5 hover:shadow-md'
+    : 'border-border/50 bg-card hover:border-border hover:shadow-md'} {inactive
     ? 'pointer-events-none opacity-40'
     : ''}"
 >
-  <!-- 悬停/聚焦显示的导出与卸载操作 -->
+  <!-- 悬停/聚焦时出现的导出与卸载操作（内置同样可卸载，不做隐藏） -->
   <div
     class="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100"
   >
@@ -66,15 +79,47 @@
 
   <div class="flex items-start gap-3">
     <span
-      class="flex size-12 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground"
+      class="flex size-12 shrink-0 items-center justify-center rounded-xl {isBuiltin
+        ? 'bg-primary/10 text-primary'
+        : 'bg-muted text-muted-foreground'}"
     >
       <RuntimeIcon name={type.icon} size={24} />
     </span>
-    <div class="min-w-0 flex-1 space-y-0.5 pr-14">
-      <p class="truncate text-sm font-semibold text-foreground">{type.name}</p>
-      {#if type.author}
-        <p class="truncate text-xs text-muted-foreground">{type.author}</p>
-      {/if}
+
+    <div class="min-w-0 flex-1 pr-14">
+      <!-- 名称独占一行，徽章下移；名称始终能完整展示（长文本 truncate + tooltip） -->
+      <p
+        class="truncate text-sm font-semibold text-foreground"
+        title={type.name}
+      >
+        {type.name}
+      </p>
+
+      <div class="mt-1 flex min-w-0 items-center gap-1.5">
+        <Badge
+          variant={isBuiltin ? "outline" : "secondary"}
+          class="h-4 shrink-0 gap-1 rounded-md px-1.5 py-0 text-[10px] font-normal {isBuiltin
+            ? 'border-primary/30 bg-primary/10 text-primary'
+            : ''}"
+          title={originHint}
+        >
+          {#if isBuiltin}
+            <IconBox size={10} stroke={1.5} />
+          {:else}
+            <IconUser size={10} stroke={1.5} />
+          {/if}
+          {originLabel}
+        </Badge>
+
+        {#if type.author}
+          <span
+            class="min-w-0 truncate text-xs text-muted-foreground"
+            title={type.author}
+          >
+            {type.author}
+          </span>
+        {/if}
+      </div>
     </div>
   </div>
 

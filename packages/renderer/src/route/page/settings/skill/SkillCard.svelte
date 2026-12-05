@@ -33,6 +33,7 @@
 
   /** 用户安装的技能；false 表示随应用提供的内置技能。 */
   const isUserSkill = $derived(skill.userSkill === true);
+  const isBuiltin = $derived(!isUserSkill);
 
   const originLabel = $derived(isUserSkill ? "我的" : "内置");
   const originHint = $derived(
@@ -148,7 +149,9 @@
 </script>
 
 <article
-  class="group flex h-full flex-col rounded-2xl border border-border/50 bg-card p-6 shadow-sm transition-all duration-200 ease-out hover:-translate-y-0.5 hover:shadow-md has-focus-visible:-translate-y-0.5 has-focus-visible:shadow-md"
+  class="group flex h-full flex-col rounded-2xl border p-6 shadow-sm transition-all duration-200 ease-out hover:-translate-y-0.5 hover:shadow-md has-focus-visible:-translate-y-0.5 has-focus-visible:shadow-md {isBuiltin
+    ? 'border-primary/20 bg-primary/3 hover:border-primary/35 hover:bg-primary/5'
+    : 'border-border/50 bg-card hover:border-border'}"
 >
   <div class="min-w-0">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -158,12 +161,16 @@
 
       <!--
         来源徽章：内置 / 我的。
-        两者共用「小尺寸 + muted 文字」的同一套规格，只靠边框 / 浅填充区分，
-        保证一眼可辨但不抢走技能名称的视觉权重。
+        与项目类型卡片保持同一套规格：
+        - 内置：outline + primary 淡底描边，图标 IconBox；
+        - 我的：secondary 中性色，图标 IconUser。
+        只靠边框 / 浅填充区分，不抢走技能名称的视觉权重。
       -->
       <Badge
         variant={isUserSkill ? "secondary" : "outline"}
-        class="gap-1 rounded-lg text-xs font-normal text-muted-foreground"
+        class="gap-1 rounded-lg text-xs font-normal {isUserSkill
+          ? 'text-muted-foreground'
+          : 'border-primary/30 bg-primary/10 text-primary'}"
         title={originHint}
       >
         {#if isUserSkill}

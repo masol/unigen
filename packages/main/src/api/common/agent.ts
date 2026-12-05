@@ -100,7 +100,7 @@ function readRerankScore(value: unknown): number | undefined {
 
 function sanitizeExportFileName(name: string): string {
     const cleaned = name
-        .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
+        .replace(/[<>:"/\\|?*\p{Cc}]/gu, "_")
         .replace(/[. ]+$/g, "")
         .trim();
 

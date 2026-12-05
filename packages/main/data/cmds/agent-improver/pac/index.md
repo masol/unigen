@@ -13,7 +13,6 @@ description: >-
 useTemplate: true
 history: 0
 maxSteps: 45
-reasoning: medium
 temperature: 0.3
 persist: false
 tools:

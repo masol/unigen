@@ -29,7 +29,7 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { confirmProjectTypeOverwrite } from './confirm.js';
 import { ENTRY_FILE, TEMP_PREFIX, TYPE_FILE, TYPE_TXT } from './constants.js';
-import { readProjectTypeEntry } from './entry.js';
+import { readProjectTypeEntry, toClientProjectType } from './entry.js';
 import {
     assertProjectTypeIdNotReserved,
     assertSafeProjectTypeId,
@@ -229,7 +229,7 @@ export async function updateProjectTypeMeta(
  * - 发布目标目录为 kcPath/<id>；
  * - 仅落盘动态生成的 entry.json、校验后的 type.json、以及 meta/pac/（若存在）；
  *   其它项目级文件忽略，避免把非项目类型资产带入 kc；
- * - 若 kcPath 或 resourcePath 下已存在同 id，则通过 UI_clarify 询问是否覆盖；
+ * - 若 kcPath 或 resourcePath 下已存在同 id，则通过 UI_clarify(confirm) 询问是否覆盖；
  *   覆盖内置版本时明确提示“卸载自定义版本后可恢复”；
  *   写入始终只写 kcPath，不修改 resourcePath。
  * - `blank` 为保留 id，禁止发布覆盖。
@@ -317,9 +317,15 @@ export async function publishProjectTypeFromMeta(
 
         await refreshTemplateCache();
 
+        const clientType = toClientProjectType(
+            installedEntry,
+            targetDir,
+            false,
+        );
+
         return {
             canceled: false,
-            type: installedEntry,
+            type: clientType,
             ...(shadowsBuiltin ? { shadowedBuiltin: true } : {}),
         };
     } catch (err) {

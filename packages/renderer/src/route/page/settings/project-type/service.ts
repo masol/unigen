@@ -1,15 +1,12 @@
 // packages/renderer/src/route/page/settings/project-type/service.ts
 // 说明:本地能力通过 orpc 调用 Electron main 进程。
-// client 的实际导入路径以你项目为准(常见为 $lib/orpc)。
-// 各 procedure 名称(install / uninstall / exportZip)请与 router 对齐。
 import { safeApi } from '$lib/utils/api';
 import type {
     ExportProjectTypeResult,
     InstallProjectTypeResult,
     UninstallProjectTypeResult,
 } from '@app/main/types';
-import Logger from 'electron-log/renderer.js';
-import type { ProjectType, RemoteProjectType } from './types';
+import type { clientProjectType, RemoteProjectType } from './types';
 
 /** 远程能力尚未开放时抛出,供 UI 呈现「即将上线」。 */
 export class FeatureNotSupportedError extends Error {
@@ -22,10 +19,9 @@ export class FeatureNotSupportedError extends Error {
 /** 读取本机已安装的项目类型(main 进程扫描插件目录)。 */
 export async function fetchInstalledProjectTypes(
     bForce?: boolean,
-): Promise<ProjectType[]> {
+): Promise<clientProjectType[]> {
     const result = await safeApi().prjtype.list(bForce);
-    Logger.debug("fetchInstalledProjectTypes result=", result);
-    return (result ?? []) as ProjectType[];
+    return (result ?? []) as clientProjectType[];
 }
 
 /** 弹出文件选择框，选择项目类型 zip。取消或失败时返回 null。 */
