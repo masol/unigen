@@ -1,4 +1,6 @@
 // packages/main/src/libs/blueprint/capability/local/loader.ts
+import type { ToolRow } from "$libs/searchsrv/index.js";
+import { GlobalSearchDB } from "$libs/searchsrv/index.js";
 import { globalToolDB, type ToolMeta } from "$libs/tooldb/index.js";
 import { throwNotfound } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
@@ -15,6 +17,159 @@ export type LoadResult =
     | { kind: "mcp_local"; config: LocalMcpConfig; tools: LocalMcpToolInfo[] };
 
 /**
+ * MCP 批量引用模式。
+ *
+ * 支持语法（在 `builtin` 类型的 `id` 字段内书写）：
+ *   - `mcp:<serverId>:*`        → 该 server 下全部工具
+ *   - `mcpq:<serverId>:<regex>` → 该 server 下 name 匹配 regex 的工具
+ *   - `mcp:*:*`                 → 跨全部 MCP server 的全部工具
+ *   - `mcpq:*:<regex>`          → 跨全部 MCP server 中 name 匹配 regex 的工具
+ *
+ * 与既有 `mcp:<name>`（单个 MCP 工具名简写）互不冲突：
+ *   - `mcp:<name>`       段数 = 2，`<name>` 是工具名；
+ *   - `mcp:<serverId>:*` 段数 = 3，`*` 显式标记批量；
+ *   - `mcpq:` 前缀代替 `mcp:`，语义上明确要求 pattern。
+ * 因此不会与任何合法 MCP 工具名（`[a-z0-9_]` 字符集）混淆。
+ *
+ * 局部 MCP（`type: "mcp_local"`）不需要此语法：其 `include` 字段
+ * 未声明时即加载全部工具；声明时只加载列出的工具。
+ */
+interface McpBulkPattern {
+    /** `"*"` 表示跨全部 MCP server */
+    serverId: string;
+    /** 工具 name 匹配模式；`undefined` 表示全部 */
+    namePattern?: RegExp;
+}
+
+/**
+ * 识别 MCP 批量引用语法。无法识别时返回 null。
+ *
+ * 只接受严格合法的形式；`mcpq:` 的正则解析失败会兜底为 null，
+ * 由调用方回落到既有单 id 解析路径（可能触发 notfound）。
+ *
+ * 不做大小写归一：语法前缀按小写匹配，与既有 `mcp:` 简写保持一致。
+ */
+function parseMcpBulkPattern(raw: string): McpBulkPattern | null {
+    const id = raw.trim();
+    if (!id) return null;
+
+    // mcp:<serverId>:*  — 该 server 下全部
+    const all = /^mcp:([^:]+):\*$/.exec(id);
+    if (all) {
+        return { serverId: all[1] };
+    }
+
+    // mcpq:<serverId>:<regex>  — 该 server 下 name 匹配
+    const queried = /^mcpq:([^:]+):(.+)$/.exec(id);
+    if (queried) {
+        const pattern = queried[2].trim();
+        if (!pattern) return null;
+        try {
+            return { serverId: queried[1], namePattern: new RegExp(pattern) };
+        } catch (e) {
+            Logger.warn(
+                `[PAC] mcpq 正则非法，已忽略: ${id} ` +
+                `(${e instanceof Error ? e.message : String(e)})`,
+            );
+            return null;
+        }
+    }
+
+    return null;
+}
+
+/**
+ * 按 `McpBulkPattern` 从 LanceDB 读取工具元数据。
+ *
+ * 数据源选择：
+ * - `serverId !== "*"`：走 `ToolTable.listMcpServerTools`，SQL 下推
+ *   `WHERE server_id = ?`，命中 btree 索引；
+ * - `serverId === "*"`：走 `ToolTable.listToolsByScope({ source: "mcp" })`，
+ *   内存按 `metadata.source === "mcp"` 过滤。
+ *
+ * 每个 `ToolRow` 通过 `globalToolDB.getToolMeta` 规范化为 `ToolMeta`：
+ * 复用 tooldb 对 MCP / builtin 的统一解析路径（含 `llmName` 推导、
+ * `inputSchema` 反序列化等），避免本层重复实现一套易错逻辑。
+ *
+ * 失败策略：
+ * - 表未就绪 / LanceDB 异常 → 返回空 map 并告警，**不阻断**编译
+ *   （与既有 `search` 未命中分支一致）；
+ * - 行命中但 `getToolMeta` 全部返回 null（极端情况：schema 漂移）→ 同样返回空。
+ *
+ * 不做分页：MCP 单 server 工具数量级通常 ≤ 50，一次性读全量再内存过滤
+ * 比 SQL LIKE 更可控（`server_id` 已建 btree 索引，过滤成本可忽略）。
+ */
+async function loadMcpServerToolsBulk(
+    pattern: McpBulkPattern,
+    alias: string | undefined,
+): Promise<LoadResult> {
+    const toolTable = GlobalSearchDB.instance.tool;
+
+    let rows: ToolRow[];
+    try {
+        rows = pattern.serverId === "*"
+            ? await toolTable.listToolsByScope({ source: "mcp" })
+            : await toolTable.listMcpServerTools(pattern.serverId);
+    } catch (e) {
+        Logger.warn(
+            `[PAC] 批量加载 MCP 工具失败: serverId=${pattern.serverId}`,
+            e,
+        );
+        return { kind: "meta", tools: {} };
+    }
+
+    const namePattern = pattern.namePattern;
+    const filtered = namePattern
+        ? rows.filter((row) => namePattern.test(row.name))
+        : rows;
+
+    if (filtered.length === 0) {
+        Logger.warn(
+            `[PAC] 未找到匹配的 MCP 工具: serverId=${pattern.serverId}` +
+            (namePattern ? `, pattern=/${namePattern.source}/` : ""),
+        );
+        return { kind: "meta", tools: {} };
+    }
+
+    const metas = await Promise.all(
+        filtered.map((row) => globalToolDB.getToolMeta(String(row.id))),
+    );
+    const validMetas = metas.filter((m): m is ToolMeta => !!m);
+
+    if (validMetas.length === 0) {
+        Logger.warn(
+            `[PAC] MCP 工具元数据解析失败: serverId=${pattern.serverId}`,
+        );
+        return { kind: "meta", tools: {} };
+    }
+
+    const out: Record<string, ToolMeta> = {};
+    const prefix = alias ? `${alias}_` : "";
+    for (const meta of validMetas) {
+        const baseName = meta.llmName || meta.name || meta.id;
+        // 与既有 builtin 分支保持一致：单个工具时 alias 直接作为 key
+        // （不加下划线），多个工具时 alias 作为前缀。
+        let key = validMetas.length === 1 && alias
+            ? alias
+            : `${prefix}${baseName}`;
+        if (key in out) {
+            let n = 2;
+            while (`${key}_${n}` in out) n++;
+            key = `${key}_${n}`;
+        }
+        out[key] = meta;
+    }
+
+    Logger.debug(
+        `[PAC] 批量加载 MCP 工具: serverId=${pattern.serverId}` +
+        `${namePattern ? `, pattern=/${namePattern.source}/` : ""}` +
+        `, 命中=${validMetas.length} (原始=${rows.length})`,
+    );
+
+    return { kind: "meta", tools: out };
+}
+
+/**
  * 外部工具加载:builtin / search / mcp_local。
  * agent 类型由 compiler 递归处理,不在此处。
  *
@@ -26,6 +181,12 @@ export type LoadResult =
  * - 唯一 llmName
  * - 唯一原始 name
  * - 唯一 MCP 简写：mcp:<name>（<name> 即 tool_table.name，MCP 原始函数名）
+ * - **MCP 批量**：
+ *     - mcp:<serverId>:*        该 server 下全部工具
+ *     - mcpq:<serverId>:<regex> 该 server 下 name 匹配 regex 的工具
+ *     - mcp:*:*                 全部 MCP server 的全部工具
+ *     - mcpq:*:<regex>          全部 MCP server 中 name 匹配 regex 的工具
+ *   （详见 `parseMcpBulkPattern`）
  *
  * 匹配到多个工具时全部挂载；重名场景建议使用全局 id 或唯一 llmName。
  */
@@ -57,12 +218,26 @@ export async function loadExternalTools(
         case 'builtin':
         default: { // 默认做为builtin处理，以兼容可能的mcp等LLM自己给的错误类型。
             await waitToolDB();
+
+            // 优先识别 MCP 批量语法；未命中再走既有单 id 解析路径。
+            // 两者语义由语法严格区分：
+            //   - `mcp:<name>`        → 单工具 name 简写（既有）
+            //   - `mcp:<serverId>:*`  → server 全量（新增）
+            //   - `mcpq:<serverId>:<regex>` → server 子集（新增）
+            //   - `mcp:*:*`           → 跨 server 全量（新增）
+            const bulk = parseMcpBulkPattern(cfg.id);
+            if (bulk) {
+                return loadMcpServerToolsBulk(bulk, cfg.alias);
+            }
+
             const metas = await globalToolDB.getToolMetas(cfg.id);
             if (metas.length === 0) {
                 throwNotfound(
                     `[PAC] 全局工具不存在或引用有歧义: ${cfg.id}。` +
                     `MCP 工具可写唯一函数名或 mcp:<函数名>；` +
-                    `重名时请使用全局 id（mcp::<serverId>::<name>）或唯一 llmName。`,
+                    `重名时请使用全局 id（mcp::<serverId>::<name>）或唯一 llmName。` +
+                    `批量引用可用 mcp:<serverId>:* / mcpq:<serverId>:<regex> / ` +
+                    `mcp:*:* / mcpq:*:<regex>。`,
                 );
             }
             const out: Record<string, ToolMeta> = {};
@@ -80,11 +255,6 @@ export async function loadExternalTools(
                 out[key] = meta;
             }
             return { kind: "meta", tools: out };
-            // throwPrecondition(
-            //     `[PAC] 不支持的工具类型: ` +
-            //     `${(cfg as unknown as { type?: string }).type ?? "unknown"}。` +
-            //     `全局 MCP 工具请改用 builtin 并填写其全局 id。`,
-            // );
         }
     }
 }

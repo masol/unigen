@@ -1,6 +1,6 @@
 ---
 name: pac-agent-authoring
-description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段（name、description、inputs/outputs、tools、skills、knowledgeBases、useTemplate、history、maxSteps 等）、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/history/fullHistory/input/tool/setting/isTruthyFlag helper、子 agent 挂载、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper、isTruthyFlag，或要求按 PAC 说明书生成/检查 .md agent 时加载。
+description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段（name、description、inputs/outputs、tools、skills、knowledgeBases、useTemplate、history、maxSteps 等）、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/history/fullHistory/input/tool/setting/isTruthyFlag helper、子 agent 挂载、MCP 批量工具引用、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper、isTruthyFlag、MCP 批量引用，或要求按 PAC 说明书生成/检查 .md agent 时加载。
 ---
 
 # PAC 定义文件说明书
@@ -62,11 +62,11 @@ PAC（Prompt-as-Code）用**一个 `.md` 文件定义一个 agent**。本说明�
 
 ### 2.3 能力挂载
 
-| 字段             | 类型              | 说明                                               |
-| ---------------- | ----------------- | -------------------------------------------------- |
-| `tools`          | `PacToolConfig[]` | 附加工具/子 agent，§7                              |
-| `skills`         | `string[]`        | 技能 id；编译期校验后自动注入 `load_locskill` 工具 |
-| `knowledgeBases` | `string[]`        | 知识库 id；编译期校验后自动注入 `query_lockc` 工具 |
+| 字段             | 类型              | 说明                                                     |
+| ---------------- | ----------------- | -------------------------------------------------------- |
+| `tools`          | `PacToolConfig[]` | 附加工具/子 agent，§7（含 MCP 批量引用，见 §7.1 内小节） |
+| `skills`         | `string[]`        | 技能 id；编译期校验后自动注入 `load_locskill` 工具       |
+| `knowledgeBases` | `string[]`        | 知识库 id；编译期校验后自动注入 `query_lockc` 工具       |
 
 > `skills` 与 `{{skillContent}}`（§4.4）是两条互补的 Skill 使用路径，二者可以共存。
 
@@ -435,7 +435,7 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 ---
 
-## 7. 多 Agent 组合（`tools` 字段）
+## 7. 多 Agent 组合与工具引用（`tools` 字段）
 
 `type: agent` 是**挂载子 agent 的唯一方式**。
 
@@ -452,17 +452,83 @@ tools:
 
 ### 7.1 其它工具类型
 
-| type        | 形状                                                | 用途                                                                                          |
-| ----------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `builtin`   | `{ id: string, alias?: string }`                    | 引用全局工具库。匹配优先级：全局 id → 唯一 llmName → 唯一原始 name → 唯一 `mcp:<name>` 简写   |
-| `search`    | `{ query: string, limit?: number }`                 | 编译期在全局工具库按语义检索（默认 `limit: 5`），命中全部挂载                                 |
-| `mcp_local` | `{ transport, include?: string[], alias?: string }` | 本 agent 专属 MCP。编译期探测元数据（3 秒超时），运行期再连接；`include` 未指定时挂载全部工具 |
+| type        | 形状                                                | 用途                                                                                                                                                                    |
+| ----------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `builtin`   | `{ id: string, alias?: string }`                    | 引用全局工具库。匹配优先级：全局 id → 唯一 llmName → 唯一原始 name → 唯一 `mcp:<name>` 简写 → **`mcp:<serverId>:*` / `mcpq:<serverId>:<regex>` MCP 批量**（见下方小节） |
+| `search`    | `{ query: string, limit?: number }`                 | 编译期在全局工具库按语义检索（默认 `limit: 5`），命中全部挂载                                                                                                           |
+| `mcp_local` | `{ transport, include?: string[], alias?: string }` | 本 agent 专属 MCP。编译期探测元数据（3 秒超时），运行期再连接；`include` 未指定时挂载全部工具                                                                           |
 
 ```yaml
 # transport 三种
 transport: { type: stdio, command: "node", args: [...], env: {...}, cwd: "..." }
 transport: { type: http,  url: "https://...", headers: {...} }
 transport: { type: sse,   url: "https://...", headers: {...} }
+```
+
+#### MCP 批量引用（`builtin` 扩展语法）
+
+当一个 MCP server 提供大量工具时，逐个写 `builtin` 条目非常冗长。`builtin.id` 内部支持以下**批量语法**（仅当字符串命中语法形态时才走批量路径；未命中则回落到既有单 id 逻辑）：
+
+| 语法                      | 语义                                                | 示例                         |
+| ------------------------- | --------------------------------------------------- | ---------------------------- |
+| `mcp:<serverId>:*`        | 该 server 下**全部**工具                            | `mcp:brave:*`                |
+| `mcpq:<serverId>:<regex>` | 该 server 下 **`name` 匹配 `<regex>`** 的工具       | `mcpq:files:^(read\|write)_` |
+| `mcp:*:*`                 | **全部 MCP server** 的全部工具（调试 / 全量暴露）   | `mcp:*:*`                    |
+| `mcpq:*:<regex>`          | **全部 MCP server** 中 `name` 匹配 `<regex>` 的工具 | `mcpq:*:^search`             |
+
+**与既有 `mcp:<name>` 简写的区别**（必须分清，否则会挂载到错误的集合）：
+
+| 字符串          | 段数 | 解析                                                                         |
+| --------------- | ---- | ---------------------------------------------------------------------------- |
+| `mcp:brave`     | 2    | **单个工具 name 简写**（brave server 的 brave 工具，天知道会不会撞名，慎用） |
+| `mcp:brave:*`   | 3    | `brave` server **全部**工具                                                  |
+| `mcp:*:*`       | 3    | **跨 server** 全部工具                                                       |
+| `mcpq:brave:^s` | 3    | `brave` server 下 name 匹配 `/^s/` 的工具                                    |
+
+**`<regex>` 规则**（务必注意）：
+
+- 使用 `new RegExp(pattern)`，**无 flags**；要忽略大小写只能写 `[Ss]earch` 这类字符类；
+- `pattern` 直接原样拼接进 `new RegExp`，不需要也不应该加 `/.../`：
+  - ✅ `mcpq:files:^read_`
+  - ❌ `mcpq:files:/^read_/`（把 `/` 当正则内容的一部分，几乎必然匹配失败）
+- 非法正则（例如 `mcpq:x:(`）会在编译期告警并**回落到既有单 id 解析**（大概率得到 notfound，请修好语法）。
+
+**匹配的是 `tool_table.name`（MCP 原始函数名），不是 `llmName`**：`llmName` 是 tooldb 在跨 server 重名时自动加前缀后的调用名（`<serverId>_<name>`）。批量语法永远匹配原始名。
+
+**`alias` 语义**（与既有 `builtin` 分支一致）：
+
+- 批量命中 1 个 → 直接用 `alias` 作为 tool key；
+- 批量命中 ≥ 2 个 → 每个工具 key 为 `${alias}_${llmName}`（未传 `alias` 则为 `${llmName}`）；
+- 若最终 key 冲突，自动 `_2` / `_3` 后缀。
+
+**失败兜底（重要）**：
+
+- **`builtin:<id>` 未命中** → `throwNotfound`，编译期工具加载失败 → **toast 警告 + 该工具跳过**；
+- **`mcp:<serverId>:*` / `mcpq:...` 未命中 / LanceDB 未就绪 / 全部 `getToolMeta` 返回 null** → **静默跳过**（返回空 map，不抛错）——只写一条 `Logger.warn`，**没有 toast**。
+
+因此若写完批量引用后 agent 行为异常（"工具明明该有却调不到"），第一反应应该是查 `Logger.warn` 里是否有 `未找到匹配的 MCP 工具` / `批量加载 MCP 工具失败`，并**核对 `serverId` 拼写**。这是本方案刻意的取舍：批量引用语义为"可选集合"，不应因为暂时没有对应工具就让整份 agent 定义失效。
+
+**最佳实践建议**：
+
+- **推荐批量**：server 工具数量 ≤ 20 时用 `mcp:<serverId>:*` 一次性挂载；省去逐个列举、也避免未来 MCP 更新工具集后 agent 定义需要跟进。
+- **推荐 `mcpq` 精选**：server 工具数量很大（> 30）时，全挂会让 `{{tool}}` 生成的工具目录膨胀、增大 LLM 选择负担，反而降低表现——建议用正则筛出强相关子集，或拆成多个子 agent、每个只挂 5–10 个工具。
+- **`mcp:*:*` 只用于调试**：跨 server 全量在开发期用来快速接通任意 MCP 很方便，但**不要**留在交付的 agent 定义里——`{{tool}}` 会膨胀到难以阅读，且 LLM 很容易乱选工具。
+- **`mcp_local` 不走这些语法**：局部 MCP 用 `include`（省略 = 全部，数组 = 精确列表）。不要混用——`mcp:<serverId>:*` 只对**全局工具库形态的 MCP**（tooldb 归档、`ToolTable` 可查的）生效。
+- **`mcpq` 正则尽量短**：只匹配关键前缀（如 `^search`），不要试图用正则精确描述完整工具名——MCP 工具名可能随 server 升级变化，正则过紧容易漏。
+
+**混合示例**：
+
+```yaml
+tools:
+  - type: builtin
+    id: "mcp:files:*" # files server 全部工具
+  - type: builtin
+    id: "mcpq:brave:^search" # brave server 下 search* 工具
+    alias: brave # 多命中时 key 为 brave_<llmName>
+  - type: builtin
+    id: "builtin::web-fetch" # 单工具，不走批量
+  - type: agent
+    path: "agents/critic.md" # 子 agent
 ```
 
 ### 7.2 技能 / 知识库自动注入
@@ -706,6 +772,48 @@ inputs:
 - `{{{fileContent "#examples/sample-report.md"}}}` 用 `#` 前缀相对 PAC 根；
 - `{{inputs.topic}}` / `{{inputs.findings}}` 每次不同——如果这个 agent 会被反复多次调用，考虑把这些字段通过 userTemplate 传入（§6.2）；单次调用则放 system 即可。
 
+### 9.5 MCP 工具批量接入
+
+MCP server 往往一次提供许多工具。数量不多（≤ 20）时，用 `mcp:<serverId>:*` 一次性接入；数量很大时，用 `mcpq` 正则挑选；数量巨大且没有明确的挑选标准时，应拆成多个子 agent，每个只挂 5–10 个工具。
+
+```markdown
+---
+name: 本地文件助手
+description: 借助 files 与 search MCP 工具完成本地文件的读取、编辑与全文检索
+useTemplate: true
+maxSteps: 12
+history: 0
+tools:
+  - type: builtin
+    id: "mcp:files:*" # files server 全部工具：read/write/list/...
+  - type: builtin
+    id: "mcpq:search:^search" # search server 下 search* 工具
+    alias: srch # 多命中时 key 为 srch_<llmName>
+---
+
+# 角色
+
+你是本地文件与全文检索助手。工具由 MCP server `files` 与 `search` 提供。
+
+# 工作流
+
+1. 需要读内容 → 用 `files` 系列的读取工具；
+2. 需要写入 / 覆盖 → 用 `files` 系列的写入工具；
+3. 需要跨文件查询 → 用 `srch_*` 系列检索工具；
+4. 拿到结果后**不要**复述原文，只给出定位结论与下一步建议。
+
+# 输出格式
+
+直接输出结论；引用具体路径时使用代码格式，如 `src/main/index.ts`。
+```
+
+**注意**：
+
+- `mcp:files:*` 是"全量"——若 files server 未来新增工具，本 agent 无需改动定义即可获得，但也意味**将来可能被"误挂"无关工具**。若不希望这样，改用 `mcpq:files:<regex>` 精确挑选。
+- `mcpq:search:^search` 匹配的是**原始函数名**，正则无 flags。若原函数名不是 `search*` 前缀（比如 `navigate_web`），此条会命中 0 个工具 —— 现象是**静默跳过**、agent 没有 `srch_*` 工具可用。此时查 `Logger.warn` 里的 `未找到匹配的 MCP 工具` 并纠正正则。
+- `alias: srch` 是业务语义上的可读名。若不传 `alias`，多命中时 key 会是 `<llmName>`（如 `mcp__search__search_web`），LLM 也能用，但通常不如自定义别名清晰。
+- `mcp_local` 不要用这套语法：局部 MCP 直接用 `type: mcp_local` + `include`（数组 = 精确列表，省略 = 全部）。
+
 ---
 
 ## 10. 校验清单
@@ -740,6 +848,17 @@ inputs:
 - [ ] 需要同一父 run 内跨调用记忆的子 agent 显式写 `history: -1` 或 `N`（**默认等效 0**）。
 - [ ] `{{history "<id>"}}` 中的 `<id>` = **编译 id**（相对 rootBase 的路径去 `.md`），**不是** `name` / `alias`。
 - [ ] 子 agent 的 `inputs` 每个字段都有 `description`；`outputs` 是"回答要点"而非严格结构。
+
+**MCP 批量引用**（§7.1 内小节）
+
+- [ ] 语法形态正确：`mcp:<serverId>:*`（3 段，第二段非空，第三段是字面量 `*`）或 `mcpq:<serverId>:<regex>`（前缀 `mcpq:`，正则紧跟其后）。
+- [ ] 未与 `mcp:<name>` **2 段式单工具简写**混淆：`mcp:brave` 是"名叫 brave 的单个工具"；`mcp:brave:*` 才是 brave server 全量。
+- [ ] `mcpq` 的 `<regex>` **不加 `/.../`**，且不使用 inline flags（如 `(?i)`）——JS `new RegExp` 不支持；需要忽略大小写时用 `[Ss]earch` 这类字符类。
+- [ ] `mcpq` 的 pattern 匹配**原始函数名**（`tool_table.name`），不是 `llmName`（后者是 tooldb 在重名时自动加前缀的调用名）。
+- [ ] 批量引用**未命中 / 正则不匹配 / serverId 拼错**时不会抛错，只会**静默跳过**（`Logger.warn`，无 toast）。请在做交付前用日志确认声明正确，或同步挑一个已知会命中的 name 做交叉验证。
+- [ ] server 工具数量 > 30 时，优先用 `mcpq:<serverId>:<regex>` 精选子集，避免一次挂载过多工具导致 `{{tool}}` 目录膨胀、LLM 选择成本上升。
+- [ ] 未在交付的 agent 里保留 `mcp:*:*`（跨 server 全量）：开发时的快捷手段，正式交付应删除或替换为具体 server / 正则。
+- [ ] `mcp_local`（局部 MCP）**不使用**这套语法——批量 / 精选都通过其自身的 `include` 字段表达（省略 = 全部，数组 = 精确名列表）。
 
 **上下文引用策略**
 
