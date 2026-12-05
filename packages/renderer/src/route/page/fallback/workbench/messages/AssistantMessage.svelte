@@ -8,6 +8,11 @@
   import type { ChatMessage } from "$lib/store/local/chat.types";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { buildMessageTranscript } from "$lib/store/local/msg/transcript";
+  import {
+    formatTokens,
+    sumTraceUsage,
+    type UsageView,
+  } from "$lib/store/local/msg/usage";
   import autoAnimate from "@formkit/auto-animate";
   import {
     IconCheck,
@@ -54,6 +59,22 @@
     message.streaming && !hasContent && !showingTraces,
   );
 
+  // 汇总当前消息 trace 树上全部节点的 usage（含 tool 内部发起的 LLM 调用）。
+  // 递归逻辑在 usage.ts 中统一维护，保证加载历史与实时流式使用同一套口径。
+  let usageSummary = $derived.by(() => {
+    const summary = sumTraceUsage(message.traces);
+    if (!summary || summary.view.total == null) return null;
+    return {
+      view: summary.view,
+      usageNodeCount: summary.usageNodeCount,
+      total: summary.view.total,
+    };
+  });
+
+  // 只有消息仍在流式生成时，总数才处于“可能继续累加”的状态。
+  // 历史消息 streaming=false，直接展示最终汇总值，不再播放动效。
+  let usageLive = $derived(message.streaming === true);
+
   // 递归检测 trace 树中是否存在仍在运行的节点。
   // 子节点判定必须走 hasTraceChildren：agent 之外，tool 也可能持有 children
   // （如 run_cap 启动的 PAC agent 挂在 tool 下），只递归 agent 会漏检。
@@ -85,6 +106,48 @@
   let autoExpand = $derived(
     message.streaming === true && !hasContent && traceRunning,
   );
+
+  function buildTotalUsageTooltip(
+    view: UsageView,
+    live: boolean,
+    nodeCount: number,
+  ): string {
+    const lines: string[] = [];
+    lines.push(
+      live ? "总 Token 正在累加中…" : "总 Token 消耗（已汇总全部节点）",
+    );
+    // lines.push("范围: 全部Agent");
+    lines.push(`Agent数量: ${nodeCount}`);
+    if (view.total != null) {
+      lines.push(`总计: ${view.total.toLocaleString()} tok`);
+    }
+
+    const push = (label: string, value?: number, indent = false) => {
+      if (value == null) return;
+      lines.push(`${indent ? "  " : ""}${label}: ${value.toLocaleString()}`);
+    };
+
+    if (
+      view.input != null ||
+      view.noCache != null ||
+      view.cacheRead != null ||
+      view.cacheWrite != null
+    ) {
+      lines.push("输入:");
+      push("总计", view.input, true);
+      push("无缓存", view.noCache, true);
+      push("缓存读取", view.cacheRead, true);
+      push("缓存写入", view.cacheWrite, true);
+    }
+    if (view.output != null || view.text != null || view.reasoning != null) {
+      lines.push("输出:");
+      push("总计", view.output, true);
+      push("正文", view.text, true);
+      push("推理", view.reasoning, true);
+    }
+
+    return lines.join("\n");
+  }
 
   function copy() {
     if (!hasContent) return;
@@ -125,7 +188,7 @@
 </script>
 
 <div class="group/msg flex min-w-0 flex-col gap-2" use:autoAnimate>
-  <!-- Header：Robot图标 → AI → 按钮区 → 开始时间 -->
+  <!-- Header：Robot图标 → AI → 按钮区 → 总 token → 开始时间 -->
   <div class="flex min-w-0 items-center gap-2">
     <div
       class="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
@@ -241,6 +304,28 @@
       {/if}
     </div>
 
+    <!-- 总 token 消耗：汇总当前消息 trace 树上全部节点（含 tool 内部 LLM 调用） -->
+    {#if usageSummary}
+      <span
+        class="inline-flex shrink-0 cursor-help items-center gap-1 rounded-md border px-1.5 py-px font-mono text-xs tabular-nums opacity-0 transition-all duration-200 group-hover/msg:opacity-100 {usageLive
+          ? 'token-total-live border-primary/20 bg-primary/5 text-primary/80'
+          : 'border-border/50 bg-muted/30 text-muted-foreground'}"
+        title={buildTotalUsageTooltip(
+          usageSummary.view,
+          usageLive,
+          usageSummary.usageNodeCount,
+        )}
+        aria-label={`总 Token 消耗 ${formatTokens(usageSummary.total)}${usageLive ? "，正在累加" : "，已汇总全部节点"}`}
+      >
+        <span
+          class="font-sans text-[10px] font-medium tracking-tight opacity-70"
+        >
+          总计
+        </span>
+        <span>{formatTokens(usageSummary.total)} tok</span>
+      </span>
+    {/if}
+
     <!-- 开始时间：紧随按钮区右侧；timestamp 为 message.start 的下发时刻 -->
     {#if message.timestamp > 0}
       <span
@@ -290,3 +375,34 @@
     {/if}
   {/if}
 </div>
+
+<style>
+  .token-total-live {
+    background-image: linear-gradient(
+      110deg,
+      hsl(var(--primary) / 0.04) 0%,
+      hsl(var(--primary) / 0.16) 45%,
+      hsl(var(--primary) / 0.04) 100%
+    );
+    background-size: 240% 100%;
+    animation: token-total-shimmer 2.6s linear infinite;
+    will-change: background-position;
+  }
+
+  @keyframes token-total-shimmer {
+    0% {
+      background-position: 140% 0;
+    }
+    100% {
+      background-position: -140% 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .token-total-live {
+      animation: none;
+      background-image: none;
+      will-change: auto;
+    }
+  }
+</style>

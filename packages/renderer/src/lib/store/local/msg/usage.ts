@@ -10,11 +10,16 @@
 //
 // 通过 unknown 窄化读取，不依赖 ModelUsage 类型是否已同步。
 //
-// 该模块被两个场景共用：
+// 该模块被多个场景共用：
 //   1. TraceNode.svelte —— 渲染 usage 徽章与 tooltip；
-//   2. msg/transcript.ts —— 导出标准化的 usage 字段到 transcript 纯文本。
+//   2. msg/transcript.ts —— 导出标准化的 usage 字段到 transcript 纯文本；
+//   3. AssistantMessage.svelte —— 汇总整条 AI 消息 trace 树上全部节点的
+//      总 token 消耗（含 tool 内部发起的 LLM 调用）。
 //
 // 刻意不包含任何 UI 文案（如中文标签、tooltip 组装），保持纯数据层。
+
+import { hasTraceChildren } from "../chat.guards";
+import type { TraceNode } from "../chat.types";
 
 export type UsageView = {
     input?: number;
@@ -25,6 +30,12 @@ export type UsageView = {
     cacheWrite?: number;
     text?: number;
     reasoning?: number;
+};
+
+export type TraceUsageSummary = {
+    view: UsageView;
+    /** 携带 usage 的节点数量（含 agent / tool / 其它 kind），仅用于 tooltip 描述。 */
+    usageNodeCount: number;
 };
 
 type UsageBag = Record<string, unknown>;
@@ -75,6 +86,97 @@ export function readUsage(raw: unknown): UsageView | null {
         view.text != null ||
         view.reasoning != null;
     return hasAny ? view : null;
+}
+
+/**
+ * 将单份 usage 累加到 target。
+ *
+ * 字段按「存在才累加」处理，避免某个源只返回 total、另一个只返回
+ * input/output 时被 0 覆盖或丢失。
+ */
+function mergeUsage(target: UsageView, source: UsageView): void {
+    if (source.input != null) {
+        target.input = (target.input ?? 0) + source.input;
+    }
+    if (source.output != null) {
+        target.output = (target.output ?? 0) + source.output;
+    }
+    if (source.total != null) {
+        target.total = (target.total ?? 0) + source.total;
+    }
+    if (source.noCache != null) {
+        target.noCache = (target.noCache ?? 0) + source.noCache;
+    }
+    if (source.cacheRead != null) {
+        target.cacheRead = (target.cacheRead ?? 0) + source.cacheRead;
+    }
+    if (source.cacheWrite != null) {
+        target.cacheWrite = (target.cacheWrite ?? 0) + source.cacheWrite;
+    }
+    if (source.text != null) {
+        target.text = (target.text ?? 0) + source.text;
+    }
+    if (source.reasoning != null) {
+        target.reasoning = (target.reasoning ?? 0) + source.reasoning;
+    }
+}
+
+/**
+ * 递归汇总一条消息 trace 树上 **所有** 携带 usage 的节点。
+ *
+ * 统计口径（重要）：
+ * - 任意 `kind` 的节点，只要携带可解析的 usage 即计入 ——
+ *   agent 是常规 LLM 调用；tool 内部若自行调用 LLM（典型如 run_cap、
+ *   检索型工具）同样会返回 usage，必须纳入；其它 kind 同理，
+ *   数据层给出什么就统计什么，UI 不做额外裁剪。
+ * - 递归条件使用 `hasTraceChildren`，使得挂在 tool 下的子 agent 被覆盖。
+ *   （若未来出现其它可容纳 children 的 kind，应扩展该守卫而非在此硬编码。）
+ *
+ * 返回 null 表示整棵树没有任何携带 usage 的节点，调用方不应渲染徽章。
+ * 注意：返回非 null 不保证 `view.total != null`（极端情况下所有源都只
+ * 携带了 cache 明细），是否渲染由调用方按 `total` 判断。
+ */
+export function sumTraceUsage(
+    nodes: TraceNode[] | undefined,
+): TraceUsageSummary | null {
+    const totalUsage: UsageView = {};
+    let usageNodeCount = 0;
+
+    const walk = (list: TraceNode[] | undefined) => {
+        if (!Array.isArray(list)) return;
+
+        for (const node of list) {
+            if (!node) continue;
+
+            // 通过 asBag 读取原始 usage 字段：类型上 usage 仅声明在 agent
+            // 节点，但真实数据里 tool 也可能携带；readUsage 会做运行时校验。
+            const view = readUsage(asBag(node)?.usage);
+            if (view) {
+                mergeUsage(totalUsage, view);
+                usageNodeCount += 1;
+            }
+
+            if (hasTraceChildren(node) && Array.isArray(node.children)) {
+                walk(node.children);
+            }
+        }
+    };
+
+    walk(nodes);
+
+    if (usageNodeCount === 0) return null;
+
+    // 汇总阶段补全 total：若所有源都没有显式 totalTokens、但至少有一个
+    // 源提供了 input/output，就用合并后的 input + output 作为总 token。
+    // 该规则与 readUsage 对单节点的推导保持一致。
+    if (
+        totalUsage.total == null &&
+        (totalUsage.input != null || totalUsage.output != null)
+    ) {
+        totalUsage.total = (totalUsage.input ?? 0) + (totalUsage.output ?? 0);
+    }
+
+    return { view: totalUsage, usageNodeCount };
 }
 
 /**
