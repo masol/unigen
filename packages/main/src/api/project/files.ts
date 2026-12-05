@@ -80,12 +80,35 @@ const rmMetaRes = os
     });
 
 
-
 const getURL = os
     .input(z.string())
     .output(z.string())
     .handler(async ({ input, context }) => {
         const ctx = context as RpcContext;
+
+        // 0. http(s) URL：可能是 AI 错误地把本地路径包装成了 URL
+        if (input.startsWith('http://') || input.startsWith('https://')) {
+            try {
+                const url = new URL(input);
+                // pathname 是 URL 编码的，先解码用于本地存在性检查
+                let localPath = decodeURIComponent(url.pathname);
+
+                // Windows 盘符路径：/D:/xxx -> D:/xxx
+                if (/^\/[A-Za-z]:\//.test(localPath)) {
+                    localPath = localPath.slice(1);
+                }
+
+                if (await pathExists(localPath)) {
+                    // 本地存在，视为 AI 错误，按本地路径转 appfile://
+                    return path2URL(localPath);
+                }
+            } catch {
+                // URL 解析失败时忽略，保持原始值
+            }
+
+            // 本地不存在或解析失败，保持原始 URL，不替换为 appFile://
+            return input;
+        }
 
         // 1. 绝对路径（含 Windows 盘符）→ 直接转换
         if (path.isAbsolute(input)) {
