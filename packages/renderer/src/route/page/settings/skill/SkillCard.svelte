@@ -33,7 +33,6 @@
 
   /** 用户安装的技能；false 表示随应用提供的内置技能。 */
   const isUserSkill = $derived(skill.userSkill === true);
-  const isBuiltin = $derived(!isUserSkill);
 
   const originLabel = $derived(isUserSkill ? "我的" : "内置");
   const originHint = $derived(
@@ -148,10 +147,14 @@
   }
 </script>
 
+<!--
+  设置页卡片外观统一四件套：
+  rounded-2xl border border-border/50 bg-card shadow-sm
+  transition-all duration-200 hover:border-border hover:shadow-lg
+  来源区分完全交给 Badge，不再用背景色叠加。
+-->
 <article
-  class="group flex h-full flex-col rounded-2xl border p-6 shadow-sm transition-all duration-200 ease-out hover:-translate-y-0.5 hover:shadow-md has-focus-visible:-translate-y-0.5 has-focus-visible:shadow-md {isBuiltin
-    ? 'border-primary/20 bg-primary/3 hover:border-primary/35 hover:bg-primary/5'
-    : 'border-border/50 bg-card hover:border-border'}"
+  class="group flex h-full flex-col rounded-2xl border border-border/50 bg-card p-6 shadow-sm transition-all duration-200 hover:border-border hover:shadow-lg"
 >
   <div class="min-w-0">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -241,12 +244,12 @@
         <Button
           variant="ghost"
           size="icon"
-          class="size-7 shrink-0 rounded-lg text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
+          class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
           aria-label="在文件夹中显示"
           title={path}
           onclick={() => void openFolder(path)}
         >
-          <IconFolderOpen size={14} stroke={1.5} />
+          <IconFolderOpen size={16} stroke={1.5} />
         </Button>
       {/if}
       <span
@@ -261,7 +264,7 @@
       <Button
         variant="ghost"
         size="icon"
-        class="size-7 shrink-0 rounded-lg text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
+        class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
         disabled={exporting}
         aria-busy={exporting}
         aria-label={exporting ? `正在导出 ${skill.name}` : `导出 ${skill.name}`}
@@ -269,9 +272,9 @@
         onclick={() => onExport?.()}
       >
         {#if exporting}
-          <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+          <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
         {:else}
-          <IconFileExport size={14} stroke={1.5} />
+          <IconFileExport size={16} stroke={1.5} />
         {/if}
       </Button>
 
@@ -279,7 +282,7 @@
         <Button
           variant="ghost"
           size="icon"
-          class="size-7 shrink-0 rounded-lg text-muted-foreground/60 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive"
+          class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive"
           disabled={removing}
           aria-busy={removing}
           aria-label={removing
@@ -289,9 +292,9 @@
           onclick={() => onRemove?.()}
         >
           {#if removing}
-            <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+            <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
           {:else}
-            <IconTrash size={14} stroke={1.5} />
+            <IconTrash size={16} stroke={1.5} />
           {/if}
         </Button>
       {/if}

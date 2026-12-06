@@ -162,56 +162,61 @@
   });
 </script>
 
-<div class="flex h-full flex-col gap-4">
-  <div class="flex shrink-0 items-center justify-between gap-2">
+<div class="flex flex-col gap-4">
+  <div
+    class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
+  >
     <p class="text-xs text-muted-foreground">
       {#if isLoading}加载中…{:else}共 {filtered.length} 个项目类型{/if}
     </p>
-    <div class="flex items-center gap-1">
+    <div class="flex items-center gap-2">
       <Button
-        variant="ghost"
+        variant="outline"
         size="sm"
-        class="gap-1.5 rounded-lg text-muted-foreground"
+        class="gap-2 rounded-xl"
         onclick={openDir}
         disabled={openingDir}
       >
-        <IconFolderOpen class="size-4" /> 打开类型目录
+        <IconFolderOpen size={16} stroke={1.5} /> 打开类型目录
       </Button>
       <Button
-        variant="ghost"
+        variant="outline"
         size="sm"
-        class="gap-1.5 rounded-lg text-muted-foreground"
+        class="gap-2 rounded-xl"
         onclick={() => load(true)}
         disabled={isLoading}
       >
-        <IconRefresh class="size-4 {isLoading ? 'animate-spin' : ''}" /> 刷新
+        <IconRefresh
+          size={16}
+          stroke={1.5}
+          class={isLoading ? "animate-spin" : ""}
+        />
+        刷新
       </Button>
     </div>
   </div>
 
-  <div class="min-h-0 flex-1 overflow-y-auto pr-1">
-    <ProjectTypeGrid
-      {isLoading}
-      items={filtered}
-      {emptyTitle}
-      {emptyDescription}
-      {deletingId}
-      {exportingId}
-      onUninstall={handleUninstall}
-      onExport={handleExport}
-    >
-      {#snippet emptyAction()}
-        {#if !trimmed && scope !== "builtin"}
-          <Button
-            variant="outline"
-            size="sm"
-            class="gap-1.5 rounded-lg"
-            onclick={openDir}
-          >
-            <IconFolderOpen class="size-4" /> 打开类型目录
-          </Button>
-        {/if}
-      {/snippet}
-    </ProjectTypeGrid>
-  </div>
+  <ProjectTypeGrid
+    {isLoading}
+    items={filtered}
+    {emptyTitle}
+    {emptyDescription}
+    {deletingId}
+    {exportingId}
+    onUninstall={handleUninstall}
+    onExport={handleExport}
+  >
+    {#snippet emptyAction()}
+      {#if !trimmed && scope !== "builtin"}
+        <Button
+          variant="outline"
+          size="sm"
+          class="gap-2 rounded-xl"
+          onclick={openDir}
+        >
+          <IconFolderOpen size={16} stroke={1.5} /> 打开类型目录
+        </Button>
+      {/if}
+    {/snippet}
+  </ProjectTypeGrid>
 </div>

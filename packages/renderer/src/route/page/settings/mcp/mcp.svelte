@@ -1,5 +1,6 @@
 <!-- packages/renderer/src/route/page/settings/mcp/mcp.svelte -->
 <script lang="ts">
+  import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Separator } from "$lib/components/ui/separator";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { dialogStore } from "$lib/store/ui/dialog.svelte";
@@ -120,49 +121,57 @@
   }
 </script>
 
-<div class="flex h-full w-full flex-col overflow-y-auto bg-background">
-  <div class="space-y-8 p-8 lg:p-12">
-    <ConfigHeader
-      {serverCount}
-      {enabledCount}
-      {importing}
-      onAddServer={openAdd}
-      onImportConfig={triggerImport}
-      onShowMarkets={showMarketGuide}
-    />
+<div class="flex h-full w-full flex-col overflow-hidden bg-background">
+  <ConfigHeader
+    {serverCount}
+    {enabledCount}
+    {importing}
+    onAddServer={openAdd}
+    onImportConfig={triggerImport}
+    onShowMarkets={showMarketGuide}
+  />
 
-    {#if hasServers}
-      <SearchFilterBar filteredServerCount={mcpStore.filteredServers.length} />
-      <Separator />
-    {/if}
+  <div class="min-h-0 flex-1">
+    <ScrollArea class="h-full">
+      <div class="space-y-8 px-8 py-8 lg:px-12">
+        {#if hasServers}
+          <SearchFilterBar
+            filteredServerCount={mcpStore.filteredServers.length}
+          />
+          <Separator />
+        {/if}
 
-    <div class="space-y-6" use:autoAnimate>
-      {#each mcpStore.filteredServers as server (server.id)}
-        <MCPServerCard
-          {server}
-          open={openStates[server.id] ?? false}
-          onOpenChange={(v) => (openStates[server.id] = v)}
-          onEdit={() => openEdit(server.id)}
-          onRemove={() => void confirmRemove(server)}
-          onToggleEnabled={(enabled) =>
-            void mcpStore.toggleEnabled(server.id, enabled)}
-        />
-      {/each}
+        <div class="space-y-6" use:autoAnimate>
+          {#each mcpStore.filteredServers as server (server.id)}
+            <MCPServerCard
+              {server}
+              open={openStates[server.id] ?? false}
+              onOpenChange={(v) => (openStates[server.id] = v)}
+              onEdit={() => openEdit(server.id)}
+              onRemove={() => void confirmRemove(server)}
+              onToggleEnabled={(enabled) =>
+                void mcpStore.toggleEnabled(server.id, enabled)}
+            />
+          {/each}
 
-      {#if mcpStore.isFiltering && mcpStore.filteredServers.length === 0}
-        <EmptyState
-          variant="filtered"
-          onAction={() => mcpStore.clearAllFilters()}
-        />
-      {/if}
+          {#if mcpStore.isFiltering && mcpStore.filteredServers.length === 0}
+            <EmptyState
+              variant="filtered"
+              onAction={() => mcpStore.clearAllFilters()}
+            />
+          {/if}
 
-      {#if !mcpStore.isFiltering && !hasServers}
-        <EmptyState
-          variant="empty"
-          onAction={openAdd}
-          onOpenMarket={(url) => void openExternal(url)}
-        />
-      {/if}
-    </div>
+          {#if !mcpStore.isFiltering && !hasServers}
+            <EmptyState
+              variant="empty"
+              onAction={openAdd}
+              onOpenMarket={(url) => void openExternal(url)}
+            />
+          {/if}
+        </div>
+      </div>
+
+      <div class="h-8"></div>
+    </ScrollArea>
   </div>
 </div>

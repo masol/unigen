@@ -8,9 +8,9 @@
   import { recentProjectsStore } from "$lib/store/recent-projects.svelte";
   import type { RecentProject } from "@app/main/types";
   import autoAnimate from "@formkit/auto-animate";
-  import { IconClock, IconLoader2, IconTrash } from "@tabler/icons-svelte";
+  import { IconClock, IconHistoryOff, IconLoader2 } from "@tabler/icons-svelte";
 
-  let deletingPath = $state<string | null>(null);
+  let removingPath = $state<string | null>(null);
   let opening = $state(false);
 
   function formatDate(ts: number) {
@@ -31,13 +31,13 @@
     await recentProjectsStore.rmProject(project.path);
   }
 
-  async function handleDelete(project: RecentProject) {
-    if (deletingPath) return;
-    deletingPath = project.path;
+  async function handleRemove(project: RecentProject) {
+    if (removingPath) return;
+    removingPath = project.path;
     try {
       await removeProject(project);
     } finally {
-      deletingPath = null;
+      removingPath = null;
     }
   }
 
@@ -103,15 +103,16 @@
             </button>
             <button
               type="button"
-              class="shrink-0 rounded-lg p-1 text-destructive opacity-0 transition-all duration-200 hover:bg-destructive/10 group-hover:opacity-100 disabled:pointer-events-none"
-              onclick={() => handleDelete(project)}
-              disabled={deletingPath !== null}
-              aria-label={`删除项目 ${pickName(project.path)}`}
+              class="shrink-0 rounded-lg p-1 text-muted-foreground opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100 disabled:pointer-events-none disabled:opacity-40"
+              onclick={() => handleRemove(project)}
+              disabled={removingPath !== null}
+              aria-label={`从最近项目中移除 ${pickName(project.path)}`}
+              title="从最近项目中移除"
             >
-              {#if deletingPath === project.path}
+              {#if removingPath === project.path}
                 <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
               {:else}
-                <IconTrash size={16} stroke={1.5} />
+                <IconHistoryOff size={16} stroke={1.5} />
               {/if}
             </button>
           </li>

@@ -170,7 +170,7 @@
   也避免内容突变引起的卡片高度跳变。
 -->
 <div
-  class="relative overflow-hidden rounded-2xl border border-border/50 bg-card transition-colors"
+  class="relative overflow-hidden rounded-2xl border border-border/50 bg-card shadow-sm transition-all duration-200 hover:border-border hover:shadow-lg"
 >
   <!-- 收起状态下的安装进度：顶部细线，不占用任何布局高度 -->
   {#if taskRunning && !expanded}
@@ -185,7 +185,7 @@
     </div>
   {/if}
 
-  <div class="flex items-center gap-2 p-5">
+  <div class="flex items-center gap-3 p-6 sm:gap-8">
     <!--
       展开/收起的热区覆盖「图标 + 标题 + 标签 + 描述 + 箭头」整块中间区域：
       - 箭头跟着热区落在中间，而不是贴在最右侧；
@@ -194,9 +194,10 @@
     -->
     <svelte:element
       this={canExpand ? "button" : "div"}
+      role="button"
+      tabindex="-1"
       type={canExpand ? "button" : undefined}
-      role={canExpand ? undefined : "button"}
-      class="flex min-w-0 flex-1 items-center gap-3 rounded-xl text-left {canExpand
+      class="flex min-w-0 flex-1 items-center gap-4 rounded-xl text-left {canExpand
         ? 'transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40'
         : ''}"
       onclick={canExpand ? toggleExpanded : undefined}
@@ -207,12 +208,12 @@
         : undefined}
     >
       <span
-        class="flex size-10 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground"
+        class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
       >
         {#if info.icon}
           <RuntimeIcon name={info.icon} size={20} />
         {:else}
-          <IconCode class="size-5" />
+          <IconCode class="size-5" stroke={1.5} />
         {/if}
       </span>
 
@@ -254,6 +255,7 @@
           class="size-4 shrink-0 text-muted-foreground transition-transform duration-200 {expanded
             ? 'rotate-180'
             : ''}"
+          stroke={1.5}
         />
       {/if}
     </svelte:element>
@@ -285,16 +287,15 @@
         </span>
       {/if}
 
-      <div class="shrink-0">
-        <Switch
-          checked={enabled}
-          onCheckedChange={handleCheckedChange}
-          disabled={busy || unavailable}
-          aria-label={unavailable
-            ? `${info.name} 尚未支持`
-            : `${enabled ? "停用" : "启用"} ${info.name}`}
-        />
-      </div>
+      <Switch
+        checked={enabled}
+        onCheckedChange={handleCheckedChange}
+        disabled={busy || unavailable}
+        class="shrink-0"
+        aria-label={unavailable
+          ? `${info.name} 尚未支持`
+          : `${enabled ? "停用" : "启用"} ${info.name}`}
+      />
     </div>
   </div>
 
@@ -312,7 +313,7 @@
   >
     <div class="min-h-0 overflow-hidden">
       {#if unavailable}
-        <div class="space-y-3 border-t border-border/40 px-5 pb-5 pt-4">
+        <div class="space-y-3 border-t border-border/30 px-6 pb-6 pt-4">
           <div
             class="rounded-lg bg-muted/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground wrap-anywhere"
           >
@@ -321,7 +322,7 @@
           </div>
         </div>
       {:else if enabled}
-        <div class="space-y-3 border-t border-border/40 px-5 pb-5 pt-4">
+        <div class="space-y-3 border-t border-border/30 px-6 pb-6 pt-4">
           {#if displayStatus === "preparing"}
             <RuntimeProgress
               progress={displayProgress}
@@ -351,7 +352,7 @@
             <Button
               variant="outline"
               size="sm"
-              class="rounded-lg"
+              class="rounded-xl gap-2"
               onclick={() => void onToggle(true)}
               disabled={busy}
             >
@@ -363,7 +364,7 @@
                 <Button
                   variant="outline"
                   size="sm"
-                  class="rounded-lg"
+                  class="rounded-xl gap-2"
                   onclick={() => void runTest()}
                   disabled={testing}
                 >
@@ -378,7 +379,7 @@
                   -->
                   <div
                     transition:fade={{ duration: 150 }}
-                    class="flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md bg-muted/60 px-2 py-1 font-mono text-[11px]"
+                    class="flex min-w-0 items-center gap-1.5 overflow-hidden rounded-lg bg-muted/60 px-2 py-1 font-mono text-[11px]"
                     title={`${info.testSnippet} → ${formatTestOutput(
                       testResult.output,
                     )}`}
@@ -398,11 +399,13 @@
                     {#if testResult.ok}
                       <IconCheck
                         class="size-3.5 shrink-0 text-emerald-600"
+                        stroke={1.5}
                         aria-hidden="true"
                       />
                     {:else}
                       <IconX
                         class="size-3.5 shrink-0 text-destructive"
+                        stroke={1.5}
                         aria-hidden="true"
                       />
                     {/if}

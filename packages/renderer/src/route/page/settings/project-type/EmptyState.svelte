@@ -19,7 +19,7 @@
   <span
     class="flex size-14 items-center justify-center rounded-2xl bg-muted text-muted-foreground"
   >
-    <IconMoodEmpty class="size-7" />
+    <IconMoodEmpty class="size-7" stroke={1.5} />
   </span>
   <div class="space-y-1">
     <p class="text-sm font-medium text-foreground">{title}</p>

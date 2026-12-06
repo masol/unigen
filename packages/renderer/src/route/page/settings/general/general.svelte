@@ -25,7 +25,7 @@
       </div>
       <div>
         <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-          设置
+          常规
         </h1>
         <p class="text-xs text-muted-foreground mt-1">应用偏好与搜索检索配置</p>
       </div>

@@ -3,6 +3,7 @@
   import { Badge } from "$lib/components/ui/badge";
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
+  import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Separator } from "$lib/components/ui/separator";
   import * as Tabs from "$lib/components/ui/tabs";
   import { configStore } from "$lib/store/config.svelte";
@@ -332,20 +333,25 @@
   fgClass: string,
 )}
   <div
-    class="rounded-2xl border border-border/50 bg-card p-6 shadow-sm
-           transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl"
+    class="rounded-2xl border border-border/50 bg-card shadow-sm overflow-hidden
+           transition-all duration-200 hover:shadow-lg hover:border-border"
   >
-    <div class="flex items-center gap-3">
+    <div class="flex items-center gap-3 p-6">
       <div
-        class={["flex items-center justify-center size-10 rounded-xl", bgClass]}
+        class={[
+          "flex items-center justify-center size-9 rounded-lg shrink-0",
+          bgClass,
+        ]}
       >
         <Icon size={20} stroke={1.5} class={fgClass} />
       </div>
-      <div>
-        <p class="text-2xl font-semibold tracking-tight text-foreground">
+      <div class="min-w-0">
+        <p
+          class="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
+        >
           {value}
         </p>
-        <p class="text-xs text-muted-foreground">{label}</p>
+        <p class="text-xs text-muted-foreground mt-0.5">{label}</p>
       </div>
     </div>
   </div>
@@ -367,264 +373,294 @@
 
 <!-- ════════════════════ MAIN LAYOUT ════════════════════ -->
 
-<div class="w-full h-full overflow-auto bg-background">
-  <div class="p-8 lg:p-12 space-y-8">
-    <header class="space-y-6">
-      <div class="flex items-start justify-between gap-6 flex-wrap">
-        <div class="flex items-center gap-4">
-          <div
-            class="flex items-center justify-center size-12 rounded-2xl bg-primary/10 shrink-0"
-          >
-            <IconKeyboard size={24} stroke={1.5} class="text-primary" />
-          </div>
-          <div class="space-y-1">
-            <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-              快捷键管理
-            </h1>
-            <p class="text-sm text-muted-foreground">
-              自定义应用程序的键盘快捷方式，提升工作效率
-            </p>
-          </div>
-        </div>
-        <Button
-          variant="outline"
-          class="rounded-xl shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
-          onclick={clearAllBindings}
-          disabled={allCommands.length === 0 || stats.bound === 0}
+<div class="w-full h-full bg-background flex flex-col overflow-hidden">
+  <!-- Header -->
+  <header class="shrink-0 border-b border-border/50 px-8 lg:px-12 py-6 lg:py-8">
+    <div class="flex items-center justify-between gap-6 flex-wrap">
+      <div class="flex items-center gap-4 min-w-0">
+        <div
+          class="flex items-center justify-center size-11 rounded-xl bg-primary/10 shrink-0"
         >
-          <IconTrash size={16} stroke={1.5} class="mr-2" />
-          清空全部
-        </Button>
+          <IconKeyboard size={24} stroke={1.5} class="text-primary" />
+        </div>
+        <div class="min-w-0">
+          <h1 class="text-2xl font-semibold tracking-tight text-foreground">
+            快捷键管理
+          </h1>
+          <p class="text-xs text-muted-foreground mt-1">
+            自定义应用程序的键盘快捷方式，提升工作效率
+          </p>
+        </div>
       </div>
-
-      <div class="relative max-w-md">
-        <IconSearch
-          size={20}
-          stroke={1.5}
-          class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
-        />
-        <Input
-          bind:value={searchQuery}
-          placeholder="搜索命令名称、描述或 ID..."
-          class="pl-10 rounded-xl"
-          disabled={allCommands.length === 0}
-        />
-        {#if searchQuery}
-          <button
-            class="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground
-                   hover:text-foreground transition-all duration-200"
-            onclick={() => {
-              searchQuery = "";
-            }}
-          >
-            <IconX size={16} stroke={1.5} />
-          </button>
-        {/if}
-      </div>
-    </header>
-
-    <div class="grid grid-cols-2 lg:grid-cols-4 gap-6">
-      {@render statCard(
-        IconCommand,
-        stats.total,
-        "全部命令",
-        "bg-primary/10",
-        "text-primary",
-      )}
-      {@render statCard(
-        IconCheck,
-        stats.bound,
-        "已绑定",
-        "bg-primary/10",
-        "text-primary",
-      )}
-      {@render statCard(
-        IconMinus,
-        stats.unbound,
-        "未绑定",
-        "bg-muted",
-        "text-muted-foreground",
-      )}
-      {@render statCard(
-        IconAlertTriangle,
-        stats.conflicts,
-        "冲突",
-        stats.conflicts > 0 ? "bg-destructive/10" : "bg-muted",
-        stats.conflicts > 0 ? "text-destructive" : "text-muted-foreground",
-      )}
+      <Button
+        variant="outline"
+        class="rounded-xl shrink-0 gap-2 text-destructive hover:text-destructive hover:bg-destructive/10"
+        onclick={clearAllBindings}
+        disabled={allCommands.length === 0 || stats.bound === 0}
+      >
+        <IconTrash size={16} stroke={1.5} />
+        清空全部
+      </Button>
     </div>
+  </header>
 
-    <div
-      class="rounded-2xl border border-border/50 bg-card shadow-sm transition-all duration-200"
-    >
-      {#if allCommands.length === 0}
-        <div class="p-8">
-          {@render emptyState(
-            "暂无可用命令",
-            "当前命令中心尚未注册任何命令，请先注册命令后再来配置快捷键",
+  <!-- Body -->
+  <div class="flex-1 min-h-0">
+    <ScrollArea class="h-full">
+      <div class="px-8 lg:px-12 py-8 space-y-8">
+        <!-- Stats -->
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-6">
+          {@render statCard(
+            IconCommand,
+            stats.total,
+            "全部命令",
+            "bg-primary/10",
+            "text-primary",
+          )}
+          {@render statCard(
+            IconCheck,
+            stats.bound,
+            "已绑定",
+            "bg-primary/10",
+            "text-primary",
+          )}
+          {@render statCard(
+            IconMinus,
+            stats.unbound,
+            "未绑定",
+            "bg-muted",
+            "text-muted-foreground",
+          )}
+          {@render statCard(
+            IconAlertTriangle,
+            stats.conflicts,
+            "冲突",
+            stats.conflicts > 0 ? "bg-destructive/10" : "bg-muted",
+            stats.conflicts > 0 ? "text-destructive" : "text-muted-foreground",
           )}
         </div>
-      {:else}
-        <!-- Category Tabs -->
-        <div class="px-6 pt-6">
-          <Tabs.Root bind:value={activeCategory}>
-            <Tabs.List class="w-full justify-start flex-wrap h-auto gap-1">
-              {#each categories as cat (cat)}
-                <Tabs.Trigger value={cat} class="rounded-xl">{cat}</Tabs.Trigger
-                >
-              {/each}
-            </Tabs.List>
-          </Tabs.Root>
-        </div>
 
-        <Separator class="mt-4" />
-
-        <!-- Command Groups -->
-        <div class="p-6 space-y-8" use:autoAnimate>
-          {#if Object.keys(groupedCommands).length === 0}
-            {@render emptyState(
-              "未找到匹配的命令",
-              "尝试使用不同的搜索关键词或切换分类",
-            )}
-          {:else}
-            {#each Object.entries(groupedCommands) as [category, commands] (category)}
-              <section class="space-y-3 animate-fade-in">
-                <div class="flex items-center gap-2 px-1">
-                  <IconFolder
-                    size={16}
-                    stroke={1.5}
-                    class="text-muted-foreground"
-                  />
-                  <h3
-                    class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
-                  >
-                    {category}
-                  </h3>
-                  <Badge
-                    variant="secondary"
-                    class="rounded-lg text-[10px] h-5 px-1.5"
-                  >
-                    {commands.length}
-                  </Badge>
-                </div>
-
-                <div
-                  class="rounded-xl border border-border/50 divide-y divide-border/30 overflow-hidden"
-                  use:autoAnimate
-                >
-                  {#each commands as command (command.id)}
-                    <div
-                      class={[
-                        "flex items-center justify-between px-4 py-3.5 transition-all duration-200 gap-4",
-                        recordingCommandId === command.id
-                          ? "bg-primary/5 ring-1 ring-inset ring-primary/20"
-                          : "hover:bg-muted/40",
-                      ]}
-                    >
-                      <div class="flex-1 min-w-0 space-y-0.5">
-                        <div class="flex items-center gap-2">
-                          <p class="text-sm font-medium text-foreground">
-                            {command.label}
-                          </p>
-                          {#if command.local}
-                            <Badge
-                              variant="outline"
-                              class="rounded-md text-[10px] h-4 px-1"
-                              >局部</Badge
-                            >
-                          {/if}
-                          {#if command.devOnly}
-                            <Badge
-                              variant="outline"
-                              class="rounded-md text-[10px] h-4 px-1"
-                              >开发者</Badge
-                            >
-                          {/if}
-                        </div>
-                        {#if command.description}
-                          <p class="text-xs text-muted-foreground truncate">
-                            {command.description}
-                          </p>
-                        {/if}
-                      </div>
-
-                      <div class="flex items-center gap-3 shrink-0">
-                        {#if recordingCommandId === command.id}
-                          <div class="flex items-center gap-2 animate-fade-in">
-                            <div
-                              class="flex items-center gap-2 rounded-xl border border-primary/20
-                                     bg-primary/5 px-3 py-1.5"
-                            >
-                              <div
-                                class="size-2 rounded-full bg-primary animate-pulse"
-                              ></div>
-                              <span class="text-xs font-medium text-primary">
-                                录制中...
-                              </span>
-                            </div>
-                          </div>
-                        {:else}
-                          {#if bindings[command.id]?.length}
-                            <div
-                              class="flex items-center gap-2 flex-wrap"
-                              use:autoAnimate
-                            >
-                              {#each bindings[command.id] as combo (combo)}
-                                {@const keys = parseComboForDisplay(combo)}
-                                <div
-                                  class="group flex items-center gap-1 rounded-xl
-                                         bg-muted/60 pl-1.5 pr-1 py-0.5
-                                         transition-all duration-200 hover:bg-muted"
-                                >
-                                  <div class="flex items-center gap-0.5">
-                                    {#each keys as keyLabel, ki (ki + "-" + keyLabel)}
-                                      {@render keycap(keyLabel)}
-                                    {/each}
-                                  </div>
-                                  <button
-                                    class="flex items-center justify-center size-5 rounded-lg
-                                           text-muted-foreground opacity-0 group-hover:opacity-100
-                                           hover:text-destructive hover:bg-destructive/10
-                                           transition-all duration-200"
-                                    onclick={() =>
-                                      removeBinding(command.id, combo)}
-                                    title="移除此快捷键"
-                                  >
-                                    <IconX size={12} stroke={2} />
-                                  </button>
-                                </div>
-                              {/each}
-                            </div>
-                          {:else}
-                            <span
-                              class="text-xs text-muted-foreground/60 italic"
-                            >
-                              未设置
-                            </span>
-                          {/if}
-
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            class="rounded-xl size-8 p-0 text-muted-foreground
-                                   hover:text-primary transition-all duration-200"
-                            onclick={() => startRecording(command.id)}
-                            title="添加快捷键"
-                          >
-                            <IconPlus size={16} stroke={1.5} />
-                          </Button>
-                        {/if}
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              </section>
-            {/each}
+        <!-- Search -->
+        <div class="relative max-w-md">
+          <IconSearch
+            size={16}
+            stroke={1.5}
+            class="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
+          />
+          <Input
+            bind:value={searchQuery}
+            placeholder="搜索命令名称、描述或 ID..."
+            class="pl-9 rounded-xl"
+            aria-label="搜索命令"
+            disabled={allCommands.length === 0}
+          />
+          {#if searchQuery}
+            <button
+              type="button"
+              class="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground
+                     hover:text-foreground transition-all duration-200"
+              aria-label="清除搜索"
+              title="清除搜索"
+              onclick={() => {
+                searchQuery = "";
+              }}
+            >
+              <IconX size={16} stroke={1.5} />
+            </button>
           {/if}
         </div>
-      {/if}
-    </div>
+
+        <!-- Main card -->
+        <div
+          class="rounded-2xl border border-border/50 bg-card shadow-sm overflow-hidden
+                 transition-all duration-200 hover:shadow-lg hover:border-border"
+        >
+          {#if allCommands.length === 0}
+            <div class="p-6">
+              {@render emptyState(
+                "暂无可用命令",
+                "当前命令中心尚未注册任何命令，请先注册命令后再来配置快捷键",
+              )}
+            </div>
+          {:else}
+            <!-- Category Tabs -->
+            <div class="p-6">
+              <Tabs.Root bind:value={activeCategory}>
+                <Tabs.List class="w-full justify-start flex-wrap h-auto gap-1">
+                  {#each categories as cat (cat)}
+                    <Tabs.Trigger value={cat} class="rounded-xl">
+                      {cat}
+                    </Tabs.Trigger>
+                  {/each}
+                </Tabs.List>
+              </Tabs.Root>
+            </div>
+
+            <Separator class="bg-border/30" />
+
+            <!-- Command Groups -->
+            <div class="p-6 space-y-8" use:autoAnimate>
+              {#if Object.keys(groupedCommands).length === 0}
+                {@render emptyState(
+                  "未找到匹配的命令",
+                  "尝试使用不同的搜索关键词或切换分类",
+                )}
+              {:else}
+                {#each Object.entries(groupedCommands) as [category, commands] (category)}
+                  <section class="space-y-3 animate-fade-in">
+                    <div class="flex items-center gap-2 px-1">
+                      <IconFolder
+                        size={16}
+                        stroke={1.5}
+                        class="text-muted-foreground"
+                      />
+                      <h3
+                        class="text-xs font-medium text-muted-foreground uppercase tracking-wider"
+                      >
+                        {category}
+                      </h3>
+                      <Badge
+                        variant="secondary"
+                        class="rounded-lg text-[10px] h-5 px-1.5 tabular-nums"
+                      >
+                        {commands.length}
+                      </Badge>
+                    </div>
+
+                    <div
+                      class="rounded-xl border border-border/50 divide-y divide-border/30 overflow-hidden"
+                      use:autoAnimate
+                    >
+                      {#each commands as command (command.id)}
+                        <div
+                          class={[
+                            "flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 px-6 py-4 transition-all duration-200",
+                            recordingCommandId === command.id
+                              ? "bg-primary/5 ring-1 ring-inset ring-primary/20"
+                              : "hover:bg-muted/40",
+                          ]}
+                        >
+                          <div class="flex-1 min-w-0 space-y-0.5">
+                            <div class="flex items-center gap-2 flex-wrap">
+                              <p class="text-sm font-medium text-foreground">
+                                {command.label}
+                              </p>
+                              {#if command.local}
+                                <Badge
+                                  variant="outline"
+                                  class="rounded-md text-[10px] h-4 px-1"
+                                >
+                                  局部
+                                </Badge>
+                              {/if}
+                              {#if command.devOnly}
+                                <Badge
+                                  variant="outline"
+                                  class="rounded-md text-[10px] h-4 px-1"
+                                >
+                                  开发者
+                                </Badge>
+                              {/if}
+                            </div>
+                            {#if command.description}
+                              <p
+                                class="text-xs text-muted-foreground truncate mt-0.5"
+                              >
+                                {command.description}
+                              </p>
+                            {/if}
+                          </div>
+
+                          <div class="flex items-center gap-3 shrink-0">
+                            {#if recordingCommandId === command.id}
+                              <div
+                                class="flex items-center gap-2 animate-fade-in"
+                              >
+                                <div
+                                  class="flex items-center gap-2 rounded-xl border border-primary/20
+                                         bg-primary/5 px-3 py-1.5"
+                                >
+                                  <div
+                                    class="size-2 rounded-full bg-primary animate-pulse"
+                                  ></div>
+                                  <span
+                                    class="text-xs font-medium text-primary"
+                                  >
+                                    录制中...
+                                  </span>
+                                </div>
+                              </div>
+                            {:else}
+                              {#if bindings[command.id]?.length}
+                                <div
+                                  class="flex items-center gap-2 flex-wrap"
+                                  use:autoAnimate
+                                >
+                                  {#each bindings[command.id] as combo (combo)}
+                                    {@const keys = parseComboForDisplay(combo)}
+                                    <div
+                                      class="group flex items-center gap-1 rounded-xl
+                                             bg-muted/60 pl-1.5 pr-1 py-0.5
+                                             transition-all duration-200 hover:bg-muted"
+                                    >
+                                      <div class="flex items-center gap-0.5">
+                                        {#each keys as keyLabel, ki (ki + "-" + keyLabel)}
+                                          {@render keycap(keyLabel)}
+                                        {/each}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        class="flex items-center justify-center size-5 rounded-lg
+                                               text-muted-foreground opacity-0 group-hover:opacity-100
+                                               hover:text-destructive hover:bg-destructive/10
+                                               transition-all duration-200"
+                                        onclick={() =>
+                                          removeBinding(command.id, combo)}
+                                        aria-label="移除此快捷键"
+                                        title="移除此快捷键"
+                                      >
+                                        <IconX size={12} stroke={2} />
+                                      </button>
+                                    </div>
+                                  {/each}
+                                </div>
+                              {:else}
+                                <span
+                                  class="text-xs text-muted-foreground/60 italic"
+                                >
+                                  未设置
+                                </span>
+                              {/if}
+
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                class="rounded-xl size-8 p-0 text-muted-foreground
+                                       hover:text-primary transition-all duration-200"
+                                onclick={() => startRecording(command.id)}
+                                aria-label="添加快捷键"
+                                title="添加快捷键"
+                              >
+                                <IconPlus size={16} stroke={1.5} />
+                              </Button>
+                            {/if}
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  </section>
+                {/each}
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- 页面底部呼吸空间 -->
+        <div class="h-8"></div>
+      </div>
+    </ScrollArea>
   </div>
+
   <!-- ════════ Recording Floating Bar ════════ -->
   {#if recordingCommandId}
     <div
@@ -650,7 +686,7 @@
               </div>
               <div class="min-w-0">
                 <p class="text-sm font-medium text-foreground">快捷键冲突</p>
-                <p class="text-xs text-muted-foreground truncate">
+                <p class="text-xs text-muted-foreground truncate mt-0.5">
                   该组合键已被「{getCommandLabel(conflictCommandId)}」使用
                 </p>
               </div>
@@ -668,7 +704,7 @@
                 <Button
                   variant="outline"
                   size="sm"
-                  class="rounded-xl"
+                  class="rounded-xl gap-2"
                   onclick={stopRecording}
                 >
                   取消
@@ -676,7 +712,7 @@
                 <Button
                   variant="destructive"
                   size="sm"
-                  class="rounded-xl"
+                  class="rounded-xl gap-2"
                   onclick={confirmOverride}
                 >
                   覆盖绑定
@@ -697,7 +733,7 @@
           <p class="text-sm font-medium text-foreground">
             正在录制「{getCommandLabel(recordingCommandId)}」的快捷键
           </p>
-          <Separator orientation="vertical" class="h-5" />
+          <Separator orientation="vertical" class="h-5 bg-border/30" />
           <p class="text-xs text-muted-foreground whitespace-nowrap">
             按下组合键 · 支持单键（如 Enter）·
             <kbd

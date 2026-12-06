@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
-  import { Separator } from "$lib/components/ui/separator";
   import { Skeleton } from "$lib/components/ui/skeleton";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { dialogStore } from "$lib/store/ui/dialog.svelte";
@@ -158,58 +157,61 @@
   }
 </script>
 
-<div class="h-full w-full overflow-y-auto bg-background">
-  <div class="space-y-8 p-8 lg:p-12">
-    <KbHeader
-      {totalCount}
-      {totalDocs}
-      onCreate={() => void openCreate()}
-      onShowGuide={() => void showGuide()}
-      onOpenDirectory={() => void openDirectory()}
-    />
+<div class="flex h-full w-full flex-col overflow-hidden bg-background">
+  <KbHeader
+    {totalCount}
+    {totalDocs}
+    onCreate={() => void openCreate()}
+    onShowGuide={() => void showGuide()}
+    onOpenDirectory={() => void openDirectory()}
+  />
 
-    <Separator />
-
-    {#if kbStore.error}
-      <div
-        class="flex animate-fade-in flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 text-sm text-destructive"
-      >
-        <span class="min-w-0 wrap-break-word">{kbStore.error}</span>
-        <Button
-          variant="outline"
-          size="sm"
-          class="rounded-xl text-xs"
-          onclick={() => void kbStore.load()}
+  <div class="min-h-0 flex-1 overflow-y-auto">
+    <div class="space-y-8 px-8 py-8 lg:px-12">
+      {#if kbStore.error}
+        <div
+          role="alert"
+          class="flex animate-fade-in flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 text-sm text-destructive"
         >
-          重试
-        </Button>
-      </div>
-    {/if}
+          <span class="min-w-0 wrap-break-word">{kbStore.error}</span>
+          <Button
+            variant="outline"
+            size="sm"
+            class="rounded-xl text-xs"
+            onclick={() => void kbStore.load()}
+          >
+            重试
+          </Button>
+        </div>
+      {/if}
 
-    {#if kbStore.loading && collections.length === 0}
-      <div class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
-        {#each Array(6) as _, index (index)}
-          <Skeleton class="h-48 rounded-2xl" />
-        {/each}
-      </div>
-    {:else if totalCount === 0}
-      <KbEmptyState
-        onAction={() => void openCreate()}
-        onPick={(template) => void openCreate(template)}
-      />
-    {:else}
-      <div
-        class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
-        use:autoAnimate
-      >
-        {#each collections as collection (collection.id)}
-          <KbCard
-            {collection}
-            onEdit={() => void openEdit(collection)}
-            onDelete={() => void handleDelete(collection)}
-          />
-        {/each}
-      </div>
-    {/if}
+      {#if kbStore.loading && collections.length === 0}
+        <div class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          {#each Array(6) as _, index (index)}
+            <Skeleton class="h-48 rounded-2xl" />
+          {/each}
+        </div>
+      {:else if totalCount === 0}
+        <KbEmptyState
+          onAction={() => void openCreate()}
+          onPick={(template) => void openCreate(template)}
+        />
+      {:else}
+        <div
+          class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
+          use:autoAnimate
+        >
+          {#each collections as collection (collection.id)}
+            <KbCard
+              {collection}
+              onEdit={() => void openEdit(collection)}
+              onDelete={() => void handleDelete(collection)}
+            />
+          {/each}
+        </div>
+      {/if}
+
+      <div class="h-8" aria-hidden="true"></div>
+    </div>
   </div>
 </div>

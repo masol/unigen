@@ -262,117 +262,125 @@
   }
 </script>
 
-<div class="flex h-full w-full flex-col overflow-y-auto bg-background">
-  <div class="space-y-8 p-8 lg:p-12">
-    <ConfigHeader
-      {providerCount}
-      {totalModels}
-      onAddProvider={() => addProvider(undefined)}
-    />
+<div class="flex h-full w-full flex-col overflow-hidden bg-background">
+  <ConfigHeader
+    {providerCount}
+    {totalModels}
+    onAddProvider={() => addProvider(undefined)}
+  />
 
-    {#if hasProviders}
-      <SearchFilterBar
-        filteredProviderCount={filteredProviders.length}
-        {filteredModelCount}
-      />
-      <div class="flex items-center gap-3 h-5">
-        <button
-          type="button"
-          class="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors duration-200 rounded-lg px-2 py-1 border border-border/50 bg-background"
-          onclick={toggleSortOrder}
-          aria-label={sortOrder === "asc"
-            ? "当前升序，点击切换为降序"
-            : "当前降序，点击切换为升序"}
-        >
-          {#if sortOrder === "asc"}
-            <IconArrowUp size={14} stroke={1.5} />
-            <span>A → Z</span>
-          {:else}
-            <IconArrowDown size={14} stroke={1.5} />
-            <span>Z → A</span>
-          {/if}
-        </button>
-
-        <Separator orientation="vertical" class="" />
-
-        <div class="flex items-center gap-2 text-xs text-muted-foreground">
-          <Label
-            for="setting-disabled-ctrl"
-            class="cursor-pointer"
-            role="button"
-            tabindex={0}
-            onclick={() => (showDisabled = !showDisabled)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                showDisabled = !showDisabled;
-              }
-            }}
-          >
-            {showDisabled ? "隐藏" : "显示"}已禁用
-          </Label>
-
-          <Switch
-            id="setting-disabled-ctrl"
-            bind:checked={showDisabled}
-            class="shrink-0"
-          />
-        </div>
-
-        <Separator class="flex-1" />
-      </div>
-    {/if}
-
-    <div id="settings-aigc-details" class="space-y-6" use:autoAnimate>
-      {#each filteredProviders as provider (provider.id)}
-        <ProviderCard
-          {provider}
-          visibleModels={getVisibleModels(provider)}
-          open={openStates[provider.id] ?? false}
-          onOpenChange={(v) => {
-            openStates[provider.id] = v;
-          }}
-          onEditConfig={() => addProvider(provider)}
-          onAddModel={async (model?: Model) => {
-            await upsertModel(provider.id, model);
-          }}
-          onToggleEnabled={async () => {
-            await configStore.upsertProvider(provider);
-          }}
-          onRemoveModel={(modelId) => handleRemoveModel(provider.id, modelId)}
-          onRemoveProvider={() => handleRemoveProvider(provider.id)}
+  <div class="flex-1 min-h-0 overflow-y-auto">
+    <div class="space-y-8 px-8 py-8 lg:px-12">
+      {#if hasProviders}
+        <SearchFilterBar
+          filteredProviderCount={filteredProviders.length}
+          {filteredModelCount}
         />
-      {/each}
+        <div class="flex items-center gap-3 h-5">
+          <button
+            type="button"
+            class="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors duration-200 rounded-lg px-2 py-1 border border-border/50 bg-background"
+            onclick={toggleSortOrder}
+            aria-label={sortOrder === "asc"
+              ? "当前升序，点击切换为降序"
+              : "当前降序，点击切换为升序"}
+          >
+            {#if sortOrder === "asc"}
+              <IconArrowUp size={14} stroke={1.5} />
+              <span>A → Z</span>
+            {:else}
+              <IconArrowDown size={14} stroke={1.5} />
+              <span>Z → A</span>
+            {/if}
+          </button>
 
-      {#if searchStore.isFiltering && filteredProviders.length === 0}
-        <div
-          class="flex animate-fade-in flex-col items-center justify-center space-y-6 py-20"
-        >
-          <div
-            class="flex size-14 items-center justify-center rounded-2xl bg-muted"
-          >
-            <IconSearch size={22} stroke={1.5} class="text-muted-foreground" />
+          <Separator orientation="vertical" class="" />
+
+          <div class="flex items-center gap-2 text-xs text-muted-foreground">
+            <Label
+              for="setting-disabled-ctrl"
+              class="cursor-pointer"
+              role="button"
+              tabindex={0}
+              onclick={() => (showDisabled = !showDisabled)}
+              onkeydown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  showDisabled = !showDisabled;
+                }
+              }}
+            >
+              {showDisabled ? "隐藏" : "显示"}已禁用
+            </Label>
+
+            <Switch
+              id="setting-disabled-ctrl"
+              bind:checked={showDisabled}
+              class="shrink-0"
+            />
           </div>
-          <div class="space-y-2 text-center">
-            <h3 class="text-lg font-medium">未找到匹配结果</h3>
-            <p class="text-sm text-muted-foreground">
-              尝试更换搜索关键词或调整筛选条件
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            class="gap-2 rounded-xl"
-            onclick={() => searchStore.clearAllFilters()}
-          >
-            <IconFilterOff size={16} stroke={1.5} />
-            清除全部筛选
-          </Button>
+
+          <Separator class="flex-1" />
         </div>
       {/if}
 
-      {#if !searchStore.isFiltering && configStore.providers.length === 0}
-        <EmptyProvidersState onAddProvider={addProvider} />
-      {/if}
+      <div id="settings-aigc-details" class="space-y-6" use:autoAnimate>
+        {#each filteredProviders as provider (provider.id)}
+          <ProviderCard
+            {provider}
+            visibleModels={getVisibleModels(provider)}
+            open={openStates[provider.id] ?? false}
+            onOpenChange={(v) => {
+              openStates[provider.id] = v;
+            }}
+            onEditConfig={() => addProvider(provider)}
+            onAddModel={async (model?: Model) => {
+              await upsertModel(provider.id, model);
+            }}
+            onToggleEnabled={async () => {
+              await configStore.upsertProvider(provider);
+            }}
+            onRemoveModel={(modelId) => handleRemoveModel(provider.id, modelId)}
+            onRemoveProvider={() => handleRemoveProvider(provider.id)}
+          />
+        {/each}
+
+        {#if searchStore.isFiltering && filteredProviders.length === 0}
+          <div
+            class="flex animate-fade-in flex-col items-center justify-center space-y-6 py-20"
+          >
+            <div
+              class="flex size-14 items-center justify-center rounded-2xl bg-muted"
+            >
+              <IconSearch
+                size={22}
+                stroke={1.5}
+                class="text-muted-foreground"
+              />
+            </div>
+            <div class="space-y-2 text-center">
+              <h3 class="text-lg font-medium">未找到匹配结果</h3>
+              <p class="text-sm text-muted-foreground">
+                尝试更换搜索关键词或调整筛选条件
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              class="gap-2 rounded-xl"
+              onclick={() => searchStore.clearAllFilters()}
+            >
+              <IconFilterOff size={16} stroke={1.5} />
+              清除全部筛选
+            </Button>
+          </div>
+        {/if}
+
+        {#if !searchStore.isFiltering && configStore.providers.length === 0}
+          <EmptyProvidersState onAddProvider={addProvider} />
+        {/if}
+      </div>
+
+      <div class="h-8"></div>
     </div>
   </div>
 </div>

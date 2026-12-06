@@ -32,7 +32,7 @@
     {#each SKILL_MARKETS as market (market.id)}
       <button
         type="button"
-        class="group flex h-full flex-col rounded-2xl border border-border/50 bg-card p-4 text-left shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl"
+        class="group flex h-full flex-col rounded-2xl border border-border/50 bg-card p-4 text-left shadow-sm transition-all duration-200 hover:border-border hover:shadow-lg"
         onclick={() => onOpen?.(market.url)}
       >
         <div class="flex items-start justify-between gap-2">

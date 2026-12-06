@@ -1,10 +1,12 @@
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
+  import { ScrollArea } from "$lib/components/ui/scroll-area";
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
   import * as UnderlineTabs from "$lib/components/ui/underline-tabs";
   import {
     IconBox,
     IconFileZip,
+    IconFolders,
     IconLayoutGrid,
     IconLoader2,
     IconUser,
@@ -88,112 +90,130 @@
   }
 </script>
 
-<div class="mx-auto flex h-full w-full max-w-6xl flex-col gap-6 p-6 md:p-8">
-  <!-- 标题区 + 安装 -->
-  <header class="flex items-start justify-between gap-4">
-    <div class="space-y-1">
-      <h1 class="text-xl font-semibold tracking-tight text-foreground">
-        项目类型
-      </h1>
-      <p class="text-sm text-muted-foreground">管理项目类型。</p>
+<div class="flex h-full w-full flex-col overflow-hidden bg-background">
+  <!-- 固定 Header -->
+  <header class="shrink-0 border-b border-border/50 px-8 py-6 lg:px-12 lg:py-8">
+    <div class="flex items-start justify-between gap-4">
+      <div class="flex min-w-0 items-center gap-4">
+        <span
+          class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
+        >
+          <IconFolders size={24} stroke={1.5} />
+        </span>
+        <div class="min-w-0">
+          <h1 class="text-2xl font-semibold tracking-tight text-foreground">
+            项目类型
+          </h1>
+          <p class="mt-1 text-xs text-muted-foreground">
+            管理本机已安装的项目类型，或从本地 zip 安装。
+          </p>
+        </div>
+      </div>
+
+      <Button
+        variant="outline"
+        size="sm"
+        class="shrink-0 gap-2 rounded-xl"
+        onclick={onInstall}
+        disabled={installLoading}
+      >
+        {#if installLoading}
+          <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+        {:else}
+          <IconFileZip size={16} stroke={1.5} />
+        {/if}
+        本地安装
+      </Button>
     </div>
-    <Button
-      variant="outline"
-      size="sm"
-      class="shrink-0 gap-1.5 rounded-lg"
-      onclick={onInstall}
-      disabled={installLoading}
-    >
-      {#if installLoading}
-        <IconLoader2 class="size-4 animate-spin" />
-      {:else}
-        <IconFileZip class="size-4" />
-      {/if}
-      安装项目类型
-    </Button>
   </header>
 
-  <!-- 共用搜索 + 来源筛选 -->
-  <div class="flex flex-col gap-3 lg:flex-row lg:items-center">
-    <div class="min-w-0 flex-1">
-      <SearchBar
-        bind:value={searchTerm}
-        {placeholder}
-        oninput={(v) => applySearch(v)}
-      />
-    </div>
+  <!-- 可滚动 Body -->
+  <div class="min-h-0 flex-1">
+    <ScrollArea class="h-full">
+      <div class="space-y-8 px-8 py-8 lg:px-12">
+        <!-- 共用搜索 + 来源筛选 -->
+        <div class="flex flex-col gap-3 lg:flex-row lg:items-center">
+          <div class="min-w-0 flex-1">
+            <SearchBar
+              bind:value={searchTerm}
+              {placeholder}
+              oninput={(v) => applySearch(v)}
+            />
+          </div>
 
-    {#if showFilters}
-      <ToggleGroup.Root
-        type="single"
-        value={scope}
-        onValueChange={handleScopeChange}
-        class="shrink-0 self-start rounded-xl lg:self-auto"
-        aria-label="按项目类型来源筛选"
-      >
-        <ToggleGroup.Item
-          value="all"
-          class="gap-1.5 rounded-lg px-3 text-xs"
-          aria-label="全部项目类型"
-        >
-          <IconLayoutGrid size={14} stroke={1.5} />
-          <span>全部</span>
-        </ToggleGroup.Item>
-        <ToggleGroup.Item
-          value="builtin"
-          class="gap-1.5 rounded-lg px-3 text-xs"
-          aria-label="仅内置项目类型"
-          title="内置：随应用提供"
-        >
-          <IconBox size={14} stroke={1.5} />
-          <span>内置</span>
-        </ToggleGroup.Item>
-        <ToggleGroup.Item
-          value="user"
-          class="gap-1.5 rounded-lg px-3 text-xs"
-          aria-label="仅我的项目类型"
-          title="我的：由你安装"
-        >
-          <IconUser size={14} stroke={1.5} />
-          <span>我的</span>
-        </ToggleGroup.Item>
-      </ToggleGroup.Root>
-    {/if}
+          {#if showFilters}
+            <ToggleGroup.Root
+              type="single"
+              value={scope}
+              onValueChange={handleScopeChange}
+              class="shrink-0 self-start rounded-xl lg:self-auto"
+              aria-label="按项目类型来源筛选"
+            >
+              <ToggleGroup.Item
+                value="all"
+                class="gap-1.5 rounded-lg px-3 text-xs"
+                aria-label="全部项目类型"
+              >
+                <IconLayoutGrid size={16} stroke={1.5} />
+                <span>全部</span>
+              </ToggleGroup.Item>
+              <ToggleGroup.Item
+                value="builtin"
+                class="gap-1.5 rounded-lg px-3 text-xs"
+                aria-label="仅内置项目类型"
+                title="内置：随应用提供"
+              >
+                <IconBox size={16} stroke={1.5} />
+                <span>内置</span>
+              </ToggleGroup.Item>
+              <ToggleGroup.Item
+                value="user"
+                class="gap-1.5 rounded-lg px-3 text-xs"
+                aria-label="仅我的项目类型"
+                title="我的：由你安装"
+              >
+                <IconUser size={16} stroke={1.5} />
+                <span>我的</span>
+              </ToggleGroup.Item>
+            </ToggleGroup.Root>
+          {/if}
+        </div>
+
+        <!--
+          本地 / 在线：
+          只借用 Root / List / Trigger 的状态与交互，视图切换由 {#if} +
+          transition:fade 接管，保留「切走即卸载 / 切回重新加载」的语义。
+        -->
+        <UnderlineTabs.Root bind:value={activeTab} class="flex flex-col">
+          <UnderlineTabs.List>
+            <UnderlineTabs.Trigger value="installed">
+              本机已安装
+            </UnderlineTabs.Trigger>
+            <UnderlineTabs.Trigger value="online">
+              在线获取
+            </UnderlineTabs.Trigger>
+          </UnderlineTabs.List>
+
+          <div class="pt-4">
+            {#if activeTab === "installed"}
+              <div transition:fade={{ duration: 150 }}>
+                <InstalledTab
+                  bind:installed
+                  {query}
+                  scope={effectiveScope}
+                  {refreshKey}
+                />
+              </div>
+            {:else}
+              <div transition:fade={{ duration: 150 }}>
+                <OnlineTab {query} />
+              </div>
+            {/if}
+          </div>
+        </UnderlineTabs.Root>
+
+        <div class="h-8" aria-hidden="true"></div>
+      </div>
+    </ScrollArea>
   </div>
-
-  <!--
-    本地 / 在线：
-    UnderlineTabs.Content 的内部挂载策略在自研组件里不确定，因此这里只借用
-    Root / List / Trigger 的状态与交互，视图切换由我们自己的 {#if} + transition:fade
-    接管——这样既保留「切走即卸载 / 切回重新加载」的原始语义，又能拿到平滑过渡。
-    两个视图用 absolute inset-0 重叠，让 out / in 的 fade 交叉进行。
-  -->
-  <UnderlineTabs.Root
-    bind:value={activeTab}
-    class="flex min-h-0 flex-1 flex-col"
-  >
-    <UnderlineTabs.List>
-      <UnderlineTabs.Trigger value="installed">
-        本机已安装
-      </UnderlineTabs.Trigger>
-      <UnderlineTabs.Trigger value="online">在线获取</UnderlineTabs.Trigger>
-    </UnderlineTabs.List>
-
-    <div class="relative min-h-0 flex-1 pt-4">
-      {#if activeTab === "installed"}
-        <div class="absolute inset-0" transition:fade={{ duration: 150 }}>
-          <InstalledTab
-            bind:installed
-            {query}
-            scope={effectiveScope}
-            {refreshKey}
-          />
-        </div>
-      {:else}
-        <div class="absolute inset-0" transition:fade={{ duration: 150 }}>
-          <OnlineTab {query} />
-        </div>
-      {/if}
-    </div>
-  </UnderlineTabs.Root>
 </div>

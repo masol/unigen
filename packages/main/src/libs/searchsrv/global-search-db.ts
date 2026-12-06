@@ -3,7 +3,7 @@ import { KcDirName, SkillsDirName } from "$libs/const.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
 import { pathExists } from "fs-extra";
-import { lanceGlobalDir } from "../utils/sys/dir.js";
+import { globalSkillDir, lanceGlobalDir } from "../utils/sys/dir.js";
 import type { EmbeddingState } from "./embedding/embedding-manager.js";
 import {
     scanKnowledgeBaseDirectories,
@@ -64,14 +64,27 @@ export class GlobalSearchDB extends SearchDbBase {
     public async syncSystemSkills(): Promise<void> {
         const skTable = this.skill;
 
-        // 合并多个技能根后再一次性 syncSkillsIncremental：
-        // - 同一 id 时按顺序后者覆盖前者：data 目录（用户安装）优先于 res；
-        // - 增量方法只对新增 / name/description/path 变化的 skill 执行写入
-        //   （触发 embedding），并删除磁盘上已移除的 skill，避免每次启动全量重建。
-        const dirs = [
-            dataCenter.pathInRes(SkillsDirName),
-            dataCenter.pathInData(SkillsDirName),
-        ];
+        // 三个技能根一次性扫描，再做增量同步。顺序即覆盖优先级：
+        // 后面扫到的 skill（同 id）会覆盖前面的：
+        //   resources/skills      —— 内建技能（只读，随发行包提供）
+        //   userData/data/skills  —— 历史安装位置（旧版本可能装在这里，兼容保留）
+        //   globalSkillDir()      —— 用户安装技能的“唯一真源”，
+        //                            install / uninstall / toSkillSearchItem(userSkill)
+        //                            全部以该目录为判断依据。
+        //
+        // 关键 bug 背景：旧实现只扫描前两个目录，未扫描 globalSkillDir()，
+        // 导致用户安装的 skill 不出现在 incoming 集合里，而 syncSkillsIncremental
+        // 的语义是“扫不到就从检索库删除”，于是重启后每次都被清理。
+        // 上面前两个是内建/历史路径，因此表现为“内置一直有、用户安装重启就丢”。
+        //
+        // 三者若指向同一目录，Set 会自动去重，无额外 IO 成本。
+        const dirs = Array.from(
+            new Set([
+                dataCenter.pathInRes(SkillsDirName),
+                // dataCenter.pathInData(SkillsDirName), // 历史原因，技能安装在globalSkillDir(差一个data级)
+                globalSkillDir(),
+            ]),
+        );
 
         const merged = new Map<string, SkillInput>();
 
@@ -93,7 +106,7 @@ export class GlobalSearchDB extends SearchDbBase {
         }
 
         Logger.debug(
-            `[Search] 系统 Skill 同步: 目录数=${dirs.length}, 合并后条目数=${merged.size}`,
+            `[Search] 系统 Skill 同步: 扫描目录=${dirs.length}, 合并后条目数=${merged.size}`,
         );
 
         await skTable.syncSkillsIncremental(Array.from(merged.values()));

@@ -27,7 +27,7 @@
       {@const Icon = ex.icon}
       <button
         type="button"
-        class="group flex h-full flex-col gap-2 rounded-2xl border border-dashed border-border/70 bg-card/50 p-4 text-left shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-border hover:bg-card hover:shadow-xl focus-visible:-translate-y-0.5 focus-visible:shadow-xl focus-visible:outline-none"
+        class="group flex h-full flex-col gap-2 rounded-2xl border border-dashed border-border/70 bg-card/50 p-4 text-left shadow-sm transition-all duration-200 hover:border-border hover:bg-card hover:shadow-lg focus-visible:border-border focus-visible:bg-card focus-visible:shadow-lg focus-visible:outline-none"
         onclick={() => onPick?.(ex)}
       >
         <div class="flex items-center justify-between gap-2">

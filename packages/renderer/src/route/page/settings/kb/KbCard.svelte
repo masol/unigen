@@ -31,7 +31,7 @@
 </script>
 
 <article
-  class="group flex h-full flex-col rounded-2xl border border-border/50 bg-card p-6 shadow-sm transition-all duration-200 ease-out hover:-translate-y-0.5 hover:shadow-xl has-focus-visible:-translate-y-0.5 has-focus-visible:shadow-xl"
+  class="group flex h-full flex-col overflow-hidden rounded-2xl border border-border/50 bg-card p-6 shadow-sm transition-all duration-200 hover:border-border hover:shadow-lg"
 >
   <div class="min-w-0">
     <div class="flex min-w-0 items-start justify-between gap-3">
@@ -61,7 +61,7 @@
         aria-label={`编辑 ${collection.name}`}
         onclick={() => onEdit?.()}
       >
-        <IconPencil size={14} stroke={1.5} />
+        <IconPencil size={16} stroke={1.5} />
         编辑
       </Button>
       <Button
@@ -72,7 +72,7 @@
         title="删除知识集"
         onclick={() => onDelete?.()}
       >
-        <IconTrash size={14} stroke={1.5} />
+        <IconTrash size={16} stroke={1.5} />
       </Button>
     </div>
   </div>

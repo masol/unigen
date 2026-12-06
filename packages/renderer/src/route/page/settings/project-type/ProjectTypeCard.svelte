@@ -36,9 +36,7 @@
 </script>
 
 <div
-  class="group relative flex h-full flex-col gap-3 rounded-2xl border p-5 shadow-sm transition-all duration-200 ease-out {isBuiltin
-    ? 'border-primary/20 bg-primary/3 hover:border-primary/35 hover:bg-primary/5 hover:shadow-md'
-    : 'border-border/50 bg-card hover:border-border hover:shadow-md'} {inactive
+  class="group relative flex h-full flex-col gap-3 overflow-hidden rounded-2xl border border-border/50 bg-card p-6 shadow-sm transition-all duration-200 hover:border-border hover:shadow-lg {inactive
     ? 'pointer-events-none opacity-40'
     : ''}"
 >
@@ -52,12 +50,12 @@
       disabled={inactive}
       aria-label="导出 {type.name} 为 zip"
       title="导出为 zip"
-      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
     >
       {#if exporting}
-        <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+        <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
       {:else}
-        <IconFileExport size={14} stroke={1.5} />
+        <IconFileExport size={16} stroke={1.5} />
       {/if}
     </button>
 
@@ -67,12 +65,12 @@
       disabled={inactive}
       aria-label="卸载 {type.name}"
       title="卸载"
-      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      class="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
     >
       {#if deleting}
-        <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+        <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
       {:else}
-        <IconTrash size={14} stroke={1.5} />
+        <IconTrash size={16} stroke={1.5} />
       {/if}
     </button>
   </div>
@@ -87,11 +85,7 @@
     </span>
 
     <div class="min-w-0 flex-1 pr-14">
-      <!-- 名称独占一行，徽章下移；名称始终能完整展示（长文本 truncate + tooltip） -->
-      <p
-        class="truncate text-sm font-semibold text-foreground"
-        title={type.name}
-      >
+      <p class="truncate text-sm font-medium text-foreground" title={type.name}>
         {type.name}
       </p>
 

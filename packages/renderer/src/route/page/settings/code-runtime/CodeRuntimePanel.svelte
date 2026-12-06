@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Skeleton } from "$lib/components/ui/skeleton";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { safeApi } from "$lib/utils/api";
+  import { IconTerminal2 } from "@tabler/icons-svelte";
   import { onDestroy, onMount } from "svelte";
   import { cubicInOut } from "svelte/easing";
   import { fade } from "svelte/transition";
@@ -99,40 +101,62 @@
   });
 </script>
 
-<div class="mx-auto flex h-full w-full max-w-4xl flex-col gap-6 p-6 md:p-8">
-  <header class="space-y-1">
-    <h1 class="text-xl font-semibold tracking-tight text-foreground">
-      本机工具
-    </h1>
-    <p class="text-sm text-muted-foreground">管理 AI 可调用的本机工具。</p>
+<div class="flex h-full w-full flex-col overflow-hidden bg-background">
+  <header class="shrink-0 border-b border-border/50 px-8 py-6 lg:px-12 lg:py-8">
+    <div class="flex items-center gap-4">
+      <div
+        class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10"
+      >
+        <IconTerminal2 size={24} stroke={1.5} class="text-primary" />
+      </div>
+      <div class="min-w-0">
+        <h1 class="text-2xl font-semibold tracking-tight text-foreground">
+          本机工具
+        </h1>
+        <p class="mt-1 text-xs text-muted-foreground">
+          管理 AI 可调用的本机工具。
+        </p>
+      </div>
+    </div>
   </header>
 
-  <WarningCard />
+  <div class="min-h-0 flex-1">
+    <ScrollArea class="h-full">
+      <div class="space-y-8 px-8 py-8 lg:px-12">
+        <WarningCard />
 
-  {#if loading}
-    <div class="space-y-3">
-      {#each Array(2) as _, i (i)}
-        <Skeleton class="h-28 rounded-2xl" />
-      {/each}
-    </div>
-  {:else if entries.length === 0}
-    <div
-      in:fade={{ duration: 180, easing: cubicInOut }}
-      class="rounded-2xl border border-dashed border-border/60 p-8 text-center text-sm text-muted-foreground"
-    >
-      当前版本暂未提供可用的本机工具。
-    </div>
-  {:else}
-    <div class="space-y-3" in:fade={{ duration: 180, easing: cubicInOut }}>
-      {#each entries as entry (entry.info.id)}
-        <RuntimeCard
-          info={entry.info}
-          runtimeState={entry.state}
-          task={taskProgressStore.get(taskIdOf(entry.info.id))}
-          busy={Boolean(pending[entry.info.id])}
-          onToggle={(enabled) => setEnabled(entry, enabled)}
-        />
-      {/each}
-    </div>
-  {/if}
+        {#if loading}
+          <div class="space-y-3">
+            {#each Array(2) as _, i (i)}
+              <Skeleton class="h-28 rounded-2xl" />
+            {/each}
+          </div>
+        {:else if entries.length === 0}
+          <div
+            in:fade={{ duration: 180, easing: cubicInOut }}
+            class="rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
+          >
+            当前版本暂未提供可用的本机工具。
+          </div>
+        {:else}
+          <div
+            class="space-y-3"
+            in:fade={{ duration: 180, easing: cubicInOut }}
+          >
+            {#each entries as entry (entry.info.id)}
+              <RuntimeCard
+                info={entry.info}
+                runtimeState={entry.state}
+                task={taskProgressStore.get(taskIdOf(entry.info.id))}
+                busy={Boolean(pending[entry.info.id])}
+                onToggle={(enabled) => setEnabled(entry, enabled)}
+              />
+            {/each}
+          </div>
+        {/if}
+
+        <div class="h-8"></div>
+      </div>
+    </ScrollArea>
+  </div>
 </div>

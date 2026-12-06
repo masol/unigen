@@ -149,10 +149,10 @@
         onclick={() => void handleAdd()}
       >
         {#if picking}
-          <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+          <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
           添加中
         {:else}
-          <IconPlus size={14} stroke={1.5} />
+          <IconPlus size={16} stroke={1.5} />
           添加文档
         {/if}
       </Button>
@@ -188,7 +188,7 @@
         class="gap-1.5 rounded-xl"
         onclick={handleSave}
       >
-        <IconTrash size={14} stroke={1.5} />
+        <IconTrash size={16} stroke={1.5} />
         删除知识集
       </Button>
     {:else}
@@ -197,7 +197,7 @@
         disabled={!canSave}
         onclick={handleSave}
       >
-        <IconCheck size={14} stroke={1.5} />
+        <IconCheck size={16} stroke={1.5} />
         保存
       </Button>
     {/if}

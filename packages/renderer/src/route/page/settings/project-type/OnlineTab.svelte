@@ -11,8 +11,7 @@
 
 <div
   use:autoAnimate
-  class="flex h-full min-h-0 items-center justify-center overflow-y-auto rounded-2xl
-           border border-dashed border-border/60"
+  class="flex min-h-60 items-center justify-center rounded-2xl border border-dashed border-border/50 bg-card p-6 shadow-sm"
 >
   <EmptyState
     title="在线项目类型即将上线"

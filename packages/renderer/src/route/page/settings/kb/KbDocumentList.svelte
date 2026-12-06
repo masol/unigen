@@ -53,7 +53,7 @@
       <li
         class="flex items-center gap-3 rounded-xl border border-border/50 bg-card px-3 py-2.5"
       >
-        <Icon size={18} stroke={1.5} class="shrink-0 text-muted-foreground" />
+        <Icon size={20} stroke={1.5} class="shrink-0 text-muted-foreground" />
 
         <div class="min-w-0 flex-1">
           <p class="truncate text-sm" title={doc.path ?? doc.name}>
@@ -92,7 +92,7 @@
           title="移除文档"
           onclick={() => onRemove?.(doc.id)}
         >
-          <IconX size={14} stroke={1.5} />
+          <IconX size={16} stroke={1.5} />
         </Button>
       </li>
     {/each}

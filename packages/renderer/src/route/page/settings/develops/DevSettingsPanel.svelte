@@ -2,7 +2,7 @@
   import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { configStore } from "$lib/store/config.svelte";
   import autoAnimate from "@formkit/auto-animate";
-  import { IconAdjustments, IconAlertTriangle } from "@tabler/icons-svelte";
+  import { IconAlertTriangle, IconCodePlus } from "@tabler/icons-svelte";
   import BlueprintSection from "./BlueprintSection.svelte";
   import EditorSection from "./EditorSection.svelte";
   import GeneralSection from "./GeneralSection.svelte";
@@ -20,7 +20,7 @@
       <div
         class="flex items-center justify-center size-11 rounded-xl bg-primary/10"
       >
-        <IconAdjustments size={24} stroke={1.5} class="text-primary" />
+        <IconCodePlus size={24} stroke={1.5} class="text-primary" />
       </div>
       <div>
         <h1 class="text-2xl font-semibold tracking-tight text-foreground">

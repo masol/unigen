@@ -23,19 +23,22 @@
 
 <div class="relative">
   <IconSearch
-    class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+    size={16}
+    stroke={1.5}
+    class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
   />
   <Input
     bind:value
     oninput={() => oninput?.(value)}
     {placeholder}
     {disabled}
+    aria-label={placeholder}
     class="h-11 rounded-xl pl-10 text-sm {value ? 'pr-10' : ''}"
   />
   {#if value}
     <button
       type="button"
-      class="absolute right-2.5 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground transition-all duration-200 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+      class="absolute right-2.5 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground transition-all duration-200 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       aria-label="清除搜索内容"
       title="清除搜索内容"
       onclick={clear}
