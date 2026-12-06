@@ -3,6 +3,7 @@ import { globalToolDB, toAiTool } from "$libs/tooldb/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import { tool, type Tool } from "ai";
 import Logger from "electron-log/main.js";
+import { loadExtraToolIds } from "../loader.js";
 import { connectLocalMcp, type LocalMcpClient } from "../mcp.js";
 import type { CompiledPacAgent, JsonValue } from "../type.js";
 import { attachLocalContextTools } from "./context-tools.js";
@@ -92,41 +93,35 @@ export async function materializeTools(
         }
     }
 
-    // 运行期追加工具：仅根 agent 会传入。字符串直接作为全局工具 id 查询，
-    // 不解析 builtin:: / mcp:: 等前缀。
+    // 运行期追加工具：仅根 agent 会传入。与编译期 loadExternalTools 共享
+    // 同一份 MCP 批量语法实现（mcp:<sid>:* / mcpq:<sid>:<regex> / mcp:*:* /
+    // mcpq:*:<regex>），保证单一真相源。
     if (extraToolIds && extraToolIds.length > 0) {
-        const seen = new Set<string>();
-        for (const rawId of extraToolIds) {
-            if (typeof rawId !== "string") continue;
+        const loaded = await loadExtraToolIds(extraToolIds);
 
-            const id = rawId.trim();
-            if (!id || seen.has(id)) continue;
-            seen.add(id);
-
-            try {
-                const live = await globalToolDB.getToolMeta(id);
-                if (!live) {
-                    Logger.warn(
-                        `[PAC] ${compiled.name}: 运行期追加工具 ${id} 不存在，本次运行跳过`,
-                    );
-                    continue;
-                }
-
-                const key = live.llmName || id;
-                if (out[key]) {
-                    Logger.warn(
-                        `[PAC] ${compiled.name}: 运行期追加工具 ${id} 的调用名 ${key} 已被占用，本次运行跳过`,
-                    );
-                    continue;
-                }
-
-                out[key] = toAiTool(live);
-            } catch (e) {
+        for (const [key, meta] of Object.entries(loaded.tools)) {
+            if (out[key]) {
                 Logger.warn(
-                    `[PAC] ${compiled.name}: 运行期追加工具 ${id} 失败，本次运行跳过`,
-                    e,
+                    `[PAC] ${compiled.name}: 运行期追加工具 ${key} 的调用名已被占用，本次运行跳过`,
                 );
+                continue;
             }
+            out[key] = toAiTool(meta);
+        }
+
+        if (loaded.failed.length > 0) {
+            // 与 execution.ts 的 to`ast 报警保持一致的形态；
+            // 但这是"部分工具缺失"而非任务失败，因此使用 warning 而非 error。
+            const detail = loaded.failed.join("、");
+            Logger.warn(
+                `[PAC] ${compiled.name}: ${loaded.failed.length} 个运行期追加工具加载失败: ` +
+                detail,
+            );
+            ctx.prj.notify("toast", {
+                type: "warning",
+                msg: `运行期追加工具失败 ${loaded.failed.length} 个：${detail}`,
+                from: compiled.name,
+            });
         }
     }
 

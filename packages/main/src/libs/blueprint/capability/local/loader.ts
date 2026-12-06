@@ -265,3 +265,102 @@ async function waitToolDB(): Promise<void> {
         Logger.warn("[PAC] 工具库未在超时内就绪,按当前已注册的工具继续编译");
     }
 }
+
+/**
+ * 运行期追加工具加载结果。
+ *
+ * - `tools`  ：成功解析的工具，key 为对外调用名（`llmName` 优先）；
+ * - `failed` ：加载失败的原始 id 列表（未找到、批量展开为空、异常）。
+ *              由调用方决定日志 / toast 策略；本函数只分类，不向上抛错。
+ */
+export interface ExtraToolLoadResult {
+    tools: Record<string, ToolMeta>;
+    failed: string[];
+}
+
+/**
+ * 加载运行期显式追加的工具 id 列表（典型来自 `ctx.tools`）。
+ *
+ * 行为与 `loadExternalTools` 的 builtin 分支保持一致（单一真相源）：
+ *   - 单个 id：`globalToolDB.getToolMeta`（tooldb 内部已支持 builtin::xxx /
+ *     mcp::<sid>::<name> / llmName / mcp:<name> 简写等多种形态）；
+ *   - MCP 批量：复用 `parseMcpBulkPattern` + `loadMcpServerToolsBulk`，支持：
+ *       mcp:<serverId>:*        → 该 server 全量
+ *       mcpq:<serverId>:<regex> → 该 server 内 name 匹配
+ *       mcp:*:*                 → 所有 MCP server 全量
+ *       mcpq:*:<regex>          → 所有 MCP server 内 name 匹配
+ *
+ * 设计取舍：
+ *   - **不在此处 toast**：`extraToolIds` 会被不同的 agent / 不同调用方共享，
+ *     若在 loader 层 toast 容易重复；由 `materializeTools` 汇总一次上报，
+ *     语义与 `loadToolRefs` 的编译期 toast 对齐。
+ *   - **不调用 waitToolDB**：运行期工具库已就绪（编译期已等待过）；
+ *     若真异常由 `getToolMeta` / `loadMcpServerToolsBulk` 吞后进入 failed，
+ *     走 "警告 + toast" 路径，无需再引入一次 "编译就绪" 的误导性日志。
+ *   - **串行处理**：多个 id 之间保持串行，保证 key 冲突（同名工具）时
+ *     后项被跳过的行为确定；批量展开内部（`loadMcpServerToolsBulk`）
+ *     使用 `Promise.all` 并发读元数据，不受影响。
+ */
+export async function loadExtraToolIds(
+    rawIds: readonly string[],
+): Promise<ExtraToolLoadResult> {
+    const tools: Record<string, ToolMeta> = {};
+    const failed: string[] = [];
+    const seen = new Set<string>();
+
+    for (const rawId of rawIds) {
+        if (typeof rawId !== "string") continue;
+
+        const id = rawId.trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+
+        try {
+            const bulk = parseMcpBulkPattern(id);
+            if (bulk) {
+                const loaded = await loadMcpServerToolsBulk(bulk, undefined);
+                if (loaded.kind !== "meta" || Object.keys(loaded.tools).length === 0) {
+                    // loadMcpServerToolsBulk 内部已对空结果 / 解析失败做过 warn，
+                    // 这里仅在 failed 列表里记录，避免日志重复。
+                    failed.push(id);
+                    continue;
+                }
+                for (const [fallbackKey, meta] of Object.entries(loaded.tools)) {
+                    // 批量展开时的 key 计算：优先 llmName，其次 name / id；
+                    // 与 loadMcpServerToolsBulk 内部的 baseName 推导一致，
+                    // 且不会把批量 id（如 mcp:xxx:*）当作单工具 key 使用。
+                    const key = meta.llmName || meta.name || meta.id || fallbackKey;
+                    if (key in tools) {
+                        Logger.warn(
+                            `[PAC] 运行期追加工具 key 冲突，已跳过: ${key} (来自 ${id})`,
+                        );
+                        continue;
+                    }
+                    tools[key] = meta;
+                }
+                continue;
+            }
+
+            const live = await globalToolDB.getToolMeta(id);
+            if (!live) {
+                failed.push(id);
+                continue;
+            }
+            // 单工具路径沿用既有 key 策略（llmName || 原始 id），保证
+            // 与历史行为兼容；批量路径的 key 已在上面单独计算。
+            const key = live.llmName || id;
+            if (key in tools) {
+                Logger.warn(
+                    `[PAC] 运行期追加工具 key 冲突，已跳过: ${key} (来自 ${id})`,
+                );
+                continue;
+            }
+            tools[key] = live;
+        } catch (e) {
+            failed.push(id);
+            Logger.warn(`[PAC] 运行期追加工具加载失败: ${id}`, e);
+        }
+    }
+
+    return { tools, failed };
+}

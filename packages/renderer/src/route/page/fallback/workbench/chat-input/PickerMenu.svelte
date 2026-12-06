@@ -1,7 +1,9 @@
-<!-- 通用工具/技能选择面板 · BlockUI 防闪烁 · 已选置顶 · 内建固定区 · 滚动分页 -->
-<!-- 折叠规则：已选 / 内建 两区可折叠；动态检索结果区固定展开 -->
+<!-- packages/renderer/src/route/page/fallback/workbench/chat-input/PickerMenu.svelte -->
+<!-- 通用工具/技能选择面板 · BlockUI 防闪烁 · 已选置顶 · 内建 / MCP 固定区 · 滚动分页 -->
+<!-- 折叠规则：已选 / 内建 / MCP 三区可折叠；动态检索结果区固定展开 -->
 <script lang="ts">
   import { BlockUi } from "$lib/components/ui/block-ui";
+  import { configStore } from "$lib/store/config.svelte";
   import type { SelectedItem } from "$lib/store/local/msg.svelte";
   import { safeApi } from "$lib/utils/api";
   import autoAnimate from "@formkit/auto-animate";
@@ -40,6 +42,16 @@
   const PAGE_SIZE = 20;
   const SEARCH_DEBOUNCE_MS = 250;
 
+  /**
+   * 折叠过渡结束后的兜底复查延迟。
+   *
+   * 折叠区使用 `transition:slide={{ duration: 200 }}`，动画期间容器的
+   * `scrollHeight` 处于"过渡中间值"，无法反应真实是否已填满视口；
+   * 因此在过渡结束后追加一次复查（200ms + 安全余量），
+   * 保证首屏/折叠后腾出的空间能够被自动补载填满。
+   */
+  const COLLAPSE_SETTLE_DELAY_MS = 240;
+
   let query = $state("");
   let items = $state<PickerItem[]>([]);
   let loading = $state(false);
@@ -47,9 +59,21 @@
   let hasMore = $state(false);
   let error = $state<string | null>(null);
 
-  /** 折叠状态：已选 / 内建。动态检索结果区固定展开，无状态。 */
+  /**
+   * 当前 `items` / `hasMore` 对应的「已完成 query」（已 trim）。
+   *
+   * 为什么需要：
+   *   用户在搜索框中打字时，`query` 会即时更新，但防抖尚未触发搜索；
+   *   如果放任自动补载效应直接读取 `query.trim()`，就会用「新 query +
+   *   旧 offset」发出错误请求。用 `loadedQuery` 显式绑定「items 归属的
+   *   那个 query」，仅当两者一致时才允许自动补载，从根上杜绝这种竞态。
+   */
+  let loadedQuery = $state("");
+
+  /** 折叠状态：已选 / 内建 / MCP。动态检索结果区固定展开，无状态。 */
   let selectedOpen = $state(true);
   let builtinOpen = $state(true);
+  let mcpOpen = $state(true);
 
   let container = $state<HTMLDivElement>();
   let listEl = $state<HTMLDivElement>();
@@ -68,22 +92,63 @@
     searchPlaceholder ?? (kind === "tools" ? "筛选工具…" : "筛选技能…"),
   );
 
+  function itemMatchesQuery(item: PickerItem, q: string): boolean {
+    if (!q) return true;
+    const name = (
+      item.name ??
+      item.title ??
+      item.label ??
+      item.id
+    ).toLowerCase();
+    const desc = (item.description ?? item.desc ?? "").toLowerCase();
+    return name.includes(q) || desc.includes(q);
+  }
+
   // 未选的内建工具（参与本地筛选）
   let availableBuiltins = $derived.by<PickerItem[]>(() => {
     if (kind !== "tools" || builtinItems.length === 0) return [];
     const q = query.trim().toLowerCase();
     return builtinItems.filter((it) => {
       if (selectedSet.has(it.id)) return false;
-      if (!q) return true;
-      const name = (it.name ?? it.title ?? it.label ?? it.id).toLowerCase();
-      const desc = (it.description ?? it.desc ?? "").toLowerCase();
-      return name.includes(q) || desc.includes(q);
+      return itemMatchesQuery(it, q);
     });
   });
 
-  // 未选的检索结果（排除内建工具 id，避免与内建区重复）
+  /**
+   * 全部已配置 MCP 服务。
+   * 选中后写入 `mcp:<serverId>:*`，表示注入该 MCP 服务提供的全部工具。
+   */
+  let mcpItems = $derived.by<PickerItem[]>(() => {
+    if (kind !== "tools") return [];
+    return configStore.mcpServers
+      .filter((server) => server.enabled !== false)
+      .map((server) => ({
+        id: `mcp:${server.id}:*`,
+        name: server.name?.trim() || server.id,
+        description: "MCP 服务 · 注入该服务的全部工具",
+      }));
+  });
+
+  let mcpIdSet = $derived(new Set(mcpItems.map((it) => it.id)));
+
+  // 未选的 MCP 服务（参与本地筛选）
+  let availableMcp = $derived.by<PickerItem[]>(() => {
+    if (kind !== "tools" || mcpItems.length === 0) return [];
+    const q = query.trim().toLowerCase();
+    return mcpItems.filter((it) => {
+      if (selectedSet.has(it.id)) return false;
+      return itemMatchesQuery(it, q);
+    });
+  });
+
+  // 未选的检索结果（排除内建工具 / MCP 聚合项，避免与固定区重复）
   let availableItems = $derived(
-    items.filter((it) => !selectedSet.has(it.id) && !builtinIdSet.has(it.id)),
+    items.filter(
+      (it) =>
+        !selectedSet.has(it.id) &&
+        !builtinIdSet.has(it.id) &&
+        !mcpIdSet.has(it.id),
+    ),
   );
 
   let showEmpty = $derived(
@@ -91,26 +156,30 @@
       !error &&
       selectedItems.length === 0 &&
       availableBuiltins.length === 0 &&
+      availableMcp.length === 0 &&
       availableItems.length === 0,
   );
 
   // 动态检索结果区是否需要显示"全部…"分组标题：
-  // 仅当上方存在可折叠区（已选 / 内建）之一时才需要，避免单区时的冗余标题。
+  // 仅当上方存在可折叠区（已选 / 内建 / MCP）之一时才需要，避免单区时的冗余标题。
   let showDynamicHeader = $derived(
-    selectedItems.length > 0 || availableBuiltins.length > 0,
+    selectedItems.length > 0 ||
+      availableBuiltins.length > 0 ||
+      availableMcp.length > 0,
   );
 
-  // 仅当完全没有任何可立即展示的内容（无已选、无内建、无搜索结果）时，
-  // 才用 BlockUI 遮罩整块；否则已选/内建区应立即可见，搜索加载态由结果区自行展示。
+  // 仅当完全没有任何可立即展示的内容（无已选、无内建、无 MCP、无搜索结果）时，
+  // 才用 BlockUI 遮罩整块；否则已选/内建/MCP 区应立即可见，搜索加载态由结果区自行展示。
   let blocking = $derived(
     loading &&
       items.length === 0 &&
       selectedItems.length === 0 &&
-      availableBuiltins.length === 0,
+      availableBuiltins.length === 0 &&
+      availableMcp.length === 0,
   );
 
   /**
-   * 将检索/内建项转换为已选存储结构。
+   * 将检索/内建/MCP 项转换为已选存储结构。
    * 仅保留 id + name：id 是服务端唯一需要的信息，name 用于已选区展示；
    * description 等仅搜索结果列表需要的字段不进入已选项。
    */
@@ -167,6 +236,17 @@
       const incoming = ((result?.items ?? []) as PickerItem[]).slice();
       items = isReset ? incoming : [...items, ...incoming];
       hasMore = result?.hasMore ?? false;
+
+      // 防御：服务端声明 hasMore=true 却返回空页 → 立即收敛，
+      // 阻断「自动补载 → 空页 → 再补载」的死循环（仅针对翻页）。
+      if (!isReset && incoming.length === 0) {
+        hasMore = false;
+      }
+
+      // 只有 reset 请求才更新归属 query —— 翻页请求共用同一 query。
+      if (isReset) {
+        loadedQuery = q;
+      }
     } catch (err) {
       if (seq !== searchSeq) return;
       // 失败时保留旧列表（冻结内容），避免内容闪空
@@ -236,7 +316,56 @@
     return () => window.removeEventListener("keydown", onKeydown);
   });
 
-  // ── 可折叠区标题（已选 / 内建 复用） ───────────────────────
+  /**
+   * 视口未填满时的自动补载。
+   *
+   * 触发场景（缺一不可）：
+   *   1) 折叠区（已选 / 内建 / MCP）发生变化 —— 会腾出可视空间；
+   *   2) `items.length` / 加载态 / `loadedQuery` 发生变化 —— 一次补载完成后，
+   *      内容可能仍未填满视口，需要继续推进；
+   *   3) 当前内容未产生滚动（`scrollHeight <= clientHeight`）——
+   *      此时用户无法通过 `handleScroll` 触发翻页，必须由本效应补齐。
+   *
+   * 关键约束：
+   *   - 仅在 `loadedQuery === query.trim()` 时才补载 —— 避免「用户刚敲了新
+   *     query 但防抖未触发」的瞬间，用旧 offset 拼出新 query 的错误请求；
+   *   - `items.length === 0` 直接跳过 —— 无内容可分页，杜绝后端 hasMore 异常
+   *     时形成死循环；
+   *   - 存在 `error` 直接跳过 —— 用户需先点击「重试」，避免反复打后端；
+   *   - `loading` / `loadingMore` 期间跳过，防止并发请求打乱偏移。
+   *
+   * 折叠动画期间 `scrollHeight` 仍在滑动，立即读取可能是过渡中间值；
+   * 因此在 `COLLAPSE_SETTLE_DELAY_MS` 后再复查一次。效应重跑时旧定时器
+   * 由 cleanup 主动清理，不会叠加。
+   */
+  $effect(() => {
+    // 折叠状态是「可视化空档」的根因，显式登记依赖。
+    void [mcpOpen, builtinOpen, selectedOpen];
+    // 结果集大小变化后，需要重新评估是否仍可继续补齐一页。
+    void items.length;
+
+    if (!listEl) return;
+
+    const tryLoadMore = () => {
+      if (!listEl) return;
+      if (error) return;
+      if (!hasMore || loading || loadingMore) return;
+      if (loadedQuery !== query.trim()) return;
+      if (items.length === 0) return;
+      // 仍有滚动条时让用户通过 handleScroll 自行触发，避免无意义请求。
+      if (listEl.scrollHeight > listEl.clientHeight + 1) return;
+      void runSearch(query.trim(), items.length);
+    };
+
+    // 立即评估：覆盖「非动画型」状态变化（例如上一次补载完成）。
+    tryLoadMore();
+
+    // 延迟评估：折叠过渡结束后 scrollHeight 才稳定。
+    const timer = window.setTimeout(tryLoadMore, COLLAPSE_SETTLE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  });
+
+  // ── 可折叠区标题（已选 / 内建 / MCP 复用） ───────────────────────
   // 动态检索结果区不使用本 snippet（固定展开）。
   // 命名与 a11y：button + aria-expanded；ChevronRight 通过 rotate-90 表示展开态。
 </script>
@@ -327,6 +456,25 @@
           <div transition:slide={{ duration: 200 }} class="overflow-hidden">
             <div class="mb-1 flex flex-col gap-0.5" use:autoAnimate>
               {#each availableBuiltins as it (it.id)}
+                <PickerItemRow item={it} onToggle={() => toggle(it)} />
+              {/each}
+            </div>
+          </div>
+        {/if}
+      {/if}
+
+      <!-- MCP 固定区（可折叠，始终渲染，不依赖搜索结果加载状态） -->
+      {#if availableMcp.length > 0}
+        {@render sectionHeader(
+          "MCP",
+          availableMcp.length,
+          mcpOpen,
+          () => (mcpOpen = !mcpOpen),
+        )}
+        {#if mcpOpen}
+          <div transition:slide={{ duration: 200 }} class="overflow-hidden">
+            <div class="mb-1 flex flex-col gap-0.5" use:autoAnimate>
+              {#each availableMcp as it (it.id)}
                 <PickerItemRow item={it} onToggle={() => toggle(it)} />
               {/each}
             </div>
