@@ -1,5 +1,6 @@
 // packages/renderer/src/lib/components/leftside/file/file.store.svelte.ts
 import { pacStore } from "$lib/store/ui/pac.svelte";
+import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
 import log from 'electron-log/renderer';
 import { toast } from "svelte-sonner";
@@ -85,6 +86,24 @@ function buildAncestorChain(parentPath: string): string[] {
     return chain;
 }
 
+/**
+ * 递归统计文件树中的文件节点总数（`type === 'file'`）。
+ *
+ * - 只统计文件、不统计文件夹：文件夹是结构容器，与"文档数量"语义不符；
+ * - 根节点（`/`）从调用点看必定是 folder，因此无需特判；
+ * - 空 children 通过 `?? []` 兜底，避免上游对文件夹节点遗漏 children 字段时崩溃；
+ * - 采用简单累加而非 `reduce`，保持可读性，递归深度实际等于目录层级。
+ */
+function countFileNodes(node: FileNode | null): number {
+    if (!node) return 0;
+    if (node.type === 'file') return 1;
+    let count = 0;
+    for (const child of node.children ?? []) {
+        count += countFileNodes(child);
+    }
+    return count;
+}
+
 class FileStore {
 
     constructor() {
@@ -92,6 +111,11 @@ class FileStore {
             // 项目加载完毕，开始加载 treeNode。
             await this.reload();
         });
+        evtbus.on("pac-updated", async ({ path }) => {
+            if (!path) {
+                await this.reload();
+            }
+        })
     }
 
     #tree = $state<FileNode | null>(null);
@@ -139,6 +163,15 @@ class FileStore {
     }
 
     readonly hasSearch = $derived(this.#searchQuery.trim().length > 0);
+
+    /**
+     * 文件树中所有文件节点（`type === 'file'`）的总数，不含文件夹。
+     *
+     * - 树尚未加载 / 加载失败时为 0，由展示层自行决定是否隐藏角标；
+     * - `$derived.by` 缓存结果，避免模板每次读取都递归遍历整棵树；
+     * - 依赖链：`#tree`（$state）→ `fileCount`（$derived）→ 读方（视作响应式读取）。
+     */
+    readonly fileCount = $derived.by(() => countFileNodes(this.#tree));
 
     /**
      * 文件树中应显示为“已打开”的节点 id。
@@ -224,6 +257,9 @@ class FileStore {
     }
 
     async reload(): Promise<boolean> {
+        if (this.#isLoading) { // 正在加载。
+            return false;
+        }
         this.#isLoading = true;
         this.#error = null;
         try {

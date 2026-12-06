@@ -1,6 +1,7 @@
 import DynEntry from '$lib/components/dyn/Entry.svelte';
 import PacExplorerHeader from '$lib/components/leftside/file/file.header.svelte';
 import PacExplorerBody from '$lib/components/leftside/file/file.list.svelte';
+import { fileStore } from '$lib/components/leftside/file/file.store.svelte';
 
 import ModelCfgHeader from '$lib/components/leftside/model-config/ModelConfigHeader.svelte';
 import ModelCfgManager from '$lib/components/leftside/model-config/model-config.svelte';
@@ -94,6 +95,10 @@ export class ProjectActivity {
             },
             component: PacExplorerBody,
             header: PacExplorerHeader,
+            // 文件总数角标：由 fileStore.fileCount（$derived 遍历树）提供。
+            // 边界（0 隐藏、99+ 折叠）由 activity 条目组件的 resolveBadge 统一处理，
+            // 与「会话管理」「对话设置」保持一致的展示语义。
+            badge: () => fileStore.fileCount,
         })
     }
 

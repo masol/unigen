@@ -38,28 +38,25 @@
   const currentPath = pacStore.doc?.path ?? "";
 
   /**
-   * 从工具声明中读取 "注入整个 MCP 服务器" 的全量标识。
+   * 读取 "注入整个 MCP 服务器" 的工具声明。
    *
-   * 服务端约定（参见 PAC 编译期报错消息）：
-   *  - 全量注入单个服务器：`{ type: "builtin", id: "mcp:<serverId>:*" }`
-   *  - 所有服务器所有工具：`{ type: "builtin", id: "mcp:*:*" }`
-   *  `mcp:` 前缀是 PACC 编译器识别批量引用的必要标记，不能省略。
-   *  兼容历史格式 `<serverId>:*`（无 `mcp:` 前缀）—— 读取时归一化，
-   *  保存时升级，避免旧文件长期携带不合法声明。
+   * 规范格式（由 PACC 编译期识别，用于批量注入）：
+   *   - 单个服务器的全部工具：`{ type: "builtin", id: "mcp:<serverId>:*" }`
+   *   - 所有服务器的全部工具：`{ type: "builtin", id: "mcp:*:*" }`
+   *   `mcp:` 前缀是编译器区分"MCP 批量引用"与"普通全局工具"的标记，
+   *   必须保留。具体单工具（`mcp:<fn>` / `mcp::<serverId>::<name>` /
+   *   `mcpq:<serverId>:<regex>`）不以 `:*` 结尾，不在此处理。
    *
-   * 具体单工具（`mcp:<fn>` / `mcp::<serverId>::<name>` / `mcpq:<serverId>:<regex>`）
-   * 不以 `:*` 结尾，因此不在此处理，视为普通 builtin 项由后端核对。
+   * 返回规范 id（trunc 后），非规范声明一律视为普通 builtin 交给后端校验。
    */
   function readMcpAllId(tool: PacToolConfig): string | undefined {
     if (tool.type !== "builtin") return undefined;
     if (typeof tool.id !== "string") return undefined;
-    const trimmed = tool.id.trim();
-    if (!trimmed) return undefined;
-    const inner = trimmed.startsWith("mcp:") ? trimmed.slice(4) : trimmed;
-    if (!inner.endsWith(":*")) return undefined;
-    const serverId = inner.slice(0, -2);
+    const id = tool.id.trim();
+    if (!id.startsWith("mcp:") || !id.endsWith(":*")) return undefined;
+    const serverId = id.slice(4, -2);
     if (!serverId) return undefined;
-    return `mcp:${serverId}:*`;
+    return id;
   }
 
   const initialBuiltinToolIds = initialTools
@@ -88,20 +85,6 @@
     return out;
   })();
 
-  /**
-   * 初始 tools 中是否存在"缺少 `mcp:` 前缀"的 MCP 全量声明。
-   *
-   * 一旦命中即让 `hasChanges` 为 true，用户点 Save 即可一键升级到规范格式，
-   * 无需重新逐个勾选重写。这是安全的：升级只会把 `<serverId>:*` 补成
-   * `mcp:<serverId>:*`，语义不变；未选中的项仍按选择状态被移除。
-   */
-  const hasLegacyMcpAll = initialTools.some((tool) => {
-    if (tool.type !== "builtin") return false;
-    const mcpKey = readMcpAllId(tool);
-    if (!mcpKey) return false;
-    return tool.id.trim() !== mcpKey;
-  });
-
   let selectedSkills = $state<string[]>([...initialSkills]);
   let selectedBuiltinToolIds = $state<string[]>([...initialBuiltinToolIds]);
   let selectedAgentPaths = $state<string[]>([...initialAgentPaths]);
@@ -122,9 +105,9 @@
   /**
    * MCP 服务器全量列表。
    *
-   * 数据来源：用户配置（`configStore.mcpServers`），非运行时在线状态；
-   * 仅展示启用项（`enabled !== false`）。选中后以 `mcp:<serverId>:*` 参与
-   * 状态管理，写入文件时即 `{ type: "builtin", id: "mcp:<serverId>:*" }`。
+   * 数据来源：用户配置（`configStore.mcpServers`），非运行时在线状态。
+   * 仅展示启用项（`enabled !== false`）。选择后以 `mcp:<serverId>:*` 参与
+   * 状态管理，写入文件即 `{ type: "builtin", id: "mcp:<serverId>:*" }`。
    */
   let mcpServerItems = $derived.by<PickerItem[]>(() => {
     const out: PickerItem[] = [];
@@ -133,14 +116,7 @@
 
     for (const server of configStore.mcpServers) {
       if (!server || server.enabled === false) continue;
-      if (typeof server.id !== "string") continue;
-
-      const rawId = server.id.trim();
-      if (!rawId) continue;
-
-      // 兼容少数已手动携带 `mcp:` / `:*` 的 id，避免归一化后重复
-      const inner = rawId.startsWith("mcp:") ? rawId.slice(4) : rawId;
-      const serverId = inner.endsWith(":*") ? inner.slice(0, -2) : inner;
+      const serverId = server.id.trim();
       if (!serverId) continue;
 
       const id = `mcp:${serverId}:*`;
@@ -186,8 +162,7 @@
    * 顺序无关的集合比较。
    *
    * 原生 `Set`（非 `$state`）：调用点已在 `$derived` 读取链路上，
-   * 响应式依赖由入参数组本身维持；`svelte/prefer-svelte-reactivity`
-   * 不适用于纯函数内的临时 Set。
+   * 响应式依赖由入参数组本身维持。
    */
   function setsEqual(a: readonly string[], b: readonly string[]): boolean {
     if (a.length !== b.length) return false;
@@ -199,8 +174,7 @@
   }
 
   let hasChanges = $derived(
-    hasLegacyMcpAll ||
-      !setsEqual(initialSkills, selectedSkills) ||
+    !setsEqual(initialSkills, selectedSkills) ||
       !setsEqual(initialBuiltinToolIds, selectedBuiltinToolIds) ||
       !setsEqual(initialMcpIds, selectedMcpIds) ||
       !setsEqual(initialAgentPaths, selectedAgentPaths),
@@ -247,8 +221,8 @@
    *      决定保留或删除，非受控项（search / mcp_local / 已内联的单工具 MCP）
    *      原样保留；
    *   2. 尾部拼接本次新增的选择（已存在则不重复）；
-   *   3. MCP 全量永远以 `mcp:<serverId>:*` 写入 `{ type: "builtin" }`，
-   *      与 PACC 编译期识别的批量引用格式保持一致；`alias` 等透传字段保留。
+   *   3. MCP 全量统一以 `mcp:<serverId>:*` 写入 `{ type: "builtin" }`，
+   *      与 PACC 编译期识别的批量引用格式一致；`alias` 等透传字段保留。
    */
   function buildTools(): PacToolConfig[] {
     const result: PacToolConfig[] = [];
@@ -263,7 +237,7 @@
       if (tool.type === "builtin") {
         const mcpKey = readMcpAllId(tool);
         if (mcpKey) {
-          // MCP 全量：由 selectedMcpIds 控制；同时统一升级为 `mcp:<serverId>:*`
+          // MCP 全量：由 selectedMcpIds 控制；id 写回规范值（trim 后）
           if (selectedMcpIds.includes(mcpKey) && !usedMcpAll.has(mcpKey)) {
             usedMcpAll.add(mcpKey);
             result.push({ ...tool, id: mcpKey });
@@ -272,7 +246,6 @@
           selectedBuiltinToolIds.includes(tool.id) &&
           !usedBuiltin.has(tool.id)
         ) {
-          // 普通内建工具
           usedBuiltin.add(tool.id);
           result.push(tool);
         }
@@ -303,7 +276,7 @@
     for (const fullId of selectedMcpIds) {
       if (usedMcpAll.has(fullId)) continue;
       usedMcpAll.add(fullId);
-      // fullId 已经是 `mcp:<serverId>:*`，直接写入（含 `mcp:` 前缀）
+      // fullId 已是 `mcp:<serverId>:*`，含 `mcp:` 前缀，直接写入
       result.push({ type: "builtin", id: fullId });
     }
 

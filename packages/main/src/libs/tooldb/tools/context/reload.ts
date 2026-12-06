@@ -54,6 +54,9 @@ export const reloadAgentTool: ToolDefinition<
             toast(ctx.prj, "success", "AI已加载最新工作指南");
         }
 
+        // 通知客户端，工作指南已刷新。
+        ctx.prj.notify('pac-updated', {});
+
         return { ok: true, message: "AI已加载最新工作指南" };
     },
 };
