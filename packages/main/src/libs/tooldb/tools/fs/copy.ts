@@ -7,7 +7,9 @@ import {
     resolveProjectWritePath,
     resolveReadPath,
     toPreferredPath,
+    toProjectRelative,
 } from "../path-utils.js";
+import { requirePermission } from "../permit-util.js";
 
 const inputSchema = z.object({
     source: z
@@ -111,6 +113,25 @@ export const copyTool: ToolDefinition<CopyInput, CopyOutput> = {
                 (!rel.startsWith("..") && !isAbsolute(rel))
             ) {
                 throw new Error("目标目录不能位于源目录内部。");
+            }
+        }
+
+        // move=true 会 rm(src)，因此当 src 位于项目目录外时，这实际是一次
+        // “写入/删除项目外路径”的操作，必须先获得「全部权限」。
+        // 纯拷贝（move=false）不修改源，不受此限制。
+        if (move && toProjectRelative(src) === null) {
+            const approved = await requirePermission(
+                "all",
+                `移动项目目录外的文件（会删除源）: ${src}`,
+                {
+                    title: "需要「全部权限」",
+                    destructive: true,
+                },
+            );
+            if (!approved) {
+                throw new Error(
+                    `源位于项目目录外且 move=true，未获得「全部权限」，已拒绝: ${source}`,
+                );
             }
         }
 
