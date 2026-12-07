@@ -3,7 +3,6 @@ import { configService } from "$libs/store/index.js";
 import { app } from "electron";
 import Logger from "electron-log";
 import { join } from "node:path";
-import { knowledgeCenter } from "../kc.js";
 
 /**
  * monaco编辑器的主题存放路径。
@@ -87,16 +86,16 @@ export function getBuildinPath(name: string, ...sub: string[]): string {
     let basePath: string | undefined
     switch (name) {
         case 'kc':
-            basePath = knowledgeCenter.kcPath
+            basePath = globalKbDir()
             break
         case 'logs':
             basePath = Logger.transports.file.getFile().path
             break
         case 'global-skill':
-            basePath = globalSkillDir(...sub)
+            basePath = globalSkillDir()
             break
         case 'task_dir':
-            basePath = join(configService().get("task_dir"), ...sub);
+            basePath = join(configService().get("task_dir"));
             break;
         default:
             try {

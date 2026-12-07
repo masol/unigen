@@ -48,8 +48,8 @@
 
   const placeholder = $derived(
     activeTab === "installed"
-      ? "搜索已安装的项目类型(支持拼音)…"
-      : "搜索在线项目类型…",
+      ? "搜索已安装的项目模板(支持拼音)…"
+      : "搜索在线项目模板…",
   );
 
   /**
@@ -73,11 +73,11 @@
       if (result.canceled) return;
 
       if (result.shadowedBuiltin) {
-        toast.warning(`已安装「${result.type.name}」，但覆盖了内置项目类型`, {
+        toast.warning(`已安装「${result.type.name}」，但覆盖了内置项目模板`, {
           description: "内置版本已暂时不可见；卸载该自定义版本后将恢复。",
         });
       } else {
-        toast.success(`已安装项目类型「${result.type.name}」`);
+        toast.success(`已安装项目模板「${result.type.name}」`);
       }
 
       refreshKey += 1;
@@ -102,10 +102,10 @@
         </span>
         <div class="min-w-0">
           <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-            项目类型
+            项目模板
           </h1>
           <p class="mt-1 text-xs text-muted-foreground">
-            管理本机已安装的项目类型，或从本地 zip 安装。
+            在这里管理项目模板：每个模板都是一套现成办事流程。选一个照着走，卡住就叫外援。
           </p>
         </div>
       </div>
@@ -147,12 +147,12 @@
               value={scope}
               onValueChange={handleScopeChange}
               class="shrink-0 self-start rounded-xl lg:self-auto"
-              aria-label="按项目类型来源筛选"
+              aria-label="按项目模板来源筛选"
             >
               <ToggleGroup.Item
                 value="all"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="全部项目类型"
+                aria-label="全部项目模板"
               >
                 <IconLayoutGrid size={16} stroke={1.5} />
                 <span>全部</span>
@@ -160,7 +160,7 @@
               <ToggleGroup.Item
                 value="builtin"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅内置项目类型"
+                aria-label="仅内置项目模板"
                 title="内置：随应用提供"
               >
                 <IconBox size={16} stroke={1.5} />
@@ -169,7 +169,7 @@
               <ToggleGroup.Item
                 value="user"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅我的项目类型"
+                aria-label="仅我的项目模板"
                 title="我的：由你安装"
               >
                 <IconUser size={16} stroke={1.5} />

@@ -188,7 +188,7 @@
 
 <div class="flex flex-col gap-5">
   <div class="flex items-start justify-between gap-4">
-    <h2 class="text-lg font-medium text-foreground">编辑项目类型</h2>
+    <h2 class="text-lg font-medium text-foreground">编辑项目模板</h2>
     <Button
       variant="ghost"
       size="icon"
@@ -257,7 +257,7 @@
           <Input
             id="project-type-name"
             bind:value={form.name}
-            placeholder="项目类型名称"
+            placeholder="项目模板名称"
             class="h-12 rounded-xl border-border/50 text-sm"
           />
         </div>

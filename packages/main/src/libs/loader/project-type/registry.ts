@@ -7,7 +7,7 @@ import { ENTRY_FILE, TEMP_PREFIX, TYPE_FILE } from './constants.js';
 import { readProjectTypeEntry } from './entry.js';
 
 /**
- * 在指定根目录下按 id 查找项目类型目录。
+ * 在指定根目录下按 id 查找项目模板目录。
  * 仅识别同时存在 entry.json、type.json 且 entry.json 合法的目录。
  */
 export async function findProjectTypeDirById(

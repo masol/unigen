@@ -20,7 +20,7 @@ export interface BuiltAgentPackage {
 }
 
 /**
- * 将 agent 源目录打包为一个可安装的项目类型 zip。
+ * 将 agent 源目录打包为一个可安装的项目模板 zip。
  *
  * 包结构：
  *   <zip root>/

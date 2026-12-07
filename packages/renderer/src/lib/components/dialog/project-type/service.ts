@@ -2,7 +2,7 @@ import { safeApi } from '$lib/utils/api';
 import { type ProjectType } from './types';
 
 /**
- * 获取本地已安装的有效项目类型。
+ * 获取本地已安装的有效项目模板。
  * Electron 环境下这里应替换为读取本地已安装模板的 IPC 调用。
  * 返回列表不含工作流工坊类型——工作流工坊由对话框内置置顶。
  *
@@ -34,7 +34,7 @@ export async function fetchDefaultProjectName(): Promise<string> {
  * @param defaultPath 对话框的初始定位目录，通常传「上次选择的目录」。
  */
 export async function pickProjectDirectory(
-    defaultPath?: string,
+    defaultPath: string = "::task_dir",
 ): Promise<string | undefined> {
     const result = await safeApi().system.selectDirectory({
         title: '选择项目位置',

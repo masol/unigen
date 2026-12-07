@@ -1,7 +1,7 @@
 import { BlueprintKind } from "$types/index.js";
 
 /**
- * 导出标志位。全部 false 表示"仅打包项目类型本身"，
+ * 导出标志位。全部 false 表示"仅打包项目模板本身"，
  * 不附带任何 prjdb 内容。
  */
 export interface ExportFlags {

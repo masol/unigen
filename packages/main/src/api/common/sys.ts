@@ -212,8 +212,13 @@ const selectDirectory = os
     )
     .handler(async ({ input, context }) => {
         const { canceled, filePaths } = await WindowService.instance.withModalWindow(context, (parent) => {
+            const opt = { ...input };
+            if (input?.defaultPath?.startsWith("::")) {
+                const builtinName = input.defaultPath.slice(2).trim();
+                opt.defaultPath = getBuildinPath(builtinName);
+            }
             return dialog.showOpenDialog(parent, {
-                ...buildDialogOptions(input),
+                ...buildDialogOptions(opt),
                 properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'],
             })
         })

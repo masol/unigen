@@ -9,9 +9,9 @@
     path: string;
     /** 已截断的展示路径（如 …/foo/bar） */
     displayPath: string;
-    /** 项目类型图标名（来自 RuntimeIcon） */
+    /** 项目模板图标名（来自 RuntimeIcon） */
     activityIcon?: string;
-    /** 项目类型描述文本 */
+    /** 项目模板描述文本 */
     activityStatusText?: string;
   }
 
@@ -40,7 +40,7 @@
     </div>
   </div>
 
-  <!-- 右侧：项目类型（只作信息展示，不做假可点击）。
+  <!-- 右侧：项目模板（只作信息展示，不做假可点击）。
        两者都为空时整块隐藏，避免在状态栏留下一个空占位。 -->
   {#if activityIcon || activityStatusText}
     <div class="flex shrink-0 items-center gap-3">

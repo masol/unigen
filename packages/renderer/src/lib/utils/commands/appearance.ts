@@ -57,7 +57,7 @@ export const AppearanceBuildin = [
     },
     {
         id: 'appearance.showSession',
-        label: '切换会话管理',
+        label: '切换会话管理面板',
         category: 'Appearance',
         handler: () => {
             toggleActivity("session-manager")
@@ -65,7 +65,7 @@ export const AppearanceBuildin = [
     },
     {
         id: 'appearance.showModelConfig',
-        label: '切换对话设置',
+        label: '切换对话设置面板',
         category: 'Appearance',
         handler: () => {
             toggleActivity("model-config")
@@ -73,7 +73,7 @@ export const AppearanceBuildin = [
     },
     {
         id: 'appearance.showPacEditor',
-        label: '切换工作指南',
+        label: '切换办事流程面板',
         category: 'Appearance',
         handler: () => {
             toggleActivity("pac-editor")

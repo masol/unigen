@@ -14,7 +14,7 @@ export const BLANK_PROJECT_TYPE: ProjectType = {
 
 /** 「新建项目」对话框的返回值 */
 export interface CreateProjectResult {
-    /** 用户最终选中的项目类型 id */
+    /** 用户最终选中的项目模板 id */
     typeId: string;
     /** 用户填写的项目名称（已 trim，非空） */
     name: string;

@@ -304,6 +304,7 @@ class ProjectStore {
             if (!targetPath) {
                 const pick = await safeApi().system.selectDirectory({
                     title: "选择项目目录",
+                    defaultPath: "::task_dir"
                 });
                 if (!pick) {
                     // API 层业务失败（进程通信异常、路由未就绪等），safeApi 已记录。
@@ -342,13 +343,13 @@ class ProjectStore {
     async create(): Promise<boolean> {
         if (this.isBusy) return false;
 
-        // 先确认可关闭：在打开「选择项目类型」对话框之前完成运行中任务确认，
+        // 先确认可关闭：在打开「选择项目模板」对话框之前完成运行中任务确认，
         // 避免用户选完类型、填完路径后又被关闭确认打断。
         if (!await this.beforeClose()) return false;
 
         this.loading = "new";
         try {
-            // 注意执行顺序：先弹窗让用户选择项目类型；只有用户真正点击「创建」
+            // 注意执行顺序：先弹窗让用户选择项目模板；只有用户真正点击「创建」
             // 才会触发 onCreate 回调，此时才去关闭当前项目。
             // 这样用户取消对话框时，不会丢失当前打开的项目（也就不会
             // 造成"项目已关闭但用户没创建新的"这种坏状态）。

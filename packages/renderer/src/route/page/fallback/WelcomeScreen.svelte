@@ -20,10 +20,10 @@
     不使用遮罩灰化后台，避免展示不可用的 affordance。
 -->
 <div class="flex w-full flex-col">
-  <div class="mx-auto flex w-full max-w-2xl flex-col gap-10 p-8 md:p-12">
-    {#if blocking}
-      <SetupGuide />
-    {:else}
+  {#if blocking}
+    <SetupGuide />
+  {:else}
+    <div class="mx-auto flex w-full max-w-2xl flex-col gap-10 p-8 md:p-12">
       <div class="flex animate-fade-in flex-col gap-10">
         <!-- <ModelAlerts /> -->
 
@@ -46,6 +46,6 @@
 
         <RecentProjects />
       </div>
-    {/if}
-  </div>
+    </div>
+  {/if}
 </div>

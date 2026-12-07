@@ -1,6 +1,6 @@
 // packages/main/src/libs/blueprint/runner/commands/export/project-type.ts
 //
-// 项目类型打包准备。
+// 项目模板打包准备。
 //
 // 目标结构（临时目录内）：
 //   <tmpRoot>/
@@ -18,7 +18,7 @@
 //
 // 无论是否显式 --dir，sourceDir 的 basename 一律不参与决议：
 //   - 默认源目录恒为 MetaDirname（"meta"），所有导出包的顶层目录若都叫 meta
-//     显然没有任何"项目类型名"的语义；
+//     显然没有任何"项目模板名"的语义；
 //   - 用户手写的 --dir 目录名（my-plugin / workspace 之类）重复度同样极高，
 //     拿它当包名会导致多次导出互相撞名。
 //   缺失可用名字时回落到 UUID，保证每次导出相互独立。
@@ -43,7 +43,7 @@ import { join } from 'node:path';
 /** 缺省 type.json 中使用的固定图标（@tabler/icons-svelte） */
 export const DEFAULT_TYPE_ICON = 'IconRobot';
 /** 缺省标题（pac/index.md front-matter 未提供 name 时使用） */
-export const DEFAULT_TITLE = '未命名项目类型';
+export const DEFAULT_TITLE = '未命名项目模板';
 /** 缺省描述（pac/index.md front-matter 未提供 description 时使用） */
 export const DEFAULT_DETAIL = '';
 
@@ -53,7 +53,7 @@ const TITLE_MAX = 40;
 const DETAIL_MAX = 160;
 
 /**
- * 完整项目类型模式下从源目录可选拷贝到包根的文件。
+ * 完整项目模板模式下从源目录可选拷贝到包根的文件。
  *
  * 注意：type.txt 是旧格式，已不再打包；元信息统一由 type.json 承载。
  */
@@ -122,7 +122,7 @@ export async function resolvePackageId(
 }
 
 /**
- * 完整项目类型：从 sourceDir 拷贝 pac/ 与 type.json / entry.json（存在则拷贝）到 packageDir。
+ * 完整项目模板：从 sourceDir 拷贝 pac/ 与 type.json / entry.json（存在则拷贝）到 packageDir。
  *
  * type.txt 旧格式已不再打包。
  */

@@ -7,13 +7,13 @@ import { default as log } from "electron-log/renderer";
 
 const BUILTIN_COMMANDS: ChatCommand[] = [
     {
-        id: '导出项目类型',
+        id: '导出项目模板',
         label: '/export',
         dev: true,
-        desc: `将工作指南导出为项目类型，支持如下参数:
+        desc: `将办事流程导出为项目模板，支持如下参数:
 
 --dir=<路径>    指定源目录（缺省为 meta）。目录内容将作为 pac/ 打包。
--a              快捷参数，等价于 --dir=agent-system，用于导出agent制作器创建的项目类型。
+-a              快捷参数，等价于 --dir=agent-system，用于导出agent制作器创建的项目模板。
 --type=<名称>   指定包名（缺省优先取 entry.json 的 id，否则回落 UUID）。
 --target=<路径> 指定输出 zip 文件或目录（缺省为项目根目录下 project_type.zip）。
 --entry         导出入口设置信息（entry_ 前缀）。
@@ -28,7 +28,7 @@ const BUILTIN_COMMANDS: ChatCommand[] = [
         label: "/plan",
         dev: true,
         desc: `给出输入/输出(如从剧本生成视频)，规划工作流。支持如下参数：
---cap: 指定根能力，而不是当前项目类型。new或uuid,new表示新建。
+--cap: 指定根能力，而不是当前项目模板。new或uuid,new表示新建。
 --rounds: 最大轮次，默认6.
 --expand-depth: 最大展开的层级，默认6.
 --detail-levels: 当模型规划失败时，会在减少节点数量后重试，这里指示分几次减少，5次意味着每次压缩20%数量的节点。

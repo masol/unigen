@@ -16,7 +16,7 @@
     openMenu = null,
     disabled = false,
     commandsDisabled = false,
-    commandsTitle = "命令",
+    commandsTitle = "外援",
     onAttachClick = () => {},
     onToolsClick = () => {},
     onSkillsClick = () => {},

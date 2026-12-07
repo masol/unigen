@@ -119,11 +119,11 @@
         },
         {
           id: "project-types",
-          label: "项目类型",
-          description: "管理可用项目类型",
+          label: "项目模板",
+          description: "管理可用项目模板",
           icon: IconFolders,
           path: "projectype",
-          keywords: ["project-type", "项目类型", "项目模板"],
+          keywords: ["project-type", "项目模板", "项目模板"],
         },
         {
           id: "develops",

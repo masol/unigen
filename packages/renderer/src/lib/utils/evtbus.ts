@@ -24,7 +24,7 @@ export type Events = {
     "toast": { type: string; msg: string, from?: string }; // 显示toast消息
     "recent:projects": RecentProject[];
     "kv-changed": { key: string; value: unknown };
-    "pac-updated": { path?: string; }; // 当pac刷新时通知，path为空指示当前的主工作指南。有值时，指示全局命令(如果有前缀prj:指示项目级命令)。
+    "pac-updated": { path?: string; }; // 当pac刷新时通知，path为空指示当前的主办事流程。有值时，指示全局命令(如果有前缀prj:指示项目级命令)。
     "before-input-evt": {
         key: string;
         ctrlKey: boolean;

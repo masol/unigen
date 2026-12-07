@@ -91,7 +91,7 @@ export class ProjectActivity {
             id: "pac-editor",
             icon: "IconListDetails",
             get label() {
-                return activityLabelWithHotkey("AI的工作指南", ACTIVITY_HOTKEY_COMMANDS["pac-editor"]);
+                return activityLabelWithHotkey("AI的办事流程", ACTIVITY_HOTKEY_COMMANDS["pac-editor"]);
             },
             component: PacExplorerBody,
             header: PacExplorerHeader,

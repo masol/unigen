@@ -1,8 +1,8 @@
-# 项目类型定义（type.json）编写指南
+# 项目模板定义（type.json）编写指南
 
 本文档覆盖两件事：
 
-1. **顶层结构 `ProjectActivityData`** —— 定义一个项目类型的图标、头部文案、欢迎语、依赖需求等；
+1. **顶层结构 `ProjectActivityData`** —— 定义一个项目模板的图标、头部文案、欢迎语、依赖需求等；
 2. **`activities` 面板 JSON** —— 侧边栏里由 JSON 描述的交互面板。
 
 面向人类作者与 AI 阅读：你只写 JSON，不碰代码。

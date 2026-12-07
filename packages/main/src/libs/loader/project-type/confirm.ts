@@ -20,14 +20,14 @@ function buildMessage(
     const shadowsBuiltin = options.shadowsBuiltin === true;
 
     if (shadowsBuiltin && replacingExisting) {
-        return `项目类型「${type.name}」(${type.id}) 已存在，且检测到同 ID 的内置项目类型。继续${actionLabel}会覆盖现有同名版本或目录，并继续覆盖内置版本的显示；卸载该自定义版本后可恢复内置版本。是否继续？`;
+        return `项目模板「${type.name}」(${type.id}) 已存在，且检测到同 ID 的内置项目模板。继续${actionLabel}会覆盖现有同名版本或目录，并继续覆盖内置版本的显示；卸载该自定义版本后可恢复内置版本。是否继续？`;
     }
 
     if (shadowsBuiltin) {
-        return `检测到同 ID 的内置项目类型（${type.id}）。继续${actionLabel}会写入自定义版本并覆盖内置版本的显示；卸载该自定义版本后可恢复内置版本。是否继续？`;
+        return `检测到同 ID 的内置项目模板（${type.id}）。继续${actionLabel}会写入自定义版本并覆盖内置版本的显示；卸载该自定义版本后可恢复内置版本。是否继续？`;
     }
 
-    return `项目类型「${type.name}」(${type.id}) 已存在，是否覆盖？`;
+    return `项目模板「${type.name}」(${type.id}) 已存在，是否覆盖？`;
 }
 
 export async function confirmProjectTypeOverwrite(
@@ -39,7 +39,7 @@ export async function confirmProjectTypeOverwrite(
 
     const answer = await user_confirm(prj, {
         message: buildMessage(type, options),
-        title: shadowsBuiltin ? '覆盖内置项目类型？' : '确认覆盖吗？',
+        title: shadowsBuiltin ? '覆盖内置项目模板？' : '确认覆盖吗？',
         variant: 'question',
         destructive: true,
     });

@@ -190,7 +190,7 @@
   }
 
   async function handleCreate() {
-    if (!canConfirm) return;
+    if (!canConfirm || creating) return;
     (document.activeElement as HTMLElement)?.blur();
     creating = true;
 
@@ -274,7 +274,7 @@
       <Input
         bind:value={searchTerm}
         oninput={() => applySearch(searchTerm)}
-        placeholder="选择一个项目类型，或搜索…"
+        placeholder="选择一个项目模板，或搜索(支持拼音)…"
         class="rounded-xl pl-9 pr-9"
         disabled={isLoading}
       />
@@ -321,7 +321,7 @@
         >
           <IconMoodEmpty class="size-8 text-muted-foreground" />
           <div class="space-y-1">
-            <p class="text-sm text-foreground">没有匹配的项目类型</p>
+            <p class="text-sm text-foreground">没有匹配的项目模板</p>
             <p class="text-xs text-muted-foreground">试试其他关键词</p>
           </div>
           <Button

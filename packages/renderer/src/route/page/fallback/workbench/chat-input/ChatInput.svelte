@@ -5,11 +5,11 @@
   import {
     commandsStore,
     filterCommands,
-    type ChatCommand,
   } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { safeApi } from "$lib/utils/api";
   import { eventToCombo, formatCombo } from "$lib/utils/commands/keycode";
+  import type { ChatCommandBase as ChatCommand } from "@app/main/types";
   import {
     IconLoader2,
     IconPlayerStopFilled,
@@ -55,7 +55,7 @@
   let hasContent = $state(false);
   /** textarea 是否处于聚焦态：用于"未聚焦时的开始对话提示" */
   let isFocused = $state(false);
-  /** 命令过滤词：始终是首行，不是整段文本 */
+  /** 外援过滤词：始终是首行，不是整段文本 */
   let commandQuery = $state("");
 
   // 三菜单互斥：同一时刻最多展开一个（附件 / 工具 / 技能）
@@ -78,7 +78,7 @@
   let deleting = $derived(messageStore.isDeleting);
   let disabled = $derived(sending || reloading || deleting);
   let slashDisabled = $derived(disabled || !hasCommands);
-  let slashTitle = $derived(!hasCommands ? "当前项目类型未提供命令" : "命令");
+  let slashTitle = $derived(!hasCommands ? "当前项目模板未提供外援" : "外援");
   let canSend = $derived(hasContent && !disabled);
 
   /**
@@ -142,7 +142,7 @@
    *
    * 性能约束：
    * - 组合（IME）期间不调用，只由 compositionend 触发一次；
-   * - 命令只认首行，首字符不是 "/" 时立即返回，
+   * - 外援只认首行，首字符不是 "/" 时立即返回，
    *   避免对超长正文做换行扫描或整段切片；
    * - 首行出现空格，即认为已进入参数书写阶段：命令名至此结束，
    *   不再属于候选菜单的语义范围，直接关闭菜单。
@@ -495,7 +495,7 @@
         class="absolute bottom-full left-0 right-0 z-20 mb-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-lg"
         role="note"
       >
-        没有匹配的命令。继续输入以筛选，或按
+        没有匹配的外援。继续输入以筛选，或按
         <span class="font-mono text-foreground">Esc</span>
         关闭提示。
       </div>
@@ -504,9 +504,9 @@
         class="absolute bottom-full left-0 right-0 z-20 mb-2 rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-lg"
         role="note"
       >
-        当前项目未提供命令。以
+        当前项目未提供外援。以
         <span class="font-mono text-foreground">/</span>
-        开头的内容会被解释为命令，如不确定请勿以
+        开头的内容会被解释为呼叫外援，如不确定请勿以
         <span class="font-mono text-foreground">/</span>
         开头。
       </div>

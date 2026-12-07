@@ -55,7 +55,7 @@
       types = next;
     } catch (cause) {
       if (version !== loadVersion) return;
-      error = `加载项目类型失败：${toMessage(cause)}`;
+      error = `加载项目模板失败：${toMessage(cause)}`;
       log.error("[ProjectTypeSettings] load failed", cause);
     } finally {
       if (version === loadVersion) {
@@ -89,8 +89,8 @@
         />
         <Input
           bind:value={query}
-          placeholder="搜索项目类型…"
-          aria-label="搜索项目类型"
+          placeholder="搜索项目模板…"
+          aria-label="搜索项目模板"
           class="rounded-xl pl-9"
           disabled={loading}
         />
@@ -102,8 +102,8 @@
         size="icon"
         onclick={handleRefresh}
         disabled={loading || refreshing}
-        aria-label="刷新项目类型"
-        title="刷新项目类型"
+        aria-label="刷新项目模板"
+        title="刷新项目模板"
         class="shrink-0 rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground"
       >
         <IconRefresh class="size-4 {refreshing ? 'animate-spin' : ''}" />
@@ -122,14 +122,14 @@
           class="flex flex-col items-center justify-center gap-2 px-3 py-12 text-center"
         >
           <IconMoodEmpty class="size-8 text-muted-foreground" />
-          <p class="text-sm text-foreground">尚未安装任何项目类型</p>
+          <p class="text-sm text-foreground">尚未安装任何项目模板</p>
         </div>
       {:else if filtered.length === 0}
         <div
           class="flex flex-col items-center justify-center gap-2 px-3 py-12 text-center"
         >
           <IconMoodEmpty class="size-8 text-muted-foreground" />
-          <p class="text-sm text-foreground">没有匹配的项目类型</p>
+          <p class="text-sm text-foreground">没有匹配的项目模板</p>
           <p class="text-xs text-muted-foreground">换个关键词试试。</p>
         </div>
       {:else}

@@ -31,7 +31,7 @@
   const isBuiltin = $derived(type.system === true);
   const originLabel = $derived(isBuiltin ? "内置" : "我的");
   const originHint = $derived(
-    isBuiltin ? "内置项目类型：随应用提供" : "我的项目类型：由你安装",
+    isBuiltin ? "内置项目模板：随应用提供" : "我的项目模板：由你安装",
   );
 </script>
 

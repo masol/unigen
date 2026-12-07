@@ -1,10 +1,10 @@
 // packages/main/src/libs/tooldb/tools/context/reload.ts
 //
-// 重新加载由工作指南定义的 agent。
-// 在 agent 定义文件（工作指南 Markdown）修改之后调用，使最新内容生效。
+// 重新加载由办事流程定义的 agent。
+// 在 agent 定义文件（办事流程 Markdown）修改之后调用，使最新内容生效。
 //
 // notify_user 语义：
-// - 默认 true：成功刷新后通过 toast 通知用户“AI已加载最新工作指南”。
+// - 默认 true：成功刷新后通过 toast 通知用户“AI已加载最新办事流程”。
 // - 失败时不弹 toast（仅在成功路径调用 toast，失败异常向上抛出）。
 // - 设为 false 可静默刷新（无正当理由不建议关闭此选项）。
 
@@ -36,8 +36,8 @@ export const reloadAgentTool: ToolDefinition<
 > = {
     name: "reload_agent",
     description:
-        "重新加载由工作指南定义的 agent。在修改了 agent 定义文件（工作指南）之后调用，使最新内容生效。\n" +
-        "notify_user：默认 true，刷新成功后通知用户“AI已加载最新工作指南”；" +
+        "重新加载由办事流程定义的 agent。在修改了 agent 定义文件（办事流程）之后调用，使最新内容生效。\n" +
+        "notify_user：默认 true，刷新成功后通知用户“AI已加载最新办事流程”；" +
         "设为 false 可静默刷新（无正当理由不建议关闭此选项）。",
     inputSchema,
     execute: async ({ notify_user }) => {
@@ -51,12 +51,12 @@ export const reloadAgentTool: ToolDefinition<
         // 仅当显式传 false 时关闭。
         // from 为当前 agent 名称：本作用域下无法可靠获取，故省略。
         if (notify_user !== false) {
-            toast(ctx.prj, "success", "AI已加载最新工作指南");
+            toast(ctx.prj, "success", "AI已加载最新办事流程");
         }
 
-        // 通知客户端，工作指南已刷新。
+        // 通知客户端，办事流程已刷新。
         ctx.prj.notify('pac-updated', {});
 
-        return { ok: true, message: "AI已加载最新工作指南" };
+        return { ok: true, message: "AI已加载最新办事流程" };
     },
 };

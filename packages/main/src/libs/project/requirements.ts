@@ -408,7 +408,7 @@ export function checkProjectRequirements(
  *
  * 约定：
  *   - 明确写出「不影响项目打开」，避免用户误以为项目被拒绝；
- *   - `error` 级别额外提示可通过修改项目的「AI 工作指南」绕开相关能力；
+ *   - `error` 级别额外提示可通过修改项目的「AI 办事流程」绕开相关能力；
  *   - 每条记录包含：等级 · 名称 · 事实 ·（`anyOf` 的备选明细）· 影响 · 处理。
  */
 export function formatRequirementIssues(
@@ -446,7 +446,7 @@ export function formatRequirementIssues(
     if (hasError) {
         lines.push("");
         lines.push(
-            "> 若暂时无法补齐上述依赖，可修改项目内的「AI 工作指南」，绕开相关需求。",
+            "> 若暂时无法补齐上述依赖，可修改项目内的「AI 办事流程」，绕开相关需求。",
         );
     }
 

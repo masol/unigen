@@ -57,7 +57,7 @@ const EXPORT_AGENT: AgentIdentity = { id: 'export', name: '导出' };
 export async function runCmd(ctx: IRunnerContext): Promise<string> {
     const reporter = new CommandProgressReporter(ctx, {
         agent: EXPORT_AGENT,
-        title: '导出项目类型',
+        title: '导出项目模板',
     });
     reporter.start();
 
@@ -121,7 +121,7 @@ async function doExport(
     }
 
     // 包名决议前置：仅依赖 sourceDir / entry.json / args，先算好再统一上报。
-    // --type 是显式指定的"项目类型名"，优先级最高；目录名（无论默认 meta 还是
+    // --type 是显式指定的"项目模板名"，优先级最高；目录名（无论默认 meta 还是
     // 用户 --dir 指定的名字）一律不参与决议，缺失可用名字时回落 UUID。
     const typeArgRaw = args['type'];
     const explicitType =
@@ -136,7 +136,7 @@ async function doExport(
         [
             '**导出开始**',
             `- 源目录: \`${sourceDir}\``,
-            `- 处理模式: ${isDirectPacSource ? '目录内容视作 pac' : '完整项目类型'
+            `- 处理模式: ${isDirectPacSource ? '目录内容视作 pac' : '完整项目模板'
             }`,
             `- 包名: \`${packageId}\``,
             `- 附加导出: ${describeFlags(flags) || '无'}`,
