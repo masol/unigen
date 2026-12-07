@@ -7,9 +7,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const inputSchema = z.object({
     path: z
@@ -55,7 +55,9 @@ export const applyPatchTool: ToolDefinition<ApplyPatchInput, ApplyPatchOutput> =
     inputSchema,
     outputSchema,
     execute: async ({ path, patch, allow_partial }) => {
-        const absPath = resolveProjectWritePath(path);
+
+        const absPath = await resolveWritePathWithPermission(path);
+
         const original = await readFile(absPath, "utf8");
 
         const patches = parsePatch(patch) as unknown as Parameters<

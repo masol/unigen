@@ -3,9 +3,9 @@ import { lstat, rm } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const inputSchema = z.object({
     path: z
@@ -44,7 +44,7 @@ export const removeTool: ToolDefinition<RemoveInput, RemoveOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path, recursive }) => {
-        const target = resolveProjectWritePath(path);
+        const target = await resolveWritePathWithPermission(path);
         const stat = await lstat(target);
 
         const type: "file" | "directory" | "symlink" | "other" =

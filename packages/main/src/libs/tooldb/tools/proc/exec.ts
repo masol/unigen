@@ -4,6 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import { resolveCwd } from "../path-utils.js";
+import { requirePermission } from "../permit-util.js";
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const MAX_OUTPUT_CHARS = 200_000;
@@ -99,12 +100,25 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
         "例如 `./scripts/build.js`、`node_modules/.bin/tsc`；不带路径的命令名会走 PATH；" +
         "绝对路径仅在明确需要时使用。cwd 默认当前 项目目录。" +
         "默认不经过 shell，不支持管道/重定向/变量展开；需要 shell 语法时显式执行 `sh -c` 或 `bash -lc`。" +
+        "**需要「代码权限」（>= code）**：首次调用会向用户请求授权，获批后持久化到项目。" +
         "返回 success / exit_code / stdout / stderr / duration_ms / command / cwd / timed_out。",
     inputSchema,
     outputSchema,
     execute: async ({ command, args, cwd, timeout_ms, env }) => {
         const cwdAbs = resolveCwd(cwd);
         const commandPath = resolveCommand(command, cwdAbs);
+        const displayCommand = formatCommand(commandPath, args);
+
+        const allowed = await requirePermission(
+            "code",
+            `执行程序: ${displayCommand}`,
+        );
+        if (!allowed) {
+            throw new Error(
+                "用户拒绝授予「代码权限」，已取消命令执行。",
+            );
+        }
+
         const timeoutMs = timeout_ms ?? DEFAULT_TIMEOUT_MS;
         const startedAt = Date.now();
 
@@ -129,7 +143,7 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
                 stdout: limitOutput(result.stdout ?? ""),
                 stderr: limitOutput(result.stderr ?? ""),
                 duration_ms: Date.now() - startedAt,
-                command: formatCommand(commandPath, args),
+                command: displayCommand,
                 cwd: cwdAbs,
                 timed_out: result.timedOut === true,
             };
@@ -148,7 +162,7 @@ export const execTool: ToolDefinition<ExecInput, ExecOutput> = {
                 stdout: limitOutput(err.stdout ?? ""),
                 stderr: limitOutput(err.stderr ?? err.message),
                 duration_ms: Date.now() - startedAt,
-                command: formatCommand(commandPath, args),
+                command: displayCommand,
                 cwd: cwdAbs,
                 timed_out: err.timedOut === true,
             };

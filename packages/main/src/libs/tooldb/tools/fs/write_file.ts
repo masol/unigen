@@ -4,9 +4,9 @@ import { dirname } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const encodingSchema = z
     .enum(["utf-8", "base64"])
@@ -84,7 +84,7 @@ export const writeFileTool: ToolDefinition<
     inputSchema,
     outputSchema,
     execute: async ({ path, content, append, encoding }) => {
-        const absPath = resolveProjectWritePath(path);
+        const absPath = await resolveWritePathWithPermission(path);
         const data =
             encoding === "base64"
                 ? decodeBase64(content)

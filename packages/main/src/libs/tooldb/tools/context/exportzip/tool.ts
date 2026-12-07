@@ -4,6 +4,7 @@ import { getRunnerContext } from '$libs/project/controllers/runner.js';
 import Logger from 'electron-log/main.js';
 import { promises as fs } from 'node:fs';
 import type { ToolDefinition } from '../../../type.js';
+import { requirePermission } from '../../permit-util.js';
 import {
     installAgentInputSchema,
     type InstallAgentInput,
@@ -24,6 +25,17 @@ export const installAgentTool: ToolDefinition<
     inputSchema: installAgentInputSchema,
     execute: async ({ source_dir }) => {
         const ctx = getRunnerContext();
+
+        const allowed = await requirePermission(
+            'config',
+            `打包并安装 agent 项目模板（源目录: ${source_dir ?? 'agent-system'}）`,
+        );
+        if (!allowed) {
+            throw new Error(
+                '用户拒绝授予「配置权限」，已取消安装 agent 项目模板的安装。',
+            );
+        }
+
         const built = await buildAgentPackage(ctx.prj.path, source_dir);
 
         try {

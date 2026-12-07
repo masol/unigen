@@ -1,5 +1,13 @@
 <!-- 消息列表：虚拟滚动 + 自动跟随底部 + DOM 测量式 scrollspy + 比例兜底 + 底部居中"回到底部"按钮 -->
 <!-- 长消息快速导航：以"视口垂直中心（按钮所在位置）下方的消息"为锚点；边界可见时按钮自动渐隐 -->
+<!--
+  远程跳转关键约束（务必保留）：
+  - @humanspeak/svelte-virtual-chat 的 scrollToMessage 对"未渲染的目标消息"只会按
+    平均高度估算，且 smooth 动画在中途重排时会被打断 → 表现为"滚到半路停下"。
+  - 因此所有跨窗口跳转必须走 scrollToMessageSettled：先 instant 驱动 scrollTop
+    把目标区推进渲染窗口，等到目标真正进入 DOM，再做精确定位。
+  - 长距离跳转禁用 smooth，短距离（已渲染 / 同屏）才用 smooth。
+-->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import type { ChatMessage } from "$lib/store/local/chat.types";
@@ -34,26 +42,31 @@
    * 语义：**"视口垂直中心（浮动按钮所在位置）下方的那条消息"**。
    * 只有它是长消息（DOM 高度 > 一屏）时，才展示"跳顶部/跳底部"浮动按钮；
    * 保证"按下的按钮一定作用于它下方的那条消息"，不存在视觉和行为的错位。
-   *
-   * 相比"视口内占用高度最大的消息"：中心锚点是离散切换（只有中心点越过
-   * 某条消息边界才改变），两条高度接近的长消息之间夹一条短消息时
-   * 不会出现"来回抢占锚点"导致的按钮组闪烁。
    */
   let longMessageId = $state<string | undefined>(undefined);
 
   /**
    * 头/尾按钮可见性：true 表示"对应边界尚未进入视口"，需要展示按钮。
-   * 与 longMessageId 基于同一份 DOMRect 计算，保证整体语义一致。
    */
   let edgeTopVisible = $state(false);
   let edgeBottomVisible = $state(false);
 
   /**
-   * 边缘容差：消息头/尾部需要"明确"出画/入画才切换按钮可见性，
-   * 吸收 ±1px 临界滚动抖动。16px 是经过取舍的值（更小则易抖，更大则按钮
-   * 在"刚出画一点点"时过早出现，操作收益低）。
+   * 边缘容差：消息头/尾部需要"明确"出画/入画才切换按钮可见性。
    */
   const EDGE_EPSILON = 16;
+
+  /**
+   * scrollToMessageSettled 的等待上限（ms）。
+   *
+   * 虚拟列表把目标推进窗口后，需要 1~2 帧触发渲染 + 测量；
+   * 正常场景 100ms 内必然完成；此处留到 1500ms 只为兜底极端慢机器 / 超大
+   * 高度消息首次测量；超时后直接落到"估算 + instant 跳转"，绝不无限等待。
+   */
+  const SCROLL_SETTLE_TIMEOUT_MS = 1500;
+
+  /** settle 期间 requestAnimationFrame 轮询上限（60fps 下约 90 帧）。 */
+  const SCROLL_SETTLE_MAX_FRAMES = 90;
 
   // ── 比例兜底 activeId（DOM 测量不可用时使用）────────────
   let fallbackActiveId = $derived.by(() => {
@@ -88,14 +101,9 @@
 
   /**
    * 一次 DOM 扫描内计算三件事：
-   * 1) measuredActiveId：scrollspy（沿用原逻辑，不改变 minimap 现有高亮行为）
+   * 1) measuredActiveId：scrollspy
    * 2) longMessageId：中心锚点 = 视口垂直中心下方的消息
-   * 3) edgeTopVisible / edgeBottomVisible：该锚点消息的头/尾是否已入视口
-   *
-   * 关于"距离相等时优先下方那条"：
-   * - 遍历顺序是文档从上到下，`dist <= anchorDist` 让"后遇到的"覆盖
-   *   "先遇到的"。两条邻居消息夹在中心点两侧的对称间隙里时，
-   *   会选中下方那条——与"按钮下方即目标"的直觉一致。
+   * 3) edgeTopVisible / edgeBottomVisible：该锚点头/尾是否已入视口
    */
   function measureActiveId() {
     const wrapper = wrapperEl;
@@ -113,7 +121,7 @@
     let bestId: string | undefined;
     let bestTop = -Infinity;
 
-    // 中心锚点：距离视口垂直中心最近（含 0 距离 = 严格包含）的消息
+    // 中心锚点
     const centerY = viewRect.top + viewRect.height / 2;
     let anchorId: string | undefined;
     let anchorRect: DOMRect | null = null;
@@ -129,10 +137,6 @@
         }
       }
 
-      // 中心点到本条消息矩形的最短垂直距离
-      //   中心在消息上方  → dist = r.top - centerY
-      //   中心在消息下方  → dist = centerY - r.bottom
-      //   中心在消息内    → dist = 0
       const dist =
         centerY < r.top
           ? r.top - centerY
@@ -151,17 +155,13 @@
     if (bestId) measuredActiveId = bestId;
 
     if (viewRect.height > 0) {
-      // 只有"超过一屏"的消息才提供快速导航：短消息（含一行用户消息）
-      // 不会出现按钮，杜绝临界抖动下的按钮闪现。
       if (
         anchorId &&
         anchorRect &&
         anchorRect.height > viewRect.height * 1.02
       ) {
         longMessageId = anchorId;
-        // 消息头已滑出视口顶部 >= EPSILON → 需要"跳顶部"
         edgeTopVisible = anchorRect.top < viewRect.top - EDGE_EPSILON;
-        // 消息尾已滑出视口底部 >= EPSILON → 需要"跳底部"
         edgeBottomVisible = anchorRect.bottom > viewRect.bottom + EDGE_EPSILON;
       } else {
         longMessageId = undefined;
@@ -236,24 +236,141 @@
     return totalHeight > viewportHeight * 1.05;
   });
 
+  // ── 虚拟列表滚动辅助 ─────────────────────────────────
+
+  /** 获取内层滚动容器（库把 overflow-y 放在 .chat-scroll 上）。 */
+  function getViewport(): HTMLElement | null {
+    if (!wrapperEl) return null;
+    return wrapperEl.querySelector(".chat-scroll") as HTMLElement | null;
+  }
+
+  /** 目标消息是否已在 DOM 中渲染（虚拟窗口内）。 */
+  function isMessageRendered(id: string): HTMLElement | null {
+    const viewport = getViewport();
+    if (!viewport) return null;
+    const safeId =
+      typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id;
+    return viewport.querySelector(
+      `[data-message-id="${safeId}"]`,
+    ) as HTMLElement | null;
+  }
+
   /**
-   * 从 minimap 跳转到指定消息。
+   * 用估算位置把目标推进（或接近）渲染窗口。
    *
-   * 运行期间用 `smooth: false` instant 定位，避免流式重排打断动画；
-   * 非运行状态用 `smooth: true` 更顺滑。同时主动脱离 follow-bottom，
-   * 避免落点距底 <= 48px 时被后续更新拉回。
+   * 之所以不用 chat.scrollToMessage 做这一步：
+   * 库对未渲染消息只会"一算即跳"，随后对账时又被重排吞掉，
+   * 表现为"滚到一半停下"。我们直接操作 scrollTop 给它一个新的
+   * 起始窗口位置，让库基于新窗口重新渲染 & 测量。
    */
-  function scrollToMessage(id: string) {
+  function nudgeViewportToRatio(id: string) {
+    const viewport = getViewport();
+    const msgs = messageStore.messages;
+    if (!viewport || msgs.length === 0) return;
+
+    const idx = msgs.findIndex((m) => m.id === id);
+    if (idx < 0) return;
+
+    const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (maxTop === 0) return;
+
+    // 用消息数组比例做起点估算；高度按整段平均，仅用于"推进窗口"。
+    const ratio = msgs.length > 1 ? idx / (msgs.length - 1) : 0;
+    const target = Math.max(0, Math.min(maxTop, ratio * maxTop));
+
+    // instant 跳转：不驱动动画，避免与虚拟窗口重排互相干扰
+    viewport.scrollTo({ top: target, behavior: "auto" });
+  }
+
+  /** 等待某一帧（rAF）。 */
+  function nextFrame(): Promise<void> {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame === "undefined") {
+        resolve();
+        return;
+      }
+      requestAnimationFrame(() => resolve());
+    });
+  }
+
+  /**
+   * 确保目标消息被渲染进 DOM，完成后 resolve 其 DOM 元素；超时则返回 null。
+   *
+   * 算法：
+   * 1) 若目标已渲染 → 直接返回；
+   * 2) nudgeViewportToRatio 推进窗口 → 等待 1 帧；
+   * 3) 每帧复查目标是否已出现，最多 SCROLL_SETTLE_MAX_FRAMES 帧 / 或超时。
+   * 4) 若仍未出现（极少见，比如目标数据被外部删除），再补 nudge 一次。
+   *
+   * 关键：整个过程不使用 smooth，不做 scrollToMessage，
+   * 完全依靠"起窗口 + 等待渲染"，从原理上不会出现"滚半路停下"。
+   */
+  async function ensureMessageRendered(
+    id: string,
+  ): Promise<HTMLElement | null> {
+    const existing = isMessageRendered(id);
+    if (existing) return existing;
+
+    nudgeViewportToRatio(id);
+    await nextFrame();
+
+    const start = Date.now();
+    for (let i = 0; i < SCROLL_SETTLE_MAX_FRAMES; i++) {
+      await nextFrame();
+      const el = isMessageRendered(id);
+      if (el) return el;
+      if (Date.now() - start > SCROLL_SETTLE_TIMEOUT_MS) break;
+    }
+
+    // 兜底：再 nudged 一次，给一次最新窗口机会
+    nudgeViewportToRatio(id);
+    await nextFrame();
+    return isMessageRendered(id);
+  }
+
+  /**
+   * 安全滚动到指定消息。
+   *
+   * 语义：
+   * - 目标已渲染：正常走 `chat.scrollToMessage`，短距离可直接 smooth；
+   * - 目标未渲染：先 ensureMessageRendered，再 `chat.scrollToMessage` 精确定位；
+   * - 始终 force `smooth: false` 当目标原本不在窗口内（长距离），
+   *   规避库的平滑动画在中途重排时被打断。
+   */
+  async function scrollToMessageSettled(
+    id: string,
+    opts: { smooth?: boolean } = {},
+  ) {
     if (!chat) return;
-    following = false;
-    const smooth = !messageStore.isLoading;
+    const wasRendered = isMessageRendered(id) !== null;
+
+    if (!wasRendered) {
+      const el = await ensureMessageRendered(id);
+      if (!el) {
+        // 目标彻底不可达（例如被删除）：不做假滑动，直接返回
+        return;
+      }
+    }
+
+    const smooth = wasRendered && opts.smooth !== false;
     chat.scrollToMessage(id, { smooth });
   }
 
   /**
-   * 滚动到对话列表最底部。
+   * 从 minimap 跳转到指定消息。
    *
-   * 公开导出以供 Workbench 的全局快捷键调用（"回到底部"）。
+   * 运行期间：不管距离远近都 instant（smooth 会被流式重排打断）；
+   * 非运行期间：由 scrollToMessageSettled 决定——已渲染才 smooth。
+   * 主动脱离 follow-bottom，避免落点距底 <= 48px 时被后续更新拉回。
+   */
+  function scrollToMessage(id: string) {
+    if (!chat) return;
+    following = false;
+    void scrollToMessageSettled(id);
+  }
+
+  /**
+   * 滚动到对话列表最底部。供 Workbench 全局快捷键调用。
    */
   export function jumpToBottom() {
     following = true;
@@ -262,30 +379,29 @@
   }
 
   /**
-   * 跳转到当前锚点消息（按钮下方那条）的顶部 / 底部。
+   * 跳转到当前锚点消息的顶部 / 底部。
    *
-   * 为什么直接操作 viewport.scrollTo：
-   * - 库的 `scrollToMessage` 只支持"对齐 item 顶部"，无法对齐 item 底部；
-   * - 一次性原生滚动不持续驱动，不会破坏虚拟库内部状态；
-   * - 终点通过 `scrollHeight - clientHeight` clamp，原生滚动天然防越界。
+   * 关键改动：目标若未渲染，先用 ensureMessageRendered 把它带进 DOM，
+   * 再按矩形精确对齐；确保"长消息快速导航"不会因虚拟窗口而停在半路。
    *
-   * 运行期间 `behavior: 'auto'`（instant），避免被 follow-bottom / 重排吞掉；
-   * 非运行期间 `'smooth'`。
+   * 行为与 smooth 策略：
+   * - 目标原先未渲染 → instant（长距离）；
+   * - 目标原先已渲染 → 运行中用 instant，非运行中用 smooth。
    *
-   * 点击即主动导航 → 显式 `following = false`，保持与 scrollToMessage 一致语义。
+   * 点击即主动导航 → 显式 following = false。
    */
-  function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
-    const wrapper = wrapperEl;
-    if (!wrapper) return;
-    const viewport = wrapper.querySelector(
-      ".chat-scroll",
-    ) as HTMLElement | null;
+  async function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
+    const wasRendered = isMessageRendered(id) !== null;
+
+    // 未渲染：先把它推进窗口（不驱动动画，不会中途打断）
+    if (!wasRendered) {
+      const el = await ensureMessageRendered(id);
+      if (!el) return;
+    }
+
+    const viewport = getViewport();
     if (!viewport) return;
-    const safeId =
-      typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id;
-    const node = viewport.querySelector(
-      `[data-message-id="${safeId}"]`,
-    ) as HTMLElement | null;
+    const node = isMessageRendered(id);
     if (!node) return;
 
     following = false;
@@ -301,34 +417,30 @@
     const target = currentTop + delta;
     const maxTop = viewport.scrollHeight - viewport.clientHeight;
 
+    const smooth = wasRendered && !messageStore.isLoading ? "smooth" : "auto";
+
     viewport.scrollTo({
       top: Math.max(0, Math.min(target, maxTop)),
-      behavior: messageStore.isLoading ? "auto" : "smooth",
+      behavior: smooth,
     });
   }
 
   /**
-   * 公开导出的滚动入口。
-   *
-   * 语义与左右浮动按钮完全一致：仅当"当前中心锚点消息是长消息"时才生效，
-   * 否则静默 noop——此时按钮本身不出现，用户不应期待任何动作。
-   * 短路时不抛错，避免在无长消息场景下污染调用方（Workbench 全局快捷键）。
+   * 公开导出的滚动入口。语义与左右浮动按钮完全一致：
+   * 仅当"当前中心锚点消息是长消息"时才生效，否则静默 noop。
    */
   export function scrollActiveTop(): void {
     if (!longMessageId) return;
-    scrollToMessageEdge(longMessageId, "top");
+    void scrollToMessageEdge(longMessageId, "top");
   }
 
   export function scrollActiveBottom(): void {
     if (!longMessageId) return;
-    scrollToMessageEdge(longMessageId, "bottom");
+    void scrollToMessageEdge(longMessageId, "bottom");
   }
 
   /**
    * 解析"当前视口中最相关的消息"。
-   *
-   * 优先 DOM scrollspy 结果（`measuredActiveId`），不可用时回退比例估算
-   * （`fallbackActiveId`）。两者都与 minimap 使用同一 activeId，语义一致。
    */
   function resolveActiveMessage(): ChatMessage | undefined {
     const id = measuredActiveId ?? fallbackActiveId;
@@ -338,10 +450,6 @@
 
   /**
    * 复制"当前活动消息"的正文。
-   *
-   * 与 `AssistantMessage.copy` / `UserMessage.copy` 行为一致：只复制正文，
-   * 不含时间戳 / trace / 文件清单。空白内容视为不可复制，返回 false 由调用
-   * 方决定提示方式（Workbench 走 toast.warning）。
    */
   export async function copyActiveMessage(): Promise<boolean> {
     const msg = resolveActiveMessage();
@@ -353,11 +461,7 @@
   }
 
   /**
-   * 复制"当前活动消息"的完整 transcript（含 trace 历史 / 时间 / usage）。
-   *
-   * 复用 `$lib/store/local/msg/transcript.ts#buildMessageTranscript`，
-   * 与 `AssistantMessage.copyAll` 输出格式完全一致，确保无论走按钮还是
-   * 快捷键，粘贴出去的内容都相同。
+   * 复制"当前活动消息"的完整 transcript。
    */
   export async function copyActiveAll(): Promise<boolean> {
     const msg = resolveActiveMessage();
@@ -444,8 +548,6 @@
     长消息快速导航：
     - 仅当"中心锚点消息高度超过一屏"时出现（短消息绝不出现）；
     - 位置固定在视口左侧中部，与锚点消息的滚动位置无关 → 永不错位；
-    - 每个按钮包一层透明 div 以承载 fade 过渡（Svelte 5 推荐原生元素承担 transition）；
-    - 容器 use:autoAnimate：一个按钮淡出后，剩余按钮自动平滑补位。
   -->
   {#if longMessageId}
     {@const scrollId = longMessageId}
@@ -460,7 +562,7 @@
           <Button
             variant="secondary"
             size="icon"
-            onclick={() => scrollToMessageEdge(scrollId, "top")}
+            onclick={() => void scrollToMessageEdge(scrollId, "top")}
             class="pointer-events-auto size-8 rounded-full border border-border/50 opacity-10 shadow-lg backdrop-blur-sm transition-all duration-200 hover:-translate-y-0.5 hover:opacity-100 hover:shadow-xl focus-visible:opacity-100 active:translate-y-0 active:scale-95 dark:opacity-30 dark:hover:opacity-100 dark:focus-visible:opacity-100"
             aria-label="跳到本消息顶部"
             title="跳到本消息顶部"
@@ -475,7 +577,7 @@
           <Button
             variant="secondary"
             size="icon"
-            onclick={() => scrollToMessageEdge(scrollId, "bottom")}
+            onclick={() => void scrollToMessageEdge(scrollId, "bottom")}
             class="pointer-events-auto size-8 rounded-full border border-border/50 opacity-10 shadow-lg backdrop-blur-sm transition-all duration-200 hover:translate-y-0.5 hover:opacity-100 hover:shadow-xl focus-visible:opacity-100 active:translate-y-0 active:scale-95 dark:opacity-30 dark:hover:opacity-100 dark:focus-visible:opacity-100"
             aria-label="跳到本消息底部"
             title="跳到本消息底部"

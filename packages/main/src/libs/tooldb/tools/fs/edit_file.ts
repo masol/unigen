@@ -3,9 +3,9 @@ import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const replacementSchema = z.object({
     old_text: z
@@ -77,7 +77,8 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path, replacements }) => {
-        const absPath = resolveProjectWritePath(path);
+        const absPath = await resolveWritePathWithPermission(path);
+
         const original = await readFile(absPath, "utf8");
 
         const edits: Edit[] = [];
