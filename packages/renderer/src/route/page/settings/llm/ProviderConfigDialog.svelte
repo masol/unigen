@@ -12,7 +12,7 @@
   import { Label } from "$lib/components/ui/label";
   import * as Tooltip from "$lib/components/ui/tooltip";
   import type { DialogComponentProps } from "$lib/types/dialog";
-  import { api } from "$lib/utils/api";
+  import { safeApi } from "$lib/utils/api";
   import {
     allProtocols,
     type ProviderConfig,
@@ -70,7 +70,7 @@
   const websiteUrl = $derived(findPresetByBaseUrl(baseUrl)?.website ?? "");
 
   async function openExternal(url: string) {
-    await api().system.openExternal({ url });
+    await safeApi().system.openExternal({ url });
   }
 
   interface HeaderEntry {
@@ -135,6 +135,23 @@
     if (preset.apiKey) apiKey = preset.apiKey;
   }
 
+  /** 提供商名称中禁止出现的片段 */
+  const INVALID_PROVIDER_ID_TOKENS = ["::", "/"] as const;
+
+  const invalidProviderIdError = $derived.by(() => {
+    const trimmed = providerId.trim();
+    if (!trimmed) return "";
+
+    const invalidTokens = INVALID_PROVIDER_ID_TOKENS.filter((token) =>
+      trimmed.includes(token),
+    );
+    if (invalidTokens.length === 0) return "";
+
+    return `提供商名称不能包含${invalidTokens
+      .map((token) => `“${token}”`)
+      .join("、")}，请修改名称。`;
+  });
+
   /** 目前 providerId 是否与其他 Provider 冲突（编辑模式下调用方已剔除自己） */
   const duplicateIdError = $derived.by(() => {
     const trimmed = providerId.trim();
@@ -145,10 +162,13 @@
     return "";
   });
 
+  /** 名称侧统一错误：非法字符优先于重名 */
+  const providerIdError = $derived(invalidProviderIdError || duplicateIdError);
+
   const isValid = $derived(
     providerId.trim().length > 0 &&
       baseUrl.trim().length > 0 &&
-      duplicateIdError === "",
+      providerIdError === "",
   );
 
   function handleOpenWebsite() {
@@ -156,11 +176,45 @@
   }
 
   async function handleSubmit() {
-    if (!isValid || isSubmitting) return;
+    if (isSubmitting) return;
 
-    if (duplicateIdError) {
-      toast.error(duplicateIdError);
+    const trimmedProviderId = providerId.trim();
+    if (!trimmedProviderId) {
+      toast.error("提供商名称必须填写。");
       document.getElementById("dlg-provider-id")?.focus();
+      return;
+    }
+
+    if (providerIdError) {
+      toast.error(providerIdError);
+      document.getElementById("dlg-provider-id")?.focus();
+      return;
+    }
+
+    const trimmedBaseUrl = baseUrl.trim();
+    if (!trimmedBaseUrl) {
+      toast.error("服务端点必须填写。");
+      document.getElementById("dlg-base-url")?.focus();
+      return;
+    }
+
+    if (!isURL(trimmedBaseUrl, { protocols: ["http", "https", "ws", "wss"] })) {
+      toast.error("服务端点必须是有效的URL。");
+      document.getElementById("dlg-base-url")?.focus();
+      return;
+    }
+
+    const trimmedProxyUrl = proxyUrl.trim();
+    if (
+      trimmedProxyUrl.length > 0 &&
+      !isURL(trimmedProxyUrl, {
+        protocols: ["http", "https", "socks5", "socks4"],
+      })
+    ) {
+      toast.error(
+        `如果设置代理，必须是一个合法的URL(支持协议"http", "https", "socks5", "socks4")`,
+      );
+      document.getElementById("dlg-proxy-url")?.focus();
       return;
     }
 
@@ -172,31 +226,13 @@
         const k = entry.key.trim();
         if (k) headers[k] = entry.value;
       }
-      let msg = "";
-      if (baseUrl.trim().length === 0) msg = "服务端点必须填写。";
-      else if (!isURL(baseUrl, { protocols: ["http", "https", "ws", "wss"] }))
-        msg = "服务端点必须是有效的URL。";
-      if (msg) {
-        toast.error(msg);
-        document.getElementById("dlg-base-url")?.focus();
-        return;
-      }
-      if (
-        proxyUrl.trim().length > 0 &&
-        !isURL(proxyUrl, { protocols: ["http", "https", "socks5", "socks4"] })
-      ) {
-        toast.error(
-          `如果设置代理，必须是一个合法的URL(支持协议"http", "https", "socks5", "socks4")`,
-        );
-        document.getElementById("dlg-proxy-url")?.focus();
-        return;
-      }
+
       const result: ProviderConfig = {
-        id: providerId.trim(),
+        id: trimmedProviderId,
         protocol,
-        baseUrl: baseUrl.trim(),
+        baseUrl: trimmedBaseUrl,
         apiKey: apiKey.trim() || undefined,
-        proxyUrl: proxyUrl.trim() || undefined,
+        proxyUrl: trimmedProxyUrl || undefined,
         maxConn,
         headers: Object.keys(headers).length > 0 ? headers : undefined,
       };
@@ -240,12 +276,13 @@
       />
       <!-- 错误区预留空间：防止对话框高度抖动 -->
       <div class="min-h-5">
-        {#if duplicateIdError}
+        {#if providerIdError}
           <p
             id="dlg-provider-id-err"
             class="animate-fade-in text-xs text-destructive"
+            role="alert"
           >
-            {duplicateIdError}
+            {providerIdError}
           </p>
         {/if}
       </div>
@@ -273,9 +310,9 @@
                   </button>
                 {/snippet}
               </Tooltip.Trigger>
-              <Tooltip.Content class="z-300"
-                >前往官网申请 API 密钥</Tooltip.Content
-              >
+              <Tooltip.Content class="z-300">
+                前往官网申请 API 密钥
+              </Tooltip.Content>
             </Tooltip.Root>
           </Tooltip.Provider>
         {/if}
