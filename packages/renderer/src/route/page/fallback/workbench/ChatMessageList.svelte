@@ -3,10 +3,12 @@
 <!--
   远程跳转关键约束（务必保留）：
   - @humanspeak/svelte-virtual-chat 的 scrollToMessage 对"未渲染的目标消息"只会按
-    平均高度估算，且 smooth 动画在中途重排时会被打断 → 表现为"滚到半路停下"。
+    平均高度估算；即便目标已被推进 DOM，其高度也要等 ResizeObserver 回填缓存后
+    才准确 → 首次调用可能把目标对到"中部"。
   - 因此所有跨窗口跳转必须走 scrollToMessageSettled：先 instant 驱动 scrollTop
-    把目标区推进渲染窗口，等到目标真正进入 DOM，再做精确定位。
-  - 长距离跳转禁用 smooth，短距离（已渲染 / 同屏）才用 smooth。
+    把目标推进渲染窗口 → 等到目标 DOM 高度在连续两帧内稳定 → 用 getBoundingClientRect
+    + viewport.scrollTo 自己精确定位。全程不使用 chat.scrollToMessage。
+  - 不保留 smooth，长距离/短距离一律 instant —— 到位优先于动画。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -40,33 +42,34 @@
    * 中心锚点消息 id。
    *
    * 语义：**"视口垂直中心（浮动按钮所在位置）下方的那条消息"**。
-   * 只有它是长消息（DOM 高度 > 一屏）时，才展示"跳顶部/跳底部"浮动按钮；
-   * 保证"按下的按钮一定作用于它下方的那条消息"，不存在视觉和行为的错位。
+   * 只有它是长消息（DOM 高度 > 一屏）时，才展示"跳顶部/跳底部"浮动按钮。
    */
   let longMessageId = $state<string | undefined>(undefined);
 
-  /**
-   * 头/尾按钮可见性：true 表示"对应边界尚未进入视口"，需要展示按钮。
-   */
+  /** 头/尾按钮可见性：true 表示"对应边界尚未进入视口"，需要展示按钮。 */
   let edgeTopVisible = $state(false);
   let edgeBottomVisible = $state(false);
 
-  /**
-   * 边缘容差：消息头/尾部需要"明确"出画/入画才切换按钮可见性。
-   */
+  /** 边缘容差：消息头/尾部需要"明确"出画/入画才切换按钮可见性。 */
   const EDGE_EPSILON = 16;
 
   /**
    * scrollToMessageSettled 的等待上限（ms）。
    *
-   * 虚拟列表把目标推进窗口后，需要 1~2 帧触发渲染 + 测量；
-   * 正常场景 100ms 内必然完成；此处留到 1500ms 只为兜底极端慢机器 / 超大
-   * 高度消息首次测量；超时后直接落到"估算 + instant 跳转"，绝不无限等待。
+   * 因为要做"等高度稳定"的两帧判定，耗时略高于单纯等渲染，
+   * 但正常场景仍 <= 200ms；此处上限用于兜底极端慢机器。
    */
-  const SCROLL_SETTLE_TIMEOUT_MS = 1500;
+  const SCROLL_SETTLE_TIMEOUT_MS = 2000;
 
-  /** settle 期间 requestAnimationFrame 轮询上限（60fps 下约 90 帧）。 */
-  const SCROLL_SETTLE_MAX_FRAMES = 90;
+  /** settle 期间 rAF 轮询上限（60fps 下约 120 帧）。 */
+  const SCROLL_SETTLE_MAX_FRAMES = 120;
+
+  /**
+   * "高度稳定"判定所需连续相等帧数。
+   * 2 帧足够：lib 内部 ResizeObserver 一帧后回填缓存，第二帧顶上来时
+   * 我们按 DOMRect 测量已能拿到正确高度；若极端情况仍在变，会继续等。
+   */
+  const HEIGHT_STABLE_FRAMES = 2;
 
   // ── 比例兜底 activeId（DOM 测量不可用时使用）────────────
   let fallbackActiveId = $derived.by(() => {
@@ -117,11 +120,9 @@
     const nodes = viewport.querySelectorAll<HTMLElement>("[data-message-id]");
     if (nodes.length === 0) return;
 
-    // scrollspy（保持原语义：视口内可见且 top 最大的节点）
     let bestId: string | undefined;
     let bestTop = -Infinity;
 
-    // 中心锚点
     const centerY = viewRect.top + viewRect.height / 2;
     let anchorId: string | undefined;
     let anchorRect: DOMRect | null = null;
@@ -144,7 +145,6 @@
             ? centerY - r.bottom
             : 0;
 
-      // <=：距离相同时让"后遍历到的（下方那条）"胜出
       if (dist <= anchorDist) {
         anchorDist = dist;
         anchorId = node.dataset.messageId;
@@ -258,10 +258,9 @@
   /**
    * 用估算位置把目标推进（或接近）渲染窗口。
    *
-   * 之所以不用 chat.scrollToMessage 做这一步：
-   * 库对未渲染消息只会"一算即跳"，随后对账时又被重排吞掉，
-   * 表现为"滚到一半停下"。我们直接操作 scrollTop 给它一个新的
-   * 起始窗口位置，让库基于新窗口重新渲染 & 测量。
+   * 之所以不用 chat.scrollToMessage 做这一步：库对未渲染消息只会"一算即跳"，
+   * 对已渲染消息也可能基于"高度未测量完"的估算值去对位——都会导致
+   * 我们看到的"停在中部 / 不到位"。
    */
   function nudgeViewportToRatio(id: string) {
     const viewport = getViewport();
@@ -274,15 +273,12 @@
     const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
     if (maxTop === 0) return;
 
-    // 用消息数组比例做起点估算；高度按整段平均，仅用于"推进窗口"。
     const ratio = msgs.length > 1 ? idx / (msgs.length - 1) : 0;
     const target = Math.max(0, Math.min(maxTop, ratio * maxTop));
 
-    // instant 跳转：不驱动动画，避免与虚拟窗口重排互相干扰
     viewport.scrollTo({ top: target, behavior: "auto" });
   }
 
-  /** 等待某一帧（rAF）。 */
   function nextFrame(): Promise<void> {
     return new Promise((resolve) => {
       if (typeof requestAnimationFrame === "undefined") {
@@ -294,74 +290,103 @@
   }
 
   /**
-   * 确保目标消息被渲染进 DOM，完成后 resolve 其 DOM 元素；超时则返回 null。
+   * 等到目标 DOM 高度在连续若干帧内稳定，才认为"库已完成测量"。
    *
-   * 算法：
-   * 1) 若目标已渲染 → 直接返回；
-   * 2) nudgeViewportToRatio 推进窗口 → 等待 1 帧；
-   * 3) 每帧复查目标是否已出现，最多 SCROLL_SETTLE_MAX_FRAMES 帧 / 或超时。
-   * 4) 若仍未出现（极少见，比如目标数据被外部删除），再补 nudge 一次。
+   * 为什么需要：
+   * 首帧目标出现时，它的高度往往是"礼貌值"（既不是 0，也不是最终高度），
+   * lib 内部 ResizeObserver 一帧后才回填缓存；此窗口期内的任何
+   * scrollTo 都不会基于最终高度，会落在错误位置。
    *
-   * 关键：整个过程不使用 smooth，不做 scrollToMessage，
-   * 完全依靠"起窗口 + 等待渲染"，从原理上不会出现"滚半路停下"。
+   * 返回 null 表示超时仍未稳定；调用方仍可强制对齐（用当前测得高度）。
    */
-  async function ensureMessageRendered(
-    id: string,
-  ): Promise<HTMLElement | null> {
-    const existing = isMessageRendered(id);
-    if (existing) return existing;
-
-    nudgeViewportToRatio(id);
-    await nextFrame();
-
+  async function waitHeightStable(id: string): Promise<HTMLElement | null> {
     const start = Date.now();
+    let lastHeight = -1;
+    let stableCount = 0;
+
     for (let i = 0; i < SCROLL_SETTLE_MAX_FRAMES; i++) {
       await nextFrame();
       const el = isMessageRendered(id);
-      if (el) return el;
-      if (Date.now() - start > SCROLL_SETTLE_TIMEOUT_MS) break;
+      if (!el) {
+        // 期间被新推送消息挤出窗口 → 重新 nudge 一次
+        nudgeViewportToRatio(id);
+        lastHeight = -1;
+        stableCount = 0;
+        continue;
+      }
+      const h = el.getBoundingClientRect().height;
+      if (h > 0 && Math.abs(h - lastHeight) < 0.5) {
+        stableCount += 1;
+        if (stableCount >= HEIGHT_STABLE_FRAMES) return el;
+      } else {
+        stableCount = 0;
+      }
+      lastHeight = h;
+      if (Date.now() - start > SCROLL_SETTLE_TIMEOUT_MS) return el;
     }
-
-    // 兜底：再 nudged 一次，给一次最新窗口机会
-    nudgeViewportToRatio(id);
-    await nextFrame();
     return isMessageRendered(id);
   }
 
   /**
-   * 安全滚动到指定消息。
-   *
-   * 语义：
-   * - 目标已渲染：正常走 `chat.scrollToMessage`，短距离可直接 smooth；
-   * - 目标未渲染：先 ensureMessageRendered，再 `chat.scrollToMessage` 精确定位；
-   * - 始终 force `smooth: false` 当目标原本不在窗口内（长距离），
-   *   规避库的平滑动画在中途重排时被打断。
+   * 确保目标消息已渲染 + 高度稳定，返回其 DOM 元素；不可达则 null。
    */
-  async function scrollToMessageSettled(
-    id: string,
-    opts: { smooth?: boolean } = {},
-  ) {
-    if (!chat) return;
-    const wasRendered = isMessageRendered(id) !== null;
-
-    if (!wasRendered) {
-      const el = await ensureMessageRendered(id);
-      if (!el) {
-        // 目标彻底不可达（例如被删除）：不做假滑动，直接返回
-        return;
-      }
+  async function ensureMessageReady(id: string): Promise<HTMLElement | null> {
+    const existing = isMessageRendered(id);
+    if (!existing) {
+      nudgeViewportToRatio(id);
+      await nextFrame();
     }
-
-    const smooth = wasRendered && opts.smooth !== false;
-    chat.scrollToMessage(id, { smooth });
+    return waitHeightStable(id);
   }
 
   /**
-   * 从 minimap 跳转到指定消息。
+   * 精确定位到目标的顶部（与 scrollToMessageEdge 同构）。
    *
-   * 运行期间：不管距离远近都 instant（smooth 会被流式重排打断）；
-   * 非运行期间：由 scrollToMessageSettled 决定——已渲染才 smooth。
-   * 主动脱离 follow-bottom，避免落点距底 <= 48px 时被后续更新拉回。
+   * 这段逻辑是本文件"滚动到位"的唯一依据：
+   * - 用 DOMRect 差算目标偏移（不再经过库的估算）；
+   * - scrollTop = currentTop + (nodeRect.top - viewRect.top)，天然对顶；
+   * - 用 scrollHeight - clientHeight 做 clamp，原生防越界。
+   *
+   * 一律 instant：本需求明确"到位优先，不保留 smooth"。
+   */
+  function alignMessageTop(id: string): boolean {
+    const viewport = getViewport();
+    const node = isMessageRendered(id);
+    if (!viewport || !node) return false;
+
+    const nodeRect = node.getBoundingClientRect();
+    const viewRect = viewport.getBoundingClientRect();
+    const currentTop = viewport.scrollTop;
+    const target = currentTop + (nodeRect.top - viewRect.top);
+    const maxTop = viewport.scrollHeight - viewport.clientHeight;
+
+    viewport.scrollTo({
+      top: Math.max(0, Math.min(target, maxTop)),
+      behavior: "auto",
+    });
+    return true;
+  }
+
+  /**
+   * 安全跳转到指定消息：确保渲染 + 高度稳定后，精确对顶。
+   *
+   * 关键改动（相对"先 nudge 再 chat.scrollToMessage"的旧逻辑）：
+   * - 不再使用 chat.scrollToMessage —— 该函数在目标首帧未量好高度时
+   *   会把消息对到中部，导致"一次点击不到位，二次才到位"。
+   * - 现在 complete 依赖 DOMRect：节点已存在 + 高度稳定 → 对顶必然准确。
+   * - 全程 instant，无中途被打断风险。
+   */
+  async function scrollToMessageSettled(id: string) {
+    const el = await ensureMessageReady(id);
+    if (!el) return; // 目标彻底不可达（例如被外部删除）
+
+    // 落位后一帧再对齐：等 lib 框架内的边界收敛，避免偶发 ±1px 抖动。
+    await nextFrame();
+    alignMessageTop(id);
+  }
+
+  /**
+   * 从 minimap 跳转到指定消息。主动脱离 follow-bottom。
    */
   function scrollToMessage(id: string) {
     if (!chat) return;
@@ -381,26 +406,18 @@
   /**
    * 跳转到当前锚点消息的顶部 / 底部。
    *
-   * 关键改动：目标若未渲染，先用 ensureMessageRendered 把它带进 DOM，
-   * 再按矩形精确对齐；确保"长消息快速导航"不会因虚拟窗口而停在半路。
-   *
-   * 行为与 smooth 策略：
-   * - 目标原先未渲染 → instant（长距离）；
-   * - 目标原先已渲染 → 运行中用 instant，非运行中用 smooth。
-   *
-   * 点击即主动导航 → 显式 following = false。
+   * 与 scrollToMessageSettled 一致的步骤：
+   * - 目标未渲染 → 先 ensureMessageReady；
+   * - 目标已渲染但高度可能未稳 → 同样走 ensureMessageReady（同一函数，
+   *   内部若已渲染则直接进入 waitHeightStable，代价是两帧等待）。
    */
   async function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
-    const wasRendered = isMessageRendered(id) !== null;
-
-    // 未渲染：先把它推进窗口（不驱动动画，不会中途打断）
-    if (!wasRendered) {
-      const el = await ensureMessageRendered(id);
-      if (!el) return;
-    }
+    const el = await ensureMessageReady(id);
+    if (!el) return;
 
     const viewport = getViewport();
     if (!viewport) return;
+
     const node = isMessageRendered(id);
     if (!node) return;
 
@@ -417,17 +434,14 @@
     const target = currentTop + delta;
     const maxTop = viewport.scrollHeight - viewport.clientHeight;
 
-    const smooth = wasRendered && !messageStore.isLoading ? "smooth" : "auto";
-
     viewport.scrollTo({
       top: Math.max(0, Math.min(target, maxTop)),
-      behavior: smooth,
+      behavior: "auto",
     });
   }
 
   /**
-   * 公开导出的滚动入口。语义与左右浮动按钮完全一致：
-   * 仅当"当前中心锚点消息是长消息"时才生效，否则静默 noop。
+   * 公开导出的滚动入口。仅当"当前中心锚点消息是长消息"时才生效。
    */
   export function scrollActiveTop(): void {
     if (!longMessageId) return;
@@ -544,11 +558,6 @@
 
   <MessageMinimap visible={showMinimap} {activeId} onSelect={scrollToMessage} />
 
-  <!--
-    长消息快速导航：
-    - 仅当"中心锚点消息高度超过一屏"时出现（短消息绝不出现）；
-    - 位置固定在视口左侧中部，与锚点消息的滚动位置无关 → 永不错位；
-  -->
   {#if longMessageId}
     {@const scrollId = longMessageId}
     <div
