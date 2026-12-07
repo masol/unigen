@@ -64,7 +64,7 @@ export function metagFromJson(j: MetagJson): MetagRow | null {
         return null;
     }
     const { schema } = j;
-    let liveSchema: z.ZodTypeAny | undefined;
+    let liveSchema: z.ZodType | undefined;
     if (schema) {
         try {
             liveSchema = z.fromJSONSchema(schema);

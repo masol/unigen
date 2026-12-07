@@ -1,0 +1,146 @@
+// packages/main/src/libs/toolspec/programmatic/aria2.ts
+//
+// aria2 程序预置 spec。
+//
+// 【关于 Linux / macOS 无内置源】
+//   官方 Release 只提供 Windows 独立二进制；Linux / macOS 依赖系统
+//   已安装的 aria2c。`archivePath` 里不写这两个平台，
+//   `hasDefaultArchive()` 会自动返回 false，`detectSystemExecutable()`
+//   兜底探测 PATH。
+
+import type { ToolSpec } from "../types.js";
+
+const ARIA2_VERSION = "1.37.0";
+const ARIA2_RELEASE_TAG = `release-${ARIA2_VERSION}`;
+const ARIA2_RELEASE_BASE =
+    `https://github.com/aria2/aria2/releases/download/${ARIA2_RELEASE_TAG}`;
+
+export const aria2Spec: ToolSpec = {
+    id: "aria2",
+    name: "aria2",
+    kind: "utility",
+    tagline: "多线程下载工具，为模型与依赖提供更稳定、快速的下载。",
+    icon: "IconDownload",
+    badge: "下载加速",
+    approximateDownloadMB: 5,
+    testSnippet: "aria2c --version",
+
+    install: {
+        strategy: "download",
+        primaryExecutable: "aria2c",
+        executables: [
+            {
+                name: "aria2c",
+                relativePath: {
+                    win32: "aria2c.exe",
+                    default: "aria2c",
+                },
+                locate: "none",
+            },
+        ],
+        baseUrls: {
+            official: [ARIA2_RELEASE_BASE],
+        },
+        archivePath: {
+            "win32-x64": `aria2-${ARIA2_VERSION}-win-64bit-build1.zip`,
+            "win32-ia32": `aria2-${ARIA2_VERSION}-win-32bit-build1.zip`,
+        },
+        archiveExt: { default: "zip" },
+        stripPrefix: {
+            "win32-x64": `aria2-${ARIA2_VERSION}-win-64bit-build1/`,
+            "win32-ia32": `aria2-${ARIA2_VERSION}-win-32bit-build1/`,
+        },
+        isGithubArchive: true,
+        locate: "none",
+        postExtract: "none",
+    },
+
+    detect: {
+        binaryNames: {
+            win32: ["aria2c.exe"],
+            default: ["aria2c"],
+        },
+    },
+
+    verify: { argv: ["--version"], timeoutMs: 15000, parser: "firstLine" },
+
+    tools: [
+        {
+            name: "aria2_download",
+            description:
+                "使用 aria2 多线程下载文件。**这是 Agent 的文件下载工具**：" +
+                "适合下载模型、数据集、压缩包、二进制依赖等大文件。" +
+                "\n\n【路径约定】save_path 相对项目根解析；未打开项目时必须" +
+                "传绝对路径；父目录不存在时自动创建。" +
+                "\n\n【敏感头】headers 中的 Authorization / Cookie / *token* 等" +
+                "在返回的 command 字段里会脱敏为 ***。",
+            inputSchema: {
+                type: "object",
+                required: ["url", "save_path"],
+                properties: {
+                    url: {
+                        type: "string",
+                        description: "要下载的 URL；支持 http/https/ftp 等协议。",
+                    },
+                    save_path: {
+                        type: "string",
+                        description:
+                            "保存路径；相对项目根解析。父目录不存在时自动创建。",
+                    },
+                    connections: {
+                        type: "integer",
+                        minimum: 1,
+                        maximum: 16,
+                        default: 3,
+                        description:
+                            "每文件连接数（aria2 -x/-s）；默认 3，过高可能被服务器限流。",
+                    },
+                    headers: {
+                        type: "object",
+                        additionalProperties: { type: "string" },
+                        description: "额外 HTTP 请求头。",
+                    },
+                    checksum: {
+                        type: "string",
+                        description:
+                            "下载后校验和（形如 'sha-256=<hex>'）；失败时 aria2c 非零退出。",
+                    },
+                    timeout_ms: {
+                        type: "integer",
+                        minimum: 1,
+                        description: "下载超时（毫秒），默认 30 分钟。",
+                    },
+                },
+                additionalProperties: true,
+            },
+            exec: {
+                mode: "direct",
+                argvTemplate: [
+                    "${input.url}",
+                    "--dir", "${input.save_path:dir}",
+                    "--out", "${input.save_path:name}",
+                    "-x", "${input.connections}",
+                    "-s", "${input.connections}",
+                    "-c",
+                    "--allow-overwrite=false",
+                    "--auto-file-renaming=false",
+                    "--no-conf",
+                    "--summary-interval=0",
+                    "--console-log-level=notice",
+                    "--show-console-readout=false",
+                    "--enable-color=false",
+                    "${if:checksum}",
+                    "--checksum", "${input.checksum}",
+                    "${endif}",
+                    "${args}",
+                ],
+                cwd: "project",
+                stdin: "ignore",
+                timeoutMs: 1800000,
+                allowNoProject: false,
+                envProvider: "none",
+            },
+            output: { report: "utility" },
+        },
+    ],
+};

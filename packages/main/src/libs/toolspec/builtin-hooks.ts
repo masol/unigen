@@ -1,0 +1,127 @@
+// packages/main/src/libs/toolspec/builtin-hooks.ts
+//
+// 内建工具的 hook 实现：集中在此处，不进 tool-factory。
+//
+// 当前两个典型 hook：
+//   - aria2 的 `--header` 循环：把 input.headers（对象）展开为多个
+//     `--header "k: v"` 参数（**不处理 checksum**：那由 argvTemplate 的
+//     `${if:checksum}` 条件块负责，避免重复追加）；
+//   - bash 的 Windows 分支：把 `bash -lc "<cmd>"` 改写成
+//     `msys2_shell.cmd -defterm -no-start -here -msys2 -c "<cmd>"`；
+//   - python / nodejs 的错误提示：ModuleNotFoundError / EACCES 等。
+
+import {
+    msys2BuildCommandArgs,
+} from "./programmatic/bash.runtime.js";
+import type {
+    ToolExecContext,
+    ToolFactoryHooks,
+} from "./tool-factory.js";
+
+/** aria2：`input.headers` → `--header "k: v"` 参数列表。 */
+function aria2HeaderHook(
+    toolName: string,
+    input: Record<string, unknown>,
+): string[] | undefined {
+    if (toolName !== "aria2_download") return undefined;
+    const headers = input.headers;
+    if (!headers || typeof headers !== "object" || Array.isArray(headers)) {
+        return undefined;
+    }
+    const extra: string[] = [];
+    for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        if (typeof v !== "string") continue;
+        extra.push("--header", `${k}: ${v}`);
+    }
+    return extra.length > 0 ? extra : undefined;
+}
+
+/** bash：Windows 上把 `bash -lc "<cmd>"` 改写成 MSYS2 命令构造。 */
+async function bashMsys2Rewrite(
+    toolName: string,
+    input: Record<string, unknown>,
+    _argv: readonly string[],
+    ctx: ToolExecContext,
+): Promise<string[] | undefined> {
+    if (toolName !== "run_bash") return undefined;
+    if (!ctx.isMsys2) return undefined;
+    const command = typeof input.command === "string" ? input.command : "";
+    if (!command) return undefined;
+    const rewritten = await msys2BuildCommandArgs(ctx.executable, command);
+    return rewritten ?? undefined;
+}
+
+/** nodejs：`Cannot find module` / `MODULE_NOT_FOUND` → 提示加 dependencies。 */
+function nodejsErrorHint(
+    toolName: string,
+    _input: Record<string, unknown>,
+    result: { exit_code: number; stdout: string; stderr: string },
+): string[] | undefined {
+    if (toolName !== "run_node") return undefined;
+    if (result.exit_code === 0) return undefined;
+    const hints: string[] = [];
+    if (/Cannot find module|MODULE_NOT_FOUND/i.test(result.stderr)) {
+        hints.push("疑似缺少模块：请把包名加入 dependencies 后重试。");
+    }
+    if (/\bEACCES\b|\bEPERM\b/.test(result.stderr)) {
+        hints.push("疑似权限问题：请检查 cwd 与依赖安装目录的权限。");
+    }
+    return hints.length > 0 ? hints : undefined;
+}
+
+/** python：`ModuleNotFoundError` / `SyntaxError` 等提示。 */
+function pythonErrorHint(
+    toolName: string,
+    _input: Record<string, unknown>,
+    result: { exit_code: number; stdout: string; stderr: string },
+): string[] | undefined {
+    if (toolName !== "run_python") return undefined;
+    if (result.exit_code === 0) return undefined;
+    const hints: string[] = [];
+    if (/ModuleNotFoundError|ImportError/.test(result.stderr)) {
+        hints.push("疑似缺少模块：请把包名加入 dependencies 后重试。");
+    }
+    if (/SyntaxError|IndentationError/.test(result.stderr)) {
+        hints.push("疑似语法错误：请先修改代码后再重试。");
+    }
+    if (/\bEACCES\b|\bEPERM\b|Permission denied/.test(result.stderr)) {
+        hints.push("疑似权限问题：请检查 cwd 与 venv 目录的权限。");
+    }
+    return hints.length > 0 ? hints : undefined;
+}
+
+/** ffmpeg：output 已存在 / 参数顺序错误等提示。 */
+function ffmpegErrorHint(
+    toolName: string,
+    _input: Record<string, unknown>,
+    result: { exit_code: number; stdout: string; stderr: string },
+): string[] | undefined {
+    if (toolName !== "run_ffmpeg") return undefined;
+    if (result.exit_code === 0) return undefined;
+    const hints: string[] = [
+        "ffmpeg 把进度与错误都写在 stderr，真正的失败原因通常在最后几行。",
+        "请依次排查：参数顺序（-i 前作用于输入、后作用于输出）、" +
+        "输入文件是否存在、输出文件是否已存在（需要覆盖时加 -y）、编码器名称是否正确。",
+    ];
+    if (/File .* already exists/i.test(result.stderr)) {
+        hints.push("输出文件已存在：请显式加 -y（或传 on_conflict: \"overwrite\"）。");
+    }
+    return hints;
+}
+
+/**
+ * 组装内建 hooks：单文件内聚各内建工具的行为差异。
+ */
+export function assembleBuiltinHooks(): ToolFactoryHooks {
+    return {
+        beforeExec: (toolName, input, _argv) => aria2HeaderHook(toolName, input),
+        rewriteArgv: bashMsys2Rewrite,
+        postExecHints: (toolName, input, result) => {
+            const hints: string[] = [];
+            hints.push(...(nodejsErrorHint(toolName, input, result) ?? []));
+            hints.push(...(pythonErrorHint(toolName, input, result) ?? []));
+            hints.push(...(ffmpegErrorHint(toolName, input, result) ?? []));
+            return hints.length > 0 ? hints : undefined;
+        },
+    };
+}

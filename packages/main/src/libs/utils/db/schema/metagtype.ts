@@ -9,19 +9,19 @@ import { z } from 'zod';
 /**
  * 单列级 zod-schema 编解码器。
  * - 存储态：JSON Schema 字符串（SQLite TEXT）
- * - 运行态：活的 z.ZodTypeAny 实例
+ * - 运行态：活的 z.ZodType 实例
  */
 export const zodSchemaJsonType = customType<{
-    data: z.ZodTypeAny;
+    data: z.ZodType;
     driverData: string;
 }>({
     dataType() {
         return 'text';
     },
-    toDriver(value: z.ZodTypeAny): string {
+    toDriver(value: z.ZodType): string {
         return JSON.stringify(z.toJSONSchema(value));
     },
-    fromDriver(value: string): z.ZodTypeAny {
+    fromDriver(value: string): z.ZodType {
         try {
             const parsed = JSON.parse(value);
             return z.fromJSONSchema(parsed);

@@ -1,4 +1,4 @@
-// packages/main/src/libs/coderuntime/engines/system.ts
+// packages/main/src/libs/coderuntime/system.ts
 //
 // 系统已安装运行时的通用探测实现。
 //
