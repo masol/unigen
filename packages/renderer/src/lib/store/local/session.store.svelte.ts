@@ -19,6 +19,13 @@ export interface TimeGroup {
     sessions: ChatSession[]
 }
 
+/**
+ * 默认折叠的分组 id：时间段越久远，默认越倾向折叠。
+ * 与 `groupedSessions` 中定义的 group.id 一一对应。
+ * 新项目加载后，本模块的 `#collapsedGroupIds` 会被重置为这份默认值。
+ */
+const DEFAULT_COLLAPSED_GROUP_IDS: readonly string[] = ['week', 'month', 'older']
+
 /** 会话在列表中的排序键（降序排列，新的在前） */
 function sessionOrderKey(s: Pick<ChatSession, 'createdAt' | 'updatedAt'>): number {
     return s.createdAt ?? s.updatedAt ?? 0
@@ -46,6 +53,16 @@ class SessionStore {
      */
     #runningSessionIds = $state<string[]>([])
     #runningOnly = $state(false)
+
+    /**
+     * 折叠中的分组 id 列表。
+     *
+     * - 瞬态、不持久化：切到别的项目再切回来会重置为本模块的默认值（见 reload）；
+     * - 与 #runningSessionIds 一样采用「数组整体替换」以触发可靠的响应式。
+     * - 数组元素是固定的 alpha 分组 id（pinned/today/yesterday/week/month/older），
+     *   数量极小，includes 的开销可忽略。
+     */
+    #collapsedGroupIds = $state<string[]>([...DEFAULT_COLLAPSED_GROUP_IDS])
 
     // 异步状态机 - init（唯一需要完整状态机的操作）
     #isLoadingInit = $state(false)
@@ -169,6 +186,8 @@ class SessionStore {
             // 丢弃已不存在的会话的运行标记（刷新可能发生在项目切换后）
             const validIds = new Set(sessInfo.sesses.map((s) => s.id))
             this.#runningSessionIds = this.#runningSessionIds.filter((id) => validIds.has(id))
+            // 项目切换后折叠状态回到默认：只保留近期分组展开
+            this.#collapsedGroupIds = [...DEFAULT_COLLAPSED_GROUP_IDS]
             this.#lastUpdatedInit = Date.now()
             await this.onSessionChange(sessInfo.active);
             log.info(`[SessionStore] init completed, loaded ${sessInfo.sesses.length} sessions`)
@@ -390,6 +409,44 @@ class SessionStore {
 
     toggleRunningOnly(): void {
         this.#runningOnly = !this.#runningOnly
+    }
+
+    // ── 分组折叠状态（瞬态、本地）──
+
+    /**
+     * 某分组当前是否折叠。
+     *
+     * 读取 `#collapsedGroupIds`（整体引用）即建立响应式依赖：
+     * 在 `$derived` / 模板表达式中调用即可随 toggle 自动重算。
+     */
+    isGroupCollapsed(id: string): boolean {
+        return this.#collapsedGroupIds.includes(id)
+    }
+
+    /** 切换某分组的折叠状态。重复调用同一 id 会来回翻转。 */
+    toggleGroupCollapsed(id: string): void {
+        const current = this.#collapsedGroupIds
+        this.#collapsedGroupIds = current.includes(id)
+            ? current.filter((x) => x !== id)
+            : [...current, id]
+    }
+
+    /**
+     * 显式设置某分组是否折叠（幂等；状态未变则直接返回）。
+     * 保留给外部 UI（例如未来「折叠全部 / 展开全部」按钮），
+     * 目前由 `isGroupCollapsed` + `toggleGroupCollapsed` 覆盖主路径。
+     */
+    setGroupCollapsed(id: string, collapsed: boolean): void {
+        const current = this.#collapsedGroupIds
+        if (current.includes(id) === collapsed) return
+        this.#collapsedGroupIds = collapsed
+            ? [...current, id]
+            : current.filter((x) => x !== id)
+    }
+
+    /** 折叠状态回到出厂默认（week/month/older 折叠）。 */
+    resetCollapsedGroups(): void {
+        this.#collapsedGroupIds = [...DEFAULT_COLLAPSED_GROUP_IDS]
     }
 
     // ── 本地状态操作（无异步、无状态机）──

@@ -3,10 +3,10 @@ import { extractArchive } from "$libs/loader/archive.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
     resolveReadPath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const inputSchema = z.object({
     archive_path: z
@@ -73,7 +73,7 @@ export const extractArchiveTool: ToolDefinition<
         allow_symlinks,
     }) => {
         const archiveAbs = resolveReadPath(archive_path);
-        const targetAbs = resolveProjectWritePath(target_dir, {
+        const targetAbs = await resolveWritePathWithPermission(target_dir, {
             allowRoot: true,
         });
 

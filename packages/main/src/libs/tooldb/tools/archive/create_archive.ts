@@ -14,10 +14,10 @@ import * as tar from "tar";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
     resolveReadPath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const inputSchema = z.object({
     source_path: z
@@ -62,7 +62,7 @@ export const createArchiveTool: ToolDefinition<
     outputSchema,
     execute: async ({ source_path, output_path }) => {
         const sourceAbs = resolveReadPath(source_path);
-        const outputAbs = resolveProjectWritePath(output_path);
+        const outputAbs = await resolveWritePathWithPermission(output_path);
 
         const kind = detectArchiveKind(outputAbs);
         if (
