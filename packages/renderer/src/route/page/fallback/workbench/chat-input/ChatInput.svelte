@@ -19,6 +19,7 @@
   import AttachmentMenu from "./AttachmentMenu.svelte";
   import ChatCommandMenu from "./ChatCommandMenu.svelte";
   import ChatInputToolbar from "./ChatInputToolbar.svelte";
+  import PermissionPicker from "./PermissionPicker.svelte";
   import PickerMenu from "./PickerMenu.svelte";
 
   type OpenMenu = null | "attachments" | "tools" | "skills";
@@ -581,34 +582,44 @@
         onCommandsClick={openCommands}
       />
 
-      <Button
-        size="sm"
-        class="group size-9 shrink-0 rounded-xl p-0 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl active:translate-y-0 active:scale-95 disabled:hover:translate-y-0 disabled:active:scale-100"
-        onclick={sending ? stop : send}
-        disabled={sending ? aborting : !canSend}
-        aria-label={aborting ? "终止中" : sending ? "停止生成" : "发送消息"}
-        title={aborting ? "终止中…" : sending ? "停止生成" : "发送"}
-      >
-        {#if aborting}
-          <IconLoader2
-            size={18}
-            stroke={1.5}
-            class="animate-spin transition-transform duration-200 group-active:scale-110"
-          />
-        {:else if sending}
-          <IconPlayerStopFilled
-            size={16}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {:else}
-          <IconSend
-            size={18}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {/if}
-      </Button>
+      <div class="flex items-center gap-1.5">
+        <PermissionPicker
+          value={configStore.permit}
+          {disabled}
+          onChange={(value) => {
+            void configStore.setConfig("permit", value);
+          }}
+        />
+
+        <Button
+          size="sm"
+          class="group size-9 shrink-0 rounded-xl p-0 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-xl active:translate-y-0 active:scale-95 disabled:hover:translate-y-0 disabled:active:scale-100"
+          onclick={sending ? stop : send}
+          disabled={sending ? aborting : !canSend}
+          aria-label={aborting ? "终止中" : sending ? "停止生成" : "发送消息"}
+          title={aborting ? "终止中…" : sending ? "停止生成" : "发送"}
+        >
+          {#if aborting}
+            <IconLoader2
+              size={18}
+              stroke={1.5}
+              class="animate-spin transition-transform duration-200 group-active:scale-110"
+            />
+          {:else if sending}
+            <IconPlayerStopFilled
+              size={16}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {:else}
+            <IconSend
+              size={18}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {/if}
+        </Button>
+      </div>
     </div>
   </div>
 </div>
