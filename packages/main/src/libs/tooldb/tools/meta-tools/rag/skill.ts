@@ -61,9 +61,12 @@ export interface WebScopedSkill {
  * - `ScopedSkill`（scope=project/global）：本地检索库候选；
  * - `WebScopedSkill`（scope=web）：网络技能市场候选。
  *
- * 调用方拿到的顺序即 fallback 顺序：web1, global1, project1, web2, global2,
- * project2... —— 该顺序同时作为上层 rerank 的输入顺序；rerank 未启用或失败
- * 时按此顺序直接截断，从而在本地配置不完整时仍能优先返回网络候选。
+ * web 检索启用时的排序策略（本地 search score 不可靠，以网络为准）：
+ * 按网络结果原顺序依次落位；若本地有同名技能，用本地版本**占位**该位置，
+ * 网络版本被替换（避免重复）；未匹配到网络的本地项追加在尾部兜底。
+ *
+ * 该顺序同时作为 rerank 的输入顺序，也是 rerank 未启用 / 失败时的
+ * fallback 顺序（fallback = 直接按此顺序截断到 `limit`）。
  */
 export type SkillSearchCandidate = ScopedSkill | WebScopedSkill;
 
@@ -73,8 +76,10 @@ export interface SearchSkillsAcrossOptions {
      *
      * - false（默认）：仅返回本地候选 `ScopedSkill[]`，顺序与旧实现一致
      *   （project 全 → global 全），不引入 web，避免旧调用方行为漂移；
-     * - true：返回 web + global + project 交错排序的 `SkillSearchCandidate[]`，
-     *   供上层统一 rerank。web 检索失败时降级为 global + project 交错。
+     * - true：返回以网络检索结果为主排序的 `SkillSearchCandidate[]`。
+     *   本地 search score 不可靠，因此以网络为准：按网络结果原顺序落位；
+     *   本地与网络同名时用本地版本占位该位置，网络版本不再重复出现；
+     *   未匹配到网络的本地项追加在尾部兜底。web 检索失败时降级为仅本地结果。
      *
      * 本函数自身不做 rerank；rerank 由调用方（如 search_skills 工具）统一处理。
      */
@@ -303,47 +308,72 @@ function dedupeLocalCandidates(
     return { project: projectDeduped, global: globalDeduped };
 }
 
+function normalizeSkillName(name: unknown): string {
+    return String(name ?? "").trim().toLowerCase();
+}
+
 /**
- * 按 web1, global1, project1, web2, global2, project2... 交错拼接候选。
+ * 以网络检索结果为主排序，本地同名项"占位"。
  *
- * 该顺序同时作为：
- *   - 上层 rerank 的输入顺序；
- *   - rerank 未启用 / 失败时的 fallback 顺序。
+ * 背景：本地 search（embedding / FTS）对同一 query 给出的 score 不可靠；
+ * 网络结果带有真实的语义相关度排序，是唯一的可信参考。若把本地结果简单
+ * 排到网络结果之前，会让低分本地技能挤占高相关网络技能的位置；若把本地
+ * 结果统一追加到网络结果之后，则本地同名技能会因为 local score 偏低、
+ * 排到尾部而被 `limit` 截断，反而退化成"网络独大"。
  *
- * 偏好 web > global > project 的原因：网络技能由服务端保证语义相关度，
- * 不依赖本地配置；全局库次之；项目库作为最后补充，避免本地配置缺失时
- * 整体相关性塌陷。
+ * 因此本函数：
+ * 1. 按网络结果原顺序依次落位（web score = 主干排序）；
+ * 2. 遍历到某条网络结果时，若本地存在**同名**技能（`name` 规范化后比较，
+ *    trim + toLowerCase），用本地版本占位该位置；该网络结果被替换不再出现，
+ *    避免同名重复展示，也保护本地版本不被 local score 拖到尾部；
+ * 3. 网络结果中没有本地同名项者，保持原位置；
+ * 4. 遍历完网络结果后，把**未参与占位**的本地项按原顺序（project → global）
+ *    追加到尾部兜底。这些项没有网络权重背书，只作 fallback，可以接受被
+ *    `limit` 截断——这正符合"以网络为准"的取舍。
+ *
+ * 同名且 id 不同的本地项（project / global 各有一条）：
+ * - 只有 project 版本进入 `firstByLocalName`，会被占位；
+ * - global 版本留在 `local` 中未被消费，会尾随兜底展示，与旧行为一致
+ *   （不主动去重同名本地技能，因为它们是真正不同的记录）。
  */
-function interleaveWebGlobalProject(
+function mergeWebWithLocalPriority(
     web: readonly WebScopedSkill[],
-    global: readonly ScopedSkill[],
-    project: readonly ScopedSkill[],
+    local: readonly ScopedSkill[],
 ): SkillSearchCandidate[] {
-    const result: SkillSearchCandidate[] = [];
-    const seen = new Set<string>();
-    const max = Math.max(web.length, global.length, project.length);
+    if (web.length === 0) return [...local];
+    if (local.length === 0) return [...web];
 
-    for (let i = 0; i < max; i += 1) {
-        const webCandidate = web[i];
-        if (webCandidate && !seen.has(candidateId(webCandidate))) {
-            seen.add(candidateId(webCandidate));
-            result.push(webCandidate);
-        }
-
-        const globalCandidate = global[i];
-        if (globalCandidate && !seen.has(candidateId(globalCandidate))) {
-            seen.add(candidateId(globalCandidate));
-            result.push(globalCandidate);
-        }
-
-        const projectCandidate = project[i];
-        if (projectCandidate && !seen.has(candidateId(projectCandidate))) {
-            seen.add(candidateId(projectCandidate));
-            result.push(projectCandidate);
+    // 每个 name 只取第一条本地候选参与占位；local 序列本身 project 在前，
+    // 因此同名时 project 版本先占位，符合"project 优先于 global"。
+    const firstByLocalName = new Map<string, ScopedSkill>();
+    for (const candidate of local) {
+        const name = normalizeSkillName(candidate.row.name);
+        if (!name) continue;
+        if (!firstByLocalName.has(name)) {
+            firstByLocalName.set(name, candidate);
         }
     }
 
-    return result;
+    const consumedLocals = new Set<ScopedSkill>();
+    const merged: SkillSearchCandidate[] = [];
+
+    for (const webCandidate of web) {
+        const name = normalizeSkillName(webCandidate.skill.name);
+        const localMatch = name ? firstByLocalName.get(name) : undefined;
+        if (localMatch && !consumedLocals.has(localMatch)) {
+            consumedLocals.add(localMatch);
+            merged.push(localMatch);
+            continue;
+        }
+        merged.push(webCandidate);
+    }
+
+    for (const candidate of local) {
+        if (consumedLocals.has(candidate)) continue;
+        merged.push(candidate);
+    }
+
+    return merged;
 }
 
 export async function searchWebSkills(
@@ -378,8 +408,11 @@ export async function searchWebSkills(
  *
  * - `webSearch: false`（默认）：返回 `ScopedSkill[]`，顺序与旧实现一致
  *   （project 全 → global 全），保持向后兼容；
- * - `webSearch: true`：返回 web + global + project 交错排序的
- *   `SkillSearchCandidate[]`，供上层统一 rerank。
+ * - `webSearch: true`：返回以网络检索结果为主排序的 `SkillSearchCandidate[]`。
+ *   本地 search score 不可靠，因此**以网络为准**：按网络结果原顺序依次
+ *   落位；本地与网络同名时用本地版本占位网络原本的位置（不重复展示、
+ *   用户无需重新下载，也不会因本地 score 偏低而被 `limit` 截断）；
+ *   未匹配到网络的本地项追加在尾部兜底。
  *
  * 由于不在内部截断或 rerank，`limit` 只用来控制每个来源的候选宽度
  * （`limit × CANDIDATE_MULTIPLIER`）；最终截断由调用方决定。
@@ -452,11 +485,11 @@ export async function searchSkillsAcross(
 
     const { project: projectDeduped, global: globalDeduped } =
         dedupeLocalCandidates(projectRows, globalRows);
+    const localCandidates: ScopedSkill[] = [...projectDeduped, ...globalDeduped];
 
-    // 未启用 web：返回 ScopedSkill[]，顺序与旧实现完全一致。调用方若需要
-    // 交错顺序或统一 rerank，应显式传入 webSearch: true。
+    // 未启用 web：返回 ScopedSkill[]，顺序与旧实现完全一致（project 全 → global 全）。
     if (!shouldSearchWeb) {
-        return [...projectDeduped, ...globalDeduped];
+        return localCandidates;
     }
 
     if (webResult?.error) {
@@ -469,14 +502,11 @@ export async function searchSkillsAcross(
         ? []
         : toWebCandidates(webResult?.skills ?? []);
 
-    // 返回 web + global + project 交错候选，由调用方统一 rerank。
-    // rerank 不存在或失败时，按此顺序直接截断即可获得 web > global > project
-    // 的 fallback 行为。
-    return interleaveWebGlobalProject(
-        webCandidates,
-        globalDeduped,
-        projectDeduped,
-    );
+    // 以网络检索结果为主排序（本地 score 不可靠）：网络结果按原顺序依次落位；
+    // 本地同名项"占位"到网络结果原本的位置，网络版本被替换；未匹配到网络的
+    // 本地项追加到尾部兜底。
+    // 该顺序同时作为 rerank 的输入顺序与 rerank 失败时的 fallback 顺序。
+    return mergeWebWithLocalPriority(webCandidates, localCandidates);
 }
 
 async function findSkillRowById(id: string): Promise<ScopedSkill | null> {

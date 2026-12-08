@@ -220,7 +220,7 @@ export const searchSkillsToolDef: ToolDefinition<
 > = {
     name: searchSkillsToolName,
     description:
-        'Search the skill index for a reusable capability. Use when you need a procedure, method, workflow, or best practice for a node, or when unsure whether an existing skill covers it. Do not use to find tools (use search_tools) or facts/preferences (use query_all_knowledge). Describe the capability or task scenario in natural language; do not guess skill names. Returns: id, name, description, ranked by relevance. On a hit, call load_skill with the id. Do not infer skill content from name. Set searchInternet: true to also search the public internet skill catalog; internet skill ids use the webskill: prefix and are loaded with the same load_skill interface.',
+        'Search the skill index for a reusable capability. Use when you need a procedure, method, workflow, or best practice for a node, or when unsure whether an existing skill covers it. Do not use to find tools (use search_tools) or facts/preferences (use query_all_knowledge). Describe the capability or task scenario in natural language; do not guess skill names. Returns: id, name, description, ranked by relevance. On a hit, call load_skill with the id. Do not infer skill content from name. Set searchInternet: true to also search the public internet skill catalog; internet skill ids use the webskill: prefix and are loaded with the same load_skill interface. When searchInternet is true, internet results define the relevance order; if a local skill has the same name as an internet result, the local version is shown at that position instead (no duplicate), and remaining local skills are appended after internet results.',
     inputSchema: searchSkillsInputSchema,
     outputSchema: skillSearchOutputSchema,
     execute: async ({ query, limit, searchInternet }) => {
@@ -242,8 +242,11 @@ export const searchSkillsToolDef: ToolDefinition<
         }
 
         // web 与本地候选进入同一次 rerank；rerankCandidates 在 rerank
-        // 未启用 / 失败 / 空文本时按输入顺序回退到前 limit 个，
-        // 该顺序即 searchSkillsAcross 输出的 web > global > project 交错顺序。
+        // 未启用 / 失败 / 空文本时按输入顺序回退到前 limit 个。
+        // 该输入顺序以网络检索结果为主排序（本地 search score 不可靠）：
+        // 本地同名项已由 searchSkillsAcross 占位到网络结果原本的位置，
+        // 未匹配到网络的本地项追加在尾部。因此 rerank 失效时仍能保证
+        // 高相关网络结果优先、本地同名项不被截断。
         const reranked = await rerankCandidates(
             query,
             candidates,
