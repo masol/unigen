@@ -17,6 +17,7 @@ import {
     type EmbeddingState,
     type EmbeddingStatus,
 } from "./embedding/embedding-manager.js";
+import { withIndexActivity } from "./index-status.js";
 import { getLanceRuntime, type LanceRuntime } from "./lance-runtime.js";
 import { EMBEDDING_REINDEX_TASK_ID } from "./task-ids.js";
 
@@ -179,17 +180,27 @@ export abstract class SearchDbBase {
             );
 
             try {
-                await this.queue.add(async () => {
-                    Logger.info(
-                        `[Search] Embedding ${changeText}, dim=${current.dimension}`,
-                    );
+                await withIndexActivity(
+                    "embedding-rebuild",
+                    {
+                        phase: "rebuilding",
+                        message: `正在按新 Embedding 重建索引（${changeText}）`,
+                        detail: "所有向量将重新计算；期间检索可能降级为全文检索。",
+                    },
+                    async () => {
+                        await this.queue.add(async () => {
+                            Logger.info(
+                                `[Search] Embedding ${changeText}, dim=${current.dimension}`,
+                            );
 
-                    await this.onEmbeddingChanged(
-                        previous,
-                        (info) => this.#reportEmbeddingReindex(info),
-                    );
-                    await this.#markAppliedSafe();
-                });
+                            await this.onEmbeddingChanged(
+                                previous,
+                                (info) => this.#reportEmbeddingReindex(info),
+                            );
+                            await this.#markAppliedSafe();
+                        });
+                    },
+                );
 
                 complete(
                     EMBEDDING_REINDEX_TASK_ID,

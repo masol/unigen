@@ -3,8 +3,14 @@ import { KcDirName, SkillsDirName } from "$libs/const.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
 import { pathExists } from "fs-extra";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { throwPrecondition } from "../utils/err.js";
 import { globalSkillDir, lanceGlobalDir } from "../utils/sys/dir.js";
 import type { EmbeddingState } from "./embedding/embedding-manager.js";
+import {
+    getIndexStatusService,
+    withIndexActivity,
+} from "./index-status.js";
 import {
     scanKnowledgeBaseDirectories,
     type ScannedKnowledgeBase,
@@ -15,7 +21,7 @@ import {
     type EmbeddingReindexProgressReporter,
 } from "./search-db-base.js";
 import type { SearchTableBase } from "./search-table-base.js";
-import { scanSkillsFromDirectory } from "./skill-loader.js";
+import { parseSkillFile, scanSkillsFromDirectory } from "./skill-loader.js";
 import { KbRegistry } from "./tables/kb-registry.js";
 import { KbTable } from "./tables/kb-table.js";
 import { SkillTable, type SkillInput } from "./tables/skill-table.js";
@@ -61,31 +67,135 @@ export class GlobalSearchDB extends SearchDbBase {
         return this.#kb;
     }
 
-    public async syncSystemSkills(): Promise<void> {
-        const skTable = this.skill;
-
-        // 三个技能根一次性扫描，再做增量同步。顺序即覆盖优先级：
-        // 后面扫到的 skill（同 id）会覆盖前面的：
-        //   resources/skills      —— 内建技能（只读，随发行包提供）
-        //   userData/data/skills  —— 历史安装位置（旧版本可能装在这里，兼容保留）
-        //   globalSkillDir()      —— 用户安装技能的“唯一真源”，
-        //                            install / uninstall / toSkillSearchItem(userSkill)
-        //                            全部以该目录为判断依据。
-        //
-        // 关键 bug 背景：旧实现只扫描前两个目录，未扫描 globalSkillDir()，
-        // 导致用户安装的 skill 不出现在 incoming 集合里，而 syncSkillsIncremental
-        // 的语义是“扫不到就从检索库删除”，于是重启后每次都被清理。
-        // 上面前两个是内建/历史路径，因此表现为“内置一直有、用户安装重启就丢”。
-        //
-        // 三者若指向同一目录，Set 会自动去重，无额外 IO 成本。
-        const dirs = Array.from(
+    /**
+     * 已知 Skill 扫描根目录集合（按覆盖优先级排序，后者覆盖前者）。
+     *
+     * 与 `syncSystemSkills` 共用同一份来源，保证强制更新和增量同步
+     * 对 skill id 的计算口径完全一致。
+     */
+    private getSkillRoots(): string[] {
+        return Array.from(
             new Set([
                 dataCenter.pathInRes(SkillsDirName),
-                // dataCenter.pathInData(SkillsDirName), // 历史原因，技能安装在globalSkillDir(差一个data级)
                 globalSkillDir(),
             ]),
         );
+    }
 
+    public async syncSystemSkills(): Promise<void> {
+        const skTable = this.skill;
+        const dirs = this.getSkillRoots();
+
+        const status = getIndexStatusService();
+        const scanId = "skill-scan";
+        status.setStatus(scanId, {
+            phase: "scheduling",
+            message: "正在扫描 Skill 目录",
+            detail: "检查新增或变更的 Skill；未变化的 Skill 不会重算向量。",
+        });
+
+        try {
+            // 三个技能根一次性扫描，再做增量同步。顺序即覆盖优先级：
+            // 后面扫到的 skill（同 id）会覆盖前面的：
+            //   resources/skills      —— 内建技能（只读，随发行包提供）
+            //   userData/data/skills  —— 历史安装位置（旧版本可能装在这里，兼容保留）
+            //   globalSkillDir()      —— 用户安装技能的“唯一真源”，
+            //                            install / uninstall / toSkillSearchItem(userSkill)
+            //                            全部以该目录为判断依据。
+            //
+            // 关键 bug 背景：旧实现只扫描前两个目录，未扫描 globalSkillDir()，
+            // 导致用户安装的 skill 不出现在 incoming 集合里，而 syncSkillsIncremental
+            // 的语义是“扫不到就从检索库删除”，于是重启后每次都被清理。
+            // 上面前两个是内建/历史路径，因此表现为“内置一直有、用户安装重启就丢”。
+            //
+            // 三者若指向同一目录，Set 会自动去重，无额外 IO 成本。
+            const merged = new Map<string, SkillInput>();
+
+            for (const dir of dirs) {
+                if (!(await pathExists(dir))) continue;
+
+                const skills = await scanSkillsFromDirectory(dir);
+                for (const skill of skills) {
+                    merged.set(skill.id, {
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        path: skill.path,
+                        dir: skill.dir,
+                        text: skill.text,
+                        metadata: skill.metadata,
+                    });
+                }
+            }
+
+            Logger.debug(
+                `[Search] 系统 Skill 同步: 扫描目录=${dirs.length}, 合并后条目数=${merged.size}`,
+            );
+
+            await skTable.syncSkillsIncremental(Array.from(merged.values()));
+        } finally {
+            status.setStatus(scanId, null);
+        }
+    }
+
+    /**
+     * 强制更新指定 skill：从磁盘重新读取 SKILL.md，直接覆盖检索库。
+     *
+     * 与 `syncSystemSkills` 的差异：
+     * - 不做 diff，不比较 name/description，无论是否变化都会重写（重算向量）；
+     * - 只处理单个 skill 目录，不扫描其它 skill。
+     *
+     * @param skillDir SKILL.md 所在目录（绝对路径）。
+     * @param rootDir  可选，skill 扫描根；缺省时从已知 skill 根中自动匹配。
+     */
+    async forceReloadSkill(
+        skillDir: string,
+        rootDir?: string,
+    ): Promise<void> {
+        const dir = resolve(skillDir);
+        const root = await this.#resolveSkillRoot(dir, rootDir);
+        const skillMd = join(dir, "SKILL.md");
+
+        const parsed = await parseSkillFile(skillMd, root);
+        if (!parsed) {
+            throwPrecondition(
+                `[Search] 无法解析 Skill（SKILL.md 缺失或 front-matter 非法）: ${skillMd}`,
+            );
+        }
+
+        await withIndexActivity(
+            `skill-force:${parsed.id}`,
+            {
+                phase: "rebuilding",
+                message: `正在强制更新 Skill: ${parsed.name}`,
+                detail: "该 Skill 的检索向量将被重新计算。",
+            },
+            async () => {
+                await this.skill.addSkill({
+                    id: parsed.id,
+                    name: parsed.name,
+                    description: parsed.description,
+                    path: parsed.path,
+                    dir: parsed.dir,
+                    text: parsed.text,
+                    metadata: parsed.metadata,
+                });
+            },
+        );
+
+        Logger.debug(`[Search] Skill 已强制更新: ${parsed.id}`);
+    }
+
+    /**
+     * 强制更新全部 skill：扫描所有已知 skill 根目录，全量替换检索库。
+     *
+     * 与 `syncSystemSkills` 的差异：
+     * - 不跳过未变化的 skill，所有条目都会重新计算 embedding；
+     * - 使用 replaceAll 语义（`syncSkills`），比增量更新更慢但更彻底；
+     * - 适合用户手动"刷新全部 Skill 索引"的场景。
+     */
+    async forceSyncAllSkills(): Promise<void> {
+        const dirs = this.getSkillRoots();
         const merged = new Map<string, SkillInput>();
 
         for (const dir of dirs) {
@@ -105,11 +215,21 @@ export class GlobalSearchDB extends SearchDbBase {
             }
         }
 
-        Logger.debug(
-            `[Search] 系统 Skill 同步: 扫描目录=${dirs.length}, 合并后条目数=${merged.size}`,
+        await withIndexActivity(
+            "skill-force-all",
+            {
+                phase: "rebuilding",
+                message: `正在强制重建全部 Skill 索引（${merged.size} 条）`,
+                detail: "全部 Skill 的检索向量将被重新计算；期间 Skill 检索结果可能不完整。",
+            },
+            async () => {
+                await this.skill.syncSkills(Array.from(merged.values()));
+            },
         );
 
-        await skTable.syncSkillsIncremental(Array.from(merged.values()));
+        Logger.info(
+            `[Search] 全部 Skill 已强制重建: 共 ${merged.size} 条。`,
+        );
     }
 
     /**
@@ -135,22 +255,34 @@ export class GlobalSearchDB extends SearchDbBase {
             dataCenter.pathInData(KcDirName),
         ];
 
-        const merged = new Map<string, ScannedKnowledgeBase>();
+        const status = getIndexStatusService();
+        const scanId = "kb-scan";
+        status.setStatus(scanId, {
+            phase: "scheduling",
+            message: "正在扫描知识库目录",
+            detail: "仅重建新增或描述变化的知识库；未变化的库不会重算。",
+        });
 
-        for (const dir of dirs) {
-            if (!(await pathExists(dir))) continue;
+        try {
+            const merged = new Map<string, ScannedKnowledgeBase>();
 
-            const scanned = await scanKnowledgeBaseDirectories(dir);
-            for (const kb of scanned) {
-                merged.set(kb.id, kb);
+            for (const dir of dirs) {
+                if (!(await pathExists(dir))) continue;
+
+                const scanned = await scanKnowledgeBaseDirectories(dir);
+                for (const kb of scanned) {
+                    merged.set(kb.id, kb);
+                }
             }
+
+            Logger.debug(
+                `[Search] 系统知识库扫描: 目录数=${dirs.length}, 合并后条目数=${merged.size}`,
+            );
+
+            await kcTable.syncKnowledgeBases(Array.from(merged.values()));
+        } finally {
+            status.setStatus(scanId, null);
         }
-
-        Logger.debug(
-            `[Search] 系统知识库扫描: 目录数=${dirs.length}, 合并后条目数=${merged.size}`,
-        );
-
-        await kcTable.syncKnowledgeBases(Array.from(merged.values()));
     }
 
     private async syncPathsInOrder(
@@ -380,6 +512,42 @@ export class GlobalSearchDB extends SearchDbBase {
         const table = new KbTable(this, name);
         await table.init();
         return table;
+    }
+
+    /**
+     * 解析 skill 目录所属的扫描根。
+     *
+     * - 显式传入 rootDir：校验 skillDir 确实位于其下；
+     * - 未传入：从已知 skill 根中匹配一级子目录。
+     *
+     * 之所以要求一级子目录：`scanSkillsFromDirectory` 使用 `\*\/SKILL.md`
+     * 扫描，skill 的 id 由相对扫描根的一级目录名决定；强制更新必须保持
+     * 同一口径，否则会写入与增量同步不一致的 id。
+     */
+    async #resolveSkillRoot(
+        skillDir: string,
+        explicit?: string,
+    ): Promise<string> {
+        if (explicit) {
+            const root = resolve(explicit);
+            const rel = relative(root, skillDir);
+            if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+                return root;
+            }
+            throwPrecondition(
+                `[Search] skillDir 不在 rootDir 下: ${skillDir} / ${root}`,
+            );
+        }
+
+        for (const root of this.getSkillRoots()) {
+            const rel = relative(root, skillDir);
+            if (!rel || rel.startsWith("..") || isAbsolute(rel)) continue;
+            if (!rel.includes(sep)) return root;
+        }
+
+        throwPrecondition(
+            `[Search] 无法确定 Skill 根目录，请显式传入 rootDir: ${skillDir}`,
+        );
     }
 
     close(): void {

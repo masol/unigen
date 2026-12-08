@@ -18,6 +18,9 @@
   const totalCount = $derived(skillStore.items.length);
   const visibleCount = $derived(skillStore.filteredItems.length);
 
+  /** 任意单技能刷新中时，刷新全部按钮必须禁用。 */
+  const reloadAllDisabled = $derived(skillStore.reloadingIds.length > 0);
+
   /** 滚动容器（IntersectionObserver 的 root）。 */
   let scrollRoot = $state<HTMLDivElement | null>(null);
   /** 搜索遮罩是否可见（延迟出现，避免快速往返闪烁）。 */
@@ -56,6 +59,20 @@
   async function installLocal() {
     const installed = await skillStore.install();
     if (installed) toast.success("技能安装成功");
+  }
+
+  /** 刷新单个内置技能。 */
+  async function handleReload(skill: SkillSearchItem, path: string) {
+    if (await skillStore.reloadSkill(skill.id, path)) {
+      toast.success(`技能「${skill.name}」已刷新`);
+    }
+  }
+
+  /** 刷新全部技能。 */
+  async function handleReloadAll() {
+    if (await skillStore.reloadAllSkills()) {
+      toast.success("全部技能已刷新");
+    }
   }
 
   /**
@@ -110,9 +127,12 @@
 <div class="flex h-full w-full flex-col overflow-hidden bg-background">
   <SkillHeader
     installing={skillStore.installing}
+    reloadingAll={skillStore.reloadingAll}
+    {reloadAllDisabled}
     onInstallLocal={installLocal}
     onBrowseMarket={browseMarket}
     onOpenDirectory={openDirectory}
+    onReloadAll={() => void handleReloadAll()}
   />
 
   <div bind:this={scrollRoot} class="min-h-0 flex-1 overflow-y-auto">
@@ -187,8 +207,11 @@
               {skill}
               removing={skillStore.isRemoving(skill.id)}
               exporting={skillStore.isExporting(skill.id)}
+              reloading={skillStore.isReloading(skill.id)}
+              reloadDisabled={skillStore.reloadingAll}
               onRemove={() => void handleRemove(skill)}
               onExport={() => void handleExport(skill)}
+              onReload={(path) => void handleReload(skill, path)}
             />
           {/snippet}
         </SkillGrid>

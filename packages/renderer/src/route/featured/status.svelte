@@ -1,25 +1,30 @@
 <script lang="ts">
   // ── Tabler Icons ──
   import { location } from "@keenmate/svelte-spa-router";
-  import { IconCircleCheck, IconMail } from "@tabler/icons-svelte";
+  import { IconMail } from "@tabler/icons-svelte";
   // ── Stores ──
   import { projectStore } from "$lib/store/project.svelte";
   // ── Sub-views ──
   import DiagnosticsPopover from "$lib/components/diagnostics/DiagnosticsPopover.svelte";
   import StatusBarProject from "$lib/components/diagnostics/StatusBarProject.svelte";
+  import IndexStatusIndicator from "$lib/components/index-status/IndexStatusIndicator.svelte";
   import { safeApi } from "$lib/utils/api";
   import { onMount } from "svelte";
   import EditorStatusBar from "../page/editor/EditorStatusBar.svelte";
   import FlowStatusBar from "../page/flow/FlowStatusBar.svelte";
 
   // ═══════════════════════════════════════════════════════════
-  // App meta — 软件名 / 版本号 / 作者 / 联系邮箱
+  // App meta — 版本号 / 作者 / 联系邮箱
+  // 状态栏不展示软件名：产品名已在窗口标题 / 任务栏出现，
+  // 状态栏是"工作上下文状态"区，不适合承载品牌露出。
+  // 版本号保留 (诊断价值)，以极低对比度放在最左静区。
   // ═══════════════════════════════════════════════════════════
-  const APP_NAME = "Unigen";
-  let appVersion = $state<string>("0.0.0");
+  let appVersion = $state<string>("");
 
   const AUTHOR = "masol";
   const AUTHOR_EMAIL = "13501031450@163.com";
+
+  const versionText = $derived(appVersion ? `v${appVersion}` : "");
 
   onMount(async () => {
     appVersion = await safeApi().system.version();
@@ -76,28 +81,29 @@
       {displayPath}
       activityIcon={projectStore.icon}
       activityStatusText={projectStore.activity?.statusText}
+      {appVersion}
     />
   {:else}
     <!--╭─────────────────────────────────────────────────────╮ -->
     <!-- │ [可抽取子组件 → StatusBarIdle.svelte]               │ -->
-    <!-- │ 职责：无项目态 — 左软件名/版本/问题,右作者(可邮件)   │ -->
+    <!-- │ 职责：无项目态 — 左版本/索引/诊断,右作者(可邮件)     │ -->
     <!-- ╰─────────────────────────────────────────────────────╯ -->
 
-    <!-- 左侧：就绪状态 + 软件名 + 版本号 + 持久问题入口 -->
-    <div class="flex items-center gap-3">
-      <span class="flex items-center gap-1 text-xs text-muted-foreground">
-        <IconCircleCheck class="size-3.5" stroke={1.5} />
-        <span>就绪</span>
-      </span>
-      <span class="text-xs font-medium text-foreground">{APP_NAME}</span>
-      <span class="text-xs text-muted-foreground">v{appVersion}</span>
+    <!-- 左侧：全局共享区。与项目态保持完全一致，未来改动须同步两处。 -->
+    <div class="flex shrink-0 items-center gap-2">
+      {#if versionText}
+        <span class="font-mono text-[11px] text-muted-foreground/60">
+          {versionText}
+        </span>
+      {/if}
+      <IndexStatusIndicator />
       <div class="min-w-0 shrink-0">
         <DiagnosticsPopover />
       </div>
     </div>
 
-    <!-- 右侧：作者(点击发邮件) + Brand -->
-    <div class="flex items-center gap-3">
+    <!-- 右侧：作者(点击发邮件) -->
+    <div class="flex shrink-0 items-center gap-3">
       <button
         title={`联系作者：${AUTHOR_EMAIL}`}
         onclick={contactAuthor}

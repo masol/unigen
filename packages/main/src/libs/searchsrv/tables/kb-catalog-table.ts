@@ -1,5 +1,4 @@
 // packages/main/src/libs/searchsrv/tables/kb-catalog-table.ts
-// tables/kb-catalog-table.ts
 import type { Schema } from "apache-arrow";
 import { getKbCatalogSchema, KB_CATALOG_TABLE } from "../schema.js";
 import type { SearchDbBase } from "../search-db-base.js";
@@ -76,18 +75,28 @@ export class KbCatalogTable extends SearchTableBase<KbCatalogRow> {
         await this.addCatalogEntry(entry);
     }
 
-    /** 单条删除；不存在的 id 静默忽略。 */
+    /**
+     * 单条删除；不存在的 id 静默忽略。
+     *
+     * 删除完成后调度一次 optimize：LanceDB 的 delete 写入删除标记，
+     * FTS 索引不会立即更新。`upsertCatalogEntry` 的删除+add 场景
+     * 会与后续 add 共享 debounce 计时器，只 optimize 一次。
+     */
     async deleteCatalogEntry(id: string): Promise<void> {
         const trimmed = id.trim();
         if (!trimmed) return;
 
         const escaped = trimmed.replace(/'/g, "''");
         await this.ensureTable().delete(`id = '${escaped}'`);
+
+        this.scheduleOptimize();
     }
 
     /**
      * 全量同步知识库目录。
      * 仅用于启动 / embedding 重建等低频全量场景。
+     *
+     * 状态通知由 `replaceAll`（基类）负责。
      */
     async syncCatalog(
         entries: Array<{

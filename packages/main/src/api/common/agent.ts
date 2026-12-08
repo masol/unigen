@@ -17,6 +17,7 @@ import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/u
 import { PrjRunner } from '$libs/project/controllers/runner.js';
 import type { ProjectContainer } from '$libs/project/project.js';
 import {
+    getGlobalSearchDB,
     openGlobalSearch,
     type SkillRow,
 } from "$libs/searchsrv/index.js";
@@ -326,6 +327,36 @@ const searchSkills = os
             hasMore,
         };
     });
+
+
+
+const reloadSkill = os
+    .input(z.string())
+    .output(z.boolean())
+    .handler(async ({ input }) => {
+        const db = getGlobalSearchDB()
+        if (!db.opened) {
+            throwPrecondition("[Agent] 全局检索库未就绪，无法检索 Skill。");
+        }
+
+        await db.forceReloadSkill(input);
+        return true;
+    });
+
+
+const reloadAllSkills = os
+    .input(z.void())
+    .output(z.boolean())
+    .handler(async () => {
+        const db = getGlobalSearchDB()
+        if (!db.opened) {
+            throwPrecondition("[Agent] 全局检索库未就绪，无法检索 Skill。");
+        }
+
+        await db.forceSyncAllSkills();
+        return true;
+    });
+
 
 const searchKnowledgeBases = os
     .input(knowledgeBaseSearchInputSchema)
@@ -710,7 +741,6 @@ const getCmds = os
 export default {
     searchTools,
     loadBuildin,
-    searchSkills,
     searchKnowledgeBases,
     listKnowledgeBases,
     upsertKnowledgeBase,
@@ -718,6 +748,9 @@ export default {
     installSkill,
     deleteSkill,
     exportSkill,
+    searchSkills,
+    reloadSkill,
+    reloadAllSkills,
     installKnowledgeBase,
     importMcpConfig,
     exportMcpServerConfig,

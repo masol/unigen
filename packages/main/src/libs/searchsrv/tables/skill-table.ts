@@ -1,7 +1,7 @@
 // packages/main/src/libs/searchsrv/tables/skill-table.ts
-// tables/skill-table.ts
 import type { Schema } from "apache-arrow";
 import Logger from "electron-log/main.js";
+import { withIndexActivity } from "../index-status.js";
 import {
     SKILL_BODY_META_KEY,
     SKILL_DIR_META_KEY,
@@ -107,11 +107,7 @@ export class SkillTable extends SearchTableBase<SkillRow> {
         const existingById = new Map(existing.map((s) => [s.id, s]));
         const incomingIds = new Set(items.map((item) => item.id));
 
-        for (const skill of existing) {
-            if (!incomingIds.has(skill.id)) {
-                await this.deleteSkill(skill.id);
-            }
-        }
+        const toDelete = existing.filter((s) => !incomingIds.has(s.id));
 
         const toUpsert: SkillInput[] = [];
         for (const item of items) {
@@ -126,13 +122,29 @@ export class SkillTable extends SearchTableBase<SkillRow> {
             }
         }
 
-        if (toUpsert.length === 0) return;
+        if (toDelete.length === 0 && toUpsert.length === 0) return;
 
-        for (const item of toUpsert) {
-            await this.deleteSkill(item.id);
-        }
+        await withIndexActivity(
+            "skill-sync",
+            {
+                phase: "rebuilding",
+                message: `正在同步 Skill 索引（更新 ${toUpsert.length}，删除 ${toDelete.length}）`,
+                detail: "正在重新计算 Skill 向量；期间 Skill 检索结果可能不完整。",
+            },
+            async () => {
+                for (const skill of toDelete) {
+                    await this.deleteSkill(skill.id);
+                }
 
-        await this.add(toUpsert.map((item) => this.toRecord(item)));
+                for (const item of toUpsert) {
+                    await this.deleteSkill(item.id);
+                }
+
+                if (toUpsert.length > 0) {
+                    await this.add(toUpsert.map((item) => this.toRecord(item)));
+                }
+            },
+        );
     }
 
     /**
@@ -164,6 +176,9 @@ export class SkillTable extends SearchTableBase<SkillRow> {
      *
      * 改为先按 id 删除再写入，保证一个 id 最多一行。
      * 删除与写入不是原子操作；失败时上层可重试，语义幂等。
+     *
+     * 状态通知由基类 `add` 负责（SkillTable 无额外包装，避免单条安装
+     * 的小操作闪烁；批量同步场景由 `syncSkillsIncremental` 外层处理）。
      */
     async addSkill(item: SkillInput): Promise<void> {
         await this.deleteSkill(item.id);
@@ -174,6 +189,10 @@ export class SkillTable extends SearchTableBase<SkillRow> {
      * 按 id 删除 skill。不存在的 id 静默忽略。
      *
      * 只移除检索库中的条目，不处理磁盘文件；磁盘清理由 loader 层负责。
+     *
+     * 删除完成后调度一次 optimize：LanceDB 的 delete 写入删除标记，
+     * FTS 索引不会立即更新。`syncSkillsIncremental` 的删除+add 场景
+     * 会与后续 add 共享 debounce 计时器，只 optimize 一次。
      */
     async deleteSkill(id: string): Promise<void> {
         const trimmed = id.trim();
@@ -181,6 +200,8 @@ export class SkillTable extends SearchTableBase<SkillRow> {
 
         const escaped = trimmed.replace(/'/g, "''");
         await this.ensureTable().delete(`id = '${escaped}'`);
+
+        this.scheduleOptimize();
     }
 
     /**
@@ -192,16 +213,26 @@ export class SkillTable extends SearchTableBase<SkillRow> {
     async syncSkillsFromDirectory(rootDir: string): Promise<void> {
         const skills = await scanSkillsFromDirectory(rootDir);
 
-        await this.syncSkills(
-            skills.map((skill) => ({
-                id: skill.id,
-                name: skill.name,
-                description: skill.description,
-                path: skill.path,
-                dir: skill.dir,
-                text: skill.text,
-                metadata: skill.metadata,
-            })),
+        await withIndexActivity(
+            "skill-replace",
+            {
+                phase: "rebuilding",
+                message: `正在重建 Skill 索引（${skills.length} 条）`,
+                detail: "全量替换 Skill 检索表；期间 Skill 检索结果可能不完整。",
+            },
+            async () => {
+                await this.syncSkills(
+                    skills.map((skill) => ({
+                        id: skill.id,
+                        name: skill.name,
+                        description: skill.description,
+                        path: skill.path,
+                        dir: skill.dir,
+                        text: skill.text,
+                        metadata: skill.metadata,
+                    })),
+                );
+            },
         );
     }
 

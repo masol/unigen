@@ -9,6 +9,7 @@
     IconFileExport,
     IconFolderOpen,
     IconLoader2,
+    IconRefresh,
     IconTrash,
     IconUser,
   } from "@tabler/icons-svelte";
@@ -18,17 +19,26 @@
     skill,
     removing = false,
     exporting = false,
+    reloading = false,
+    reloadDisabled = false,
     showRelevance = false,
     onRemove,
     onExport,
+    onReload,
   }: {
     skill: SkillSearchItem;
     removing?: boolean;
     exporting?: boolean;
+    /** 当前技能是否正在重新加载。 */
+    reloading?: boolean;
+    /** 刷新全部等更高优先级操作进行中时，禁用单技能刷新。 */
+    reloadDisabled?: boolean;
     /** 仅在搜索态下展示相关性标签；浏览全部时无 query，标签无意义。 */
     showRelevance?: boolean;
     onRemove?: () => void;
     onExport?: () => void;
+    /** 仅内置技能可刷新；参数为技能目录路径。 */
+    onReload?: (path: string) => void;
   } = $props();
 
   /** 用户安装的技能；false 表示随应用提供的内置技能。 */
@@ -63,6 +73,20 @@
   });
 
   const description = $derived(skill.description?.trim() || "暂无描述");
+
+  const reloadTitle = $derived(
+    reloading
+      ? "正在刷新技能"
+      : !path
+        ? "技能路径不可用，无法刷新"
+        : reloadDisabled
+          ? "其他刷新正在进行"
+          : "刷新技能",
+  );
+
+  const reloadAriaLabel = $derived(
+    reloading ? `正在刷新 ${skill.name}` : `刷新 ${skill.name}`,
+  );
 
   let expanded = $state(false);
   /** 描述在折叠态是否真的溢出（决定是否显示「展开」）。 */
@@ -233,8 +257,8 @@
   </div>
 
   <!--
-    底部操作栏：左侧路径 / 右侧导出 + 卸载。
-    内置技能不可卸载，因此不渲染卸载按钮。
+    底部操作栏：左侧路径 / 右侧刷新 + 导出 + 卸载。
+    内置技能不可卸载，但可刷新；仅刷新按钮会在刷新全部期间被禁用。
     卸载按钮默认中性灰，仅在 hover / focus 时暴露破坏性语义（红色），
     红色警示留给二次确认对话框中的确认按钮，列表入口不做视觉焦点。
   -->
@@ -261,6 +285,27 @@
     </div>
 
     <div class="flex shrink-0 items-center gap-1">
+      {#if !isUserSkill}
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
+          disabled={reloading || reloadDisabled || !path}
+          aria-busy={reloading}
+          aria-label={reloadAriaLabel}
+          title={reloadTitle}
+          onclick={() => {
+            if (path) onReload?.(path);
+          }}
+        >
+          {#if reloading}
+            <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+          {:else}
+            <IconRefresh size={16} stroke={1.5} />
+          {/if}
+        </Button>
+      {/if}
+
       <Button
         variant="ghost"
         size="icon"

@@ -4,6 +4,7 @@ import type { Schema } from "apache-arrow";
 import Logger from "electron-log/main.js";
 import { throwPrecondition } from "../utils/err.js";
 import { getGlobalRerankService } from "./global-rerank-service.js";
+import { getIndexStatusService } from "./index-status.js";
 import { ZERO_VECTOR_META_KEY } from "./metadata-keys.js";
 import { createFtsConfig } from "./schema.js";
 import type { SearchDbBase } from "./search-db-base.js";
@@ -313,7 +314,16 @@ export abstract class SearchTableBase<
     async #runAlign(reason: string): Promise<void> {
         if (this.#aligning) return;
 
+        const statusId = `align:${this.name}`;
+        const status = getIndexStatusService();
+
         this.#aligning = (async () => {
+            status.setStatus(statusId, {
+                phase: "rebuilding",
+                message: `正在修复表 [${this.name}] 的向量维度`,
+                detail: `原因：${reason}。修复期间该表检索降级为全文检索。`,
+            });
+
             try {
                 await this.alignVectorSize();
                 Logger.info(
@@ -325,6 +335,7 @@ export abstract class SearchTableBase<
                     error,
                 );
             } finally {
+                status.setStatus(statusId, null);
                 this.#aligning = null;
                 this.#alignPending = false;
             }
@@ -448,29 +459,53 @@ export abstract class SearchTableBase<
         let useEmbedding = this.host.embedReady;
         if (useEmbedding && vecSize !== this.host.embedSize) {
             Logger.warn(
-                `[Search] 表 [${this.name}] 向量维度(${vecSize})与当前 Embedding 维度(${this.host.embedSize})不一致，本次写入使用零向量占位，FTS 仍可用。`,
+                `[Search] 表 [${this.name}] 向量维度(${vecSize})与当前 Embedding 维度(${this.host.embedSize}) 不一致，本次写入使用零向量占位，FTS 仍可用。`,
             );
             useEmbedding = false;
         }
 
-        const records = await this.buildRecords(items, {
-            fallbackVecSize: vecSize,
-            useEmbedding,
-        });
-
-        if (isDebugEnabled()) {
-            Logger.debug(
-                `[Search] 表 [${this.name}] 追加写入 ${records.length} 行，` +
-                `vecSize=${vecSize}，requestedEmbedding=${useEmbedding}。`,
-            );
+        /**
+         * 只有真正计算向量时才通知状态。
+         *
+         * 零向量占位是瞬时操作，通知反而会让状态栏闪烁；而 `doEmbedding`
+         * 可能涉及网络 / 本地推理，是用户感知到"索引正在更新"的核心阶段。
+         * 写完后 `scheduleOptimize` 会再发一条 `optimize:<name>` 通知，
+         * 用于表达"合并小文件 / 更新 FTS 索引"这另一个阶段。
+         */
+        const status = getIndexStatusService();
+        const statusId = `table-add:${this.name}`;
+        if (useEmbedding) {
+            status.setStatus(statusId, {
+                phase: "rebuilding",
+                message: `正在写入表 [${this.name}]（${items.length} 行）`,
+                detail: "正在计算向量；期间该表的语义检索结果可能不完整。",
+            });
         }
 
-        await this.ensureTable().add(records);
+        try {
+            const records = await this.buildRecords(items, {
+                fallbackVecSize: vecSize,
+                useEmbedding,
+            });
 
-        // 增量写入不再重建 FTS 索引：新数据落到未索引段，可被查询到，
-        // 只是索引暂时 stale。`optimize()` 会在 debounce 后合并增量 + 更新索引。
-        // 首次建表时 ensureIndexes 已建好索引；replaceAll 走 staging 也已建。
-        this.scheduleOptimize();
+            if (isDebugEnabled()) {
+                Logger.debug(
+                    `[Search] 表 [${this.name}] 追加写入 ${records.length} 行，` +
+                    `vecSize=${vecSize}，requestedEmbedding=${useEmbedding}。`,
+                );
+            }
+
+            await this.ensureTable().add(records);
+
+            // 增量写入不再重建 FTS 索引：新数据落到未索引段，可被查询到，
+            // 只是索引暂时 stale。`optimize()` 会在 debounce 后合并增量 + 更新索引。
+            // 首次建表时 ensureIndexes 已建好索引；replaceAll 走 staging 也已建。
+            this.scheduleOptimize();
+        } finally {
+            if (useEmbedding) {
+                status.setStatus(statusId, null);
+            }
+        }
     }
 
     /**
@@ -479,7 +514,9 @@ export abstract class SearchTableBase<
      * - 连续写入会重置计时器：批量 add 一次，只 optimize 一次；
      * - timer 已 unref，不会阻止进程退出；进程退出时若仍有 pending，
      *   下次启动的首次写入或检索会继续补上；
-     * - optimize 失败只 warn，不阻塞写入。
+     * - optimize 失败只 warn，不阻塞写入；
+     * - 若写入是纯 delete（`scheduleOptimize` 也可能由子类单独调用），
+     *   则用于让删除标记尽快合并、FTS 索引及时刷新。
      */
     protected scheduleOptimize(delayMs: number = OPTIMIZE_DELAY_MS): void {
         if (this.#optimizeUnsupported) return;
@@ -504,6 +541,15 @@ export abstract class SearchTableBase<
         }
 
         this.#optimizeRunning = true;
+
+        const statusId = `optimize:${this.name}`;
+        const status = getIndexStatusService();
+        status.setStatus(statusId, {
+            phase: "optimizing",
+            message: `正在合并表 [${this.name}] 的增量数据`,
+            detail: "后台合并小文件并更新全文检索索引；检索仍可用，但可能稍慢。",
+        });
+
         try {
             do {
                 this.#optimizeAgain = false;
@@ -534,6 +580,7 @@ export abstract class SearchTableBase<
             } while (this.#optimizeAgain);
         } finally {
             this.#optimizeRunning = false;
+            status.setStatus(statusId, null);
         }
     }
 
@@ -566,6 +613,19 @@ export abstract class SearchTableBase<
             `[Search] 表 [${this.name}] 全量替换开始，输入 ${items.length} 行，` +
             `embedReady=${this.host.embedReady}。`,
         );
+
+        /**
+         * 全量重建是最重的操作（staging 写入 + rename / 回退重建），
+         * 状态栏必须能感知到。此处不区分 embedReady：即便走零向量占位，
+         * staging 建表 + 索引 + 交换也耗时，值得展示。
+         */
+        const status = getIndexStatusService();
+        const statusId = `table-replace:${this.name}`;
+        status.setStatus(statusId, {
+            phase: "rebuilding",
+            message: `正在全量重建表 [${this.name}]（${items.length} 行）`,
+            detail: "该表的旧索引将被新数据替换；期间该表的检索结果可能不完整。",
+        });
 
         const stagingName = `${this.name}__rebuild_${Date.now()}_${Math.random()
             .toString(36)
@@ -618,6 +678,8 @@ export abstract class SearchTableBase<
         } catch (error) {
             await this.dropTableIfExists(stagingName);
             throw error;
+        } finally {
+            status.setStatus(statusId, null);
         }
     }
 

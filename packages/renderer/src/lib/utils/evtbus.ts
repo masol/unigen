@@ -1,5 +1,5 @@
 // evtbus.ts
-import type { AppConfig, RecentProject, TaskSnapshot, WindowEventPayload } from "@app/main/types";
+import type { AppConfig, IndexStatusSnapshot, RecentProject, TaskSnapshot, WindowEventPayload } from "@app/main/types";
 import mitt, { type Emitter } from "mitt";
 
 /**
@@ -25,6 +25,7 @@ export type Events = {
     "recent:projects": RecentProject[];
     "kv-changed": { key: string; value: unknown };
     "pac-updated": { path?: string; }; // 当pac刷新时通知，path为空指示当前的主办事流程。有值时，指示全局命令(如果有前缀prj:指示项目级命令)。
+    "search:index-status": IndexStatusSnapshot;
     "before-input-evt": {
         key: string;
         ctrlKey: boolean;

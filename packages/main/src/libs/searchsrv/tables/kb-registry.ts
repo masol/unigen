@@ -1,10 +1,10 @@
 // packages/main/src/libs/searchsrv/tables/kb-registry.ts
-// tables/kb-registry.ts
 import Logger from "electron-log/main.js";
 import { createHash, randomUUID } from "node:crypto";
 import pMap from "p-map";
 import { throwPrecondition } from "../../utils/err.js";
 import { loadTextFile } from "../file-text-loader.js";
+import { withIndexActivity } from "../index-status.js";
 import {
     scanKnowledgeBaseDirectories,
     scanKnowledgeBaseDirectory,
@@ -356,40 +356,50 @@ export class KbRegistry {
     ): Promise<void> {
         const table = await this.ensure(kb.id);
 
-        const docsOrNull = await pMap(
-            kb.files,
-            async (file): Promise<KbDocumentInput | null> => {
-                const text = await loadTextFile(file.path);
-
-                if (!text.trim()) {
-                    Logger.warn(
-                        `[Search] 知识库 [${kb.id}] 文件为空或读取失败，已忽略: ${file.source}`,
-                    );
-                    return null;
-                }
-
-                return {
-                    id: `${kb.id}:${file.source}`,
-                    text,
-                    title: kb.name,
-                    source: file.source,
-                    metadata: {
-                        kbId: kb.id,
-                        file: file.source,
-                    },
-                };
+        await withIndexActivity(
+            `kb-sync:${kb.id}`,
+            {
+                phase: "rebuilding",
+                message: `正在重建知识库 [${kb.name}]`,
+                detail: `文件数 ${kb.files.length}；该库检索在重建期间不可用。`,
             },
-            { concurrency: FILE_CONCURRENCY },
-        );
+            async () => {
+                const docsOrNull = await pMap(
+                    kb.files,
+                    async (file): Promise<KbDocumentInput | null> => {
+                        const text = await loadTextFile(file.path);
 
-        const docs = docsOrNull.filter(
-            (doc): doc is KbDocumentInput => doc !== null,
-        );
+                        if (!text.trim()) {
+                            Logger.warn(
+                                `[Search] 知识库 [${kb.id}] 文件为空或读取失败，已忽略: ${file.source}`,
+                            );
+                            return null;
+                        }
 
-        await table.replaceDocuments(docs);
+                        return {
+                            id: `${kb.id}:${file.source}`,
+                            text,
+                            title: kb.name,
+                            source: file.source,
+                            metadata: {
+                                kbId: kb.id,
+                                file: file.source,
+                            },
+                        };
+                    },
+                    { concurrency: FILE_CONCURRENCY },
+                );
+
+                const docs = docsOrNull.filter(
+                    (doc): doc is KbDocumentInput => doc !== null,
+                );
+
+                await table.replaceDocuments(docs);
+            },
+        );
 
         Logger.debug(
-            `[Search] 知识库 [${kb.id}] 已同步，文件数=${docs.length}`,
+            `[Search] 知识库 [${kb.id}] 已同步，文件数=${kb.files.length}`,
         );
     }
 

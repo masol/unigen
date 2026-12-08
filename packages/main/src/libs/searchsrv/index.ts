@@ -13,6 +13,9 @@ import {
     GlobalSearchDB,
 } from "./global-search-db.js";
 import {
+    withIndexActivity
+} from "./index-status.js";
+import {
     getJiebaTokenizerDir,
     refreshJiebaTokenizerAvailability,
 } from "./lance-runtime.js";
@@ -142,6 +145,18 @@ export function recreateFtsIndexes(): Promise<void> {
 }
 
 async function runFtsReindex(): Promise<void> {
+    await withIndexActivity(
+        "fts-reindex",
+        {
+            phase: "rebuilding",
+            message: "正在重建全文检索索引",
+            detail: "切换分词策略后需要重建所有表的 FTS 索引；期间检索结果可能不完整。",
+        },
+        runFtsReindexInternal,
+    );
+}
+
+async function runFtsReindexInternal(): Promise<void> {
     report(
         FTS_REINDEX_TASK_ID,
         "prepare",

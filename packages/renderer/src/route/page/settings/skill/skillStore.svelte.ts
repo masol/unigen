@@ -43,6 +43,11 @@ class SkillStore {
     removingIds = $state<string[]>([]);
     exportingIds = $state<string[]>([]);
 
+    /** 正在单独刷新的技能 id 集合。允许多个不同技能并行刷新。 */
+    reloadingIds = $state<string[]>([]);
+    /** 是否正在刷新全部技能。刷新全部期间禁止单技能刷新。 */
+    reloadingAll = $state(false);
+
     #query = $state('');
     #scope = $state<SkillScope>('all');
     #requestSeq = 0;
@@ -307,12 +312,57 @@ class SkillStore {
         }
     }
 
+    /**
+     * 重新加载单个技能。
+     *
+     * 约束：
+     * - 刷新全部进行中时，禁止单技能刷新；
+     * - 同一技能已在刷新中时，不重复触发；
+     * - 不同技能之间允许并行刷新。
+     */
+    async reloadSkill(id: string, path: string): Promise<boolean> {
+        if (this.reloadingAll) return false;
+        if (!path.trim()) return false;
+        if (this.reloadingIds.includes(id)) return false;
+
+        this.reloadingIds = [...this.reloadingIds, id];
+        try {
+            const result = await safeApi().agent.reloadSkill(path);
+            if (result === null) return false;
+            return result === true;
+        } finally {
+            this.reloadingIds = this.reloadingIds.filter((item) => item !== id);
+        }
+    }
+
+    /**
+     * 重新加载全部技能。
+     *
+     * 只要任意单技能正在刷新，就拒绝刷新全部，避免主进程侧刷新语义交叉。
+     */
+    async reloadAllSkills(): Promise<boolean> {
+        if (this.reloadingAll || this.reloadingIds.length > 0) return false;
+
+        this.reloadingAll = true;
+        try {
+            const result = await safeApi().agent.reloadAllSkills();
+            if (result === null) return false;
+            return result === true;
+        } finally {
+            this.reloadingAll = false;
+        }
+    }
+
     isRemoving(id: string): boolean {
         return this.removingIds.includes(id);
     }
 
     isExporting(id: string): boolean {
         return this.exportingIds.includes(id);
+    }
+
+    isReloading(id: string): boolean {
+        return this.reloadingIds.includes(id);
     }
 
     async openDirectory(): Promise<boolean> {

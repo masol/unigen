@@ -16,6 +16,7 @@ export type { BlueprintKind } from './shared/api/list.js'
 export type { PacFileDocument, PacNode } from './shared/api/pac.js'
 export type { RecentProject } from './shared/api/recents.js'
 export type { RunnerParam } from './shared/api/runner.js'
+export type { IndexActivity, IndexActivityPhase, IndexStatusSnapshot } from "./shared/api/searchsrv.js"
 export type { SkillSearchItem } from './shared/api/skill.js'
 export type { FileFilterPreset } from './shared/api/sys.js'
 export type * from './shared/chat.js'

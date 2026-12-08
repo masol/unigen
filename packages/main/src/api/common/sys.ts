@@ -3,9 +3,11 @@ import { listModels } from '$libs/model/list.js'
 import { throwCancel } from '$libs/utils/err.js'
 import { getBuildinPath } from '$libs/utils/sys/dir.js'
 
+import { getIndexStatusService } from '$libs/searchsrv/index-status.js'
 import { appLife } from '$libs/utils/tapable/applife.js'
-import { getAllTaskSnapshots } from "$libs/utils/task-progress.js"
+import { getAllTaskSnapshots, stopTaskProgressCache } from "$libs/utils/task-progress.js"
 import { WindowService } from '$libs/utils/window.js'
+import { IndexStatusSnapshotSchema } from '$types/shared/api/searchsrv.js'
 import { FileFilterPreset } from '$types/shared/api/sys.js'
 import {
     mcpConnectionTestResultSchema,
@@ -461,7 +463,17 @@ const getAllTS = os
         z.looseRecord(z.string(), z.any())
     ))
     .handler(async () => {
-        return getAllTaskSnapshots()
+        const result = getAllTaskSnapshots()
+        stopTaskProgressCache();
+        return result
+    })
+
+
+const idxStatus = os
+    .input(z.void())
+    .output(IndexStatusSnapshotSchema)
+    .handler(async () => {
+        return getIndexStatusService().getStatus();
     })
 
 
@@ -481,5 +493,6 @@ export default {
     version,
     // 下面两个api只用于初始化阶段，是否应该移动到startup中？
     bootstrapped,
-    getAllTS, // 获取全部任务缓冲。
+    getAllTS, // 获取全部任务缓冲，并停用缓存。
+    idxStatus, // 获取当前searchsrv的索引状态。
 }

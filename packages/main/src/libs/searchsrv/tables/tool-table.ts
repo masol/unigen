@@ -1,8 +1,8 @@
 // packages/main/src/libs/searchsrv/tables/tool-table.ts
-// tables/tool-table.ts
 import type { Table } from "@lancedb/lancedb";
 import type { Schema } from "apache-arrow";
 import Logger from "electron-log/main.js";
+import { withIndexActivity } from "../index-status.js";
 import {
     getToolSchema,
     TOOL_NO_SERVER_ID,
@@ -291,6 +291,10 @@ export class ToolTable extends SearchTableBase<ToolRow> {
      *   直接让表保持为空，由上层 sync 重建；
      * - 迁移路径本身异常（查询 / drop / create / add 任意一步）→ 同样只 warn，
      *   表可能为空，上层 sync 会恢复。
+     *
+     * 状态通知：迁移期间发 `tool-migrate-server-id` 活动；完成后调用
+     * `scheduleOptimize`，让新写入数据进入 FTS 索引（LanceDB 原生 add
+     * 不会自动更新索引）。
      */
     async #migrateServerIdColumn(): Promise<void> {
         const table = this.ensureTable();
@@ -300,62 +304,78 @@ export class ToolTable extends SearchTableBase<ToolRow> {
             `[Search] 表 [${this.name}] 缺少 ${TOOL_SERVER_ID_FIELD} 列（旧版本 schema），开始迁移。`,
         );
 
-        try {
-            const vecSize = await this.readVectorSize(table);
-            const rows = (await table.query().toArray()) as ToolRow[];
+        await withIndexActivity(
+            "tool-migrate-server-id",
+            {
+                phase: "rebuilding",
+                message: "正在迁移 Tool 表 schema（添加 server_id 列）",
+                detail:
+                    "迁移期间 Tool 检索可能短暂不可用；完成后工具索引会重建，" +
+                    "MCP / 内置工具的检索结果会在短暂窗口后恢复。",
+            },
+            async () => {
+                try {
+                    const vecSize = await this.readVectorSize(table);
+                    const rows = (await table.query().toArray()) as ToolRow[];
 
-            await this.rebuildTableWithSchema(vecSize);
+                    await this.rebuildTableWithSchema(vecSize);
 
-            if (rows.length === 0) {
-                Logger.info(
-                    `[Search] 表 [${this.name}] 迁移完成（空表），已按新 schema + 索引就绪。`,
-                );
-                return;
-            }
+                    if (rows.length === 0) {
+                        Logger.info(
+                            `[Search] 表 [${this.name}] 迁移完成（空表），已按新 schema + 索引就绪。`,
+                        );
+                        return;
+                    }
 
-            const now = new Date().toISOString();
-            const patched: Record<string, unknown>[] = [];
+                    const now = new Date().toISOString();
+                    const patched: Record<string, unknown>[] = [];
 
-            for (const row of rows) {
-                const vector = toNumberVector(row.vector, vecSize);
-                if (!vector) {
-                    // 任意一行不可复用即整批放弃：混入"部分可复用 + 部分重算"
-                    // 会让后续排障难以判断哪些是原始数据。
-                    Logger.warn(
-                        `[Search] 表 [${this.name}] 存在无法复用的向量（id=${String(row.id)}），` +
-                        `放弃保留旧向量，改由上层 sync 重建。`,
+                    for (const row of rows) {
+                        const vector = toNumberVector(row.vector, vecSize);
+                        if (!vector) {
+                            // 任意一行不可复用即整批放弃：混入"部分可复用 + 部分重算"
+                            // 会让后续排障难以判断哪些是原始数据。
+                            Logger.warn(
+                                `[Search] 表 [${this.name}] 存在无法复用的向量（id=${String(row.id)}），` +
+                                `放弃保留旧向量，改由上层 sync 重建。`,
+                            );
+                            return;
+                        }
+
+                        patched.push({
+                            id: String(row.id),
+                            name: String(row.name ?? ""),
+                            description: String(row.description ?? ""),
+                            text: String(row.text ?? ""),
+                            metadata: String(row.metadata ?? "{}"),
+                            vector,
+                            created_at: String(row.created_at ?? now),
+                            updated_at: String(row.updated_at ?? now),
+                            [TOOL_SERVER_ID_FIELD]: extractServerId(row.metadata),
+                        });
+                    }
+
+                    // 原生 table.add：绕过 embed 流程，保留已有 vector，零重算成本。
+                    await this.ensureTable().add(patched);
+
+                    // 原生 add 不经过基类 add，因此没有 scheduleOptimize；
+                    // 手动补一次，让新写入数据进入 FTS 索引。
+                    this.scheduleOptimize();
+
+                    Logger.info(
+                        `[Search] 表 [${this.name}] server_id 列迁移完成，回填 ${patched.length} 行（保留原向量）。`,
                     );
-                    return;
+                } catch (error) {
+                    // 关键：不向上抛。迁移失败不能阻断 Search DB 初始化。
+                    // 表可能为空，由 syncToolsToSearchDB / bootMcpTools 重建；
+                    // 若为空但上游没 sync，症状是"工具检索无结果"，可通过日志定位。
+                    Logger.error(
+                        `[Search] 表 [${this.name}] server_id 迁移失败，表保持为新 schema（可能为空），将依赖上层 sync 重建。`,
+                        error,
+                    );
                 }
-
-                patched.push({
-                    id: String(row.id),
-                    name: String(row.name ?? ""),
-                    description: String(row.description ?? ""),
-                    text: String(row.text ?? ""),
-                    metadata: String(row.metadata ?? "{}"),
-                    vector,
-                    created_at: String(row.created_at ?? now),
-                    updated_at: String(row.updated_at ?? now),
-                    [TOOL_SERVER_ID_FIELD]: extractServerId(row.metadata),
-                });
-            }
-
-            // 原生 table.add：绕过 embed 流程，保留已有 vector，零重算成本。
-            await this.ensureTable().add(patched);
-
-            Logger.info(
-                `[Search] 表 [${this.name}] server_id 列迁移完成，回填 ${patched.length} 行（保留原向量）。`,
-            );
-        } catch (error) {
-            // 关键：不向上抛。迁移失败不能阻断 Search DB 初始化。
-            // 表可能为空，由 syncToolsToSearchDB / bootMcpTools 重建；
-            // 若为空但上游没 sync，症状是"工具检索无结果"，可通过日志定位。
-            Logger.error(
-                `[Search] 表 [${this.name}] server_id 迁移失败，表保持为新 schema（可能为空），将依赖上层 sync 重建。`,
-                error,
-            );
-        }
+            },
+        );
     }
 
     /**
@@ -363,6 +383,8 @@ export class ToolTable extends SearchTableBase<ToolRow> {
      *
      * 注意：这是 replaceAll 语义，会删除未提供的行。
      * 需要按来源 / 服务器增量更新时，请使用 upsertTools / deleteTools / listToolIds。
+     *
+     * 状态通知由 `replaceAll`（基类）负责，不需要在这里额外埋点。
      */
     async syncTools(items: ToolInput[]): Promise<void> {
         await this.replaceAll(toRecords(items));
@@ -375,6 +397,8 @@ export class ToolTable extends SearchTableBase<ToolRow> {
      * 实现为 delete(ids) + add(records)：
      *   - 非原子，但在工具表这类小表上足够；
      *   - 失败时上层可重试，同步逻辑幂等。
+     *
+     * 状态通知由 `add`（基类）负责；这是 MCP 工具加载 / 变更的主要路径。
      */
     async upsertTools(items: ToolInput[]): Promise<void> {
         if (items.length === 0) return;
@@ -387,6 +411,10 @@ export class ToolTable extends SearchTableBase<ToolRow> {
     /**
      * 按 id 批量删除。不存在的 id 静默忽略。
      * 分批执行，避免单条 SQL 过长；IN 语法失败时退化为逐条删除。
+     *
+     * 删除完成后调度一次 optimize：LanceDB 的 delete 写入删除标记，
+     * FTS 索引不会立即更新；optimize 会合并删除标记并刷新索引。
+     * 该调度与 add / upsert 的调度共享 debounce 计时器，不会重复触发。
      */
     async deleteTools(ids: string[]): Promise<void> {
         if (ids.length === 0) return;
@@ -418,6 +446,8 @@ export class ToolTable extends SearchTableBase<ToolRow> {
                 }
             }
         }
+
+        this.scheduleOptimize();
     }
 
     /**
