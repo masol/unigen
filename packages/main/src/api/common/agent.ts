@@ -28,8 +28,8 @@ import {
 } from "$libs/tooldb/index.js";
 import {
     queryAllKnowledge,
-    type ChunkOutput,
-} from "$libs/tooldb/tools/meta-tools/rag.js";
+    type ChunkOutput
+} from "$libs/tooldb/tools/meta-tools/rag/index.js";
 import { isMetaToolId } from "$libs/tooldb/tools/meta-tools/registry.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { globalSkillDir } from '$libs/utils/sys/dir.js';

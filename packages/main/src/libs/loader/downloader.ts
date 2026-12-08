@@ -164,6 +164,16 @@ export interface DownloadOptions {
      */
     rejectHtml?: boolean;
     /**
+     * 附加请求头，应用于每个下载源。
+     *
+     * 安全提示：
+     * - 当 `isGithub === true` 且本字段非空时，自动 GitHub 代理注入会被禁用，
+     *   避免把 `Authorization` 等凭据发送给第三方代理；
+     * - 若存在多个候选源，自定义请求头会发送到所有源，调用方需自行确认
+     *   所有源均可信。
+     */
+    headers?: Record<string, string>;
+    /**
      * aria2 后端失败后是否回退到 fetch 后端重试。
      * 默认 true；设为 false 时 aria2 失败直接抛错。
      *
@@ -447,7 +457,12 @@ function isChinaTimeZone(): boolean {
     }
 }
 
+function hasCustomHeaders(opts: DownloadOptions): boolean {
+    return !!opts.headers && Object.keys(opts.headers).length > 0;
+}
+
 function shouldUseGithubProxy(opts: DownloadOptions): boolean {
+    if (hasCustomHeaders(opts)) return false;
     if (opts.isGithub !== true) return false;
     if (opts.isChina !== undefined) return opts.isChina;
     return isChinaTimeZone();
@@ -510,11 +525,14 @@ function expandGithubSources(
     return expanded.length > 0 ? expanded : [...sources];
 }
 
-function buildSourceUAHeaders(
+function buildSourceHeaders(
     source: DownloadSource,
     opts: DownloadOptions,
 ): Record<string, string> {
-    return buildUserAgentHeaders(source.url, opts.isGithub === true);
+    return {
+        ...buildUserAgentHeaders(source.url, opts.isGithub === true),
+        ...(opts.headers ?? {}),
+    };
 }
 
 // ─── aria2 进度解析 ────────────────────────────────────────
@@ -570,6 +588,21 @@ function parseAria2Progress(line: string): DownloadProgressSnapshot | null {
     };
 }
 
+function toAria2HeaderArgs(
+    headers: Record<string, string> | undefined,
+): string[] {
+    if (!headers) return [];
+
+    const args: string[] = [];
+    for (const [name, value] of Object.entries(headers)) {
+        if (!name) continue;
+        if (name.toLowerCase() === "user-agent") continue;
+        if (/[\r\n]/.test(name) || /[\r\n]/.test(value)) continue;
+        args.push(`--header=${name}: ${value}`);
+    }
+    return args;
+}
+
 // ─── aria2 后端 ────────────────────────────────────────────
 
 async function aria2Download(opts: DownloadOptions): Promise<DownloadResult> {
@@ -618,10 +651,13 @@ async function aria2Download(opts: DownloadOptions): Promise<DownloadResult> {
         opts.isGithub === true ||
         opts.sources.every((s) => shouldUseGithubBrowserUa(s.url));
 
+    const headerArgs = toAria2HeaderArgs(opts.headers);
+
     const args = [
         "-i", urlsFile,
         "-d", outDir,
         ...(useGithubUa ? [`--user-agent=${GITHUB_BROWSER_UA}`] : []),
+        ...headerArgs,
         "-x", conns,
         "-s", conns,
         "-j", "1",
@@ -842,7 +878,7 @@ async function fetchSingleSource(
 ): Promise<DownloadResult> {
     const savePath = opts.savePath;
     const wantSkipExisting = opts.skipExisting ?? true;
-    const baseHeaders = buildSourceUAHeaders(source, opts);
+    const baseHeaders = buildSourceHeaders(source, opts);
 
     // 1. 决定续传起点 / 检查已有文件是否可疑
     let startAt = 0;
@@ -1152,6 +1188,18 @@ export async function download(opts: DownloadOptions): Promise<DownloadResult> {
     }
     if (opts.signal?.aborted) {
         throw abortError();
+    }
+
+    const hasHeaders = hasCustomHeaders(opts);
+    if (hasHeaders && opts.isGithub === true) {
+        Logger.warn(
+            "[Downloader] 检测到自定义请求头，已禁用 GitHub 代理注入，避免凭据泄露到第三方代理。",
+        );
+    }
+    if (hasHeaders && opts.sources.length > 1) {
+        Logger.warn(
+            "[Downloader] 自定义请求头会发送到所有候选下载源，请确认所有源均可信。",
+        );
     }
 
     const githubProxyUsed = shouldUseGithubProxy(opts);

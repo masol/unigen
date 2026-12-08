@@ -22,11 +22,32 @@ import {
     safeArchiveRelativeName,
     safeInstallDirName,
 } from "../archive.js";
-import { installSkillFromUrl } from "./remote.js";
+
+export interface InstallSkillOptions {
+    /**
+     * 远程下载使用的附加请求头（例如 `Authorization` / `X-Client-Id`）。
+     * 本地归档安装会忽略该字段。
+     */
+    headers?: Record<string, string>;
+    /** 取消信号；下载与解压阶段均可中断。 */
+    signal?: AbortSignal;
+    /** 远程下载源的日志标签。 */
+    label?: string;
+}
 
 export interface InstalledSkill {
     source: string;
     targetDir: string;
+    /** 解析出的技能 id（成功写入检索库后可用）。 */
+    id?: string;
+    /** 解析出的技能 name（成功写入检索库后可用）。 */
+    name?: string;
+}
+
+function makeAbortError(message: string): Error {
+    const err = new Error(message);
+    err.name = "AbortError";
+    return err;
 }
 
 function archiveBaseName(filePath: string): string {
@@ -85,7 +106,7 @@ async function assertNoBuiltinNameConflict(
 /**
  * 安装 Skill。
  *
- * - URL：交给 remote.ts 占位实现，当前直接抛错；
+ * - URL：下载后交给 `installSkillFromArchiveFile()`；
  * - 本地文件：按归档解压到 globalSkillDir() 下的一级目录。
  *
  * 归档内必须存在 SKILL.md。若 SKILL.md 位于某个子目录中，则安装该子目录内容；
@@ -100,22 +121,32 @@ async function assertNoBuiltinNameConflict(
  *
  * 内置保护：如果待安装技能与已有内置技能同名，在触碰目标目录前直接抛错。
  */
-export async function installSkill(source: string): Promise<InstalledSkill> {
+export async function installSkill(
+    source: string,
+    options: InstallSkillOptions = {},
+): Promise<InstalledSkill> {
     const trimmed = source.trim();
     if (!trimmed) {
         throw new Error("Skill 来源不能为空");
     }
 
     if (/^https?:\/\//i.test(trimmed)) {
-        return installSkillFromUrl(trimmed);
+        // 动态导入，避免 install.ts <-> remote.ts 形成静态循环依赖。
+        const { installSkillFromUrl } = await import("./remote.js");
+        return installSkillFromUrl(trimmed, options);
     }
 
-    return installSkillFromArchive(trimmed);
+    return installSkillFromArchiveFile(trimmed, options);
 }
 
-async function installSkillFromArchive(
+export async function installSkillFromArchiveFile(
     filePath: string,
+    options: InstallSkillOptions = {},
 ): Promise<InstalledSkill> {
+    if (options.signal?.aborted) {
+        throw makeAbortError(`安装已取消：${filePath}`);
+    }
+
     const skillEntry = await findShallowestFile(filePath, "SKILL.md");
 
     if (!skillEntry) {
@@ -153,7 +184,12 @@ async function installSkillFromArchive(
             archivePath: filePath,
             targetDir: tempDir,
             stripPrefix: rootDir,
+            signal: options.signal,
         });
+
+        if (options.signal?.aborted) {
+            throw makeAbortError(`安装已取消：${filePath}`);
+        }
 
         if (!(await pathExists(join(tempDir, "SKILL.md")))) {
             throw new Error("归档解压后缺少 SKILL.md");
@@ -217,6 +253,9 @@ async function installSkillFromArchive(
     }
 
     // 4) 解析并写入检索库（addSkill 内部按 id 先删后加，避免重复行）。
+    let installedSkillId: string | undefined;
+    let installedSkillName: string | undefined;
+
     try {
         const scanned = await parseSkillFile(
             join(targetDir, "SKILL.md"),
@@ -242,6 +281,9 @@ async function installSkillFromArchive(
             text: scanned.text,
             metadata: scanned.metadata,
         });
+
+        installedSkillId = scanned.id;
+        installedSkillName = scanned.name;
 
         Logger.debug(
             `[Skill] 安装完成: id=${JSON.stringify(scanned.id)}, ` +
@@ -271,6 +313,8 @@ async function installSkillFromArchive(
     return {
         source: filePath,
         targetDir,
+        id: installedSkillId,
+        name: installedSkillName,
     };
 }
 

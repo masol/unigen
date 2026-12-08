@@ -412,6 +412,15 @@
    *   内部若已渲染则直接进入 waitHeightStable，代价是两帧等待）。
    */
   async function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
+    // 流式输出期间，目标消息高度每帧都在变化，
+    // waitHeightStable 的“连续两帧高度稳定”判定会一直失败，
+    // 只能等 2s 超时后再对齐；对齐后高度又继续增长，表现为按钮“不工作”。
+    // 此时“跳到本消息底部”的语义应退化为“回到底部并继续跟随”。
+    if (edge === "bottom" && messageStore.isLoading) {
+      jumpToBottom();
+      return;
+    }
+
     const el = await ensureMessageReady(id);
     if (!el) return;
 

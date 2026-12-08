@@ -31,7 +31,7 @@ import {
     queryKnowledgeToolDef,
     searchKnowledgeBasesToolDef,
     searchSkillsToolDef,
-} from "./tools/meta-tools/rag.js";
+} from "./tools/meta-tools/rag/index.js";
 import { searchToolDef } from "./tools/meta-tools/search.js";
 import { fetchUrlTool } from "./tools/net/fetch_url.js";
 import { webFetchTool } from "./tools/net/web_fetch.js";

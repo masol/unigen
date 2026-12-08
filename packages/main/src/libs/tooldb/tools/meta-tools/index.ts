@@ -21,7 +21,7 @@ export {
     searchKnowledgeBasesToolDef,
     searchSkillsTool,
     searchSkillsToolDef
-} from "./rag.js";
+} from "./rag/index.js";
 export {
     getMetaToolIds,
     isMetaToolId,

@@ -25,7 +25,7 @@
 //     skillContentHelper）负责，与 `{{fileContent}}` 共用同一套机制。
 //     因此这里只需按正常 async 函数实现，不需要在函数内部处理占位符。
 
-import { loadSkillById } from "$libs/tooldb/tools/meta-tools/rag.js";
+import { loadSkillById } from "$libs/tooldb/tools/meta-tools/rag/index.js";
 import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 

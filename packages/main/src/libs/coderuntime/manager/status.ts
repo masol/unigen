@@ -8,6 +8,21 @@
 //   - 进程重启前遗留 `installing` 收敛为 `interrupted`。
 //
 // 不负责：状态机判定（由调用方决定写什么）、状态外的事件广播。
+//
+// 【节流策略说明】
+//   历史策略是「距上次 >= 3s 且 Δ >= 10%」（或 force）才写。
+//   这个策略对"每秒推进 1%"的解压 / 后处理心跳完全不友好 —— 慢速心跳
+//   会被整段吞掉，用户体验到的是"从 60% 突然跳到 80%"。
+//
+//   新策略：
+//     1. force = true         → 立刻写；
+//     2. Δ >= 10%             → 立刻写（大跳变如 55→60）；
+//     3. 距上次 >= 1500ms 且
+//        Δ >= 1%              → 写（允许慢速推进）；
+//     其余情况跳过。
+//
+//   这样既保留「下载阶段稳定 1~2 次/秒」的写盘量级，也让解压/后处理心跳
+//   能在 1.5s 内被观察到。
 
 import { stableConfig } from "$libs/store/stable.js";
 import type {
@@ -16,7 +31,9 @@ import type {
 } from "$types/appconfig.js";
 import Logger from "electron-log/main.js";
 import {
+    PROGRESS_PERSIST_INSTANT_DELTA,
     PROGRESS_PERSIST_INTERVAL_MS,
+    PROGRESS_PERSIST_MIN_DELTA,
     type StatusPatch,
 } from "./types.js";
 
@@ -84,6 +101,17 @@ export class StatusManager {
         return next;
     }
 
+    /**
+     * 节流持久化进度。
+     *
+     * 触发条件（任一）：
+     *   - `force === true`；
+     *   - `Δ >= PROGRESS_PERSIST_INSTANT_DELTA`（10% 大跳变）；
+     *   - `距上次 >= PROGRESS_PERSIST_INTERVAL_MS` **且**
+     *     `Δ >= PROGRESS_PERSIST_MIN_DELTA`（1% 小步慢进）。
+     *
+     * 阈值是可调的；当前参数见 `types.ts` 的对应常量。
+     */
     persistProgress(
         engineId: string,
         phase: string,
@@ -93,12 +121,22 @@ export class StatusManager {
     ): CodeRuntimeEngineStatus {
         const last = this.#lastProgressPersist.get(engineId);
         const now = Date.now();
-        const blocked =
-            !force &&
-            last !== undefined &&
-            now - last.time < PROGRESS_PERSIST_INTERVAL_MS &&
-            Math.abs(progress - last.percent) < 10;
-        if (blocked) return this.read(engineId);
+        const delta = last ? Math.abs(progress - last.percent) : Infinity;
+
+        if (!force) {
+            if (last) {
+                const elapsed = now - last.time;
+                const isInstant =
+                    delta >= PROGRESS_PERSIST_INSTANT_DELTA;
+                const isSlowEnough =
+                    elapsed >= PROGRESS_PERSIST_INTERVAL_MS &&
+                    delta >= PROGRESS_PERSIST_MIN_DELTA;
+                if (!isInstant && !isSlowEnough) {
+                    return this.read(engineId);
+                }
+            }
+            // last === undefined：首次永远写。
+        }
 
         this.#lastProgressPersist.set(engineId, {
             percent: progress,

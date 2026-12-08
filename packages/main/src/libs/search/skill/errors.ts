@@ -5,7 +5,7 @@
  * - `http`：按 `status` 区分用户输入问题（4xx）与服务端问题（5xx）；
  * - `service`：HTTP 200 但业务 `code !== 200`，通常是服务端逻辑拒绝；
  * - `invalid-response`：返回体不符合协议；
- * - `invalid-input`：本地参数校验失败（如搜索关键词为空）。
+ * - `invalid-input`：本地参数校验失败（如搜索词为空）。
  */
 export type SkillApiErrorKind =
     | 'timeout'

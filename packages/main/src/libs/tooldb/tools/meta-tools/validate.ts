@@ -5,7 +5,8 @@ import { loads } from "json-repair-js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { ToolMeta } from "../../type.js";
-import { getInputSchema } from "./schema.js";
+import { errorMessage } from "./error.js";
+import { getInputSchema, normalizeToJsonSchema } from "./schema.js";
 
 export type ToolArgValidation =
     | { ok: true; value: unknown; validated: boolean }
@@ -92,7 +93,10 @@ async function validateWithSchema(
         // MCP 工具的 inputSchema 通常以这种形式挂载，需要用 zod 的
         // fromJSONSchema 转成可校验 schema。转换失败时降级为不验证，
         // 不能假设所有 JSON Schema 特性都能被 zod 无损转换。
-        const rawJsonSchema = await resolveJsonSchema(anySchema);
+        //
+        // 复用 schema.ts 的 normalizeToJsonSchema：它已处理 { jsonSchema }
+        // 包装器解包与直接 JSON Schema 的分支，避免双份实现漂移。
+        const rawJsonSchema = await normalizeToJsonSchema(schema);
         if (rawJsonSchema) {
             const zodFromJson = tryFromJSONSchema(rawJsonSchema);
             if (zodFromJson) {
@@ -109,36 +113,9 @@ async function validateWithSchema(
     } catch (error) {
         return {
             ok: false,
-            issues: error instanceof Error ? error.message : String(error),
+            issues: errorMessage(error),
             value: args,
         };
-    }
-
-    return null;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function resolveJsonSchema(anySchema: any): Promise<unknown | null> {
-    if (!anySchema || typeof anySchema !== "object") return null;
-
-    // { jsonSchema: ... } 包装器（可能是 PromiseLike）
-    if ("jsonSchema" in anySchema) {
-        try {
-            const js = await Promise.resolve(anySchema.jsonSchema);
-            return js && typeof js === "object" ? js : null;
-        } catch {
-            return null;
-        }
-    }
-
-    // 直接就是 JSON Schema 对象
-    if (
-        "type" in anySchema ||
-        "properties" in anySchema ||
-        "anyOf" in anySchema ||
-        "oneOf" in anySchema
-    ) {
-        return anySchema;
     }
 
     return null;

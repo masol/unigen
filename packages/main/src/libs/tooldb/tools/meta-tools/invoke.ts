@@ -5,6 +5,7 @@ import { buildAiTool } from "../../builder.js";
 import { globalToolDB } from "../../globaltooldb.js";
 import { builtinId } from "../../naming.js";
 import type { ToolDefinition } from "../../type.js";
+import { errorMessage } from "./error.js";
 import { invokeToolName, searchToolsToolName } from "./names.js";
 import {
     callRealTool,
@@ -227,7 +228,7 @@ export const invokeToolDef: ToolDefinition<InvokeInput, InvokeExecuteOutput> = {
             return {
                 ok: false,
                 tool: { id: meta.id, name: meta.name },
-                error: error instanceof Error ? error.message : String(error),
+                error: errorMessage(error),
                 hint:
                     "工具执行失败。请检查参数是否符合调用规范，或改用其他工具；" +
                     "不要用相同参数重复提交。",

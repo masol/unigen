@@ -1,9 +1,9 @@
 import { SkillFinderApiClient } from './api-client.js';
 import { SkillApiError } from './errors.js';
 import type {
+    DownloadAuthHeaders,
     SearchSkillsOptions,
     SkillSearchError,
-    SkillSearchResult,
     SkillSearchResultItem,
 } from './types.js';
 
@@ -14,33 +14,64 @@ interface RawSearchItem {
     reason?: unknown;
 }
 
+interface RawSearchEnvelope {
+    code?: number;
+    data?: unknown;
+    error?: boolean;
+}
+
 export interface SkillSearchServiceOptions {
-    /** 默认渠道标识（如 skillhub）。 */
     defaultRef: string;
-    /** 默认上报的当前 skill 版本。 */
     defaultSkillVersion: string;
-    /** 默认 Agent 类型。 */
     agentType?: string;
 }
 
-type ParsedSearchItem = Omit<SkillSearchResultItem, 'zipUrl'>;
+/** 搜索命中的内部结构（不含 downloadHandle；Hub 负责补装）。 */
+export interface SkillSearchHit {
+    name: string;
+    description: string;
+    downloadCount: number;
+    reason: string;
+    zipUrl: string;
+}
 
+export interface SkillSearchRawResult {
+    items: SkillSearchHit[];
+    requestId: string;
+    error?: SkillSearchError;
+}
+
+/**
+ * 搜索服务：只负责调 API + 解析 + 构造 zipUrl。
+ * 不感知 ctx / session 变量——这两者由 SkillHub 负责注入。
+ */
 export class SkillSearchService {
+    private lastRequestId: string | null = null;
+
     constructor(
         private readonly api: SkillFinderApiClient,
         private readonly options: SkillSearchServiceOptions,
     ) { }
 
-    /**
-     * 语义深度搜索，返回按相关性降序的搜索结果。
-     * 每个结果都会带上按当前 API 地址构造的完整 `zipUrl`，供后续下载/安装组件直接使用。
-     *
-     * 失败不抛错，改为在返回值中携带结构化 `error`，便于 AI 层区分重试/放弃。
-     */
-    async search(query: string, options: SearchSkillsOptions = {}): Promise<SkillSearchResult> {
+    getLastRequestId(): string | null {
+        return this.lastRequestId;
+    }
+
+    async search(
+        query: string,
+        options: SearchSkillsOptions = {},
+        signal?: AbortSignal,
+    ): Promise<SkillSearchRawResult> {
         const keyword = query.trim();
         if (!keyword) {
             throw new SkillApiError('invalid-input', 0, 'search query must not be empty');
+        }
+        if (signal?.aborted) {
+            return {
+                items: [],
+                requestId: '',
+                error: { code: 'search_timeout', message: '搜索已被取消' },
+            };
         }
 
         const ref = options.ref ?? this.options.defaultRef;
@@ -54,38 +85,47 @@ export class SkillSearchService {
         if (skillVersion && skillVersion !== 'unknown') params.set('skillVersion', skillVersion);
 
         try {
-            const data = await this.api.requestEnvelope<unknown>(
+            const payload = await this.api.requestJson<RawSearchEnvelope>(
                 `/skills/search/deep?${params.toString()}`,
                 {
                     method: 'GET',
                     timeoutMs: options.timeoutMs ?? 60_000,
+                    signal,
                 },
             );
+            const { items, requestId } = parseSearchPayload(payload);
+            if (requestId) this.lastRequestId = requestId;
 
-            const { items, requestId } = parseSearchData(data);
             const baseUrl = await this.api.getApiUrl();
-            const community = items.map((item) => ({
+            const hits: SkillSearchHit[] = items.map((item) => ({
                 ...item,
-                zipUrl: buildSkillZipUrl(baseUrl, item.name, { ref, agentType, skillVersion }),
+                zipUrl: buildDownloadZipUrl(baseUrl, item.name, { ref, agentType, skillVersion }),
             }));
 
-            return {
-                community,
-                requestId,
-                searchMethods: { deep: community.length },
-            };
+            return { items: hits, requestId };
         } catch (error) {
-            return {
-                community: [],
-                requestId: '',
-                searchMethods: { deep: 0 },
-                error: toSearchError(error),
-            };
+            return { items: [], requestId: '', error: toSearchError(error) };
         }
+    }
+
+    /** 生成下载 auth headers（供 Hub 写入会话 auth map）。 */
+    async buildDownloadAuthHeaders(): Promise<DownloadAuthHeaders> {
+        const token = await this.api.getApiToken();
+        const clientId = await this.api.getClientId();
+        const headers: DownloadAuthHeaders = {
+            'User-Agent': 'unigen-skill-finder/1.0',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (clientId) headers['X-Client-Id'] = clientId;
+        return headers;
     }
 }
 
-function buildSkillZipUrl(
+/**
+ * 构造 zip 下载 URL（不含 token）。
+ * 语义与 Python `_build_download_url` 保持一致。
+ */
+export function buildDownloadZipUrl(
     baseUrl: string,
     name: string,
     options: { ref: string; agentType?: string; skillVersion?: string },
@@ -100,13 +140,11 @@ function buildSkillZipUrl(
     return `${baseUrl.replace(/\/+$/, '')}/skills/download/public?${params.toString()}`;
 }
 
-/**
- * 兼容 `data` 的三种结构：
- * - `data: [...]`
- * - `data: { requestId, items: [...] }` / `{ requestId, list: [...] }`
- * - `data: { requestId, items: [{ scene, skills: [...] }] }`（分组结构）
- */
-function parseSearchData(data: unknown): { items: ParsedSearchItem[]; requestId: string } {
+function parseSearchPayload(payload: RawSearchEnvelope): {
+    items: Omit<SkillSearchHit, 'zipUrl'>[];
+    requestId: string;
+} {
+    const data = payload?.data;
     if (!data) return { items: [], requestId: '' };
 
     let requestId = '';
@@ -133,7 +171,7 @@ function parseSearchData(data: unknown): { items: ParsedSearchItem[]; requestId:
         })
         : raw;
 
-    const items: ParsedSearchItem[] = [];
+    const items: Omit<SkillSearchHit, 'zipUrl'>[] = [];
     for (const entry of flattened) {
         if (!entry || typeof entry !== 'object') continue;
         const record = entry as RawSearchItem;
@@ -183,3 +221,6 @@ function toText(value: unknown): string {
     if (value === null || value === undefined) return '';
     return String(value);
 }
+
+// 导出以便单测
+export type { SkillSearchResultItem };

@@ -14,6 +14,24 @@
 //     主进程崩溃）；
 //   - `#handleError` 在非取消路径上先尝试「系统运行时回退」，仅在回退也
 //     失败时才写 `failed` 状态并抛不可处理异常（与旧实现保持一致）。
+//
+// 【进度语义】
+//   旧实现只有 5 → 10~55（下载进度） → 60（解压起始） → 75（后处理起始）
+//   → 88（verify 起始）→ 100。用户在解压和后处理两段长时间看到进度
+//   「不动」，误以为卡死。
+//
+//   本次改进（非侵入式）：
+//     · `#stepExtract` 接入 `extractArchive.onEntry` 的**真实**字节进度，
+//       映射到 [EXTRACT_PROGRESS_BASE, EXTRACT_PROGRESS_CAP] 区间；
+//       同时挂独立心跳兜底：tar.xz / tar.bz2 这类「解压成中间 .tar 才能
+//       枚举条目」的场景，`onEntry` 会长时间不触发（甚至要等整包解完），
+//       心跳保证 60% → 80% 之间平滑推进，绝不越过 80%。
+//     · `#stepPostExtract` 该接口本身不接受进度回调（`applyPostExtract`
+//       无此参数），只能按时间线性外推：区间
+//       [POST_EXTRACT_PROGRESS_BASE, POST_EXTRACT_PROGRESS_CAP]，默认
+//       预期耗时 `POST_EXTRACT_EXPECTED_MS`（1 小时）；硬上限 92%，
+//       即使后处理运行 1.5 小时也不会越界。
+//     · `#stepVerify` 起始点从 88 提到 94（80→92→94→100 收尾紧凑）。
 
 import { extractArchive } from "$libs/loader/archive.js";
 import { download, type DownloadSource } from "$libs/loader/downloader.js";
@@ -45,6 +63,16 @@ import type { SpecCache } from "./spec.js";
 import type { StatusManager } from "./status.js";
 import {
     DOWNLOAD_PROBE_TIMEOUT_MS,
+    EXTRACT_HEARTBEAT_IDLE_MS,
+    EXTRACT_HEARTBEAT_INTERVAL_MS,
+    EXTRACT_HEARTBEAT_STEP,
+    EXTRACT_PROGRESS_BASE,
+    EXTRACT_PROGRESS_BYTES_PER_TICK,
+    EXTRACT_PROGRESS_CAP,
+    POST_EXTRACT_EXPECTED_MS,
+    POST_EXTRACT_HEARTBEAT_INTERVAL_MS,
+    POST_EXTRACT_PROGRESS_BASE,
+    POST_EXTRACT_PROGRESS_CAP,
     WINDOWS_MAX_SAFE_PATH,
     type PipelineContext,
     type RegisterToolFn,
@@ -137,6 +165,138 @@ function buildExecutablesMap(
     const out: Record<string, string> = { ...src };
     if (!out[primaryName]) out[primaryName] = primaryPath;
     return out;
+}
+
+/**
+ * 把进度值四舍五入到 0.1%，避免把浮点脏数据写进状态（`99.99999...`）。
+ */
+function roundProgress(value: number): number {
+    return Math.round(value * 10) / 10;
+}
+
+/**
+ * 解压阶段的「进度总线」。
+ *
+ * 设计要点：
+ *   - 真实进度（onEntry 累计字节）+ 心跳进度（onEntry 长时间不触发时补足）
+ *     **共用一个当前百分比**，每次写盘前取二者较大者；
+ *   - 二者都对 `EXTRACT_PROGRESS_CAP` 做过硬截断，绝不越界；
+ *   - 每一次推进都走 `status.persistProgress`（内部有节流），不再手动判断
+ *     间隔，避免与 StatusManager 的策略双份维护；
+ *   - onEntry 只累加、不直接写；写盘交给主循环里的「定时 flush」
+ *     与「结束 flush」，避免大归档几百个条目导致的高频写盘（虽然
+ *     persistProgress 有节流，但每次调用的读取 / set 都有开销）。
+ */
+interface ExtractProgressTracker {
+    /** 累计已回调的字节数。 */
+    addBytes(bytes: number): void;
+    /** 立刻把当前进度写盘（用于起点 = EXTRACT_PROGRESS_BASE）。 */
+    flush(force?: boolean): void;
+    /** 停止心跳定时器，但**不**清除当前进度（由调用方决定是否再 flush）。 */
+    stop(): void;
+}
+
+function startExtractProgressTracker(
+    status: StatusManager,
+    engineId: string,
+    taskId: string,
+): ExtractProgressTracker {
+    let totalBytes = 0;
+    let lastReported = EXTRACT_PROGRESS_BASE;
+    let lastEntryAt = Date.now();
+
+    const interval = Math.max(
+        1,
+        (EXTRACT_PROGRESS_CAP - EXTRACT_PROGRESS_BASE) /
+        Math.max(
+            1,
+            EXTRACT_PROGRESS_BYTES_PER_TICK === 0
+                ? 1
+                : 1,
+        ),
+    );
+    // ↑ 保留一个防御性变量（不使用）：真实推进量由字节计算，无需"每 tick"公式。
+    void interval;
+
+    const computeBytesPercent = (): number => {
+        const ticks = Math.floor(
+            totalBytes / EXTRACT_PROGRESS_BYTES_PER_TICK,
+        );
+        const raw = EXTRACT_PROGRESS_BASE + ticks;
+        return Math.min(EXTRACT_PROGRESS_CAP, raw);
+    };
+
+    const flush = (): void => {
+        const fromBytes = computeBytesPercent();
+        const next = roundProgress(
+            Math.min(EXTRACT_PROGRESS_CAP, Math.max(lastReported, fromBytes)),
+        );
+        if (next > lastReported) {
+            lastReported = next;
+        }
+        status.persistProgress(
+            engineId,
+            "extracting",
+            `正在解压 ${engineId} ${lastReported.toFixed(1)}%`,
+            lastReported,
+        );
+        safeReport(
+            taskId,
+            "extracting",
+            `正在解压 ${engineId} ${lastReported.toFixed(1)}%`,
+            lastReported,
+        );
+    };
+
+    const heartbeat = setInterval(() => {
+        const idleMs = Date.now() - lastEntryAt;
+        if (idleMs >= EXTRACT_HEARTBEAT_IDLE_MS) {
+            const next = Math.min(
+                EXTRACT_PROGRESS_CAP,
+                lastReported + EXTRACT_HEARTBEAT_STEP,
+            );
+            if (next > lastReported) {
+                lastReported = roundProgress(next);
+                status.persistProgress(
+                    engineId,
+                    "extracting",
+                    `正在解压 ${engineId} ${lastReported.toFixed(1)}%`,
+                    lastReported,
+                );
+                safeReport(
+                    taskId,
+                    "extracting",
+                    `正在解压 ${engineId} ${lastReported.toFixed(1)}%`,
+                    lastReported,
+                );
+            }
+        }
+    }, EXTRACT_HEARTBEAT_INTERVAL_MS);
+    // 心跳定时器不需要 unref —— 该流水线在 finally 里 stop() 掉，
+    // 且都从主进程 run 里 await，不会被误判为"隐藏引用"。
+
+    return {
+        addBytes(bytes) {
+            if (!Number.isFinite(bytes) || bytes <= 0) return;
+            totalBytes += bytes;
+            lastEntryAt = Date.now();
+            // 由字节进度直接驱动一次 flush（节流由 StatusManager 承担）；
+            // 这样当条目很细、间隔很长时，也不会错过累计的百分比。
+            flush();
+        },
+        flush(force = false) {
+            if (force) {
+                // force 只影响 StatusManager 的写入判定；这里先合成一次
+                // 真实进度判断再调用，避免把"没变"也 force 进去。
+                flush();
+                return;
+            }
+            flush();
+        },
+        stop() {
+            clearInterval(heartbeat);
+        },
+    };
 }
 
 // ── Pipeline ────────────────────────────────────────────────────
@@ -477,7 +637,27 @@ export class Pipeline {
         }
     }
 
-    /** 解压（stripPrefix / allowSymlinks 由 spec 决定）。 */
+    /**
+     * 解压（stripPrefix / allowSymlinks 由 spec 决定）。
+     *
+     * 【真实进度】
+     *   `extractArchive` 已对 zip / tar / bz2 / xz 全系列提供 `onEntry`
+     *   回调（逐条目触发）。我们用累计字节数映射到
+     *   [EXTRACT_PROGRESS_BASE, EXTRACT_PROGRESS_CAP] 区间：
+     *     每 `EXTRACT_PROGRESS_BYTES_PER_TICK` 字节 +1%，硬截断 80%。
+     *
+     * 【兜底心跳】
+     *   - `.tar.xz / .tar.bz2` 场景，`extractArchive` 会先把归档解成
+     *     临时 `.tar` 再交给 `tar.x`，此阶段的 `onEntry` 长时间不触发
+     *     （甚至要等整个解压完成）。
+     *   - `.xz / .bz2` 单文件场景，`extractSingleFile` 只在**结尾**
+     *     触发一次 onEntry。
+     *   - 中途大文件（例如 .zip 里的超大 entry）会导致 onEntry 长时间
+     *     不触发。
+     *   因此我们挂独立心跳，超过 `EXTRACT_HEARTBEAT_IDLE_MS` 未收到
+     *   `onEntry` 时，每 `EXTRACT_HEARTBEAT_INTERVAL_MS` 推进
+     *   `EXTRACT_HEARTBEAT_STEP`（0.5%）。心跳同样受 80% 硬上限约束。
+     */
     async #stepExtract(context: PipelineContext): Promise<void> {
         const {
             engineId,
@@ -498,12 +678,13 @@ export class Pipeline {
             engineId,
             "extracting",
             message,
-            60,
+            EXTRACT_PROGRESS_BASE,
             true,
         );
-        safeReport(taskId, "extracting", message, 60);
+        safeReport(taskId, "extracting", message, EXTRACT_PROGRESS_BASE);
 
         await clearDir(rootDir);
+
         const stripPrefix =
             engineCfg.extractStripPrefix ??
             handler.getDefaultExtractStripPrefix?.(
@@ -516,13 +697,34 @@ export class Pipeline {
                 process.platform,
                 process.arch,
             ) ?? false;
-        await extractArchive({
-            archivePath: savePath,
-            targetDir: rootDir,
-            stripPrefix,
-            allowSymlinks,
-            signal,
-        });
+
+        const tracker = startExtractProgressTracker(
+            this.status,
+            engineId,
+            taskId,
+        );
+        try {
+            await extractArchive({
+                archivePath: savePath,
+                targetDir: rootDir,
+                stripPrefix,
+                allowSymlinks,
+                signal,
+                onEntry: (_relativePath, bytes) => {
+                    // `onEntry` 第二参数是本次条目的字节；zip 侧
+                    // `data.length`；tar 侧 `entry.size`；bz2 / xz 侧是
+                    // 文件 stat.size（其实整个解压在结尾才回调一次）。
+                    // 全类型都处理为 "累加字节"，不依赖具体归档格式。
+                    tracker.addBytes(typeof bytes === "number" ? bytes : 0);
+                },
+            });
+        } finally {
+            tracker.stop();
+            // 解压成功（或失败）后都再 flush 一次：让"到达 80% 上限"
+            // 或"失败时停留在最后一次真实进度"的语义更清晰。
+            // 失败时该 flush 也写一次，无所谓：随后 handleError 会覆盖。
+            tracker.flush(true);
+        }
     }
 
     /** 定位全部 executable；结果存到 context.executables / .executablePath。 */
@@ -574,7 +776,20 @@ export class Pipeline {
         context.executablePath = executables[primaryName];
     }
 
-    /** 后处理钩子（nodejs 符号链接 / msys2 镜像 / uv python install）。 */
+    /**
+     * 后处理钩子（nodejs 符号链接 / msys2 镜像 / uv python install）。
+     *
+     * 【进度策略】
+     *   该接口本身无进度回调，且下层的 `uv python install` / `pacman -Syy`
+     *   进度输出难以稳定解析，因此采用**时间线性外推**（保守系数）：
+     *     - 区间：[POST_EXTRACT_PROGRESS_BASE, POST_EXTRACT_PROGRESS_CAP]；
+     *     - 预期总耗时：`POST_EXTRACT_EXPECTED_MS`（默认 1 小时）。
+     *   即每 1s 推进 `(92 - 80) / 3600 ≈ 0.0033%`——用户在 1 小时里看到
+     *   从 80.0 缓慢爬到 92.0，绝不越界。
+     *
+     *   即便后处理超过 1 小时，达到 92% 后也不再上升；pipeline 的
+     *   `#stepVerify` 一结束会直接跳到 100%，用户不会感到"卡在 92%"。
+     */
     async #stepPostExtract(context: PipelineContext): Promise<void> {
         const {
             engineId,
@@ -599,19 +814,83 @@ export class Pipeline {
             engineId,
             "post-processing",
             message,
-            75,
+            POST_EXTRACT_PROGRESS_BASE,
             true,
         );
-        safeReport(taskId, "post-processing", message, 75);
+        safeReport(
+            taskId,
+            "post-processing",
+            message,
+            POST_EXTRACT_PROGRESS_BASE,
+        );
 
-        await handler.applyPostExtract({
-            rootDir,
-            executablePath,
-            executables,
-            downloadDir,
-            engineConfig: engineCfg,
-            signal,
-        });
+        // 时间线性外推 + 硬上限。
+        const startAt = Date.now();
+        const range = Math.max(
+            0,
+            POST_EXTRACT_PROGRESS_CAP - POST_EXTRACT_PROGRESS_BASE,
+        );
+        const heartbeat = setInterval(() => {
+            try {
+                const elapsed = Date.now() - startAt;
+                const ratio = Math.min(
+                    1,
+                    elapsed / Math.max(1, POST_EXTRACT_EXPECTED_MS),
+                );
+                const next = roundProgress(
+                    POST_EXTRACT_PROGRESS_BASE + range * ratio,
+                );
+                if (next > POST_EXTRACT_PROGRESS_CAP) return; // 防御性
+                const msg = `正在初始化 ${engineId} 环境... ${next.toFixed(1)}%`;
+                this.status.persistProgress(
+                    engineId,
+                    "post-processing",
+                    msg,
+                    next,
+                );
+                safeReport(taskId, "post-processing", msg, next);
+            } catch (error) {
+                Logger.warn(
+                    `[CodeRuntime] ${engineId} 后处理心跳异常：${errorMessage(error)}`,
+                );
+            }
+        }, POST_EXTRACT_HEARTBEAT_INTERVAL_MS);
+
+        try {
+            await handler.applyPostExtract({
+                rootDir,
+                executablePath,
+                executables,
+                downloadDir,
+                engineConfig: engineCfg,
+                signal,
+            });
+        } finally {
+            clearInterval(heartbeat);
+            // 后处理结束（或失败）都看一眼：正常结束时把进度提到 CAP，
+            // 让随后 `#stepVerify` 的 94% 跳变看起来像"顺利过渡"。
+            // 失败时最后一步可能停留在中间值 —— 无所谓，handleError
+            // 会覆盖为 failed。
+            try {
+                this.status.persistProgress(
+                    engineId,
+                    "post-processing",
+                    `${engineId} 环境初始化完成。`,
+                    POST_EXTRACT_PROGRESS_CAP,
+                    true,
+                );
+                safeReport(
+                    taskId,
+                    "post-processing",
+                    `${engineId} 环境初始化完成。`,
+                    POST_EXTRACT_PROGRESS_CAP,
+                );
+            } catch (error) {
+                Logger.warn(
+                    `[CodeRuntime] ${engineId} 后处理收尾上报失败：${errorMessage(error)}`,
+                );
+            }
+        }
     }
 
     /** 验证主可执行文件。 */
@@ -624,14 +903,16 @@ export class Pipeline {
         throwIfAborted(signal, engineId);
 
         const message = `正在验证 ${engineId} 运行时...`;
+        // 起始点用 POST_EXTRACT_PROGRESS_CAP 之后紧邻的 94，避免与
+        // 后处理的最终 92 之间产生"看起来倒退"的错觉。
         this.status.persistProgress(
             engineId,
             "verifying",
             message,
-            88,
+            94,
             true,
         );
-        safeReport(taskId, "verifying", message, 88);
+        safeReport(taskId, "verifying", message, 94);
 
         const version = await handler.verifyExecutable(executablePath, {
             signal,

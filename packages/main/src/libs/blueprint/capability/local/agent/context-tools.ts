@@ -5,7 +5,7 @@ import type { KbCatalogRow } from "$libs/searchsrv/tables/kb-catalog-table.js";
 import {
     loadSkillById,
     queryKnowledgeByIds,
-} from "$libs/tooldb/tools/meta-tools/rag.js";
+} from "$libs/tooldb/tools/meta-tools/rag/index.js";
 import { escapeTableCell } from "$libs/utils/str.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import { tool, type Tool } from "ai";

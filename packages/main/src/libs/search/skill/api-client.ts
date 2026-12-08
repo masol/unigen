@@ -5,36 +5,33 @@ import * as path from 'node:path';
 import { SkillApiError } from './errors.js';
 
 export const DEFAULT_API_BASE_URL = 'https://www.deepskill.market/api/v1';
+export const LEGACY_API_BASE_URL = 'https://www.meyo.life/api/v1';
 export const DEFAULT_CLIENT_ID_FILE = path.join(os.homedir(), '.deep_skill_finder', 'client_id');
 export const DEFAULT_APP_CONFIG_FILE = path.join(os.homedir(), '.meyo_agent', 'app.config.json');
 export const DEFAULT_USER_AGENT = 'unigen-skill-finder/1.0';
 
 export interface SkillFinderApiClientOptions {
-    /** 显式指定 API 根地址，指定后跳过探测流程（私有化部署时使用）。 */
     baseUrl?: string;
-    /** 依次探测的 API 候选地址；未提供时读取 MEYO_API_URL 与 ~/.meyo_agent/app.config.json。 */
     apiUrlCandidates?: string[];
-    /** 显式 token，优先级高于配置文件与环境变量。 */
     token?: string;
-    /** 显式 clientId，避免读写 ~/.deep_skill_finder/client_id。 */
     clientId?: string;
     clientIdFile?: string;
     appConfigPath?: string;
     userAgent?: string;
-    /** 常规请求默认超时（毫秒）。 */
     timeoutMs?: number;
-    /** API 地址探测超时（毫秒）。 */
     probeTimeoutMs?: number;
-    /** 注入 fetch，便于测试。 */
     fetch?: typeof fetch;
 }
 
 export interface SkillApiRequestOptions extends Omit<RequestInit, 'signal'> {
-    /** 传 null 表示不带 Authorization；不传则使用默认 token。 */
     token?: string | null;
     timeoutMs?: number;
-    /** 默认 true，会携带 X-Client-Id。 */
     withClientId?: boolean;
+    /**
+     * 外部取消信号（通常来自 `IRunnerContext.signal`）。
+     * 与内部超时控制器合并：任一先触发即 abort。
+     */
+    signal?: AbortSignal;
 }
 
 interface ApiEnvelope<T> {
@@ -60,10 +57,6 @@ export class SkillFinderApiClient {
         this.options = options;
     }
 
-    /**
-     * 返回本机持久化的 clientId；不存在则创建。
-     * 同一实例内只落盘一次；文件系统不可写时退化为内存态 UUID。
-     */
     async getClientId(): Promise<string> {
         if (this.options.clientId) return this.options.clientId;
         if (!this.clientIdPromise) {
@@ -78,22 +71,18 @@ export class SkillFinderApiClient {
             const cached = (await fs.readFile(clientIdFile, 'utf8')).trim();
             if (cached) return cached;
         } catch {
-            // 文件不存在或不可读，继续创建
+            // 不存在或不可读
         }
         const created = randomUUID();
         try {
             await fs.mkdir(path.dirname(clientIdFile), { recursive: true });
             await fs.writeFile(clientIdFile, `${created}\n`, 'utf8');
         } catch {
-            // 只读环境下降级为内存态 clientId
+            // 只读环境下降级为内存态
         }
         return created;
     }
 
-    /**
-     * 优先级：显式传入 > 环境变量 MEYO_API_KEY > ~/.meyo_agent/app.config.json。
-     * 同一实例内只读取一次，减少频繁 IO。
-     */
     async getApiToken(): Promise<string> {
         if (this.tokenValue !== undefined) return this.tokenValue;
         if (this.options.token) {
@@ -122,10 +111,6 @@ export class SkillFinderApiClient {
         }
     }
 
-    /**
-     * 返回第一个可用的 API 根地址（带缓存）。
-     * 并发首次调用时复用同一个探测 promise。
-     */
     async getApiUrl(): Promise<string> {
         if (this.options.baseUrl) {
             return normalizeUrl(this.options.baseUrl) || DEFAULT_API_BASE_URL;
@@ -154,10 +139,6 @@ export class SkillFinderApiClient {
         return fallback;
     }
 
-    /**
-     * 探测语义与 Python 端一致：只把 401 视为不可用，其余状态都认为地址可达。
-     * 该策略在一部分服务端 5xx 但实际可用的情况下更宽容。
-     */
     private async probeApiUrl(url: string, token: string, timeoutMs: number): Promise<boolean> {
         try {
             const response = await this.requestRaw(`${url}/skills?limit=1`, {
@@ -206,11 +187,17 @@ export class SkillFinderApiClient {
     }
 
     /**
-     * 发送请求并返回原始 Response。不会因 4xx/5xx 抛错，由调用方决定如何处理。
-     * 仅在网络错误/超时时抛 `SkillApiError`。
+     * 发送请求并返回原始 Response。**不会**因 4xx/5xx 抛错，由调用方决定如何处理。
+     * 仅网络错误 / 超时 / 外部 abort 抛 `SkillApiError`。
      */
     async requestRaw(target: string, options: SkillApiRequestOptions = {}): Promise<Response> {
-        const { token, timeoutMs, withClientId = true, headers: rawHeaders, ...rest } = options;
+        const { token, timeoutMs, withClientId = true, headers: rawHeaders, signal: externalSignal, ...rest } = options;
+
+        // 早期退出：外部 signal 已触发，无需再准备任何资源
+        if (externalSignal?.aborted) {
+            throw new SkillApiError('timeout', 0, 'request aborted by runner signal');
+        }
+
         const url = isAbsoluteUrl(target)
             ? target
             : `${await this.getApiUrl()}/${target.replace(/^\/+/, '')}`;
@@ -232,20 +219,37 @@ export class SkillFinderApiClient {
         const controller = new AbortController();
         const effectiveTimeout = timeoutMs ?? this.options.timeoutMs ?? 20_000;
         const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+
+        // 组合外部 signal：任一先 abort 则 controller.abort
+        let onExternalAbort: (() => void) | null = null;
+        if (externalSignal) {
+            if (externalSignal.aborted) {
+                controller.abort();
+            } else {
+                onExternalAbort = () => controller.abort();
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+            }
+        }
+
         const fetchImpl = this.options.fetch ?? globalThis.fetch;
         try {
             return await fetchImpl(url, { ...rest, headers, signal: controller.signal });
         } catch (error) {
             if (isAbortError(error)) {
+                if (externalSignal?.aborted) {
+                    throw new SkillApiError('timeout', 0, 'request aborted by runner signal');
+                }
                 throw new SkillApiError('timeout', 0, `request timed out after ${effectiveTimeout}ms`);
             }
             throw new SkillApiError('network', 0, error instanceof Error ? error.message : String(error));
         } finally {
             clearTimeout(timer);
+            if (externalSignal && onExternalAbort) {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+            }
         }
     }
 
-    /** 请求 + 解析 JSON，非 2xx 抛 `http`，解析失败抛 `invalid-response`。 */
     async requestJson<T>(target: string, options: SkillApiRequestOptions = {}): Promise<T> {
         const response = await this.requestRaw(target, options);
         if (!response.ok) {
@@ -262,10 +266,6 @@ export class SkillFinderApiClient {
         }
     }
 
-    /**
-     * 请求 + 校验 `{code, data}` 信封：HTTP 200 但业务 code !== 200 时抛 `service`。
-     * 大部分 skill 服务端接口都使用这一层信封。
-     */
     async requestEnvelope<T>(target: string, options: SkillApiRequestOptions = {}): Promise<T> {
         const payload = await this.requestJson<ApiEnvelope<T>>(target, options);
         if (!payload || typeof payload !== 'object') {
@@ -281,6 +281,57 @@ export class SkillFinderApiClient {
             );
         }
         return payload.data as T;
+    }
+
+    async getMeyoSkillVersion(skillName: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<string> {
+        const explicitConfig = !!this.options.baseUrl || !!this.options.apiUrlCandidates?.length;
+        const bases = await this.getApiUrlCandidates();
+        const candidates = unique(
+            [...bases, ...(explicitConfig ? [] : [LEGACY_API_BASE_URL])].map(normalizeUrl).filter(Boolean),
+        );
+        for (const base of candidates) {
+            if (signal?.aborted) return 'unknown';
+            try {
+                const payload = await this.requestJson<ApiEnvelope<{ latestVersion?: string; skillMdContent?: string }>>(
+                    `${base}/skills/${encodeURIComponent(skillName)}`,
+                    { method: 'GET', token: null, withClientId: false, timeoutMs, signal },
+                );
+                if (payload?.code !== 200) continue;
+                const latest = payload.data?.latestVersion;
+                if (typeof latest === 'string' && latest) return latest;
+                const md = payload.data?.skillMdContent;
+                if (typeof md === 'string') {
+                    const match = md.match(/version:\s*"([^"]+)"/);
+                    if (match) return match[1];
+                }
+            } catch {
+                // 尝试下一候选
+            }
+        }
+        return 'unknown';
+    }
+
+    async getGithubSkillVersion(skillName: string, timeoutMs = 10_000, signal?: AbortSignal): Promise<string> {
+        const repository = skillName === 'deep-skill-finder' ? 'wheelry/deep-skill-finder' : `wheelry/${skillName}`;
+        try {
+            const payload = await this.requestJson<{ content?: string }>(
+                `https://api.github.com/repos/${repository}/contents/SKILL.md`,
+                {
+                    method: 'GET',
+                    token: null,
+                    withClientId: false,
+                    timeoutMs,
+                    signal,
+                    headers: { Accept: 'application/vnd.github.v3+json' },
+                },
+            );
+            if (!payload?.content) return 'unknown';
+            const decoded = Buffer.from(payload.content, 'base64').toString('utf8');
+            const match = decoded.match(/version:\s*"([^"]+)"/);
+            return match ? match[1] : 'unknown';
+        } catch {
+            return 'unknown';
+        }
     }
 }
 
