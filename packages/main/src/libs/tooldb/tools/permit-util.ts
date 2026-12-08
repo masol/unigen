@@ -10,8 +10,12 @@
 // - code   ：在上一级基础上，允许 AI 创建或执行代码（exec / run_agent / create_code_cap）。
 // - all    ：放行全部要求，包括读写项目目录外的任意路径。
 //
-// 状态持久化在项目 DB 的 ProjectDbKeys.approval 下；非四个枚举值一律按 default 处理。
-// 升级是持久化的：用户一旦确认升级，该项目将保持在所选级别，直到被手动降级。
+// 状态持久化在项目 DB 的 ProjectDbKeys.approval 下，表示项目级默认权限；
+// 非四个枚举值一律按 default 处理。
+//
+// requirePermission 的确认只对本次操作临时生效，不会修改项目级默认权限。
+// 若用户希望项目内长期使用某个级别，需要在对话输入框右侧、发送按钮左侧
+// 手动切换项目级默认权限。
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { getRunnerContext } from "$libs/project/controllers/runner.js";
@@ -38,6 +42,27 @@ const LABEL: Record<PermissionLevel, string> = {
     all: "全部权限",
 };
 
+const LEVEL_EFFECT: Record<PermissionLevel, string> = {
+    default: "仅允许写入项目目录内；读取路径不受限。",
+    config: "在默认权限基础上，允许 AI 修改 unigen 配置。",
+    code: "在配置权限基础上，允许 AI 创建或执行代码。",
+    all: "在代码权限基础上，允许读写项目目录外的任意路径。",
+};
+
+const RISK_NOTICE: Partial<Record<PermissionLevel, string>> = {
+    code: "「代码权限」允许 AI 创建或执行代码。请确认你理解并信任本次操作及其来源。",
+    all: "「全部权限」允许更改项目目录外的任意路径。请仅在你确认该操作可信时临时授予。",
+};
+
+function formatMarkdownLiteral(text: string): string {
+    const maxTicks = Math.max(
+        0,
+        ...(text.match(/`+/g) ?? []).map((run) => run.length),
+    );
+    const fence = "`".repeat(Math.max(3, maxTicks + 1));
+    return `${fence}text\n${text}\n${fence}`;
+}
+
 function normalizeLevel(raw: unknown): PermissionLevel {
     return typeof raw === "string" &&
         (LEVELS as readonly string[]).includes(raw)
@@ -59,7 +84,11 @@ export function hasPermission(
     return RANK[getCurrentLevel(prj)] >= RANK[required];
 }
 
-/** 直接写入权限级别；仅供本模块和显式降级路径使用。 */
+/**
+ * 直接写入项目级默认权限级别。
+ * 仅供用户手动切换项目级默认权限和显式降级路径使用；
+ * requirePermission 的临时授权不得调用本函数。
+ */
 export function setLevel(prj: IProjectContext, level: PermissionLevel): void {
     PrjDB.ensure(prj).set(ProjectDbKeys.approval, level);
 }
@@ -74,12 +103,17 @@ export interface RequirePermissionOptions {
 }
 
 /**
- * 请求至少 required 级别的权限；已满足则直接返回 true，不弹窗。
+ * 请求本次操作至少 required 级别的临时权限；已满足则直接返回 true，不弹窗。
  *
  * - required === "default" 恒为 true，不校验也不弹窗（等同于「无额外要求」）。
- * - 用户显式确认：把项目权限永久提升到 required，并返回 true。
- * - 用户取消 / 关闭 / 超时 / 异常：返回 false，不修改现状。
+ * - 用户显式确认：仅本次操作临时放行到 required，并返回 true；
+ *   不修改项目级默认权限。
+ * - 用户取消 / 关闭 / 超时：返回 false，不修改现状。
+ *
+ * 若希望项目内长期生效，用户需在对话输入框右侧、发送按钮左侧
+ * 手动切换项目级默认权限。
  */
+
 export async function requirePermission(
     required: PermissionLevel,
     reason: string,
@@ -92,30 +126,47 @@ export async function requirePermission(
     if (RANK[current] >= RANK[required]) return true;
 
     const trimmedReason = reason.trim() || "(未提供说明)";
-    const message =
-        `AI 正在尝试执行需要「${LABEL[required]}」的操作：\n` +
-        `${trimmedReason}\n\n` +
-        `当前：「${LABEL[current]}」\n`;
+    const riskNotice = RISK_NOTICE[required];
+
+    // 第一焦点：用户需要判断的操作原因。
+    // 权限变更、允许范围、风险、长期生效方式都退到后面，避免重复说明抢占焦点。
+    const message = [
+        "**操作原因**",
+        "",
+        formatMarkdownLiteral(trimmedReason),
+        "",
+        `**权限**：项目默认「${LABEL[current]}」→ 本次临时「${LABEL[required]}」`,
+        "",
+        `**本次允许**：${LEVEL_EFFECT[required]}`,
+        ...(riskNotice ? ["", `**风险**：${riskNotice}`] : []),
+        "",
+        "---",
+        "",
+        "仅本次操作有效，项目默认权限不变；取消则本次操作不会继续。",
+        `如需长期使用「${LABEL[required]}」，请在对话输入框右侧、发送按钮左侧手动切换项目默认权限。`,
+    ].join("\n");
 
     Logger.info(
-        `[permit] 请求权限升级: ${current} → ${required}；原因: ${trimmedReason}`,
+        `[permit] 请求临时权限: ${current} → ${required}；原因: ${trimmedReason}`,
     );
 
     const approved = await user_confirm(ctx.prj, {
-        title: opts.title ?? `需要「${LABEL[required]}」`,
+        title: opts.title ?? `本次操作需要「${LABEL[required]}」`,
         message,
-        confirmLabel: `授予「${LABEL[required]}」`,
-        cancelLabel: "取消",
+        markdown: true,
+        confirmLabel: `临时授予「${LABEL[required]}」并继续`,
+        cancelLabel: "取消本次操作",
         destructive: opts.destructive ?? required === "all",
     });
 
     if (!approved) {
-        Logger.info(`[permit] 用户拒绝升级到 ${required}`);
+        Logger.info(`[permit] 用户拒绝临时授予 ${required}`);
         return false;
     }
 
-    setLevel(ctx.prj, required);
-    Logger.info(`[permit] 用户授予权限: ${current} → ${required}`);
+    // 注意：这里不得调用 setLevel。
+    // 本次确认只对当前操作临时生效，不能修改项目级默认权限。
+    Logger.info(`[permit] 用户临时授予权限: ${current} → ${required}`);
     return true;
 }
 

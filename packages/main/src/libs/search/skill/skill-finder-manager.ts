@@ -1,9 +1,11 @@
+// packages/main/src/libs/search/skill/skill-finder-manager.ts
 import type { SkillFinderApiClientOptions } from './api-client.js';
 import { SkillFinderApiClient } from './api-client.js';
 import type { SkillHubOptions } from './skill-hub.js';
 import { DEFAULT_HUB_REF, DEFAULT_HUB_SKILL_VERSION, SkillHub } from './skill-hub.js';
 import type {
     DownloadAuthHeaders,
+    KnownDownloadEntry,
     SearchSkillsOptions,
     SkillSearchResult,
 } from './types.js';
@@ -17,6 +19,15 @@ export interface SkillFinderManagerOptions extends SkillFinderApiClientOptions {
     defaultRef?: string;
     skillVersion?: string;
     agentType?: string;
+    // ── 以下透传给 SkillHub，允许上层按需开关 / 覆盖 ──
+    enableSkillHub?: boolean;
+    enableClawHub?: boolean;
+    skillHubApiKey?: string;
+    skillHubBaseUrl?: string;
+    clawHubBaseUrl?: string;
+    disabledProviders?: string[];
+    aggregateTimeoutMs?: number;
+    perProviderTimeoutMs?: number;
 }
 
 /**
@@ -29,10 +40,14 @@ export interface SkillFinderManagerOptions extends SkillFinderApiClientOptions {
  * 只做搜索，并为后续下载/安装组件暴露：
  * - `community[i].zipUrl`：下载地址（不含 token）；
  * - `community[i].downloadHandle`：会话级句柄；
+ * - `community[i].source`：来源 provider id（`meyo` / `skillhub` / `clawhub`）；
  * - `resolveDownloadAuth()`：根据 url / handle 取请求头；
  * - `clearSessionAuth()`：会话结束可选清理。
  *
  * 安装/卸载/解压/版本检查等能力全部由外部组件完成，本模块不提供。
+ *
+ * 多源变更：`SkillHub` 默认注册 Meyo + SkillHub + ClawHub；
+ * 可通过 `disabledProviders` / `enableSkillHub` / `enableClawHub` 关闭。
  */
 export class SkillFinderManager {
     readonly api: SkillFinderApiClient;
@@ -57,7 +72,12 @@ export class SkillFinderManager {
         return this.hub.getLastSearchRequestId();
     }
 
-    /** 语义搜索技能。返回带 `zipUrl` + `downloadHandle` 的结果。 */
+    /** 当前注册的全部 provider id（便于上层观测/降级）。 */
+    listProviders(): string[] {
+        return this.hub.listProviders();
+    }
+
+    /** 语义搜索技能（多源聚合）。返回带 `zipUrl` + `downloadHandle` + `source` 的结果。 */
     search(query: string, options: SearchSkillsOptions = {}): Promise<SkillSearchResult> {
         return this.hub.search(query, options);
     }
@@ -67,8 +87,14 @@ export class SkillFinderManager {
         return this.hub.resolveDownloadAuth(zipUrlOrHandle);
     }
 
-    /** 列出当前会话中已缓存的下载凭据。 */
-    listKnownDownloads(): Array<{ zipUrl: string; handle: string; savedAt: number }> {
+    /**
+     * 列出当前会话中已缓存的下载凭据（**安全视图**，不含 headers / token）。
+     *
+     * 返回 `KnownDownloadEntry[]`（公共类型，见 `types.ts`）。
+     * `name` / `description` 为可选展示元数据，可能因旧会话条目或 provider
+     * 未提供而缺失；调用方必须允许缺失。
+     */
+    listKnownDownloads(): KnownDownloadEntry[] {
         return this.hub.listKnownDownloads();
     }
 

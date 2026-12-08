@@ -103,7 +103,7 @@ function decodeConfirmRequest(
         message,
         icon: asOptionalString(candidate.icon),
         markdown: asOptionalBoolean(candidate.markdown),
-        size: sizeValue ? (sizeValue as DialogSize) : undefined,
+        size: sizeValue ? (sizeValue as DialogSize) : "xl6",
         hideCancel: asOptionalBoolean(candidate.hideCancel),
         variant,
         confirmLabel: asOptionalString(candidate.confirmLabel)?.trim() || "确定",

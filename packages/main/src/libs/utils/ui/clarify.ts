@@ -66,12 +66,12 @@ class UIClarify {
         const uuid = randomUUID();
         const defaultResponse = createDefaultResponse();
 
-        Logger.info(
-            `[Clarify] 创建追问，UUID: ${uuid}, 问题: ${params.question}`,
-        );
-        if (params.options) {
-            Logger.info(`[Clarify] 提供选项: ${params.options.join(" | ")}`);
-        }
+        // Logger.info(
+        //     `[Clarify] 创建追问，UUID: ${uuid}, 问题: ${params.question}`,
+        // );
+        // if (params.options) {
+        //     Logger.info(`[Clarify] 提供选项: ${params.options.join(" | ")}`);
+        // }
 
         // executor 同步执行，set 放在内部可避免 let + 非空断言
         const promise = new Promise<ClarifyOutput>((resolve, reject) => {

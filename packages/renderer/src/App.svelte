@@ -1,7 +1,7 @@
 <!-- src/App.svelte -->
 <script lang="ts">
   /* eslint-disable svelte/no-at-html-tags */
-  import Confirm from "$lib/components/Confirm.svelte";
+  import Confirm from "$lib/components/dialog/Confirm.svelte";
   import DialogHost from "$lib/components/dialog/DialogHost.svelte";
   import ErrorScreen from "$lib/components/error-screen.svelte";
   import LoadingScreen from "$lib/components/loading-screen.svelte";

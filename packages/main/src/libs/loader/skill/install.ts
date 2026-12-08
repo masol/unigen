@@ -7,10 +7,8 @@ import Logger from "electron-log/main.js";
 import { ensureDir, move, pathExists, remove } from "fs-extra";
 import { randomUUID } from "node:crypto";
 import {
-    basename,
     isAbsolute,
     join,
-    posix,
     relative,
     resolve,
     sep,
@@ -48,15 +46,6 @@ function makeAbortError(message: string): Error {
     const err = new Error(message);
     err.name = "AbortError";
     return err;
-}
-
-function archiveBaseName(filePath: string): string {
-    const fileName = basename(filePath);
-    const stripped = fileName.replace(
-        /\.(?:tar\.bz2|tar\.gz|tgz|tar|zip|bz2)$/i,
-        "",
-    );
-    return stripped || fileName;
 }
 
 function isPathInside(root: string, target: string): boolean {
@@ -110,7 +99,7 @@ async function assertNoBuiltinNameConflict(
  * - 本地文件：按归档解压到 globalSkillDir() 下的一级目录。
  *
  * 归档内必须存在 SKILL.md。若 SKILL.md 位于某个子目录中，则安装该子目录内容；
- * 若位于根目录，则使用归档文件名作为安装目录名。
+ * 解压后解析 SKILL.md 的 front-matter，将其 `name` 作为安装目录名。
  *
  * 解压成功后会解析该 skill 并增量写入检索库；只有检索库写入成功才算安装成功，
  * 任一步失败都会回滚，保证用户原有技能不会因一次失败的安装丢失。
@@ -159,14 +148,8 @@ export async function installSkillFromArchiveFile(
     }
 
     const rootDir = entryDirName(skillPath);
-    const rootName = rootDir
-        ? posix.basename(rootDir.replace(/\/+$/, ""))
-        : archiveBaseName(filePath);
-    const dirName = safeInstallDirName(rootName);
 
     const root = globalSkillDir();
-    const targetDir = join(root, dirName);
-
     const tempDir = join(root, `.install-${randomUUID()}`);
     const backupDir = join(root, `.backup-${randomUUID()}`);
 
@@ -175,10 +158,13 @@ export async function installSkillFromArchiveFile(
 
     Logger.debug(
         `[Skill] 解压开始: source=${JSON.stringify(filePath)}, ` +
-        `target=${JSON.stringify(targetDir)}`,
+        `tempDir=${JSON.stringify(tempDir)}`,
     );
 
-    // 1) 先解压到临时目录，暂不触碰目标目录。
+    let targetDir: string;
+    let dirName: string;
+
+    // 1) 先解压到临时目录，解析 SKILL.md 的 front-matter，以 name 作为安装目录名。
     try {
         await extractArchive({
             archivePath: filePath,
@@ -205,6 +191,15 @@ export async function installSkillFromArchiveFile(
                 "安装的 Skill 无效（缺少 name/description 或正文）",
             );
         }
+
+        dirName = safeInstallDirName(staged.name);
+        targetDir = join(root, dirName);
+
+        Logger.debug(
+            `[Skill] 解析完成: name=${JSON.stringify(staged.name)}, ` +
+            `dirName=${JSON.stringify(dirName)}, ` +
+            `target=${JSON.stringify(targetDir)}`,
+        );
 
         await assertNoBuiltinNameConflict(staged.name, root);
     } catch (error) {

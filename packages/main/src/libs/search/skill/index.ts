@@ -1,10 +1,13 @@
+// packages/main/src/libs/search/skill/index.ts
 /**
  * Skill Search 统一入口（**只负责搜索**）。
  *
  * 关键契约：
  * - `skillFinderManager` 是**进程级单例**（`Symbol.for` + `globalThis`，防止 tree-shake 多入口重复构造）。
  * - 单例内部**不持有**任何会话状态；所有 ctx 访问都发生在调用方法内部（现取现用）。
- * - 搜索结果 `community[i]` 携带 `zipUrl` + `downloadHandle`；
+ * - **多源接入**：默认启用 Meyo + SkillHub（Tencent）+ ClawHub（OpenClaw）；
+ *   聚合层负责排序/去重/截断；单源失败静默降级，只有全失败才返回 error。
+ * - 搜索结果 `community[i]` 携带 `source` + `zipUrl` + `downloadHandle`；
  *   外部下载组件通过 `resolveDownloadAuth(zipUrlOrHandle)` 拿 auth headers。
  * - 全部出站请求透传 `ctx.signal`；用户取消时立即中断。
  *
@@ -22,17 +25,21 @@
  * }
  * ```
  *
- * 需要自定义配置（token / baseUrl / origin）时，直接 `new SkillFinderManager({ ... })`；
- * 该实例同样是「无会话状态」的，可放心复用。
+ * 需要自定义配置（token / baseUrl / provider 开关）时，
+ * 直接 `new SkillFinderManager({ ... })`；该实例同样是「无会话状态」的，可放心复用。
  */
 
 export type {
     DownloadAuthHeaders,
+    KnownDownloadEntry,
     SearchSkillsOptions,
     SkillSearchError,
     SkillSearchErrorCode,
+    SkillSearchRawHit,
+    SkillSearchRawResult,
     SkillSearchResult,
-    SkillSearchResultItem
+    SkillSearchResultItem,
+    SkillSearchSourceId
 } from './types.js';
 
 export {
@@ -43,17 +50,23 @@ export {
     LEGACY_API_BASE_URL,
     SkillFinderApiClient
 } from './api-client.js';
-export type { SkillApiRequestOptions, SkillFinderApiClientOptions } from './api-client.js';
+export type {
+    SkillApiRequestOptions,
+    SkillFinderApiClientOptions
+} from './api-client.js';
 
 export { buildDownloadZipUrl, SkillSearchService } from './skill-search.js';
-export type { SkillSearchHit, SkillSearchRawResult, SkillSearchServiceOptions } from './skill-search.js';
+export type {
+    SkillSearchHit, SkillSearchServiceOptions, SkillSearchRawResult as SkillSearchServiceRawResult
+} from './skill-search.js';
 
 export {
     DEFAULT_HUB_REF,
     DEFAULT_HUB_SKILL_VERSION,
     MeyoSearchProvider,
     SKILL_SEARCH_DOWNLOAD_AUTH_KEY,
-    SkillHub
+    SkillHub,
+    toHandle
 } from './skill-hub.js';
 export type { SkillHubOptions, SkillSearchProvider } from './skill-hub.js';
 
@@ -63,6 +76,13 @@ export {
     SkillFinderManager
 } from './skill-finder-manager.js';
 export type { SkillFinderManagerOptions } from './skill-finder-manager.js';
+
+export { ClawHubSearchProvider } from './providers/clawhub-provider.js';
+export type { SkillSearchProvider as SkillSearchProviderInterface } from './providers/provider.js';
+export { SkillHubSearchProvider } from './providers/skillhub-provider.js';
+
+export { aggregateSearch } from './aggregate.js';
+export type { AggregateOptions, AggregateSearchOutput } from './aggregate.js';
 
 import { SkillFinderManager } from './skill-finder-manager.js';
 
@@ -76,7 +96,7 @@ const SKILL_FINDER_MANAGER_KEY = Symbol.for('unigen.singleton.skillFinderManager
  * - 保证不同模块路径 import 到的是同一个实例；
  * - **不影响**跨会话使用：单例内部无会话状态，每次方法调用内部现取 ctx。
  *
- * 需要不同配置的实例（测试、多租户、自定义 token）时，
+ * 需要不同配置的实例（测试、多租户、自定义 token、关闭某些源）时，
  * 请自行 `new SkillFinderManager({ ... })`。
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

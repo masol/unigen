@@ -4,6 +4,7 @@ import { getRunnerContext } from "$libs/project/controllers/runner.js";
 import {
     skillFinderManager,
     type DownloadAuthHeaders,
+    type KnownDownloadEntry,
 } from "$libs/search/skill/index.js";
 import { loadTextFileStrict } from "$libs/searchsrv/file-text-loader.js";
 import type { SkillRow } from "$libs/searchsrv/index.js";
@@ -98,6 +99,123 @@ export function parseWebSkillId(id: string): string | null {
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
+
+// ---------------------------------------------------------------------------
+// 权限文案辅助：将不可读的 handle / zipUrl 转成对用户有判断价值的信息。
+// ---------------------------------------------------------------------------
+
+const WEB_SKILL_PERMISSION_NAME_MAX_LENGTH = 60;
+const WEB_SKILL_PERMISSION_DESCRIPTION_MAX_LENGTH = 120;
+const WEB_SKILL_PERMISSION_HANDLE_MAX_LENGTH = 12;
+
+function normalizePermissionText(raw: unknown): string {
+    return String(raw ?? "").replace(/\s+/g, " ").trim();
+}
+
+function truncatePermissionText(raw: unknown, maxLength: number): string {
+    const normalized = normalizePermissionText(raw);
+    if (!normalized) return "";
+
+    const chars = Array.from(normalized);
+    if (chars.length <= maxLength) return normalized;
+
+    return `${chars.slice(0, maxLength).join("")}…`;
+}
+
+function truncateHandle(handle: string): string {
+    const chars = Array.from(handle.trim());
+    if (chars.length <= WEB_SKILL_PERMISSION_HANDLE_MAX_LENGTH) {
+        return chars.join("");
+    }
+    return `${chars
+        .slice(0, WEB_SKILL_PERMISSION_HANDLE_MAX_LENGTH - 1)
+        .join("")}…`;
+}
+
+/**
+ * 从 zipUrl 提取对用户有意义的来源线索：
+ * - host：域名，用户可据此判断来源可信度；
+ * - archiveName：path 最后一段去掉扩展名；过滤 download/file/skill 等通用词
+ *   与纯 hash，避免把无意义片段当作技能名展示，也避免误导。
+ *
+ * 不展示 query / hash / 完整 URL，避免凭据或会话参数泄露到权限弹窗。
+ */
+function extractZipUrlHint(zipUrl: string): {
+    host: string;
+    archiveName: string;
+} {
+    let parsed: URL;
+    try {
+        parsed = new URL(zipUrl);
+    } catch {
+        return { host: "", archiveName: "" };
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const base = path.posix.basename(parsed.pathname);
+    const withoutExt = base.replace(/\.[^.]+$/, "");
+
+    const looksLikeHash = /^[0-9a-f][0-9a-f-]{15,}$/i.test(withoutExt);
+    const isGeneric =
+        /^(?:download|file|archive|skill|skills|latest|index)$/i.test(
+            withoutExt,
+        );
+    const meaningful =
+        withoutExt && !isGeneric && !looksLikeHash ? withoutExt : "";
+
+    return { host, archiveName: meaningful };
+}
+
+/**
+ * 构造授权请求文案。
+ *
+ * 主体名称降级顺序：name → zip 归档名（若有意义）→ 无。
+ * 兜底始终附带 host 与截断后的 handle，便于用户判断来源与排障。
+ * description 存在时以独立行给出，已截断。
+ *
+ * 文案目标：
+ * - 第一行说明“为什么需要权限 / 即将做什么”；
+ * - 中间列出来源、ID、简介等可判断信息；
+ * - 最后说明实际影响（联网下载、解压、写入本地技能库）。
+ */
+function buildWebSkillPermissionMessage(info: {
+    handle: string;
+    zipUrl: string;
+    name?: string | null;
+    description?: string | null;
+}): string {
+    const displayName = truncatePermissionText(
+        info.name,
+        WEB_SKILL_PERMISSION_NAME_MAX_LENGTH,
+    );
+    const description = truncatePermissionText(
+        info.description,
+        WEB_SKILL_PERMISSION_DESCRIPTION_MAX_LENGTH,
+    );
+    const { host, archiveName } = extractZipUrlHint(info.zipUrl);
+    const handleShort = truncateHandle(info.handle);
+
+    const subjectName = displayName || archiveName;
+    const lines = [
+        subjectName
+            ? `需要「配置权限」以安装网络技能「${subjectName}」。`
+            : "需要「配置权限」以安装一个网络技能。",
+    ];
+
+    if (host) {
+        lines.push(`来源：${host}`);
+    }
+    lines.push(`技能 ID：webskill:${handleShort}`);
+    if (description) {
+        lines.push(`简介：${description}`);
+    }
+    lines.push("安装过程会访问网络下载技能包，并解压写入本地技能库。是否允许继续？");
+    return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// runner / 候选相关辅助
+// ---------------------------------------------------------------------------
 
 function getOptionalRunnerContext(): ReturnType<typeof getRunnerContext> | null {
     try {
@@ -477,12 +595,17 @@ async function loadWebSkillById(
     handle: string,
     relativePath?: string,
 ): Promise<LoadSkillResult> {
-    let known: { zipUrl: string; handle: string; savedAt: number } | undefined;
+    let known: KnownDownloadEntry | undefined;
     try {
         known = skillFinderManager
             .listKnownDownloads()
             .find((entry) => entry.handle === handle);
     } catch (error) {
+        // 常见根因：不在 runner ctx 内调用；这是使用链问题，值得 warn。
+        Logger.warn(
+            `[Skill.Load] webskill ${handle} 读取会话下载凭据失败：` +
+            `${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+        );
         return {
             found: false,
             error: errorMessage(error),
@@ -491,6 +614,12 @@ async function loadWebSkillById(
     }
 
     if (!known) {
+        // 典型诱因：模型使用了过期的 search_skills 结果，或使用了另一个会话
+        // 返回的 id。savedAt 没有参照物时不打印，避免误导。
+        Logger.warn(
+            `[Skill.Load] webskill ${handle} 在当前会话的下载凭据中未找到；` +
+            `疑似使用了过期的 search_skills 结果或跨会话 id。`,
+        );
         return {
             found: false,
             error: `未找到网络技能下载凭据: ${handle}`,
@@ -502,6 +631,10 @@ async function loadWebSkillById(
     try {
         auth = skillFinderManager.resolveDownloadAuth(handle);
     } catch (error) {
+        Logger.warn(
+            `[Skill.Load] webskill ${handle} 解析下载 auth 失败：` +
+            `${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+        );
         return {
             found: false,
             error: errorMessage(error),
@@ -510,11 +643,34 @@ async function loadWebSkillById(
     }
 
     if (!auth) {
+        // 在修复 auth map 覆盖所有源后，正常流程不应再命中这里；
+        // 若出现说明会话状态被清理或 auth 写入链回归，必须留痕。
+        Logger.warn(
+            `[Skill.Load] webskill ${handle} 下载凭据已失效（auth=null）；` +
+            `zipUrl=${known.zipUrl}, savedAt=${new Date(known.savedAt).toISOString()}`,
+        );
         return {
             found: false,
             error: `网络技能下载凭据已失效: ${handle}`,
             hint: "请重新调用 search_skills 获取新的 webskill: id。",
         };
+    }
+
+    // 权限请求挪到这里：此时已确认凭据存在且 auth 有效，
+    // 可向用户展示可读名称/简介（若 available）与来源（host）后再请求授权。
+    const allowed = await requirePermission(
+        "config",
+        buildWebSkillPermissionMessage({
+            handle,
+            zipUrl: known.zipUrl,
+            name: known.name,
+            description: known.description,
+        }),
+    );
+    if (!allowed) {
+        throw new Error(
+            `用户拒绝授予「配置权限」，已取消技能 ${makeWebSkillId(handle)} 的安装请求。`,
+        );
     }
 
     const headers: Record<string, string> = {};
@@ -531,6 +687,10 @@ async function loadWebSkillById(
         });
 
         if (!installed.id) {
+            Logger.warn(
+                `[Skill.Load] webskill ${handle} 安装完成但未能解析出技能 id；` +
+                `zipUrl=${known.zipUrl}, targetDir=${installed.targetDir}`,
+            );
             return {
                 found: false,
                 error: "网络技能已安装，但未能解析出技能 id。",
@@ -540,6 +700,13 @@ async function loadWebSkillById(
 
         return await loadLocalSkillById(installed.id, relativePath);
     } catch (error) {
+        // 下载 / 解压 / 写入检索库失败：记录 zipUrl，便于对照 provider 与
+        // 下载服务器日志（不打印 headers，避免吐出 token）。
+        Logger.warn(
+            `[Skill.Load] webskill ${handle} 下载/安装失败；` +
+            `zipUrl=${known.zipUrl}, error=` +
+            `${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`,
+        );
         return {
             found: false,
             error: errorMessage(error),
@@ -581,17 +748,8 @@ export async function loadSkillById(
             };
         }
 
-
-        const allowed = await requirePermission(
-            'config',
-            `从网络下载安装技能（${handle})`,
-        );
-        if (!allowed) {
-            throw new Error(
-                `用户拒绝授予「配置权限」，已取消技能${id}的安装请求。`,
-            );
-        }
-
+        // 权限请求已下沉到 loadWebSkillById：在确认凭据存在、auth 有效、
+        // 且能拿到可读名称/简介之后再请求授权，避免"先打扰用户再失败"。
         return loadWebSkillById(handle, relativePath);
     }
 
