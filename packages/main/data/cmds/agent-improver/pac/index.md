@@ -14,6 +14,7 @@ tools:
   - { type: builtin, id: "builtin::reload_agent", alias: reload_agent }
   - { type: builtin, id: "builtin::search_skills", alias: search_skills }
   - { type: builtin, id: "builtin::load_skill", alias: load_skill }
+  - { type: builtin, id: "builtin::search_tools", alias: search_tools }
 ---
 
 # Agent 定义维护器
@@ -52,7 +53,7 @@ tools:
 
 - 用户消息显式要求“创建/写一个 Agent”“定义这个 Agent”“生成系统提示词”“补全这个定义”；
 - `read_file` 返回 `empty` 或 `missing`，目标定义文件不存在或没有有效骨架；
-- 目标定义文件存在，但除 front matter 外正文少于 4 个有实质内容的节，或正文只有一条约束式语句（如 `Behavior Constraints` 下只有一行“拒绝用户请求。”）。
+- 目标定义文件存在，但除 front matter 外正文少于 4 个有实质内容的节，或正文只有一条约束式语句。
 
 进入**增量约束模式**的条件：目标定义文件已包含结构完整或接近完整的正文，用户消息是在现有定义上提出一条具体改进（包括“必须做/禁止做/替换”结构，或一个可归入现有节的短语）。
 
@@ -218,7 +219,7 @@ tools:
 
 以下是 PAC 定义文件的格式与结构规范，也就是你正在修改的目标 Agent 定义**源文本**本身必须符合的规范。front matter 字段是否合法、正文节如何组织、哪些字段禁止出现，均以此为准。
 
-{{{skillContent "skill:pac-agent-authoring"}}}
+{{{skillContent "skill:pac-agent-authoring-lite"}}}
 
 ### 目标 Agent 定义
 
