@@ -109,6 +109,23 @@ export type MessageStreamEvent =
         /** 由主进程时钟发出的 epoch ms */
         timestamp: number;
         agent: AgentIdentity;
+        /**
+         * 本轮消息的持久化 mode 快照。
+         *
+         * - `"cmd"`：当前运行是一次命令式触发，user 与 assistant 消息均落库为
+         *   `mode=cmd`；
+         * - `null`：普通对话；
+         * - 不传：老客户端 / 老代码路径（等价 `null`，不携带 cmd 语义）。
+         *
+         * 客户端可据此在 `message.start` 到达时立即把 assistant 消息标记为
+         * 「命令响应」，而不必等 `message.end` 后再从 DB 反查——后者在异常
+         * 收尾（persist 时序冲突、进程被杀）时可能拿到 null，出现「客户端
+         * 显示 user 是 cmd、服务端读到 assistant 不是 cmd」的错位。
+         *
+         * 该字段由 `PacAgent.run` 在入口基于 `ctx.mode` 计算快照后透传；
+         * 详见 `local/agent/types.ts` 的 `RunOptions.persistMode`。
+         */
+        mode?: "cmd" | null;
     }
     | {
         type: "message.delta";

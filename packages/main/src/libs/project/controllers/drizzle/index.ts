@@ -321,7 +321,7 @@ export class PrjDB extends BaseProjectController implements EmbedKVStore {
     }
 
     /** 完成消息：设置最终内容、错误标记、agent 身份 */
-    finishMessage(messageId: string, opts?: { content?: string; isError?: boolean; agent?: AgentIdentity }): void {
+    finishMessage(messageId: string, opts?: { content?: string; isError?: boolean; agent?: AgentIdentity; mode?: "cmd" | null; }): void {
         finishMessage(this.ensureDB(), messageId, opts);
     }
 

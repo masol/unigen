@@ -38,15 +38,15 @@ function stringifyToken(token: string | ParseEntry): string {
 export function parseCommandWithBody(userInput: string): CommandInfo {
     const firstNonWhitespaceIndex = userInput.search(/\S/);
     if (firstNonWhitespaceIndex < 0) {
-        return { isCommand: false, body: "" };
+        return { isCommand: false, body: userInput, orig: userInput };
     }
 
     const commandMarker = userInput[firstNonWhitespaceIndex];
     const nextChar = userInput[firstNonWhitespaceIndex + 1];
 
     // 命令必须以 / 开头；但 // 和 /* 更可能是源码注释，不能当作命令。
-    if (commandMarker !== "/" || nextChar === "/" || nextChar === "*") {
-        return { isCommand: false, body: userInput.trim() };
+    if (commandMarker !== "/" || nextChar === "/" || nextChar === "*" || nextChar === ' ') {
+        return { isCommand: false, body: userInput.trim(), orig: userInput };
     }
 
     const firstLineEndIndex = userInput.indexOf("\n", firstNonWhitespaceIndex);
@@ -65,7 +65,7 @@ export function parseCommandWithBody(userInput: string): CommandInfo {
     // 3. 提取首位的命令，并安全地移除开头的斜杠 '/'
     const rawCommand = tokens.shift();
     if (!rawCommand) {
-        return { isCommand: true, command: "", args: {}, body: restRaw.trim() };
+        return { isCommand: true, command: "", args: {}, body: restRaw.trim(), orig: userInput };
     }
     const commandStr = stringifyToken(rawCommand);
     const command = commandStr.startsWith("/") ? commandStr.slice(1) : commandStr;
@@ -122,5 +122,6 @@ export function parseCommandWithBody(userInput: string): CommandInfo {
         command,
         args: cleanArgs,
         body: bodyText,
+        orig: userInput
     };
 }

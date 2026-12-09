@@ -16,8 +16,6 @@
   import WorkbenchHeader from "./WorkbenchHeader.svelte";
 
   // ── 局部快捷键 ─────────────────────────────────────────
-  // 白名单登记在 Workbench 层处理的 local 命令。顺序决定命中优先级——
-  // 若用户误把两条命令绑到同一 combo，只有靠前的生效，避免双发。
   const LOCAL_SHORTCUT_IDS = [
     "chat.copyMessage",
     "chat.copyAll",
@@ -27,9 +25,6 @@
   ] as const;
   type LocalShortcutId = (typeof LOCAL_SHORTCUT_IDS)[number];
 
-  // 通过 Svelte 5 的 `export function` 暴露 ChatMessageList 的动作方法。
-  // 这些动作与内部 activeId / longMessageId / 虚拟滚动实例强耦合，不适宜
-  // 在 Workbench 内部重复实现，因此仅转发调用。
   let chatList = $state<ReturnType<typeof ChatMessageList>>();
 
   /** 判断事件目标是否落在可编辑控件上；是则放行给浏览器 / 控件自行处理。 */
@@ -39,12 +34,6 @@
     return tag === "INPUT" || tag === "TEXTAREA" || target.isContentEditable;
   }
 
-  /**
-   * 匹配单条命令：与 ChatInput 中 `isComboForCmd` 使用相同机制。
-   * - 录制中跳过，避免设置页被聊天热键干扰；
-   * - 通过 `findCommandByHotkey` 反查，保证与配置中心（hotkeys-js 那套）
-   *   完全一致，不产生双份真相。
-   */
   function matchCommand(event: KeyboardEvent, cmdId: string): boolean {
     if (configStore.keybinding.isRecording) return false;
     const combo = eventToCombo(event);
@@ -82,11 +71,9 @@
    * 全局快捷键调度。
    *
    * 约束：
-   * 1. 已被子组件（ChatInput 的 textarea）preventDefault 的事件不再处理，
-   *    与 `chat.send` 保持井水不犯河水；
-   * 2. 落在 input / textarea / contenteditable 的事件直接放行，
-   *    保证浏览器原生复制/粘贴/输入行为不被覆盖；
-   * 3. 录制模式由 `matchCommand` 内部短路，无需额外判断。
+   * 1. 已被子组件（ChatInput 的 textarea）preventDefault 的事件不再处理；
+   * 2. 落在 input / textarea / contenteditable 的事件直接放行；
+   * 3. 录制模式由 `matchCommand` 内部短路。
    */
   function handleGlobalKeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return;
@@ -113,46 +100,52 @@
     blurActive();
   });
 
-  // const instanceId = crypto.randomUUID();
-  // const mountedAt = performance.now();
-  // onMount(() => {
-  //   console.error("[Workbench] mount", instanceId, mountedAt);
-  //   return () => {
-  //     console.error("[Workbench] cleanup", instanceId);
-  //   };
-  // });
+  /**
+   * 判定用户输入是否为"命令"。
+   *
+   * 规则：
+   *   - 跳过前导空白，取首个非空白字符；
+   *   - 必须是 "/"；
+   *   - 紧随的字符若是 "/"、"*" 或空格，则视为源码注释 / 普通以斜杠开头的
+   *     文本 —— 一律不算命令。
+   *
+   * 该判定只看首几字节，不扫描全字符串，避免长输入下的无谓开销。
+   */
+  function detectCommand(input: string): { isCommand: boolean; body: string } {
+    const firstNonWhitespaceIndex = input.search(/\S/);
+    if (firstNonWhitespaceIndex < 0) {
+      return { isCommand: false, body: "" };
+    }
 
-  // onDestroy(() => {
-  //   console.error("[Workbench] destroy", instanceId);
-  // });
+    const commandMarker = input[firstNonWhitespaceIndex];
+    const nextChar = input[firstNonWhitespaceIndex + 1];
 
-  // function isCommand(userInput: string) {
-  //   const firstNonWhitespaceIndex = userInput.search(/\S/);
-  //   if (firstNonWhitespaceIndex < 0) {
-  //     return false;
-  //   }
+    if (
+      commandMarker !== "/" ||
+      nextChar === "/" ||
+      nextChar === "*" ||
+      nextChar === " "
+    ) {
+      return { isCommand: false, body: input.trim() };
+    }
 
-  //   const commandMarker = userInput[firstNonWhitespaceIndex];
-  //   const nextChar = userInput[firstNonWhitespaceIndex + 1];
-
-  //   // 命令必须以 / 开头；但 // 和 /* 更可能是源码注释，不能当作命令。
-  //   if (commandMarker !== "/" || nextChar === "/" || nextChar === "*") {
-  //     return false;
-  //   }
-  //   return true;
-  // }
+    return { isCommand: true, body: input };
+  }
 
   /**
    * 发送入口。
    *
-   * tools / skills 的唯一真源是 messageStore.selectedTools/selectedSkills，
-   * 由 messageStore 在 AIResponse 启动时直接快照读取；此处只负责把附件路径落到
-   * 用户消息上，并驱动 AIResponse 启动本轮对话。
+   * 关键决策：
+   * - 命令消息保留**原始输入**（含前导 "/"），由主进程按命令语法解析；
+   *   普通消息沿用 trim 后的内容，与既有行为一致；
+   * - 命令消息的 `mode` 设为 "cmd"，由持久化层 / 渲染层据此区分样式，
+   *   并随 runCommand 一并下发给主进程；
+   * - 服务器的最终裁决（是否为命令）通过 `runcommand-noty` 事件回传，
+   *   由 messageStore 侧反写 user 消息的 `mode`（见 msg.svelte.ts）。
    */
   async function handleSend(content: string, files: string[] = []) {
-    const trimmed = content.trim();
     if (
-      !trimmed ||
+      !content.trim() ||
       messageStore.isLoading ||
       messageStore.isReloading ||
       messageStore.isDeleting
@@ -161,20 +154,25 @@
 
     blurActive();
 
-    if (trimmed === "/clear") {
+    // 快速通道：内置 /clear 命令
+    if (content.trim() === "/clear") {
       await handleClear();
       return;
     }
 
-    // const bCmd = isCommand(trimmed);
+    const { isCommand, body } = detectCommand(content);
+    const sendMode: "cmd" | null = isCommand ? "cmd" : null;
 
     const userMsg = messageStore.addMessage({
       role: "user",
-      content: trimmed,
+      content: body,
       files,
+      // 命令消息：在创建时即携带 mode，方便渲染层立即以命令样式展示；
+      // 若服务器裁决为非命令，runcommand-noty 会把它改回 null。
+      mode: sendMode,
     });
 
-    await messageStore.AIResponse(userMsg); //, bCmd ? "cmd" : null);
+    await messageStore.AIResponse(userMsg, sendMode);
   }
 
   async function handleClear() {
@@ -237,11 +235,6 @@
           </div>
         </div>
       {:else}
-        <!--
-          最外层渲染兜底：捕获 ChatMessageList / ChatRoundNav / EmptyState 等
-          的渲染期异常，避免 effect flush 被打断后工作台永久停留在上一帧。
-          ChatMessageList 内部还有单条消息级 boundary，两者是互补关系。
-        -->
         <svelte:boundary>
           <ChatMessageList bind:this={chatList} />
           {#snippet failed(error, reset)}

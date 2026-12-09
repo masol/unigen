@@ -30,7 +30,7 @@ function parseUserInput(input: string): CommandInfo {
             `[PAC] 解析 CapaRunInput.input 为 CommandInfo 失败,按原始文本处理:`,
             getErrorMessage(e),
         );
-        return { isCommand: false, body: input };
+        return { isCommand: false, body: input, orig: input };
     }
 }
 

@@ -15,10 +15,24 @@ export interface AgentContext {
     outputNodeId?: string;
 }
 
+/**
+ * 广播 `message.start` 事件。
+ *
+ * `mode` 是本轮消息的 cmd 语义快照（由 `PacAgent.run` 计算、经 RunOptions 透传）：
+ * - `"cmd"`：当前会话是一次命令式触发，assistant 消息以 `mode=cmd` 落库，
+ *   客户端收到 start 事件即可把该消息打上「命令响应」标识，无需等 message.end；
+ * - `null`：普通对话。
+ *
+ * 之所以在 start 阶段就必须给出 mode，是因为 finishMessage 可能因为异常/中断
+ * 被跳过（persist 时序冲突、进程被杀），客户端继续等 message.end 才判断 mode
+ * 会拿到空值——这正是需求里「通过 message.start 回应的 AI message 没有设置
+ * 为 cmd」的场景。
+ */
 export function startRootMessage(
     ctx: IRunnerContext,
     state: PacRunState,
     agentIdentity: AgentIdentity,
+    mode: "cmd" | null = null,
 ): void {
     const evt: MessageStreamEvent = {
         type: "message.start",
@@ -26,6 +40,7 @@ export function startRootMessage(
         sessionId: ctx.sessId,
         timestamp: Date.now(),
         agent: agentIdentity,
+        mode,
     };
     ctx.report(evt);
 }
@@ -293,6 +308,18 @@ export function finishAgentTrace(
     } as TraceStreamEvent);
 }
 
+/**
+ * 结束根消息：
+ *
+ * @param persistMode 本轮消息的持久化 mode：`"cmd"` / `null`。
+ *         - 由 `PacAgent.run` 在**任何持久化写入之前**就基于 ctx.mode 算出，
+ *           并通过 `RunOptions.persistMode` 透传；
+ *         - 通过 `finishMessage` 的 `mode` 参数最终落库，作为 createAssistantMessageId
+ *           / 占位 upsert 之后最后一道"模式一致性"护栏。
+ *         - 幂等：重复写入相同值是安全的；只有当前值与被忽略的旧值不同场景才可能
+ *           覆盖 createAssistantMessageId 写入的值——而 `execution.ts` 里经过
+ *           options.persistMode 优先取值后，与 `PacAgent.run` 的快照必然一致。
+ */
 export function finishRootMessage(
     ctx: IRunnerContext,
     prjdb: PrjDB,
@@ -301,6 +328,7 @@ export function finishRootMessage(
     usage: unknown,
     agentIdentity: AgentIdentity,
     failure: unknown,
+    persistMode: "cmd" | null = null,
 ): void {
     if (failure) {
         ctx.report({
@@ -322,6 +350,7 @@ export function finishRootMessage(
             content: finalText,
             isError: !!failure,
             agent: agentIdentity,
+            mode: persistMode,
         });
     }
 }

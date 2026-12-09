@@ -1,14 +1,11 @@
+<!-- packages/renderer/src/route/page/fallback/workbench/ChatMessageList.svelte -->
 <!-- 消息列表：虚拟滚动 + 自动跟随底部 + DOM 测量式 scrollspy + 比例兜底 + 底部居中"回到底部"按钮 -->
-<!-- 长消息快速导航：以"视口垂直中心（按钮所在位置）下方的消息"为锚点；边界可见时按钮自动渐隐 -->
 <!--
-  远程跳转关键约束（务必保留）：
-  - @humanspeak/svelte-virtual-chat 的 scrollToMessage 对"未渲染的目标消息"只会按
-    平均高度估算；即便目标已被推进 DOM，其高度也要等 ResizeObserver 回填缓存后
-    才准确 → 首次调用可能把目标对到"中部"。
-  - 因此所有跨窗口跳转必须走 scrollToMessageSettled：先 instant 驱动 scrollTop
-    把目标推进渲染窗口 → 等到目标 DOM 高度在连续两帧内稳定 → 用 getBoundingClientRect
-    + viewport.scrollTo 自己精确定位。全程不使用 chat.scrollToMessage。
-  - 不保留 smooth，长距离/短距离一律 instant —— 到位优先于动画。
+  命令显隐说明：
+  - 全局过滤结果集中在 `visibleMessages`，它是渲染 / 虚拟列表 / minimap /
+    scrollspy / 复制当前消息 的唯一消息来源；
+  - 过滤只基于 messageStore.commandsVisible 与 message.mode === "cmd"，
+    不改变原始数据；commandsVisible 恢复后立即重新计算。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -38,12 +35,7 @@
   // ── DOM 测量 activeId（主路径）──────────────────────────
   let measuredActiveId = $state<string | undefined>(undefined);
 
-  /**
-   * 中心锚点消息 id。
-   *
-   * 语义：**"视口垂直中心（浮动按钮所在位置）下方的那条消息"**。
-   * 只有它是长消息（DOM 高度 > 一屏）时，才展示"跳顶部/跳底部"浮动按钮。
-   */
+  /** 中心锚点消息 id；只有它是长消息（DOM 高度 > 一屏）时才展示边缘跳转按钮。 */
   let longMessageId = $state<string | undefined>(undefined);
 
   /** 头/尾按钮可见性：true 表示"对应边界尚未进入视口"，需要展示按钮。 */
@@ -71,9 +63,30 @@
    */
   const HEIGHT_STABLE_FRAMES = 2;
 
+  /**
+   * 全局过滤后的消息序列。
+   *
+   * 单点过滤：命令类消息（mode === "cmd"）在 commandsVisible === false
+   * 时不进入渲染 / 虚拟列表 / minimap / scrollspy 的共识视图。
+   *
+   * 之所以集中在这里，是因为下列所有下游逻辑都必须以"用户可见"为口径：
+   *   - SvelteVirtualChat 的 messages 参数；
+   *   - onDebugInfo 里的 totalHeight / scrollTop / distanceFromBottom；
+   *   - fallbackActiveId 的比例兜底；
+   *   - nudgeViewportToRatio 的目标位置估算；
+   *   - resolveActiveMessage 的"当前消息"选取。
+   * 若散落在各处过滤，任一处遗漏都会导致"位置对不上 / 复制了看不见的消息"
+   * 等难以定位的 bug。
+   */
+  let visibleMessages = $derived.by<ChatMessage[]>(() => {
+    const list = messageStore.messages;
+    if (messageStore.commandsVisible) return list;
+    return list.filter((m) => m.mode !== "cmd");
+  });
+
   // ── 比例兜底 activeId（DOM 测量不可用时使用）────────────
   let fallbackActiveId = $derived.by(() => {
-    const msgs = messageStore.messages;
+    const msgs = visibleMessages;
     if (msgs.length === 0) return undefined;
     const total = msgs.length;
 
@@ -200,7 +213,7 @@
   });
 
   let msgSig = $derived.by(() => {
-    const m = messageStore.messages;
+    const m = visibleMessages;
     const last = m[m.length - 1];
     return `${m.length}:${last?.id ?? ""}`;
   });
@@ -214,8 +227,8 @@
   );
 
   $effect(() => {
-    const len = messageStore.messages.length;
-    const last = messageStore.messages.at(-1);
+    const len = visibleMessages.length;
+    const last = visibleMessages.at(-1);
     if (len > prevCount && last?.role === "user") {
       following = true;
       tick().then(() => chat?.scrollToBottom({ smooth: true }));
@@ -224,11 +237,11 @@
   });
 
   let showJumpButton = $derived(
-    messageStore.messages.length > 0 && !following && distanceFromBottom > 200,
+    visibleMessages.length > 0 && !following && distanceFromBottom > 200,
   );
 
   let showMinimap = $derived.by(() => {
-    const hasNonEmpty = messageStore.messages.some(
+    const hasNonEmpty = visibleMessages.some(
       (m) => (m.content ?? "").trim().length > 0,
     );
     if (!hasNonEmpty) return false;
@@ -264,7 +277,7 @@
    */
   function nudgeViewportToRatio(id: string) {
     const viewport = getViewport();
-    const msgs = messageStore.messages;
+    const msgs = visibleMessages;
     if (!viewport || msgs.length === 0) return;
 
     const idx = msgs.findIndex((m) => m.id === id);
@@ -291,11 +304,6 @@
 
   /**
    * 等到目标 DOM 高度在连续若干帧内稳定，才认为"库已完成测量"。
-   *
-   * 为什么需要：
-   * 首帧目标出现时，它的高度往往是"礼貌值"（既不是 0，也不是最终高度），
-   * lib 内部 ResizeObserver 一帧后才回填缓存；此窗口期内的任何
-   * scrollTo 都不会基于最终高度，会落在错误位置。
    *
    * 返回 null 表示超时仍未稳定；调用方仍可强制对齐（用当前测得高度）。
    */
@@ -406,16 +414,10 @@
   /**
    * 跳转到当前锚点消息的顶部 / 底部。
    *
-   * 与 scrollToMessageSettled 一致的步骤：
-   * - 目标未渲染 → 先 ensureMessageReady；
-   * - 目标已渲染但高度可能未稳 → 同样走 ensureMessageReady（同一函数，
-   *   内部若已渲染则直接进入 waitHeightStable，代价是两帧等待）。
+   * 流式输出期间（isLoading），目标消息高度每帧都在变化，
+   * "跳到本消息底部"的语义退化为"回到底部并继续跟随"。
    */
   async function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
-    // 流式输出期间，目标消息高度每帧都在变化，
-    // waitHeightStable 的“连续两帧高度稳定”判定会一直失败，
-    // 只能等 2s 超时后再对齐；对齐后高度又继续增长，表现为按钮“不工作”。
-    // 此时“跳到本消息底部”的语义应退化为“回到底部并继续跟随”。
     if (edge === "bottom" && messageStore.isLoading) {
       jumpToBottom();
       return;
@@ -464,11 +466,12 @@
 
   /**
    * 解析"当前视口中最相关的消息"。
+   * 只在 visibleMessages 中查找 —— 命令隐藏时，复制快捷键也自然跳过被隐藏的消息。
    */
   function resolveActiveMessage(): ChatMessage | undefined {
     const id = measuredActiveId ?? fallbackActiveId;
     if (!id) return undefined;
-    return messageStore.messages.find((m) => m.id === id);
+    return visibleMessages.find((m) => m.id === id);
   }
 
   /**
@@ -506,12 +509,12 @@
 </script>
 
 <div class="relative h-full w-full" bind:this={wrapperEl}>
-  {#if messageStore.messages.length === 0}
+  {#if visibleMessages.length === 0}
     <EmptyState />
   {:else}
     <SvelteVirtualChat
       bind:this={chat}
-      messages={messageStore.messages}
+      messages={visibleMessages}
       getMessageId={(msg) => msg.id}
       estimatedMessageHeight={280}
       followBottomThresholdPx={24}
@@ -565,7 +568,12 @@
     </SvelteVirtualChat>
   {/if}
 
-  <MessageMinimap visible={showMinimap} {activeId} onSelect={scrollToMessage} />
+  <MessageMinimap
+    {visibleMessages}
+    visible={showMinimap}
+    {activeId}
+    onSelect={scrollToMessage}
+  />
 
   {#if longMessageId}
     {@const scrollId = longMessageId}

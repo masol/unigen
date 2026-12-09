@@ -81,6 +81,17 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
             const traceCtx = options?.traceCtx;
             const sink = options?.traceSink;
 
+            // 本轮 cmd 语义快照：**在入口处一次性计算**，之后所有持久化点
+            // （createAssistantMessageId、execution.ts 的 user save / assistant upsert、
+            // finishRootMessage、startRootMessage）全部使用这同一个值。
+            //
+            // 之所以必须快照：scopeRunnerContext 的 Proxy 在个别实现下可能对
+            // ctx.mode 返回与原始 ctx 不同的值（或中途被改写）；如果每一步都
+            // 重新读 ctx.mode 计算 persistMode，就会出现「占位阶段写 cmd，
+            // 收尾阶段覆盖成 null」的直接后果——即「通过 message.start 回应的
+            // AI message 没有设置为 cmd」。快照即从根上消除这类竞态。
+            const persistMode: "cmd" | null = ctx.mode === "cmd" ? "cmd" : null;
+
             // persist 语义：
             // - traceCtx 存在时沿用父 run 的 persist（与普通 subAgent 一致地落库）；
             // - 否则保持原有：仅根 run 且配置为持久化时落库。
@@ -92,8 +103,10 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
             // messageId 语义：
             // - traceCtx 存在：使用父 messageId，客户端能查到对应 message 树；
             // - 否则沿用 createAssistantMessageId（persist 决定落库 / 临时 UUID）。
+            // 显式把 persistMode 传入 createAssistantMessageId，保证占位 assistant
+            // 首次落库即带正确 mode；不再依赖它从 ctx.mode 现算一次。
             const messageId = traceCtx?.messageId
-                ?? this.createAssistantMessageId(prjdb, ctx, persist);
+                ?? this.createAssistantMessageId(prjdb, ctx, persist, persistMode);
 
             const state: PacRunState = {
                 messageId,
@@ -128,6 +141,9 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
                     stepPath: "1",
                     allowBodyFallback: options?.allowBodyFallback,
                     parentTraceId: traceCtx?.parentTraceId,
+                    // 快照透传：executeAgent 内部所有持久化都使用这同一个值，
+                    // 不再从 ctx.mode 重算。
+                    persistMode,
                 },
                 mcpClients,
                 state,
@@ -153,7 +169,13 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
 
         if (!state) {
             const persist = resolveEffectiveSettings(this.compiled.settings, ctx.settings).persist;
-            const messageId = this.createAssistantMessageId(prjdb, ctx, persist);
+            // 与 PacAgent.run 保持一致的快照策略：
+            //   - 外部显式传 options.persistMode（典型来自 run_cap 派生的独立 run）→ 用之；
+            //   - 未传时按 ctx.mode 现算一次（兼容外部直接调用 runWithInputs 且无 state 场景）。
+            const persistMode: "cmd" | null = options.persistMode !== undefined
+                ? options.persistMode
+                : (ctx.mode === "cmd" ? "cmd" : null);
+            const messageId = this.createAssistantMessageId(prjdb, ctx, persist, persistMode);
             state = {
                 messageId,
                 counters: new Map(),
@@ -197,10 +219,31 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
         return subAgent.runWithInputs(ctx, inputs, inheritedDefaults, options, mcpClients, state);
     }
 
+    /**
+     * 创建 assistant 占位消息。
+     *
+     * **关键：mode 必须在创建时就写入**。
+     *
+     * 历史背景：
+     * - 旧实现里，`mode` 只在 `execution.ts` 幂等 upsert 时写一次，
+     *   若该 upsert 因任何原因被跳过（异常中断、旧版本兼容数据未补 mode 等），
+     *   assistant 回应的 mode 会永久为 null，进而在历史过滤器里被当作
+     *   "普通对话"混进上下文——同时客户端因为 `message.start` 没携带 cmd 也
+     *   无从得知，造成「服务端读到 assistant 非 cmd / 客户端以为 assistant 是 cmd」
+     *   的错位。
+     * - 现在把 `mode` 作为**显式参数**传入（值来自 `PacAgent.run` 的一次快照），
+     *   并且调用链上所有持久化点（含 `execution.ts` 的 upsert 与 `finishMessage`）
+     *   都使用同一快照，杜绝这类时序覆盖。
+     *
+     * 注意：本函数同时在 runWithInputs 的 fallback state 分支被调用。那个分支实际
+     * 只用于「外部直接调用 runWithInputs 且未传 state」的罕见路径；快照策略与
+     * PacAgent.run 一致（options.persistMode 优先，否则按 ctx.mode 现算）。
+     */
     private createAssistantMessageId(
         prjdb: PrjDB,
         ctx: IRunnerContext,
         persist: boolean,
+        mode: "cmd" | null,
     ): string {
         if (!persist) {
             return randomUUID();
@@ -209,6 +252,7 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
             sessionId: ctx.sessId,
             role: "assistant",
             content: "",
+            mode,
         });
     }
 

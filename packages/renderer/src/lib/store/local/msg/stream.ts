@@ -39,6 +39,15 @@ export function applyStreamEvent(
                 agent: event.agent,
                 traces: [],
             };
+
+            // message.start 的 mode 是服务端对本轮消息的权威快照。
+            // 默认 null / undefined 必须保持普通消息原状；仅在明确为 cmd 时
+            // 覆盖 UI 状态，避免把默认普通消息误改成命令模式。
+            // 服务端不再单独下发该状态，命令响应需在消息创建时立即落 UI。
+            if (event.mode === "cmd") {
+                msg.mode = "cmd";
+            }
+
             // 使用 push 保持数组引用稳定；活跃态由 $state 深度代理触发响应式
             messages.push(msg);
             // 显式传 sessionId，避免后台事件累加到当前 active session 计数上

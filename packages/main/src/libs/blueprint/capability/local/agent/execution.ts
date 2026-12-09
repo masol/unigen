@@ -3,7 +3,6 @@
 import { ConstUntitled } from "$libs/const.js";
 import { getSmartModel } from "$libs/model/index.js";
 import type { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { throwNotfound } from "$libs/utils/err.js";
 import { truncate } from "$libs/utils/str.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ModelUsage } from "$types/shared/chat.js";
@@ -109,6 +108,18 @@ export async function executeAgent(
     const subHistoryLimit = isRoot ? null : resolveSubAgentHistoryLimit(settings.history);
     const histEnabled = isRoot ? settings.history !== 0 : subHistoryLimit !== 0;
 
+    // 本轮消息的持久化 mode 快照：
+    //   - 优先取 `options.persistMode`（由 PacAgent.run 在入口一次算好并透传）；
+    //   - 未提供时按 `ctx.mode === "cmd"` 现算一次兜底（兼容 runSubAgent / 外部直接
+    //     调用 runWithInputs 且无 state 的场景）。
+    //
+    // 所有下游持久化点（user content/mode、assistant 占位 upsert、finishRootMessage、
+    // startRootMessage.mode）都必须使用**本变量**，不要再读 ctx.mode 重算，否则会
+    // 引入「占位写 cmd、收尾覆盖 null」的时序事故。
+    const persistMode: "cmd" | null = options.persistMode !== undefined
+        ? options.persistMode
+        : (ctx.mode === "cmd" ? "cmd" : null);
+
     // 2. 模型选择
     const modelOptions = resolveModelOptions(
         ctx,
@@ -138,61 +149,61 @@ export async function executeAgent(
     };
 
     if (isRoot) {
-        // Root Agent 特殊处理：重写消息与历史记录
-        const isRerun = ctx.mode === "rerun";
+        // Root Agent：保存本轮 user 消息 + assistant 占位消息。
         const userMsgId = ctx.msgId;
 
-        if (isRerun) {
-            // Rerun: 截断历史，使用历史输入
-            const histMsg = prjdb.getMessage(userMsgId);
-            if (!histMsg || histMsg.role !== 'user') {
-                throwNotfound(`无法加载id为${userMsgId}消息，或加载到的不是合法的用户消息。`)
-            }
-
-            ctx.setMode(histMsg.mode === 'cmd' ? 'cmd' : null);
-            ctx.cmd.body = histMsg.content;
-
-            // 合并式恢复：历史 args 作为基底，本次 rerun 已传入的 args 优先覆盖
-            const histArgs = histMsg.extra?.args;
-            const currentArgs = isPlainObject(ctx.cmd.args) ? ctx.cmd.args : {};
-            if (isPlainObject(histArgs)) {
-                ctx.cmd.args = { ...histArgs, ...currentArgs };
-            }
-
-            if (persist) {
-                prjdb.deleteMessagesAfter(ctx.sessId, histMsg.timestamp);
-            }
-        } else {
-            if (persist) {
-                prjdb.updateSessionTitle(ctx.sessId, truncate(ctx.cmd?.body || ConstUntitled))
-                const cmdArgs = isPlainObject(ctx.cmd?.args) ? ctx.cmd.args : undefined;
-                prjdb.saveMessage({
-                    id: userMsgId,
-                    sessionId: ctx.sessId,
-                    role: "user",
-                    content: ctx.cmd?.body || "",
-                    files: ctx.files || [],
-                    // 如果ctx未提供UserMessage的timestamp，可能会导致用户请求在对应AI发言之后！
-                    timestamp: ctx.timestamp || Date.now(),
-                    mode: ctx.mode === "cmd" ? "cmd" : null,
-                    extra: cmdArgs ? { args: cmdArgs } : {},
-                });
-            }
-        }
-
-        // 为 Root 创建助手消息记录 (若不存在)
         if (persist) {
+            prjdb.updateSessionTitle(
+                ctx.sessId,
+                truncate(ctx.cmd?.body || ConstUntitled),
+            );
+            const cmdArgs = isPlainObject(ctx.cmd?.args) ? ctx.cmd.args : undefined;
+
+            // 用户消息持久化使用 `cmd.orig`（**原始用户输入**，包含 `/cmd ...` 前缀），
+            // 而不是 `cmd.body`（已剥离命令后的可读内容）。
+            //
+            // 理由：
+            //  - `orig` 才是用户真实输入，历史回放 / 导出 / 增量场景必须看到原貌；
+            //  - `body` 是命令解析后用于执行的内容，语义上仅服务"本次运行"，
+            //    **绝不**应进入持久化——否则一旦 cmd 前缀进入历史就再也无法
+            //    还原「这其实是一条命令」，且会与 `mode=cmd` 的成对语义冲突；
+            //  - `orig` 字段绝不参与任何计算，只用于持久化（这是约定）。
+            //
+            // fallback 到 body 是纯防御：正常路径下 `cmd.orig` 总是有值，
+            // 只有上游实现异常时（例如旧 ctx 未填 orig）才回落到 body，
+            // 保证消息不落空内容。
+            prjdb.saveMessage({
+                id: userMsgId,
+                sessionId: ctx.sessId,
+                role: "user",
+                content: ctx.cmd?.orig ?? ctx.cmd?.body ?? "",
+                files: ctx.files || [],
+                // 如果 ctx 未提供 UserMessage 的 timestamp，可能会导致用户请求在对应 AI 发言之后！
+                timestamp: ctx.timestamp || Date.now(),
+                mode: persistMode,
+                extra: cmdArgs ? { args: cmdArgs } : {},
+            });
+
+            // 为 Root 创建助手消息记录 (若不存在 / 幂等 upsert)。
+            //
+            // 双保险：assistant 占位消息在 `core.ts:createAssistantMessageId` 里
+            // 已用**同一 persistMode 快照**写入过 mode；此处再 upsert 一次，能覆盖
+            // "占位消息在 createAssistantMessageId 与此刻之间被其它路径写脏"的罕见
+            // 情况。由于两次都使用 options.persistMode，不会出现"占位写 cmd、
+            // 这里覆盖成 null" 的错位。
             prjdb.saveMessage({
                 id: state.messageId,
                 sessionId: ctx.sessId,
                 role: "assistant",
                 content: "",
                 timestamp: Date.now(),
-                mode: ctx.mode === "cmd" ? "cmd" : null,
+                mode: persistMode,
             });
         }
 
-        startRootMessage(ctx, state, agentIdentity);
+        // message.start 事件显式携带 persistMode：客户端无需等 message.end
+        // 就能把 AI message 标记为 cmd 响应。
+        startRootMessage(ctx, state, agentIdentity, persistMode);
     }
 
     startAgentTrace(
@@ -251,6 +262,24 @@ export async function executeAgent(
     // 子 agent 采取「读快照 → 执行 → 同步 append 一对」的并发模型：
     // 这里只读快照，执行完毕（成功/失败/中断）后统一追加一对 user/assistant，
     // append 函数体内无 await，天然原子，因此并发同 agentId 调用不会互相覆盖。
+    //
+    // **cmd 语义**：
+    //   - 「一次性命令，不参与对话历史」由 **历史过滤** 承担
+    //     （见 history.ts 的成对丢弃 cmd：读历史时排除 cmd 的 user + 紧随的 assistant）。
+    //   - **当前轮**的 user 消息就是本次要执行的命令内容**本身**，必须进入 messages，
+    //     否则：
+    //       · LLM 看不到本次要执行什么；
+    //       · 若历史为空，messages 会变成 []，触发
+    //         `Invalid prompt: messages must not be empty`。
+    //   - `loadPriorMessages` 通过 excludeMessageIds 已把 ctx.msgId / 占位 assistant
+    //     排除，故本条 user 不会在 prior 中重复出现。
+    //
+    // **front matter settings.history 的响应**：
+    //   - 根 agent：`settings.history` 语义为 null/-1 → 全部；0 → 关闭；N>0 → 最近 N 条；
+    //     通过 `loadPriorMessages` 的 `truncateHistory` 落地；
+    //   - 子 agent：走 `resolveSubAgentHistoryLimit(settings.history)`，null/-1→全部、
+    //     0→关闭、N>0→最近 N 条；本 run 读快照、run 末 append 一对，二者共用同一 limit，
+    //     保证「读多少 / 写多少」严格对称，不会出现写入后被自身 limit 截掉一方的错位。
     const prior = isRoot
         ? await loadPriorMessages(
             ctx,
@@ -261,6 +290,10 @@ export async function executeAgent(
             [ctx.msgId, state.messageId],
         )
         : loadSubAgentPriorMessages(state, compiled.id, subHistoryLimit);
+
+    // 本轮 user 消息**无条件**进入 messages 序列。
+    // cmd / 非 cmd 的差异只体现在：cmd 在本轮会被持久化时标记 mode=cmd，
+    // 从而在**后续**的历史查询中被成对剔除（不污染对话上下文）。
     const messages: ModelMessage[] = [...prior, userMessage];
 
     ctx.debug(
@@ -268,7 +301,7 @@ export async function executeAgent(
         `(isRoot=${isRoot}, tools=${Object.keys(tools).length}, shouldStream=${shouldStream}, ` +
         `reasoning=${settings.reasoning}, history=${prior.length}, ` +
         `maxSteps=${settings.maxSteps}, timeout=${JSON.stringify(settings.timeout)}, ` +
-        `persist=${persist})` +
+        `persist=${persist}, mode=${persistMode ?? "normal"})` +
         `useTemplate=${settings.useTemplate}`,
         { inputs },
     );
@@ -487,9 +520,21 @@ export async function executeAgent(
     }
 
     if (isRoot) {
-        // Root agent: 结束消息并通过 prjdb.finishMessage 持久化内容 / isError / agent.
+        // Root agent: 结束消息并通过 prjdb.finishMessage 持久化内容 / isError / agent / mode。
         // 子 agent: 不写 messages 表,inputs/output 已通过 trace 节点保留.
-        finishRootMessage(ctx, prjdb, state, finalText, usage, agentIdentity, failure);
+        //
+        // 传入 persistMode 是**幂等**的：若 createAssistantMessageId / 占位 upsert
+        // 已写入正确值，此处保持一致；若任何环节被跳过，这里补写，作为最后一道护栏。
+        finishRootMessage(
+            ctx,
+            prjdb,
+            state,
+            finalText,
+            usage,
+            agentIdentity,
+            failure,
+            persistMode,
+        );
     }
 
     if (failure !== undefined) {

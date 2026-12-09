@@ -48,6 +48,8 @@ export class CmdRunner extends BaseRunner {
         const capId = prjdb.get<string>(ProjectDbKeys.entry_common);
         if (ctx.mode === "cmd") {
             ctx.setMode(null);
+            ctx.cmd.body = ctx.cmd.orig;
+            ctx.prj.notify('runcommand-noty', { type: "not-command", seq: ctx.seq, msgId: ctx.msgId, sessId: ctx.sessId });
         }
         if (!capId) {
             if (ctx.prj.agent) {

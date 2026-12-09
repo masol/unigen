@@ -9,7 +9,7 @@ export const RunnerParamSchema = z.object({
     seq: z.number(),
     msgId: z.string(),
     timestamp: z.number(),
-    mode: z.enum(["cmd", "rerun"]).nullish(),
+    mode: z.enum(["cmd"]).nullish(), // rerun已经被客户端显式删除历史以及重新执行所取代--无需主进程支持了。
     files: z.array(z.string()).optional(),
     /**
      * 本次请求的临时运行配置，作为 agent front matter settings 的覆盖层。

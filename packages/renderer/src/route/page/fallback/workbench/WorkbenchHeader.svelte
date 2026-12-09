@@ -1,4 +1,4 @@
-<!-- 工作台头部：任务信息 + 当前对话操作 toolbar（目录 / 思考显隐 / 自动任务 / 收起全部 / 清空） -->
+<!-- 工作台头部：任务信息 + 当前对话操作 toolbar（目录 / 命令显隐 / 思考显隐 / 自动任务 / 收起全部 / 清空） -->
 <script lang="ts">
   import ProjectTypeEditorDialog, {
     type ProjectTypeMeta,
@@ -25,7 +25,9 @@
     IconEyeOff,
     IconFilter,
     IconFolderOpen,
+    IconMessage2Off,
     IconPencil,
+    IconTerminal2,
     IconTrash,
   } from "@tabler/icons-svelte";
 
@@ -76,6 +78,7 @@
       messageStore.isDeleting,
   );
   let tracesVisible = $derived(messageStore.tracesVisible);
+  let commandsVisible = $derived(messageStore.commandsVisible);
 
   let allCollapsed = $derived.by(() => {
     const msgs = messageStore.messages;
@@ -230,6 +233,39 @@
       </Button>
 
       {#if hasMessages}
+        <!--
+          命令类消息显隐：位于「隐藏全部思考」左侧。
+          与思考显隐在语义上并列（都是"按类型过滤对话流"），因此使用完全同构
+          的按钮样式（同尺寸、同 hover、同 aria-pressed 语义），保证 header
+          toolbar 的一致性。
+          图标：可见时用 IconTerminal2（命令提示符意象），隐藏时用 IconMessage2Off
+          （强调"被遮蔽的对话"），配合 aria-pressed 一望便知当前状态。
+        -->
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={() => messageStore.toggleCommandsVisible()}
+          disabled={busy}
+          title={commandsVisible ? "隐藏全部外援消息" : "显示全部外援消息"}
+          aria-label={commandsVisible ? "隐藏全部外援消息" : "显示全部外援消息"}
+          aria-pressed={commandsVisible}
+          class="group size-8 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80"
+        >
+          {#if commandsVisible}
+            <IconTerminal2
+              size={16}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {:else}
+            <IconMessage2Off
+              size={16}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {/if}
+        </Button>
+
         <Button
           variant="ghost"
           size="icon"

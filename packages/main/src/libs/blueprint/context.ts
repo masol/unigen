@@ -4,8 +4,8 @@ import { ProjectDbKeys } from '$libs/utils/db/dbkeys.js';
 import type { CmdMode, CommandInfo, IRunnerContext } from '$types/blueprint/context.js';
 import { ResolvedSettings } from '$types/blueprint/settings.js';
 import type { ChatStreamEvent, RunnerParam } from '$types/index.js';
-import log from 'electron-log/main.js';
-import { isEmpty, isPlainObject } from 'radashi';
+import { default as log, default as Logger } from 'electron-log/main.js';
+import { isEmpty, isNumber, isPlainObject } from 'radashi';
 import { loadFunctor } from './capability/index.js';
 import { ICapaFunctor } from './capability/type.js';
 
@@ -44,13 +44,13 @@ export class RunnerContext implements IRunnerContext {
         this.#varMap.clear();
     }
 
-    cmd: CommandInfo = { isCommand: false, body: "" };
+    cmd: CommandInfo = { isCommand: false, body: "", orig: "" };
     fnReport: ((evt: ChatStreamEvent) => void) | null = null;
     // #stack: Capability[] = [];
 
     private readonly abortController: AbortController | null = null;
 
-    constructor(command: RunnerParam, prj: IProjectContext, signal?: AbortSignal | null, seq?: number) {
+    constructor(command: RunnerParam, prj: IProjectContext, signal?: AbortSignal | null) {
         this.files = command.files ?? [];
         this.msgId = command.msgId;
         this.sessId = command.sessId;
@@ -66,7 +66,11 @@ export class RunnerContext implements IRunnerContext {
         this.tools = command.tools ?? [];
         this.skills = command.skills ?? [];
 
-        this.seq = seq ? seq : runSeq--;
+        if (!isNumber(command.seq)) {
+            Logger.error("[RunnerContext] 传入了无效的调用序列号，未遵守新规范？")
+        }
+
+        this.seq = isNumber(command.seq) ? command.seq : runSeq--;
         this.prj = prj;
         this.prjdb = PrjDB.ensure(prj);
 

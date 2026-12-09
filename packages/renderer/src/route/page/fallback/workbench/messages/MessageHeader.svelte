@@ -29,7 +29,7 @@
   </div>
 {:else}
   <!-- 助手：线性左对齐，identity + actions 在同一行流式排列 -->
-  <div class={["flex items-center gap-2", className]}>
+  <div class={["flex shrink-0 items-center gap-2", className]}>
     {@render identity()}
     {#if actions}
       <div class="ml-1 flex shrink-0 items-center gap-0.5">

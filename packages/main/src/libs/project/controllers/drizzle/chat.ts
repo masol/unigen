@@ -434,13 +434,27 @@ export function appendMessageDelta(
 }
 
 /**
- * 完成消息：设置最终内容、错误标记、agent 身份。
+ * 完成消息：设置最终内容、错误标记、agent 身份、cmd mode。
  * 同时刷新所属会话的 updatedAt。
+ *
+ * `mode`：
+ *   - `undefined`（默认）：不动现有 mode；
+ *   - `"cmd"` / `null`：显式覆盖。
+ *
+ * 之所以把 mode 作为可选参数而不是固定覆盖：
+ * - 向后兼容：旧调用方（比如单独 patch 内容/agent 的场景）不会因为传 undefined
+ *   而意外抹掉占位阶段写入的 cmd；
+ * - 与 isError / agent 的"可选覆盖"语义保持一致。
  */
 export function finishMessage(
     db: DrizzleDBType,
     messageId: string,
-    opts: { content?: string; isError?: boolean; agent?: AgentIdentity } = {}
+    opts: {
+        content?: string;
+        isError?: boolean;
+        agent?: AgentIdentity;
+        mode?: "cmd" | null;
+    } = {}
 ): void {
     if (!messageId) return;
 
@@ -448,6 +462,7 @@ export function finishMessage(
     if (opts.content !== undefined) set.content = opts.content;
     if (opts.isError !== undefined) set.isError = opts.isError;
     if (opts.agent !== undefined) set.agent = opts.agent;
+    if (opts.mode !== undefined) set.mode = opts.mode;
     set.timestamp = Date.now();
 
     db.transaction((tx) => {
@@ -776,14 +791,20 @@ function buildTraceTree(
 
 
 /* ============================================================
- *  Messages —— 批量清理 (rerun 场景)
+ *  Messages —— 批量清理
  * ============================================================ */
 /**
  * 删除某会话内 timestamp 严格大于 `fromTs` 的所有消息及其 traces,
  * 并同步修正会话的 messageCount 与 lastMessageAt。
  *
- * 用于 --rerun 场景: 在目标 user 消息之后发生的 assistant 回复、
- * 后续追加的 user/assistant 轮次全部作废。
+ * 通用 batch 删除工具：以时间戳为界，把该点之后的消息连同 traces 一起清理，
+ * 并回算会话统计。
+ *
+ * 当前 main 侧 PAC 运行链路（rerun 已移除）无调用方；保留以便：
+ *   - 将来「按时间点截断历史」类场景复用；
+ *   - DB 层 API 保持对称（deleteMessage / clearMessages 的兄弟函数）。
+ *
+ * 本函数体不依赖任何私有状态。
  */
 export function deleteMessagesAfter(
     db: DrizzleDBType,

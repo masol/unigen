@@ -10,9 +10,10 @@ export interface CommandInfo {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     args?: Record<string, any>;
     body: string;
+    orig: string; // 原始的用户输入。
 }
 
-export type CmdMode = 'cmd' | 'rerun' | null;
+export type CmdMode = 'cmd' | null;
 
 export interface IRunnerContext {
     /** 原生的 Web API AbortSignal，可透传给支持取消的异步底层操作 */
@@ -47,7 +48,7 @@ export interface IRunnerContext {
      */
     triggerAbort(): void;
 
-    // 为mode打的补丁，为了支持rerun。如果加载到cmd,需要重置mode.
+    // 为mode打的补丁，为了支持cmd。如果加载到cmd,需要重置mode.
     setMode(mode: CmdMode): void;
 
     getVar(name: string): unknown | null;

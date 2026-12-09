@@ -1,4 +1,11 @@
 <!-- 助手消息 · traces + 流式 markdown · 操作内联到 header（无右键菜单） -->
+<!--
+  命令回应样式：
+  - 当 message.mode === "cmd" 时，气泡整体使用 amber 主题（与用户命令对齐），
+    并在头部标识「命令回应」，与普通助手消息形成清晰区分。
+  - 普通助手消息沿用 primary/neutral 混合样式，不受影响。
+  - 颜色全部基于 Tailwind 内置 amber 色系，light/dark 双模式均已适配。
+-->
 <script lang="ts">
   import MarkdownView from "$lib/components/markdown/Message.svelte";
   import { Button } from "$lib/components/ui/button";
@@ -22,6 +29,7 @@
     IconCopy,
     IconLoader2,
     IconRobot,
+    IconTerminal2,
     IconTrash,
   } from "@tabler/icons-svelte";
   import { toast } from "svelte-sonner";
@@ -39,14 +47,17 @@
   let collapsed = $derived(messageStore.collapsedMessages[message.id] === true);
   let deleting = $derived(messageStore.deletingMessages[message.id] === true);
 
-  // 防御 content 可能为 null（历史落盘 / 旧版本数据）：
-  // 直接用 message.content.length 会在 undefined 上抛错。
+  /**
+   * 命令回应：与用户端命令消息呼应。
+   * - 助手消息的 mode 由后端透传（用户消息带 cmd 时，其回应亦为 cmd）；
+   * - 若后端暂未透传，则退化为"普通回复"，避免误着色。
+   */
+  let isCommand = $derived(message.mode === "cmd");
+
   let hasContent = $derived(
     typeof message.content === "string" && message.content.length > 0,
   );
 
-  // 使用 Array.isArray 而非仅判 truthy：历史数据里 traces 若被意外序列化为
-  // 非数组对象，后续 `for...of` 会直接抛 TypeError 打断整条渲染。
   let hasTraces = $derived(
     Array.isArray(message.traces) && message.traces.length > 0,
   );
@@ -59,8 +70,7 @@
     message.streaming && !hasContent && !showingTraces,
   );
 
-  // 汇总当前消息 trace 树上全部节点的 usage（含 tool 内部发起的 LLM 调用）。
-  // 递归逻辑在 usage.ts 中统一维护，保证加载历史与实时流式使用同一套口径。
+  // 汇总当前消息 trace 树上全部节点的 usage
   let usageSummary = $derived.by(() => {
     const summary = sumTraceUsage(message.traces);
     if (!summary || summary.view.total == null) return null;
@@ -71,13 +81,8 @@
     };
   });
 
-  // 只有消息仍在流式生成时，总数才处于“可能继续累加”的状态。
-  // 历史消息 streaming=false，直接展示最终汇总值，不再播放动效。
   let usageLive = $derived(message.streaming === true);
 
-  // 递归检测 trace 树中是否存在仍在运行的节点。
-  // 子节点判定必须走 hasTraceChildren：agent 之外，tool 也可能持有 children
-  // （如 run_cap 启动的 PAC agent 挂在 tool 下），只递归 agent 会漏检。
   function hasRunningTrace(traces?: ChatMessage["traces"]): boolean {
     if (!Array.isArray(traces) || traces.length === 0) return false;
     for (const node of traces) {
@@ -96,16 +101,25 @@
 
   let traceRunning = $derived(hasRunningTrace(message.traces));
 
-  /**
-   * 思考骨架自动展开条件（主流 Agent 模式）：
-   * - 消息正在流式生成（历史加载的消息 streaming 为 false → 全部收起）；
-   * - 尚未输出正文内容（一旦开始输出正文 → 全部收起）；
-   * - 思考仍在进行中（存在 running trace，思考结束 → 全部收起）。
-   * 三者同时成立时，才允许自动展开有子节点的 trace 节点。
-   */
   let autoExpand = $derived(
     message.streaming === true && !hasContent && traceRunning,
   );
+
+  /**
+   * 命令回应气泡的容器 class。
+   * 与用户命令消息呼应：左 4px amber 竖条 + amber 边框，与普通助手消息区分。
+   */
+  let bubbleClass = $derived.by(() => {
+    const base =
+      "min-w-0 rounded-2xl p-3 text-sm leading-relaxed wrap-break-word transition-colors";
+    if (message.isError) {
+      return `${base} border border-destructive/30 bg-destructive/5`;
+    }
+    if (isCommand) {
+      return `${base} border border-amber-500/25 bg-amber-500/5 text-foreground border-l-4 border-l-amber-500/60`;
+    }
+    return `${base} border border-border/50 bg-muted/40 text-foreground`;
+  });
 
   function buildTotalUsageTooltip(
     view: UsageView,
@@ -116,7 +130,6 @@
     lines.push(
       live ? "总 Token 正在累加中…" : "总 Token 消耗（已汇总全部节点）",
     );
-    // lines.push("范围: 全部Agent");
     lines.push(`Agent数量: ${nodeCount}`);
     if (view.total != null) {
       lines.push(`总计: ${view.total.toLocaleString()} tok`);
@@ -156,13 +169,6 @@
     setTimeout(() => (copied = false), 1500);
   }
 
-  /**
-   * 复制完整内容（含 trace 历史 + 正文）。
-   *
-   * 输出格式见 `$lib/store/local/msg/transcript.ts`：结构稳定、时间与
-   * usage 全量保留，方便其它 AI 审查从思考到最终输出的全过程。
-   * 采用 async/await 以便失败反馈到位（普通 copy 走 fire-and-forget）。
-   */
   async function copyAll() {
     try {
       const text = buildMessageTranscript(message);
@@ -188,15 +194,29 @@
 </script>
 
 <div class="group/msg flex min-w-0 flex-col gap-2" use:autoAnimate>
-  <!-- Header：Robot图标 → AI → 按钮区 → 总 token → 开始时间 -->
+  <!-- Header：图标 → 标识（AI / 命令回应）→ 按钮区 → 总 token → 开始时间 -->
   <div class="flex min-w-0 items-center gap-2">
     <div
-      class="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"
+      class={isCommand
+        ? "flex size-6 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300"
+        : "flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary"}
     >
-      <IconRobot size={15} stroke={1.5} />
+      {#if isCommand}
+        <IconTerminal2 size={14} stroke={1.75} />
+      {:else}
+        <IconRobot size={15} stroke={1.5} />
+      {/if}
     </div>
 
-    <span class="shrink-0 text-xs font-medium text-foreground">AI</span>
+    {#if isCommand}
+      <span
+        class="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-amber-700 dark:text-amber-300"
+      >
+        <span>外援</span>
+      </span>
+    {:else}
+      <span class="shrink-0 text-xs font-medium text-foreground">AI</span>
+    {/if}
 
     <div
       class="flex min-w-0 items-center gap-0.5 transition-opacity duration-200 {deleting
@@ -273,11 +293,7 @@
         {/if}
       </Button>
 
-      <!--
-        复制全部（含 trace 历史，供其它 AI 审查）。
-        无 trace 时 transcript 与"复制"完全等价（只有正文），属于重复入口，
-        故整颗按钮不渲染。
-      -->
+      <!-- 复制全部（含 trace 历史） -->
       {#if hasTraces}
         <Button
           variant="ghost"
@@ -304,7 +320,7 @@
       {/if}
     </div>
 
-    <!-- 总 token 消耗：汇总当前消息 trace 树上全部节点（含 tool 内部 LLM 调用） -->
+    <!-- 总 token 消耗 -->
     {#if usageSummary}
       <span
         class="inline-flex shrink-0 cursor-help items-center gap-1 rounded-md border px-1.5 py-px font-mono text-xs tabular-nums opacity-0 transition-all duration-200 group-hover/msg:opacity-100 {usageLive
@@ -326,7 +342,7 @@
       </span>
     {/if}
 
-    <!-- 开始时间：紧随按钮区右侧；timestamp 为 message.start 的下发时刻 -->
+    <!-- 开始时间 -->
     {#if message.timestamp > 0}
       <span
         class="shrink-0 text-[11px] leading-none text-muted-foreground/70 opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
@@ -356,14 +372,7 @@
     {/if}
 
     {#if hasContent}
-      <div
-        class={[
-          "min-w-0 rounded-2xl p-3 text-sm leading-relaxed wrap-break-word",
-          message.isError
-            ? "border border-destructive/30 bg-destructive/5"
-            : "border border-border/50 bg-muted/40 text-foreground",
-        ]}
-      >
+      <div class={bubbleClass}>
         <MarkdownView {message} streaming={message.streaming} />
       </div>
     {:else if showShimmer}

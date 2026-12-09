@@ -140,6 +140,27 @@ export interface RunOptions {
      *  - 未提供时全部走既有行为，零侵入。
      */
     traceSink?: (evt: ChatStreamEvent) => void;
+    /**
+     * 本轮消息的持久化 mode 快照（`"cmd" | null`）。
+     *
+     * 由 `PacAgent.run` 在**入口处一次计算**（`ctx.mode === "cmd" ? "cmd" : null`），
+     * 通过本字段透传到 `executeAgent`，确保下列所有持久化点使用同一个快照：
+     *   1. `createAssistantMessageId`——占位 assistant 首次落库；
+     *   2. `execution.ts` 中 user save / assistant upsert；
+     *   3. `finishRootMessage`——收尾时再次落库；
+     *   4. `startRootMessage` 的 `message.start.mode` 事件字段。
+     *
+     * 之所以需要快照：`ctx` 在经过 `scopeRunnerContext` 包装后，某些实现会对
+     * `mode` 字段返回与原始 ctx 不同的值（或中途被改写），若每一步都重新读
+     * `ctx.mode` 计算，就会出现「占位阶段写 cmd，收尾阶段覆盖成 null」的
+     * 典型事故——正是「通过 message.start 回应的 AI message 没有设置为 cmd」
+     * 的根因。
+     *
+     * 未提供时（如 `runSubAgent` 复用父 state、或外部直接调用 `runWithInputs`
+     * 且未传 state），`executeAgent` 会按 `ctx.mode === "cmd"` 现算一次，
+     * 保持与旧版一致的行为。
+     */
+    persistMode?: "cmd" | null;
 }
 
 export interface StreamResult {

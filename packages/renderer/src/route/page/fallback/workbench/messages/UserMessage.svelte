@@ -1,10 +1,16 @@
 <!-- 用户消息气泡 · 纯文本（不渲染 Markdown）· 长内容默认收 6 行 · 字体/行高跟随 Markdown 阅读外观配置 -->
 <!--
-  宽度策略（关键）：
-  - 内部不再声明 max-width / items-end；
-  - 让父级（ChatMessageList）的 w-fit max-w-2xl wrapper 负责宽度；
-  - 这样可以避免 flex-col + min-w-0 + max-w-full 形成的 shrink-to-fit 循环依赖，
-    进而出现"一列宽"的问题。
+  命令样式：
+  - 当 message.mode === "cmd" 时，气泡整体使用 amber（琥珀）主题：
+      · 左侧 3px 竖条（更醒目的"指令/运行中"暗示）
+      · 边框 & 底色整体偏 amber，与普通用户消息的 primary 粉/蓝形成强对比
+      · 顶部挂一个"命令"chips，一望即可辨识
+      · 命令消息不允许"编辑"与"重新运行"——后端以 slash 语义解析内容，
+        改内容即等于换成另一条命令，重放又可能造成副作用，故从 UI 与
+        handler 两侧短路（隐藏按钮 + 函数内 early return 双保险）
+  - 上述颜色在 light/dark 下都基于 --amber（Tailwind 内置调色板），
+    不依赖自定义 token，可自动双模式适配。
+  - 普通消息保持原样式，不引入任何额外交互负担。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -23,6 +29,7 @@
     IconLoader2,
     IconPencil,
     IconRefresh,
+    IconTerminal2,
     IconTrash,
     IconUser,
   } from "@tabler/icons-svelte";
@@ -46,6 +53,10 @@
 
   let files = $derived(message.files ?? []);
 
+  // 命令消息：用于整套样式切换（边框 / 背景 / 左侧色条 / 顶标），
+  // 同时作为「禁用编辑与重发」的唯一判据。
+  let isCommand = $derived(message.mode === "cmd");
+
   // 字体/行高与 Markdown 阅读外观保持一致
   let fontSize = $derived(configStore.markdownFontSize);
   let lineHeight = $derived(configStore.markdownLineHeight);
@@ -58,6 +69,23 @@
 
   let showFullContent = $derived(!isLongContent || contentExpanded);
 
+  /**
+   * 命令消息气泡的容器 class。
+   *
+   * 普通消息走 `border-primary/15 bg-primary/8`（现有样式）；
+   * 命令消息切到 amber 主题，并额外加 `border-l-4`（左侧 4px 竖条）。
+   * 在 dark 模式下 amber 会自然提亮（Tailwind 内置 amber 色系已按 theme
+   * 处理），无需额外 dark: 变体。
+   */
+  let bubbleClass = $derived.by(() => {
+    const base =
+      "min-w-0 rounded-2xl p-3 text-foreground wrap-break-word transition-colors";
+    if (isCommand) {
+      return `${base} border border-amber-500/30 bg-amber-500/8 border-l-4 border-l-amber-500/70`;
+    }
+    return `${base} border border-primary/15 bg-primary/8`;
+  });
+
   function copy() {
     navigator.clipboard?.writeText(message.content);
     copied = true;
@@ -68,7 +96,15 @@
     messageStore.toggleMessage(message.id);
   }
 
+  /**
+   * 进入编辑态。
+   *
+   * 命令消息（mode === "cmd"）不进入编辑：后端以命令语法解析原始输入，
+   * 局部改写会破坏命令语义，无"部分修改"含义，应作废后重新输入。
+   * 这一层是按钮隐藏之外的第二道防线（例如通过键盘/程序路径触发）。
+   */
   function startEditing() {
+    if (isCommand) return;
     if (messageStore.isLoading || deleting) return;
     if (collapsed) messageStore.toggleMessage(message.id);
     isEditing = true;
@@ -87,6 +123,11 @@
       toast.error("正在处理中，请稍后再试");
       return false;
     }
+    // 命令消息不可编辑；即使通过外部路径触发了保存，也要拒绝。
+    if (isCommand) {
+      toast.error("命令消息不支持编辑");
+      return false;
+    }
 
     const content = value.trim();
     if (!content) {
@@ -95,8 +136,6 @@
     }
 
     if (content === message.content) {
-      // 内容未变化：不做无用的重跑，用清晰的反馈让用户知道发生了什么；
-      // 想原地重跑请使用"重新运行"按钮。
       toast.info("内容未修改");
       isEditing = false;
       return true;
@@ -116,7 +155,15 @@
     isEditing = false;
   }
 
+  /**
+   * 从当前用户消息重新执行。
+   *
+   * 命令消息不允许通过"重新运行"路径重放：命令通常伴随不可撤回的副作用
+   * （壳命令、系统调用等），语义上应由用户重新输入；从 UI 层上也不提供
+   * 一个"悄悄再执行一次"的入口。
+   */
   async function resendFromHere() {
+    if (isCommand) return;
     const ok = await confirmRerun();
     if (!ok) return;
     await messageStore.resendFrom(message.id);
@@ -163,16 +210,33 @@
 <div class="group/msg flex min-w-0 flex-col gap-1.5" use:autoAnimate>
   <MessageHeader role="user">
     {#snippet identity()}
-      <span class="text-xs font-medium text-muted-foreground">你</span>
+      {#if isCommand}
+        <!-- 命令消息：identity 中直接给出"命令"标识，替代普通"你"标签 -->
+        <span
+          class="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-amber-700 dark:text-amber-300"
+        >
+          <IconTerminal2 size={11} stroke={2} />
+          <span>呼叫外援</span>
+        </span>
+      {:else}
+        <span class="text-xs font-medium text-muted-foreground">你</span>
+      {/if}
       <Chat.BubbleAvatar class="size-6 shrink-0">
-        <Chat.BubbleAvatarFallback class="bg-primary/10 text-primary">
-          <IconUser size={15} stroke={1.5} />
+        <Chat.BubbleAvatarFallback
+          class={isCommand
+            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+            : "bg-primary/10 text-primary"}
+        >
+          {#if isCommand}
+            <IconTerminal2 size={14} stroke={1.75} />
+          {:else}
+            <IconUser size={15} stroke={1.5} />
+          {/if}
         </Chat.BubbleAvatarFallback>
       </Chat.BubbleAvatar>
     {/snippet}
 
     {#snippet actions()}
-      <!-- 开始时间：置于操作区最左端（用户消息的操作区位于头像左侧），与 AI 侧镜像 -->
       {#if message.timestamp > 0}
         <span
           class="mr-1 shrink-0 text-[11px] leading-none text-muted-foreground/70 opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
@@ -186,7 +250,6 @@
         </span>
       {/if}
 
-      <!-- 复制 -->
       <Button
         variant="ghost"
         size="icon"
@@ -210,91 +273,114 @@
         {/if}
       </Button>
 
-      <!-- 折叠 -->
-      <Button
-        variant="ghost"
-        size="icon"
-        onclick={toggleCollapse}
-        disabled={isEditing}
-        class="group size-6 rounded-lg text-muted-foreground opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
-        aria-label={collapsed ? "展开消息" : "折叠消息"}
-        title={collapsed ? "展开消息" : "折叠消息"}
+      <!--
+        显隐（opacity-0 / group-hover/msg:opacity-100）放在外层 wrapper，
+        按钮自身不再承担显隐职责。原因：Button 基础变体里带有
+        `disabled:opacity-*`，若与 `opacity-0` 写在同一个元素上，
+        disabled 状态下前者特异性更高会覆盖后者，导致"离开后按钮不消失"。
+        把显隐移到 wrapper 后，外层 opacity: 0 会与按钮自身 opacity 相乘
+        归零，无论 Button 内部对 disabled 做什么都成立。
+      -->
+      <span
+        class="inline-flex transition-all duration-200 opacity-0 group-hover/msg:opacity-100"
       >
-        {#if collapsed}
-          <IconChevronDown
-            size={14}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {:else}
-          <IconChevronUp
-            size={14}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {/if}
-      </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={toggleCollapse}
+          disabled={isEditing}
+          class="group size-6 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80"
+          aria-label={collapsed ? "展开消息" : "折叠消息"}
+          title={collapsed ? "展开消息" : "折叠消息"}
+        >
+          {#if collapsed}
+            <IconChevronDown
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {:else}
+            <IconChevronUp
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {/if}
+        </Button>
+      </span>
 
-      <!-- 修改 -->
-      <Button
-        variant="ghost"
-        size="icon"
-        onclick={startEditing}
-        disabled={messageStore.isLoading || deleting || isEditing}
-        class="group size-6 rounded-lg text-muted-foreground opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
-        aria-label="修改消息"
-        title="修改消息"
-      >
-        <IconPencil
-          size={14}
-          stroke={1.5}
-          class="transition-transform duration-200 group-active:scale-110"
-        />
-      </Button>
+      <!-- 命令消息：不提供"编辑"与"重新运行"入口 -->
+      {#if !isCommand}
+        <span
+          class="inline-flex transition-all duration-200 opacity-0 group-hover/msg:opacity-100"
+        >
+          <Button
+            variant="ghost"
+            size="icon"
+            onclick={startEditing}
+            disabled={messageStore.isLoading || deleting || isEditing}
+            class="group size-6 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80"
+            aria-label="修改消息"
+            title="修改消息"
+          >
+            <IconPencil
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          </Button>
+        </span>
 
-      <!-- 重新运行 -->
-      <Button
-        variant="ghost"
-        size="icon"
-        onclick={resendFromHere}
-        disabled={messageStore.isLoading || deleting || isEditing}
-        class="group size-6 rounded-lg text-muted-foreground opacity-0 transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80 group-hover/msg:opacity-100"
-        aria-label="重新运行"
-        title="重新运行"
-      >
-        <IconRefresh
-          size={14}
-          stroke={1.5}
-          class="transition-transform duration-200 group-active:scale-110"
-        />
-      </Button>
+        <span
+          class="inline-flex transition-all duration-200 opacity-0 group-hover/msg:opacity-100"
+        >
+          <Button
+            variant="ghost"
+            size="icon"
+            onclick={resendFromHere}
+            disabled={messageStore.isLoading || deleting || isEditing}
+            class="group size-6 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-accent hover:text-foreground active:scale-90 active:bg-accent/80"
+            aria-label="重新运行"
+            title="重新运行"
+          >
+            <IconRefresh
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          </Button>
+        </span>
+      {/if}
 
-      <!-- 删除 -->
-      <Button
-        variant="ghost"
-        size="icon"
-        onclick={deleteMessage}
-        disabled={messageStore.isLoading || deleting || isEditing}
-        class="group size-6 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-destructive/10 hover:text-destructive active:scale-90 active:bg-destructive/20 {deleting
+      <span
+        class="inline-flex transition-all duration-200 {deleting
           ? 'opacity-100'
           : 'opacity-0 group-hover/msg:opacity-100'}"
-        aria-label={deleting ? "正在删除…" : "删除消息"}
-        title={deleting ? "正在删除…" : "删除消息"}
       >
-        {#if deleting}
-          <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
-        {:else}
-          <IconTrash
-            size={14}
-            stroke={1.5}
-            class="transition-transform duration-200 group-active:scale-110"
-          />
-        {/if}
-      </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={deleteMessage}
+          disabled={messageStore.isLoading || deleting || isEditing}
+          class="group size-6 rounded-lg text-muted-foreground transition-all duration-200 hover:bg-destructive/10 hover:text-destructive active:scale-90 active:bg-destructive/20"
+          aria-label={deleting ? "正在删除…" : "删除消息"}
+          title={deleting ? "正在删除…" : "删除消息"}
+        >
+          {#if deleting}
+            <IconLoader2 size={14} stroke={1.5} class="animate-spin" />
+          {:else}
+            <IconTrash
+              size={14}
+              stroke={1.5}
+              class="transition-transform duration-200 group-active:scale-110"
+            />
+          {/if}
+        </Button>
+      </span>
     {/snippet}
   </MessageHeader>
 
-  {#if isEditing}
+  {#if isEditing && !isCommand}
     <div
       class="min-w-0 rounded-2xl border border-primary/15 bg-primary/8 p-3 text-foreground"
       style:font-size="{fontSize}px"
@@ -329,18 +415,36 @@
     </div>
   {:else if !collapsed}
     <div
-      class="min-w-0 rounded-2xl border border-primary/15 bg-primary/8 p-3 text-foreground wrap-break-word"
+      class={bubbleClass}
       style:font-size="{fontSize}px"
       style:line-height={lineHeight}
     >
-      {#if showFullContent}
-        <div class="whitespace-pre-wrap wrap-break-word">
-          {message.content ?? ""}
-        </div>
+      {#if isCommand}
+        <!--
+          命令气泡内部：使用等宽字体渲染首字节命令片段，确保 "/xxx" 部分可辨识；
+          完整内容仍原样展示（后端会按命令语法解析，前端不做任何切削）。
+        -->
+        {#if showFullContent}
+          <div class="whitespace-pre-wrap wrap-break-word font-mono">
+            {message.content ?? ""}
+          </div>
+        {:else}
+          <div
+            class="whitespace-pre-wrap wrap-break-word line-clamp-6 font-mono"
+          >
+            {message.content ?? ""}
+          </div>
+        {/if}
       {:else}
-        <div class="whitespace-pre-wrap wrap-break-word line-clamp-6">
-          {message.content ?? ""}
-        </div>
+        {#if showFullContent}
+          <div class="whitespace-pre-wrap wrap-break-word">
+            {message.content ?? ""}
+          </div>
+        {:else}
+          <div class="whitespace-pre-wrap wrap-break-word line-clamp-6">
+            {message.content ?? ""}
+          </div>
+        {/if}
       {/if}
     </div>
 
