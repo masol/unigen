@@ -584,7 +584,6 @@
 
       <div class="flex items-center gap-1.5">
         <PermissionPicker
-          value={configStore.permit}
           {disabled}
           onChange={(value) => {
             void configStore.setConfig("permit", value);

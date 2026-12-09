@@ -13,7 +13,6 @@
   } from "@tabler/icons-svelte";
   import { debounce, getErrorMessage } from "radashi";
   import { toast } from "svelte-sonner";
-  import { fade } from "svelte/transition";
   import InstalledTab from "./InstalledTab.svelte";
   import OnlineTab from "./OnlineTab.svelte";
   import SearchBar from "./SearchBar.svelte";
@@ -181,8 +180,11 @@
 
         <!--
           本地 / 在线：
-          只借用 Root / List / Trigger 的状态与交互，视图切换由 {#if} +
-          transition:fade 接管，保留「切走即卸载 / 切回重新加载」的语义。
+          只借用 Root / List / Trigger 的状态与交互。
+          视图切换使用纯 {#if}，不再叠加 fade：
+          - 两个视图高度差异大（本机列表 vs 在线空态），
+            任何单向 fade 都会造成高度瞬跳 → 视觉闪烁；
+          - UnderlineTabs 的底栏滑块本身已有过渡，视图区瞬时切换是预期行为。
         -->
         <UnderlineTabs.Root bind:value={activeTab} class="flex flex-col">
           <UnderlineTabs.List>
@@ -196,18 +198,14 @@
 
           <div class="pt-4">
             {#if activeTab === "installed"}
-              <div transition:fade={{ duration: 150 }}>
-                <InstalledTab
-                  bind:installed
-                  {query}
-                  scope={effectiveScope}
-                  {refreshKey}
-                />
-              </div>
+              <InstalledTab
+                bind:installed
+                {query}
+                scope={effectiveScope}
+                {refreshKey}
+              />
             {:else}
-              <div transition:fade={{ duration: 150 }}>
-                <OnlineTab {query} />
-              </div>
+              <OnlineTab {query} />
             {/if}
           </div>
         </UnderlineTabs.Root>

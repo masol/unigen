@@ -1,8 +1,8 @@
 {
     "icon": "IconPencilRuler",
-    "statusText": "Agent制作器",
+    "statusText": "智能体制作器",
     "header": {
-        "title": "Agent制作器",
+        "title": "智能体制作器",
         "detail": "指定输入/输出，构建一个智能体。"
     },
     "requirements": [
@@ -34,8 +34,8 @@
                         "options": [
                             {
                                 "value": "false",
-                                "label": "安装生成的Agent",
-                                "sub": "安装新Agent"
+                                "label": "安装生成的智能体",
+                                "sub": "安装新智能体"
                             },
                             {
                                 "value": "true",

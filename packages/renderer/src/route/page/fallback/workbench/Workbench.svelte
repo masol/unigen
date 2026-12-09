@@ -3,10 +3,10 @@
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import { configStore } from "$lib/store/config.svelte";
-  import type { ChatCommand } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import { eventToCombo } from "$lib/utils/commands/keycode";
+  import type { ChatCommandBase as ChatCommand } from "@app/main/types";
   import { toast } from "svelte-sonner";
   import { fade } from "svelte/transition";
   import { ChatInput } from "./chat-input";
