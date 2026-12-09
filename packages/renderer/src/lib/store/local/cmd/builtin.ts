@@ -9,6 +9,21 @@ import type { ChatCommandBase as ChatCommand } from "@app/main/types";
 export type CommandOrigin = "project" | "global" | "builtin";
 
 /**
+ * 外援（全局命令）的种类。
+ *
+ * - `"builtin"`：由主进程在全局作用域提供、`userCmd !== true` 的内置外援；
+ * - `"user"`：`userCmd === true`，用户通过本地安装上传的全局外援。
+ *
+ * 注意：此处 `"builtin"` 与 `CommandOrigin` 中 `"builtin"`（内建硬编码命令
+ * `BUILTIN_COMMANDS`）并非同一概念——前者由主进程返回、有物理目录、可卸载；
+ * 后者仅存在于渲染端内置常量中，外援界面完全忽略之。
+ *
+ * 字面值与 `project-type/ScopeFilter` 保持完全一致（`"builtin" | "user"`），
+ * 便于两个页面共享同一套 UI 心智模型。
+ */
+export type GlobalCommandKind = "builtin" | "user";
+
+/**
  * 内部存储用的命令记录。
  *
  * 不对外导出；对外 `commands` 仍保持 `ChatCommand[]` 类型以维持兼容。

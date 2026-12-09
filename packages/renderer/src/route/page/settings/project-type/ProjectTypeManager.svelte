@@ -104,7 +104,12 @@
             项目模板
           </h1>
           <p class="mt-1 text-xs text-muted-foreground">
-            在这里管理项目模板：每个模板都是一套现成办事流程。选一个照着走，卡住就叫外援。
+            在这里管理项目模板：每个模板都是一套现成办事流程。选一个照着走，卡住就叫<a
+              href="#/settings/commands"
+              class="font-medium text-primary underline underline-offset-4 transition-colors hover:text-primary/80"
+            >
+              外援
+            </a>。
           </p>
         </div>
       </div>

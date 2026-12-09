@@ -1,3 +1,4 @@
+// packages/main/src/types/shared/api/cmds.ts
 import { z } from "zod";
 
 /**
@@ -43,6 +44,12 @@ export type CmdScope = z.infer<typeof cmdScopeSchema>;
 /** getCmds 接口入参。 */
 export const getCmdsInputSchema = z.object({
     scope: cmdScopeSchema,
+    /**
+     * 是否强制重新扫描磁盘。
+     *
+     * 缺省为 false；为 true 时主进程会重建对应 scope 的命令池并返回最新结果。
+     */
+    force: z.boolean().optional(),
 });
 export type GetCmdsInput = z.infer<typeof getCmdsInputSchema>;
 
@@ -51,3 +58,22 @@ export const getCmdsOutputSchema = z.object({
     items: z.array(chatCommandBaseSchema),
 });
 export type GetCmdsOutput = z.infer<typeof getCmdsOutputSchema>;
+
+/** 按命令 id 操作时的通用入参。 */
+export const cmdIdInputSchema = z.object({
+    id: z.string().min(1),
+});
+export type CmdIdInput = z.infer<typeof cmdIdInputSchema>;
+
+/** 查询命令目录路径的出参；未命中时 path 为 null。 */
+export const cmdPathOutputSchema = z.object({
+    path: z.string().nullable(),
+});
+export type CmdPathOutput = z.infer<typeof cmdPathOutputSchema>;
+
+/** 导出命令入参。 */
+export const exportCmdInputSchema = z.object({
+    id: z.string().min(1),
+    name: z.string().optional(),
+});
+export type ExportCmdInput = z.infer<typeof exportCmdInputSchema>;

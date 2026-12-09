@@ -1,5 +1,4 @@
 // packages/main/src/libs/cmd/loader.ts
-
 import { configService } from '$libs/store/index.js';
 import {
     chatCommandBaseSchema,
@@ -13,7 +12,7 @@ import pMap from 'p-map';
 import { join } from 'path';
 
 /** 每个命令目录必须包含的元信息文件名。 */
-const CMD_META_FILE = 'cmd.json';
+export const CMD_META_FILE = 'cmd.json';
 
 /**
  * 每个命令目录必须包含的指令入口（相对命令目录）的分段形式。
@@ -124,6 +123,19 @@ export class Cmd {
         if (!name || !name.trim()) return null;
         const list = await this.getCommands();
         return list.find((c) => matchCommand(c, name)) ?? null;
+    }
+
+    /**
+     * 按命令 id 精确查找（大小写不敏感）。
+     *
+     * 与 {@link find} 的差别：只比较 id，不比较 label。
+     * 供按 cmdId 定位目录等场景使用，避免 label 恰好相同导致误命中。
+     */
+    async findById(id: string): Promise<ChatCommand | null> {
+        const target = normalizeCmdName(id);
+        if (!target) return null;
+        const list = await this.getCommands();
+        return list.find((c) => normalizeCmdName(c.id) === target) ?? null;
     }
 
     /**

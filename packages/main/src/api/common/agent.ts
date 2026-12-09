@@ -1,5 +1,10 @@
 // packages/main/src/api/common/agent.ts
-import { globalCmd } from '$libs/cmd/index.js';
+import { globalCmd, projectCmd } from '$libs/cmd/index.js';
+import {
+    exportCommandToZip,
+    installCommandFromZip,
+    uninstallCommand,
+} from '$libs/cmd/install.js';
 import { createArchive } from "$libs/loader/archive.js";
 import { installKnowledgeBase as installKnowledgeBaseFromSource } from "$libs/loader/kb/install.js";
 import {
@@ -14,8 +19,8 @@ import {
 } from '$libs/loader/mcp/config-io.js';
 import { installSkill as installSkillFromSource } from "$libs/loader/skill/install.js";
 import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/uninstall.js";
-import { PrjRunner } from '$libs/project/controllers/runner.js';
 import type { ProjectContainer } from '$libs/project/project.js';
+import type { IProjectContext } from '$libs/project/type.js';
 import {
     getGlobalSearchDB,
     openGlobalSearch,
@@ -43,6 +48,9 @@ import {
     type ToolSearchItem,
 } from "$types/shared/api/agent.js";
 import {
+    cmdIdInputSchema,
+    cmdPathOutputSchema,
+    exportCmdInputSchema,
     getCmdsInputSchema,
     getCmdsOutputSchema,
     type ChatCommand,
@@ -720,13 +728,16 @@ const getCmds = os
     .output(getCmdsOutputSchema)
     .handler(async ({ input, context }) => {
         const userCmdDir: string = globalCmdsDir();
+        const force = input.force === true;
 
         if (input.scope === 'global') {
-            if (!globalCmd.ready) {
-                await globalCmd.init();
-            }
+            await globalCmd.init(force);
             const commands = await globalCmd.get().getCommands();
-            const result = { items: commands.map(item => toCommandBase(item, userCmdDir)) };
+            const result = {
+                items: commands.map((item) =>
+                    toCommandBase(item, userCmdDir),
+                ),
+            };
             return result;
         }
 
@@ -735,12 +746,143 @@ const getCmds = os
         if (!prj || !prj.path) {
             return { items: [] };
         }
-        const runner = prj.getService(PrjRunner);
-        if (!runner) {
+
+        const pool = projectCmd(prj as unknown as IProjectContext);
+        if (!pool) {
             return { items: [] };
         }
-        const commands = await runner.getCommands();
-        return { items: commands.map(item => toCommandBase(item, userCmdDir)) };
+
+        const commands = await pool.getCommands(force);
+        return {
+            items: commands.map((item) =>
+                toCommandBase(item, userCmdDir),
+            ),
+        };
+    });
+
+/**
+ * 按命令 id 查询命令目录绝对路径。
+ *
+ * 查找顺序：项目命令 ≻ 全局命令。
+ * 未命中时返回 `{ path: null }`，便于渲染进程区分“未找到”与 API 错误。
+ */
+const getCmdPath = os
+    .input(cmdIdInputSchema)
+    .output(cmdPathOutputSchema)
+    .handler(async ({ input, context }) => {
+        const id = input.id.trim();
+        if (!id) {
+            return { path: null };
+        }
+
+        const prj = resolveProjectFromContext(context);
+        if (prj?.path) {
+            const pool = projectCmd(prj as unknown as IProjectContext);
+            const cmd = pool ? await pool.findById(id) : null;
+            if (cmd) {
+                return { path: cmd.path };
+            }
+        }
+
+        await globalCmd.init();
+        const cmd = await globalCmd.get().findById(id);
+        return { path: cmd?.path ?? null };
+    });
+
+/**
+ * 安装全局命令。
+ *
+ * 文件选择框由主进程负责；安装成功后强制重扫全局命令池。
+ * 用户取消时返回 false。
+ */
+const installCmdFromZip = os
+    .input(z.void())
+    .output(z.boolean())
+    .handler(async ({ context }) => {
+        const { canceled, filePaths } =
+            await WindowService.instance.withModalWindow(
+                context as RpcContext,
+                (parent) =>
+                    dialog.showOpenDialog(parent, {
+                        title: "安装命令",
+                        properties: ["openFile", "dontAddToRecent"],
+                        filters: [
+                            {
+                                name: "命令压缩包",
+                                extensions: ["zip"],
+                            },
+                        ],
+                    }),
+            );
+
+        if (canceled || filePaths.length === 0) {
+            return false;
+        }
+
+        await installCommandFromZip(filePaths[0]);
+        await globalCmd.init(true);
+        return true;
+    });
+
+/**
+ * 卸载全局命令。
+ *
+ * 成功后强制重扫全局命令池；命令不存在等情况由 safeApi 统一转为错误提示。
+ */
+const uninstallCmd = os
+    .input(cmdIdInputSchema)
+    .output(z.boolean())
+    .handler(async ({ input }) => {
+        await uninstallCommand(input.id);
+        await globalCmd.init(true);
+        return true;
+    });
+
+/**
+ * 导出全局命令为 zip。
+ *
+ * 文件保存框由主进程负责；用户取消时返回 false。
+ */
+const exportCmd = os
+    .input(exportCmdInputSchema)
+    .output(z.boolean())
+    .handler(async ({ input, context }) => {
+        const id = input.id.trim();
+        if (!id) {
+            throwPrecondition("命令 id 不能为空");
+        }
+
+        const defaultBaseName = sanitizeExportFileName(
+            input.name?.trim() || id,
+        );
+
+        const { canceled, filePath } =
+            await WindowService.instance.withModalWindow(
+                context as RpcContext,
+                (parent) =>
+                    dialog.showSaveDialog(parent, {
+                        title: "导出命令",
+                        defaultPath: `${defaultBaseName}.zip`,
+                        filters: [
+                            {
+                                name: "ZIP",
+                                extensions: ["zip"],
+                            },
+                        ],
+                        properties: ["showOverwriteConfirmation"],
+                    }),
+            );
+
+        if (canceled || !filePath) {
+            return false;
+        }
+
+        const targetPath = filePath.toLowerCase().endsWith(".zip")
+            ? filePath
+            : `${filePath}.zip`;
+
+        await exportCommandToZip(id, targetPath);
+        return true;
     });
 
 export default {
@@ -760,4 +902,8 @@ export default {
     importMcpConfig,
     exportMcpServerConfig,
     getCmds,
+    getCmdPath,
+    installCmdFromZip,
+    uninstallCmd,
+    exportCmd,
 };

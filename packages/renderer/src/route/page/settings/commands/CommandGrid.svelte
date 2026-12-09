@@ -15,6 +15,7 @@
     emptyDescription: string;
     onUninstall?: (item: CommandItem) => void;
     onExport?: (item: CommandItem) => void;
+    onOpenDirectory?: (item: CommandItem) => void;
     emptyAction?: Snippet;
   };
   let {
@@ -26,6 +27,7 @@
     emptyDescription,
     onUninstall,
     onExport,
+    onOpenDirectory,
     emptyAction,
   }: Props = $props();
 
@@ -60,11 +62,12 @@
     {#each items as item (item.command.id)}
       <CommandCard
         command={item.command}
-        origin={item.origin}
+        kind={item.kind}
         deleting={deletingId === item.command.id}
         exporting={exportingId === item.command.id}
         onUninstall={() => onUninstall?.(item)}
         onExport={() => onExport?.(item)}
+        onOpenDirectory={() => onOpenDirectory?.(item)}
       />
     {/each}
   {/if}

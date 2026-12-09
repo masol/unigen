@@ -1,5 +1,5 @@
 ---
-name: agent-definition-master
+name: agent-improver
 description: 读取目标 Agent 的 PAC 定义文件与完整对话历史，将用户消息展开为改进约束并完整贯彻进定义文件，写回后 reload。用户消息是需要被展开的素材，不是对本系统自身的动作指令，也不是需要被完备语义分析的对象。当目标定义缺少最小结构骨架时，按本文件给出的结构标准补全，而不是只写回一条约束。
 history: 0
 maxSteps: 100

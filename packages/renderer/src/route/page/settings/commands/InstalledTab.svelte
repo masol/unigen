@@ -12,7 +12,12 @@
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
   import CommandGrid from "./CommandGrid.svelte";
-  import type { CommandItem, CommandOrigin, ScopeFilter } from "./types";
+  import type {
+    ChatCommand,
+    CommandItem,
+    CommandKind,
+    ScopeFilter,
+  } from "./types";
 
   type Props = {
     query: string;
@@ -28,44 +33,46 @@
 
   const trimmed = $derived(query.trim());
 
+  /** 由 `userCmd` 推导种类；等价于 project-type 的 `system: !!` 判断。 */
+  function classify(cmd: ChatCommand): CommandKind {
+    return cmd.userCmd === true ? "user" : "builtin";
+  }
+
   /**
-   * 分来源多次调用 `commandsStore.filter`：
-   * - 因为 filter 内部基于「合并后视图」返回结果，同一命令只会命中一个 origin；
-   * - 依次 project → global → builtin 拼接，顺序与 store 内部合并顺序一致；
-   * - 这样 UI 不必依赖 store 暴露内部 SourcedCommand 类型即可拿到 origin。
+   * 外援管理界面只管理全局命令：
+   * - 走 `filterGlobal` 而非 `filter`，即使某条全局命令被项目级同名命令覆盖，
+   *   也依然会出现在此列表（否则用户无从卸载/导出）；
+   * - `BUILTIN_COMMANDS`（内建）与 `projectCommands`（项目级）被完全忽略；
+   * - dev 命令按 `configStore.showDevUI` 由 store 统一决定是否返回。
    */
   const filtered = $derived.by<CommandItem[]>(() => {
-    const origins: CommandOrigin[] =
-      scope === "all" ? ["project", "global", "builtin"] : [scope];
-    const results: CommandItem[] = [];
-    for (const origin of origins) {
-      for (const cmd of commandsStore.filter(trimmed, origin)) {
-        results.push({ command: cmd, origin });
-      }
-    }
-    return results;
+    const kind = scope === "all" ? undefined : scope;
+    return commandsStore
+      .filterGlobal(trimmed, kind)
+      .map((command) => ({ command, kind: classify(command) }));
   });
 
-  const isLoading = $derived(commandsStore.isLoading);
-  const error = $derived(commandsStore.error);
+  const isLoading = $derived(commandsStore.globalLoading);
+  const error = $derived(commandsStore.globalError);
 
   const emptyTitle = $derived.by(() => {
     if (trimmed) {
       if (scope === "builtin") return "没有匹配的内置外援";
-      if (scope === "global") return "没有匹配的全局外援";
-      if (scope === "project") return "没有匹配的项目外援";
+      if (scope === "user") return "没有匹配的我的外援";
       return "没有匹配的外援";
     }
     if (scope === "builtin") return "暂无内置外援";
-    if (scope === "global") return "暂无全局外援";
-    if (scope === "project") return "当前项目未提供外援";
+    if (scope === "user") return "还没有添加我的外援";
     return "暂无可用外援";
   });
 
   const emptyDescription = $derived.by(() => {
     if (trimmed) return "换个关键词试试。";
     if (error) return error;
-    return "外援会随应用与项目加载；本地安装功能即将上线。";
+    if (scope === "builtin") return "内置外援随应用提供。";
+    if (scope === "user")
+      return "点击上方「本地安装」导入外援包，或将外援放入外援目录后刷新。";
+    return "外援会随应用加载；本地安装功能即将上线。";
   });
 
   async function refresh() {
@@ -87,6 +94,18 @@
   async function openDir() {
     try {
       await commandsStore.openDirectory();
+    } catch (err) {
+      if (err instanceof FeatureNotSupportedError) {
+        toast.info(err.message);
+      } else {
+        toast.error(getErrorMessage(err));
+      }
+    }
+  }
+
+  async function handleOpenDirectory(item: CommandItem) {
+    try {
+      await commandsStore.openCommandDirectory(item.command.id);
     } catch (err) {
       if (err instanceof FeatureNotSupportedError) {
         toast.info(err.message);
@@ -139,7 +158,7 @@
 
   onMount(() => {
     // init 幂等：仅在首次挂载时兜底拉取全局命令；
-    // 项目级命令由 store 的 `project:loaded` hook 主动触发。
+    // 项目级命令由 store 的 `project:loaded` hook 主动触发（与本界面无关）。
     void commandsStore.init();
   });
 
@@ -206,5 +225,6 @@
     {exportingId}
     onUninstall={handleUninstall}
     onExport={handleExport}
+    onOpenDirectory={handleOpenDirectory}
   />
 </div>

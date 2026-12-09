@@ -8,11 +8,10 @@
   import {
     IconBox,
     IconFileZip,
-    IconFolders,
     IconLayoutGrid,
     IconLifebuoy,
     IconLoader2,
-    IconWorld,
+    IconUser,
   } from "@tabler/icons-svelte";
   import { debounce, getErrorMessage } from "radashi";
   import { toast } from "svelte-sonner";
@@ -30,18 +29,21 @@
   let refreshKey = $state(0);
 
   /**
-   * 各来源的命令数：用于决定「来源筛选器」是否出现。
-   * 只要出现的来源 ≥ 2 就展示筛选；否则筛选只是冗余噪音。
+   * 外援管理界面只关心全局外援的两个子集：内置（`userCmd !== true`）与我的。
+   * 因此这里用 `filterGlobal` 而非 `filter`（后者走合并视图，会被项目级命令
+   * 覆盖影响，且会把内建命令视为 `builtin`）。语义与 `project-type` 完全对齐。
    */
-  const projectCount = $derived(commandsStore.filter("", "project").length);
-  const globalCount = $derived(commandsStore.filter("", "global").length);
-  const builtinCount = $derived(commandsStore.filter("", "builtin").length);
-  const availableOriginCount = $derived(
-    [projectCount, globalCount, builtinCount].filter((n) => n > 0).length,
+  const builtinCount = $derived(
+    commandsStore.filterGlobal("", "builtin").length,
   );
+  const userCount = $derived(commandsStore.filterGlobal("", "user").length);
 
+  /**
+   * 只在「本机已安装」且两种来源都存在时出现来源筛选；
+   * 任一来源为空时筛选只是冗余噪音，直接隐藏。
+   */
   const showFilters = $derived(
-    activeTab === "installed" && availableOriginCount > 1,
+    activeTab === "installed" && builtinCount > 0 && userCount > 0,
   );
 
   // 筛选器隐藏时强制回落为 'all'，避免 scope 残留为单一来源导致内容意外为空。
@@ -59,10 +61,12 @@
    * ToggleGroup 的 onValueChange 类型源自 ToggleGroupPrimitive.RootProps
    * （single | multiple 的联合），运行时单选场景下只会收到 string；取消选中时
    * bits-ui 传 ''，统一回落为 'all' 以避免「都没选中」的歧义态。
+   *
+   * 语义收窄到与 `project-type` 完全一致的 `"all" | "builtin" | "user"`。
    */
   function handleScopeChange(value: string | string[]) {
     const v = Array.isArray(value) ? value[0] : value;
-    scope = v === "project" || v === "global" || v === "builtin" ? v : "all";
+    scope = v === "builtin" || v === "user" ? v : "all";
   }
 
   async function onInstall() {
@@ -103,7 +107,7 @@
             外援
           </h1>
           <p class="mt-1 text-xs text-muted-foreground">
-            外援：让其它智能体查阅当前智能体(团队)的工作，并执行特定任务（例如修正“办事流程”）。
+            外援也是智能体，可以查看项目智能体的工作细节，专门执行特定任务（如修正“办事流程”）。
           </p>
         </div>
       </div>
@@ -160,24 +164,6 @@
                 <span>全部</span>
               </ToggleGroup.Item>
               <ToggleGroup.Item
-                value="project"
-                class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅项目外援"
-                title="项目：随当前项目提供"
-              >
-                <IconFolders size={16} stroke={1.5} />
-                <span>项目</span>
-              </ToggleGroup.Item>
-              <ToggleGroup.Item
-                value="global"
-                class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅全局外援"
-                title="全局：应用级安装"
-              >
-                <IconWorld size={16} stroke={1.5} />
-                <span>全局</span>
-              </ToggleGroup.Item>
-              <ToggleGroup.Item
                 value="builtin"
                 class="gap-1.5 rounded-lg px-3 text-xs"
                 aria-label="仅内置外援"
@@ -185,6 +171,15 @@
               >
                 <IconBox size={16} stroke={1.5} />
                 <span>内置</span>
+              </ToggleGroup.Item>
+              <ToggleGroup.Item
+                value="user"
+                class="gap-1.5 rounded-lg px-3 text-xs"
+                aria-label="仅我的外援"
+                title="我的：由你安装"
+              >
+                <IconUser size={16} stroke={1.5} />
+                <span>我的</span>
               </ToggleGroup.Item>
             </ToggleGroup.Root>
           {/if}

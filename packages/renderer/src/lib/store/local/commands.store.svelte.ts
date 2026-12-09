@@ -1,12 +1,16 @@
 // packages/renderer/src/lib/store/local/commands.store.svelte.ts
 import { configStore } from "$lib/store/config.svelte";
 import { safeApi } from "$lib/utils/api";
-import { FeatureNotSupportedError } from "$lib/utils/errors";
 import { PinyinFuseSearch } from "$lib/utils/fuse";
 import { hooks } from "$lib/utils/hook";
 import type { ChatCommandBase as ChatCommand, GetCmdsOutput } from "@app/main/types";
 import Logger from "electron-log/renderer";
-import { BUILTIN_COMMANDS, type CommandOrigin, type SourcedCommand } from "./cmd/builtin";
+import {
+    BUILTIN_COMMANDS,
+    type CommandOrigin,
+    type GlobalCommandKind,
+    type SourcedCommand,
+} from "./cmd/builtin";
 
 
 function withOrigin(
@@ -39,6 +43,10 @@ class CommandsStore {
     #projectCommands = $state<SourcedCommand[]>([]);
     #isLoading = $state(false);
     #error = $state<string | null>(null);
+    /** 全局命令加载错误（外援管理界面专用）。 */
+    #globalError = $state<string | null>(null);
+    /** 全局命令加载中（外援管理界面专用）。 */
+    #globalLoading = $state(false);
 
     /** 用于避免并发 reload 时旧请求覆盖新结果。 */
     #reloadToken = 0;
@@ -74,6 +82,24 @@ class CommandsStore {
     });
 
     /**
+     * 可见的全局命令（外援管理界面专用）。
+     *
+     * 与 `#availableCommands` 的差别：
+     * - 只包含 `scope: 'global'` 拉取到的命令，**不受项目级命令合并覆盖影响**；
+     *   即使某条全局命令被同名项目命令“顶掉”，它仍然出现在这里——否则用户
+     *   在外援管理里既看不到也无法卸载它。
+     * - 不包含 `BUILTIN_COMMANDS`（内建），它们不在外援管理范围内。
+     * - 与其它视图保持同一套 Dev 过滤语义：`showDevUI === false` 时排除
+     *   `dev: true` 的命令。
+     */
+    #visibleGlobalCommands = $derived.by((): SourcedCommand[] => {
+        const showDev = configStore.showDevUI;
+        return showDev
+            ? this.#globalCommands
+            : this.#globalCommands.filter((cmd) => !cmd.dev);
+    });
+
+    /**
      * 当前可用命令（用于 UI 展示与过滤）。
      *
      * 对外保持 `ChatCommand[]` 类型，避免破坏现有调用方。
@@ -86,7 +112,7 @@ class CommandsStore {
     readonly hasCommands = $derived(this.commands.length > 0);
 
     /**
-     * 命令搜索索引（基于 PinyinFuseSearch）。
+     * 合并视图的搜索索引（基于 PinyinFuseSearch）。
      *
      * 依赖 `#availableCommands`，命令列表变化时自动重建。
      * 索引文本同时包含命令名称/id、label 与 desc；PinyinFuseSearch 会在此基础上
@@ -98,6 +124,22 @@ class CommandsStore {
 
         return new PinyinFuseSearch(
             commands.map((cmd, index) => ({
+                id: index,
+                text: `${cmd.id} ${cmd.label} ${cmd.desc}`,
+            })),
+        );
+    });
+
+    /**
+     * 全局命令的搜索索引（外援管理界面专用）。
+     *
+     * 与 `#searcher` 分离：后者对应合并视图，前者只索引 `#visibleGlobalCommands`。
+     * 使用数组下标作为 Fuse 的 id，依赖 `#globalSearcher` 与 `#visibleGlobalCommands`
+     * 由同一响应式依赖链驱动，重建时机一致。
+     */
+    #globalSearcher = $derived.by(() => {
+        return new PinyinFuseSearch(
+            this.#visibleGlobalCommands.map((cmd, index) => ({
                 id: index,
                 text: `${cmd.id} ${cmd.label} ${cmd.desc}`,
             })),
@@ -120,6 +162,16 @@ class CommandsStore {
         return this.#error;
     }
 
+    /** 全局命令加载错误（外援管理界面专用）。 */
+    get globalError() {
+        return this.#globalError;
+    }
+
+    /** 全局命令加载中（外援管理界面专用）。 */
+    get globalLoading() {
+        return this.#globalLoading;
+    }
+
     /**
      * 使用 Fuse 索引过滤命令。
      *
@@ -131,7 +183,8 @@ class CommandsStore {
      *
      * 注意：来源过滤发生在合并覆盖之后。因此 `filter("", "global")` 只返回
      * 当前合并结果中 origin 为 global 的命令；若某个 global 命令已被同名 project
-     * 命令覆盖，则它不会出现在结果中。
+     * 命令覆盖，则它不会出现在结果中。**外援管理界面应改用 `filterGlobal`**，
+     * 避免“被项目覆盖的全局命令”在管理界面缺位。
      *
      * 内部读取 `$derived` 状态，在 Svelte 响应式上下文（模板表达式或 `$derived`）中
      * 调用时会自动追踪依赖，命令加载/切换或查询词变化时结果自动更新。
@@ -168,102 +221,170 @@ class CommandsStore {
     }
 
     /**
+     * 仅过滤全局命令（外援管理界面专用）。
+     *
+     * 与 `filter` 的差异：
+     * - 数据源是 `#visibleGlobalCommands`（已应用 Dev 过滤），**不受项目级
+     *   合并覆盖影响**——即使某条全局命令被同名项目命令覆盖，它依然会被返回；
+     * - 不包含 `BUILTIN_COMMANDS`（内建），内建命令不在外援管理范围内；
+     * - 结果按 `kind` 过滤：
+     *   - `undefined`：全部全局外援；
+     *   - `"builtin"`：`userCmd !== true`（随应用提供）；
+     *   - `"user"`：`userCmd === true`（用户安装）。
+     *
+     * 返回的每条命令 `origin` 都是 `"global"`。
+     */
+    filterGlobal(
+        query: string,
+        kind?: GlobalCommandKind,
+    ): readonly ChatCommand[] {
+        const commands = this.#visibleGlobalCommands;
+        const q = query.trim();
+
+        let results: readonly SourcedCommand[];
+        if (!q) {
+            results = commands;
+        } else {
+            results = this.#globalSearcher
+                .search(q)
+                .map((index) => commands[index as number])
+                .filter((cmd): cmd is SourcedCommand => cmd !== undefined);
+        }
+
+        if (kind === "builtin") {
+            return results.filter((cmd) => cmd.userCmd !== true);
+        }
+        if (kind === "user") {
+            return results.filter((cmd) => cmd.userCmd === true);
+        }
+        return results;
+    }
+
+    /**
      * 初始化：拉取系统/全局命令。
+     *
+     * @param force 是否强制主进程重新扫描磁盘。
      *
      * 由应用启动时调用一次；幂等（重复调用仅刷新全局命令，不清空项目级命令）。
      * 若全局命令拉取失败，只清空全局命令并记录错误，不影响其它状态。
      */
-    async init(): Promise<void> {
+    async init(force = false): Promise<void> {
+        this.#globalLoading = true;
         try {
-            const res: GetCmdsOutput = await safeApi().agent.getCmds({ scope: "global" });
+            const res: GetCmdsOutput = await safeApi().agent.getCmds({
+                scope: "global",
+                force,
+            });
 
             this.#globalCommands = res.items.map((cmd) =>
                 withOrigin(cmd, "global"),
             );
+            this.#globalError = null;
 
             Logger.info(
                 `[CommandsStore] loaded ${res.items.length} global commands`,
             );
         } catch (err) {
             this.#globalCommands = [];
+            this.#globalError =
+                err instanceof Error ? err.message : String(err);
             Logger.error("[CommandsStore] init() failed", err);
+        } finally {
+            this.#globalLoading = false;
         }
     }
 
     /**
-     * 公开刷新入口：重新加载全局 + 项目级命令。
+     * 公开刷新入口：强制重新扫描全局 + 项目级命令。
      *
      * 供 UI 的「刷新」按钮与安装完成后的回读场景使用；与私有 `reload` 分离，
      * 便于后续在此挂钩“命令目录扫描”等扩展逻辑。
      */
     async refresh(): Promise<void> {
-        await this.init();
-        await this.reload();
+        await this.init(true);
+        await this.reload(true);
     }
 
     /* ------------------------------------------------------------------ */
-    /* 外援（命令）写操作 —— 主进程 API 尚未实现，暂为空实现                */
+    /* 外援（命令）写操作                                                 */
     /* ------------------------------------------------------------------ */
-    /* 下面所有方法均为「链路已铺好、等待后端填充」的占位：                  */
-    /*   - pickZip / installFromZip / uninstall / exportToZip：待主进程实现 */
-    /*   - openDirectory：待确定“命令目录”后接入 safeApi().system.*         */
-    /* 前端组件在上层已通过 `instanceof FeatureNotSupportedError` 转 info，   */
-    /* 其余错误统一 toast.error；空实现期间用户看到的是“即将上线”。          */
 
     /**
-     * 弹出文件选择框，选择外援包（zip）。
+     * 弹出文件选择框并从 zip 安装外援（命令）。
      *
-     * 主进程 API 尚未实现，当前一律抛出 {@link FeatureNotSupportedError}。
+     * 文件选择框由主进程弹出；安装成功后会强制重新扫描全局命令并刷新 store。
+     * 用户取消时主进程返回 false，不触发刷新。
      */
-    async pickZip(): Promise<string | null> {
-        throw new FeatureNotSupportedError("本地安装外援即将上线");
-    }
-
-    /**
-     * 从 zip 安装外援。
-     *
-     * 主进程 API 尚未实现，当前一律抛出 {@link FeatureNotSupportedError}。
-     */
-    async installFromZip(_zipPath: string): Promise<void> {
-        throw new FeatureNotSupportedError("本地安装外援即将上线");
+    async installFromZip(): Promise<void> {
+        const ok = await safeApi().agent.installCmdFromZip();
+        if (ok) {
+            await this.refresh();
+        }
     }
 
     /**
      * 卸载指定外援。
      *
-     * 主进程 API 尚未实现，当前一律抛出 {@link FeatureNotSupportedError}。
+     * 卸载成功后强制刷新命令列表。
      */
-    async uninstall(_id: string): Promise<void> {
-        throw new FeatureNotSupportedError("卸载外援即将上线");
+    async uninstall(id: string): Promise<void> {
+        const ok = await safeApi().agent.uninstallCmd({ id });
+        if (ok) {
+            await this.refresh();
+        }
     }
 
     /**
      * 将指定外援导出为 zip。
-     *
-     * 主进程 API 尚未实现，当前一律抛出 {@link FeatureNotSupportedError}。
      */
-    async exportToZip(_id: string, _name?: string): Promise<void> {
-        throw new FeatureNotSupportedError("导出外援即将上线");
+    async exportToZip(id: string, name?: string): Promise<void> {
+        await safeApi().agent.exportCmd({ id, name });
     }
 
     /**
-     * 在系统文件管理器中打开外援目录。
-     *
-     * 主进程 API 尚未实现，当前一律抛出 {@link FeatureNotSupportedError}。
+     * 在系统文件管理器中打开外援根目录（所有外援共享的根）。
      */
     async openDirectory(): Promise<void> {
-        throw new FeatureNotSupportedError("打开外援目录即将上线");
+        const path = await safeApi().system.getPath({
+            name: "cmds"
+        })
+
+        if (path) {
+            await safeApi().system.showItemInFolder({
+                path
+            })
+        }
+    }
+
+    /**
+     * 在系统文件管理器中定位到指定外援的目录。
+     *
+     * 与 `openDirectory` 的区别：后者打开整个外援根目录；本方法按 `id`
+     * 定位到具体命令目录。
+     */
+    async openCommandDirectory(id: string): Promise<void> {
+        const res = await safeApi().agent.getCmdPath({ id });
+        if (!res) {
+            // safeApi 已统一 toast 错误；此处不再重复提示。
+            return;
+        }
+        if (!res.path) {
+            throw new Error(`未找到命令目录: ${id}`);
+        }
+        await safeApi().system.showItemInFolder({ path: res.path });
     }
 
     /**
      * 加载/刷新项目级命令。
+     *
+     * @param force 是否强制主进程重新扫描磁盘。
      *
      * 先清空上一项目的命令，避免切换/拉取失败时残留；
      * 再向主进程请求最新项目级命令，失败不抛出（转存到 #error）。
      *
      * 通过 #reloadToken 避免并发 reload 时旧请求覆盖新项目的结果。
      */
-    private async reload(): Promise<void> {
+    private async reload(force = false): Promise<void> {
         const token = ++this.#reloadToken;
 
         // 清空上一项目残留
@@ -272,7 +393,10 @@ class CommandsStore {
         this.#error = null;
 
         try {
-            const res: GetCmdsOutput = await safeApi().agent.getCmds({ scope: "project" });
+            const res: GetCmdsOutput = await safeApi().agent.getCmds({
+                scope: "project",
+                force,
+            });
 
             if (token !== this.#reloadToken) return;
 
