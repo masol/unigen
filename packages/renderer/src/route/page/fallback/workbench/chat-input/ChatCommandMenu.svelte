@@ -1,8 +1,8 @@
 <!-- src/lib/components/chat/ChatCommandMenu.svelte -->
 <script lang="ts">
-  import type { ChatCommand } from "$lib/store/local/commands.store.svelte";
+  import { RuntimeIcon } from "$lib/components/runtimeicon";
+  import type { ChatCommandBase as ChatCommand } from "@app/main/types";
   import autoAnimate from "@formkit/auto-animate";
-  import { IconSlash } from "@tabler/icons-svelte";
 
   let {
     commands = [],
@@ -24,6 +24,34 @@
     ) as HTMLElement | null;
     el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
+
+  function getFirstNonEmptyLine(text: string | null | undefined): string {
+    if (!text) return "";
+
+    let start = 0;
+
+    while (start < text.length) {
+      const lf = text.indexOf("\n", start);
+      const cr = text.indexOf("\r", start);
+
+      const end = Math.min(
+        lf === -1 ? text.length : lf,
+        cr === -1 ? text.length : cr,
+      );
+
+      const line = text.slice(start, end).trim();
+      if (line) return line;
+
+      start = end + 1;
+
+      // 兼容 CRLF：跳过 \r\n 中的 \n
+      if (text[end] === "\r" && text[start] === "\n") {
+        start += 1;
+      }
+    }
+
+    return "";
+  }
 </script>
 
 <div
@@ -47,6 +75,7 @@
     use:autoAnimate
   >
     {#each commands as cmd, i (cmd.id)}
+      {@const icon = cmd.icon ?? "IconSlash"}
       <button
         type="button"
         data-command-index={i}
@@ -60,14 +89,14 @@
         <span
           class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
         >
-          <IconSlash size={16} stroke={1.5} />
+          <RuntimeIcon name={icon} size={16} stroke={1.5}></RuntimeIcon>
         </span>
         <span class="min-w-0 flex-1">
           <span class="block truncate text-sm font-medium text-foreground">
             {cmd.label}
           </span>
           <span class="block truncate text-xs text-muted-foreground">
-            {cmd.desc}
+            {getFirstNonEmptyLine(cmd.desc)}
           </span>
         </span>
       </button>

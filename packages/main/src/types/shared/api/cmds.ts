@@ -11,6 +11,8 @@ export const chatCommandBaseSchema = z.object({
     id: z.string().min(1),
     /** 插入到输入框的文本前缀，例如 "/translate"。 */
     label: z.string().min(1),
+    icon: z.string().optional(), // 命令图标。
+    userCmd: z.boolean().optional(), // 是否为用户安装的命令。
     /** 命令说明文本（允许为空，缺省为 ""）。 */
     desc: z.string().default(""),
     //是否为开发专用命令。

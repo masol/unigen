@@ -33,7 +33,7 @@ import {
 } from "$libs/tooldb/tools/meta-tools/rag/index.js";
 import { isMetaToolId } from "$libs/tooldb/tools/meta-tools/registry.js";
 import { throwPrecondition } from "$libs/utils/err.js";
-import { globalSkillDir } from '$libs/utils/sys/dir.js';
+import { globalCmdsDir, globalSkillDir } from '$libs/utils/sys/dir.js';
 import { WindowService } from '$libs/utils/window.js';
 import {
     builtinToolsOutputSchema,
@@ -179,11 +179,13 @@ function toKnowledgeBaseSearchItem(
 }
 
 /** ChatCommand 派生全类 -> 基类（跨进程 DTO）。 */
-function toCommandBase(cmd: ChatCommand): ChatCommandBase {
+function toCommandBase(cmd: ChatCommand, userCmdDir: string): ChatCommandBase {
     return {
         id: cmd.id,
         label: cmd.label,
+        icon: cmd.icon,
         desc: cmd.desc,
+        userCmd: cmd.path.startsWith(userCmdDir),
         dev: cmd.dev
     };
 }
@@ -717,12 +719,15 @@ const getCmds = os
     .input(getCmdsInputSchema)
     .output(getCmdsOutputSchema)
     .handler(async ({ input, context }) => {
+        const userCmdDir: string = globalCmdsDir();
+
         if (input.scope === 'global') {
             if (!globalCmd.ready) {
                 await globalCmd.init();
             }
             const commands = await globalCmd.get().getCommands();
-            return { items: commands.map(toCommandBase) };
+            const result = { items: commands.map(item => toCommandBase(item, userCmdDir)) };
+            return result;
         }
 
         // scope === 'project'
@@ -735,7 +740,7 @@ const getCmds = os
             return { items: [] };
         }
         const commands = await runner.getCommands();
-        return { items: commands.map(toCommandBase) };
+        return { items: commands.map(item => toCommandBase(item, userCmdDir)) };
     });
 
 export default {

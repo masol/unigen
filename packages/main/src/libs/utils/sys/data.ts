@@ -1,3 +1,4 @@
+import { DataDirName } from '$libs/const.js';
 import { type clientProjectType } from '$types/shared/template/prjtype.js';
 import { app } from 'electron';
 import Logger from 'electron-log/main.js';
@@ -7,8 +8,6 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { throwUnprocessable } from '../err.js';
 import { knowledgeCenter } from '../kc.js';
-
-const DataDirName = 'data';
 
 /**
  * 全局数据中心。优先读取 userData/data 下的可写文件，

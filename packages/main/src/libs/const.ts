@@ -10,3 +10,4 @@ export const MetaDirname = 'meta' as const;
 export const McpDirName = 'mcp' as const;
 export const STARTUP_TASK_ID = "startup" as const;
 export const KnowlegeDirName = 'knowledge' as const;
+export const DataDirName = 'data' as const;

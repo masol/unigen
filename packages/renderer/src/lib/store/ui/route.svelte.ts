@@ -15,6 +15,7 @@ import FallbackComponent from "../../../route/page/fallback/Main.svelte";
 import FlowPage from "../../../route/page/flow/FlowPage.svelte";
 import PacEditor from '../../../route/page/pac/editor.svelte';
 import CodeRuntimePanel from '../../../route/page/settings/code-runtime/CodeRuntimePanel.svelte';
+import CommandSetting from '../../../route/page/settings/commands/ExternalHelpManager.svelte';
 import DevSetting from "../../../route/page/settings/develops/DevSettingsPanel.svelte";
 import EnvironmentDetail from '../../../route/page/settings/environments/EnvironmentDetail.svelte';
 import EnvironmentsPanel from '../../../route/page/settings/environments/EnvironmentsPanel.svelte';
@@ -27,6 +28,7 @@ import ProjectTypeManager from '../../../route/page/settings/project-type/Projec
 import SandboxPanel from '../../../route/page/settings/sandbox/SandboxPanel.svelte';
 import MCPSearchSetting from '../../../route/page/settings/search/search.svelte';
 import SkillSetting from '../../../route/page/settings/skill/skill.svelte';
+
 
 // ── 类型 ──
 type LazyLoader = NonNullable<WrapOptions['asyncComponent']>;
@@ -64,6 +66,7 @@ class RouterStore {
         "/settings/develops": DevSetting,
         "/settings/keybindings": Keybindings,
         "/settings/projectype": ProjectTypeManager,
+        "/settings/commands": CommandSetting,
         '/flow/view/:id': FlowPage,
         '/paceditor': PacEditor,
         // content 为可选查询/路径参数

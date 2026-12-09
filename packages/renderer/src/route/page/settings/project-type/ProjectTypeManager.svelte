@@ -13,10 +13,10 @@
   } from "@tabler/icons-svelte";
   import { debounce, getErrorMessage } from "radashi";
   import { toast } from "svelte-sonner";
+  import SearchBar from "../_shared/SearchBar.svelte";
+  import { SEARCH_DEBOUNCE_MS } from "./constants";
   import InstalledTab from "./InstalledTab.svelte";
   import OnlineTab from "./OnlineTab.svelte";
-  import SearchBar from "./SearchBar.svelte";
-  import { SEARCH_DEBOUNCE_MS } from "./constants";
   import { installProjectTypeFromZip, pickProjectTypeZip } from "./service";
   import type { clientProjectType, ScopeFilter } from "./types";
 

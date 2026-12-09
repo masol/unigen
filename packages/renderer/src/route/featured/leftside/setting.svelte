@@ -15,6 +15,7 @@
     IconDeviceDesktopCog,
     IconFolders,
     IconKeyboard,
+    IconLifebuoy,
     IconPlayHandball,
     IconPlugConnected,
     IconServer2,
@@ -124,6 +125,14 @@
           icon: IconFolders,
           path: "projectype",
           keywords: ["project-type", "项目模板", "项目模板"],
+        },
+        {
+          id: "external-help",
+          label: "外援",
+          description: "管理全局的外援智能体",
+          icon: IconLifebuoy,
+          path: "commands",
+          keywords: ["commands", "外援", "外援智能体"],
         },
         {
           id: "develops",

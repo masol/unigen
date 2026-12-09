@@ -6,6 +6,7 @@ import { CmdsDirName, MetaDirname } from '$libs/const.js';
 import type { IProjectContext } from '$libs/project/type.js';
 import { throwUnprocessable } from '$libs/utils/err.js';
 import { dataCenter } from '$libs/utils/sys/data.js';
+import { globalCmdsDir } from '$libs/utils/sys/dir.js';
 import Logger from 'electron-log/main.js';
 import { Cmd } from './loader.js';
 
@@ -32,7 +33,7 @@ class GlobalCmdHolder {
                 roots: [
                     // 顺序即优先级：resource 低，data 高
                     dataCenter.pathInRes(CmdsDirName),
-                    dataCenter.pathInData(CmdsDirName),
+                    globalCmdsDir(),
                 ],
                 isGlobal: true,
             });

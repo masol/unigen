@@ -1,4 +1,4 @@
-import { KcDirName, McpDirName, SkillsDirName } from "$libs/const.js";
+import { CmdsDirName, DataDirName, KcDirName, McpDirName, SkillsDirName } from "$libs/const.js";
 import { configService } from "$libs/store/index.js";
 import { app } from "electron";
 import Logger from "electron-log";
@@ -37,6 +37,10 @@ export function lanceModelDir(...parts: string[]): string {
 
 export function globalSkillDir(...sub: string[]): string {
     return join(app.getPath("userData"), SkillsDirName, ...sub);
+}
+
+export function globalCmdsDir(...sub: string[]): string {
+    return join(app.getPath("userData"), DataDirName, CmdsDirName, ...sub);
 }
 
 export function globalKbDir(...sub: string[]): string {
@@ -95,6 +99,9 @@ export function getBuildinPath(name: string, ...sub: string[]): string {
         case 'kc':
             basePath = globalKbDir()
             break
+        case 'cmds':
+            basePath = globalCmdsDir()
+            break;
         case 'logs':
             basePath = Logger.transports.file.getFile().path
             break

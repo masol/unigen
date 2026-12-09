@@ -4,7 +4,6 @@
   import { configStore } from "$lib/store/config.svelte";
   import {
     commandsStore,
-    filterCommands,
   } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { safeApi } from "$lib/utils/api";
@@ -71,7 +70,7 @@
   let commands = $derived(commandsStore.commands);
   let hasCommands = $derived(commands.length > 0);
   let filtered = $derived(
-    showCommands ? filterCommands(commandQuery, commands) : [],
+    showCommands ? commandsStore.filter(commandQuery) : [],
   );
   let sending = $derived(messageStore.isLoading);
   let reloading = $derived(messageStore.isReloading);

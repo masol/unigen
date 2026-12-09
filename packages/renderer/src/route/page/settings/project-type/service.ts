@@ -1,6 +1,7 @@
 // packages/renderer/src/route/page/settings/project-type/service.ts
 // 说明:本地能力通过 orpc 调用 Electron main 进程。
 import { safeApi } from '$lib/utils/api';
+import { FeatureNotSupportedError } from '$lib/utils/errors';
 import type {
     ExportProjectTypeResult,
     InstallProjectTypeResult,
@@ -8,13 +9,6 @@ import type {
 } from '@app/main/types';
 import type { clientProjectType, RemoteProjectType } from './types';
 
-/** 远程能力尚未开放时抛出,供 UI 呈现「即将上线」。 */
-export class FeatureNotSupportedError extends Error {
-    constructor(message = '该功能尚未支持') {
-        super(message);
-        this.name = 'FeatureNotSupportedError';
-    }
-}
 
 /** 读取本机已安装的项目模板(main 进程扫描插件目录)。 */
 export async function fetchInstalledProjectTypes(
