@@ -4,6 +4,7 @@ import {
     exportCommandToZip,
     installCommandFromZip,
     uninstallCommand,
+    updateCommand,
 } from '$libs/cmd/install.js';
 import { createArchive } from "$libs/loader/archive.js";
 import { installKnowledgeBase as installKnowledgeBaseFromSource } from "$libs/loader/kb/install.js";
@@ -53,6 +54,7 @@ import {
     exportCmdInputSchema,
     getCmdsInputSchema,
     getCmdsOutputSchema,
+    updateCmdInputSchema,
     type ChatCommand,
     type ChatCommandBase,
 } from "$types/shared/api/cmds.js";
@@ -885,6 +887,24 @@ const exportCmd = os
         return true;
     });
 
+/**
+ * 更新全局命令元信息。
+ *
+ * 仅允许编辑用户目录下的命令；内置命令只读。
+ * 更新成功后强制重扫全局命令池，保证返回的 `getCmds` 是最新快照。
+ *
+ * 更新失败（前置检查不通过、文件写入失败等）会向上抛出，
+ * `safeApi` 统一转 toast 提示，并返回 null 让调用方忽略成功逻辑。
+ */
+const updateCmd = os
+    .input(updateCmdInputSchema)
+    .output(z.boolean())
+    .handler(async ({ input }) => {
+        await updateCommand(input.id, input.patch);
+        await globalCmd.init(true);
+        return true;
+    });
+
 export default {
     searchTools,
     loadBuildin,
@@ -906,4 +926,5 @@ export default {
     installCmdFromZip,
     uninstallCmd,
     exportCmd,
+    updateCmd,
 };

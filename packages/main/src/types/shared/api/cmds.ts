@@ -77,3 +77,28 @@ export const exportCmdInputSchema = z.object({
     name: z.string().optional(),
 });
 export type ExportCmdInput = z.infer<typeof exportCmdInputSchema>;
+
+/**
+ * 更新命令入参。
+ *
+ * 用户仅可修改 `id / label / icon / desc` 四个字段：
+ *   - `id`     ：命令唯一标识（同时决定命令目录名）；
+ *   - `label`  ：插入到输入框的文本前缀（用户视角的“命令名”）；
+ *   - `icon`   ：图标；
+ *   - `desc`   ：简介。
+ *
+ * 其它字段（`userCmd` / `dev`）由系统维护，不在此 schema 中暴露，
+ * 避免外部误改造成"用户在 UI 侧执行了越权操作"。
+ */
+export const updateCmdInputSchema = z.object({
+    id: z.string().min(1),
+    patch: chatCommandBaseSchema
+        .pick({
+            id: true,
+            label: true,
+            icon: true,
+            desc: true,
+        })
+        .partial(),
+});
+export type UpdateCmdInput = z.infer<typeof updateCmdInputSchema>;

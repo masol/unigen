@@ -36,6 +36,16 @@ function normalizeOrigins(
     return new Set(values);
 }
 
+/**
+ * 用户可编辑的命令字段。
+ *
+ * 与主进程 `updateCmdInputSchema.patch` 对齐：仅 id / label / icon / desc，
+ * 其它字段（`userCmd` / `dev`）由系统维护，不允许用户直接修改。
+ */
+export type CommandEditablePatch = Partial<
+    Pick<ChatCommand, "id" | "label" | "icon" | "desc">
+>;
+
 class CommandsStore {
     /** 全局/系统级命令（来自 API `scope: 'global'`） */
     #globalCommands = $state<SourcedCommand[]>([]);
@@ -327,18 +337,41 @@ class CommandsStore {
      *
      * 卸载成功后强制刷新命令列表。
      */
-    async uninstall(id: string): Promise<void> {
+    async uninstall(id: string): Promise<boolean> {
         const ok = await safeApi().agent.uninstallCmd({ id });
         if (ok) {
             await this.refresh();
         }
+        return !!ok;
     }
 
     /**
      * 将指定外援导出为 zip。
      */
-    async exportToZip(id: string, name?: string): Promise<void> {
-        await safeApi().agent.exportCmd({ id, name });
+    async exportToZip(id: string, name?: string): Promise<boolean> {
+        return await safeApi().agent.exportCmd({ id, name });
+    }
+
+    /**
+     * 修改命令元信息。
+     *
+     * - 仅允许修改 `id / label / icon / desc`；传 undefined 视为不改。
+     * - 若 `id` 变更，主进程会前置检查目标 id 是否已被占用（用户目录或内置目录），
+     *   冲突时整体失败，不做任何写入；通过后主进程会同步重命名目录。
+     * - 修改成功后强制刷新 store，保证列表反映最新元信息。
+     *
+     * 返回值语义：
+     * - `true`：主进程确认修改成功（含刷新完成）。
+     * - `false`：主进程报告失败（`safeApi` 通常已处理 toast），调用方不必重复提示成功。
+     *
+     * 需要区别对待成功/失败（例如 InstalledTab 的编辑保存）时按返回值判断即可。
+     */
+    async update(id: string, patch: CommandEditablePatch): Promise<boolean> {
+        const ok = await safeApi().agent.updateCmd({ id, patch });
+        if (ok) {
+            await this.refresh();
+        }
+        return !!ok;
     }
 
     /**

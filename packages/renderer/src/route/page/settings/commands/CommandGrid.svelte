@@ -11,11 +11,13 @@
     items: CommandItem[];
     deletingId?: string | null;
     exportingId?: string | null;
+    editingId?: string | null;
     emptyTitle: string;
     emptyDescription: string;
     onUninstall?: (item: CommandItem) => void;
     onExport?: (item: CommandItem) => void;
     onOpenDirectory?: (item: CommandItem) => void;
+    onEdit?: (item: CommandItem) => void;
     emptyAction?: Snippet;
   };
   let {
@@ -23,11 +25,13 @@
     items,
     deletingId = null,
     exportingId = null,
+    editingId = null,
     emptyTitle,
     emptyDescription,
     onUninstall,
     onExport,
     onOpenDirectory,
+    onEdit,
     emptyAction,
   }: Props = $props();
 
@@ -65,9 +69,11 @@
         kind={item.kind}
         deleting={deletingId === item.command.id}
         exporting={exportingId === item.command.id}
+        editing={editingId === item.command.id}
         onUninstall={() => onUninstall?.(item)}
         onExport={() => onExport?.(item)}
         onOpenDirectory={() => onOpenDirectory?.(item)}
+        onEdit={() => onEdit?.(item)}
       />
     {/each}
   {/if}

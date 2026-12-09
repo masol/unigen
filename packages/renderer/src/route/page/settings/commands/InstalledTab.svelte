@@ -2,6 +2,7 @@
   import { Button } from "$lib/components/ui/button";
   import { commandsStore } from "$lib/store/local/commands.store.svelte";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
+  import { dialogStore } from "$lib/store/ui/dialog.svelte";
   import { FeatureNotSupportedError } from "$lib/utils/errors";
   import {
     IconAlertCircle,
@@ -11,9 +12,12 @@
   import { getErrorMessage } from "radashi";
   import { onMount } from "svelte";
   import { toast } from "svelte-sonner";
+  import CommandEditorDialog from "./CommandEditorDialog.svelte";
   import CommandGrid from "./CommandGrid.svelte";
   import type {
     ChatCommand,
+    CommandEditablePatch,
+    CommandEditorResult,
     CommandItem,
     CommandKind,
     ScopeFilter,
@@ -29,6 +33,7 @@
 
   let deletingId = $state<string | null>(null);
   let exportingId = $state<string | null>(null);
+  let editingId = $state<string | null>(null);
   let refreshing = $state(false);
 
   const trimmed = $derived(query.trim());
@@ -125,8 +130,9 @@
 
     deletingId = item.command.id;
     try {
-      await commandsStore.uninstall(item.command.id);
-      toast.success(`已卸载「${name}」`);
+      if (await commandsStore.uninstall(item.command.id)) {
+        toast.success(`已卸载「${name}」`);
+      }
     } catch (err) {
       if (err instanceof FeatureNotSupportedError) {
         toast.info(err.message);
@@ -143,8 +149,9 @@
     const name = item.command.label || item.command.id;
     exportingId = item.command.id;
     try {
-      await commandsStore.exportToZip(item.command.id, name);
-      toast.success(`已导出「${name}」`);
+      if (await commandsStore.exportToZip(item.command.id, name)) {
+        toast.success(`已导出「${name}」`);
+      }
     } catch (err) {
       if (err instanceof FeatureNotSupportedError) {
         toast.info(err.message);
@@ -153,6 +160,54 @@
       }
     } finally {
       exportingId = null;
+    }
+  }
+
+  /**
+   * 编辑外援元信息。
+   *
+   * 交互顺序遵循「close 后再提交」：
+   * 1. `safeShow` 打开编辑器，用户点击「保存」后对话框自身关闭并把差异交还；
+   * 2. 关闭后再调用 `commandsStore.update`——避免对话框与列表刷新重叠；
+   * 3. `editingId` 期间对应卡片的「编辑」按钮显示转圈，直到 update + refresh 完成。
+   */
+  async function handleEdit(item: CommandItem) {
+    if (editingId || deletingId || exportingId) return;
+
+    const orig = item.command;
+
+    // 命令数据通过 props 注入，避免主进程二次读盘。
+    // 返回 null 表示取消/关闭；返回对象表示用户主动保存（对话框内已校验 dirty）。
+    const result = (await dialogStore.safeShow(
+      CommandEditorDialog,
+      { command: orig },
+      { size: "xl6" },
+    )) as CommandEditorResult | null;
+
+    if (!result) return;
+
+    const patch: CommandEditablePatch = {};
+    if (result.id !== orig.id) patch.id = result.id;
+    if (result.label !== (orig.label ?? "")) patch.label = result.label;
+    if (result.icon !== (orig.icon ?? "")) patch.icon = result.icon;
+    if (result.desc !== (orig.desc ?? "")) patch.desc = result.desc;
+
+    // 防御性判空：对话框已用 dirty 过滤，正常不会走到这里。
+    if (Object.keys(patch).length === 0) return;
+
+    editingId = orig.id;
+    try {
+      if (await commandsStore.update(orig.id, patch)) {
+        toast.success("已保存");
+      }
+    } catch (err) {
+      if (err instanceof FeatureNotSupportedError) {
+        toast.info(err.message);
+      } else {
+        toast.error(getErrorMessage(err));
+      }
+    } finally {
+      editingId = null;
     }
   }
 
@@ -223,8 +278,10 @@
     {emptyDescription}
     {deletingId}
     {exportingId}
+    {editingId}
     onUninstall={handleUninstall}
     onExport={handleExport}
     onOpenDirectory={handleOpenDirectory}
+    onEdit={handleEdit}
   />
 </div>

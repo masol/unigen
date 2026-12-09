@@ -73,11 +73,9 @@
     if (installLoading) return;
     installLoading = true;
     try {
-      const zipPath = await commandsStore.pickZip();
-      if (!zipPath) return;
-
-      await commandsStore.installFromZip(zipPath);
-      toast.success("已安装外援");
+      if (await commandsStore.installFromZip()) {
+        toast.success("已安装外援");
+      }
       refreshKey += 1;
       activeTab = "installed";
     } catch (err) {

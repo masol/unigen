@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { RuntimeIcon } from "$lib/components/runtimeicon";
   import { Badge } from "$lib/components/ui/badge";
   import { Button } from "$lib/components/ui/button";
   import * as Popover from "$lib/components/ui/popover";
@@ -8,6 +9,7 @@
     IconFileExport,
     IconFolderOpen,
     IconLoader2,
+    IconPencil,
     IconTerminal2,
     IconTrash,
     IconUser,
@@ -19,21 +21,25 @@
     kind: CommandKind;
     deleting?: boolean;
     exporting?: boolean;
+    editing?: boolean;
     onUninstall?: () => void;
     onExport?: () => void;
     onOpenDirectory?: () => void;
+    onEdit?: () => void;
   };
   let {
     command,
     kind,
     deleting = false,
     exporting = false,
+    editing = false,
     onUninstall,
     onExport,
     onOpenDirectory,
+    onEdit,
   }: Props = $props();
 
-  const inactive = $derived(deleting || exporting);
+  const inactive = $derived(deleting || exporting || editing);
   const isBuiltin = $derived(kind === "builtin");
   const isDev = $derived(command.dev === true);
 
@@ -70,7 +76,11 @@
             : 'bg-muted text-muted-foreground hover:bg-muted/80'} focus-visible:ring-2 focus-visible:ring-primary/40"
           aria-label="查看外援「{title}」详情"
         >
-          <IconTerminal2 size={24} stroke={1.5} />
+          {#if command.icon}
+            <RuntimeIcon name={command.icon} size={24} stroke={1.5} />
+          {:else}
+            <IconTerminal2 size={24} stroke={1.5} />
+          {/if}
         </Popover.Trigger>
 
         <Popover.Content align="start" class="w-96">
@@ -171,7 +181,7 @@
   </div>
 
   <div class="mt-auto flex items-center justify-between gap-3 pt-1">
-    <!-- 左下：目录入口；与 `ProjectTypeCard` 位置语义一致。 -->
+    <!-- 左下：目录入口 + 编辑；与 `ProjectTypeCard` 位置语义一致。 -->
     <div class="flex min-w-0 items-center gap-1">
       <Button
         variant="ghost"
@@ -182,6 +192,23 @@
         onclick={() => onOpenDirectory?.()}
       >
         <IconFolderOpen size={16} stroke={1.5} />
+      </Button>
+
+      <Button
+        variant="ghost"
+        size="icon"
+        class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:text-foreground"
+        disabled={inactive}
+        aria-busy={editing}
+        aria-label={editing ? `正在保存 ${title}` : `编辑 ${title}`}
+        title="编辑"
+        onclick={() => onEdit?.()}
+      >
+        {#if editing}
+          <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+        {:else}
+          <IconPencil size={16} stroke={1.5} />
+        {/if}
       </Button>
     </div>
 
