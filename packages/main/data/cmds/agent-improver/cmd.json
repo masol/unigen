@@ -2,6 +2,6 @@
     "id": "agent-improver",
     "label": "/agent-improver",
     "icon": "IconTrendingUp",
-    "desc": "改进当前团队手册，保存并热加载，使用前注意自行备份。\n\n支持改进外援，使用如下参数：\n\t--target-helper=目标外援名\t使用此参数将改进目标设置为指定外援，例如/agent-improver --target-helper=agent-improver ...\n\t--nofullhist\t\t\t\t\t\t\t\t禁用模板中的全量历史，当目标为外援时，打开此项。\n\t--nohist\t\t\t\t\t\t\t\t\t禁用模板中的历史变量，当目标为外援时，打开此项。\n\n示例： /agent-improver 自然语言描述的改进要求--可以是动作或目标。",
+    "desc": "改进当前团队手册，保存并热加载，使用前注意自行备份。\n\n支持改进外援，使用如下参数：\n\t--target-helper=目标外援名\t使用此参数将改进目标设置为指定外援，例如/agent-improver --target-helper=agent-improver ...\n\t--nofullhist\t\t\t\t\t\t\t\t禁用模板中的全量历史，当目标为外援时，打开此项。\n\t--nohist\t\t\t\t\t\t\t\t\t禁用模板中的历史变量，当目标为外援时，打开此项。\n\n示例： /agent-improver 自然语言描述的要求--可以是问题或目标描述，但动作描述,会让团队更快更准的成型。",
     "dev": false
 }
