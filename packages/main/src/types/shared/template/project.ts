@@ -56,7 +56,7 @@ export const projectActivityDataSchema = z.object({
      * 若依赖全部就绪且作者未写静态说明，则本字段为空，不弹任何对话框。
      */
     status: z.string().optional(),
-    /// 在状态栏右侧的简短显示--通常用于指示此项目模板--可以与entry中的name相同。
+    /// 在状态栏右侧的简短显示--通常用于指示此团队模板--可以与entry中的name相同。
     statusText: z.string(),
     // 欢迎字符串。如果无内容，检查类型目录下welcome.md，如果存在，则返回其内容。否则退化为原始的固定字符串。
     welcome: z.string().optional(),

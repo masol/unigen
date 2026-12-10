@@ -25,7 +25,7 @@ export interface ResolvedPackageMeta {
 /**
  * 读取 pac/index.md front-matter。
  *
- * - pac/index.md 必须存在，它是项目模板的入口；
+ * - pac/index.md 必须存在，它是团队模板的入口；
  * - name / description 允许为空，由上层回落到默认值。
  */
 export async function readPacIndexMeta(
@@ -49,7 +49,7 @@ export async function readPacIndexMeta(
 }
 
 /**
- * 写入安装项目模板所需的 type.json / entry.json。
+ * 写入安装团队模板所需的 type.json / entry.json。
  *
  * 每次安装使用调用方传入的随机 packageId，不做任何已有 id 复用。
  */

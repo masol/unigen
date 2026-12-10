@@ -446,7 +446,7 @@ export function formatRequirementIssues(
     if (hasError) {
         lines.push("");
         lines.push(
-            "> 若暂时无法补齐上述依赖，可修改项目内的「AI 办事流程」，绕开相关需求。",
+            "> 若暂时无法补齐上述依赖，可修改项目内对应岗位的「说明书」，绕开相关需求。",
         );
     }
 

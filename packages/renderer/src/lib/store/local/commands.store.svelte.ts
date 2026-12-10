@@ -325,11 +325,12 @@ class CommandsStore {
      * 文件选择框由主进程弹出；安装成功后会强制重新扫描全局命令并刷新 store。
      * 用户取消时主进程返回 false，不触发刷新。
      */
-    async installFromZip(): Promise<void> {
+    async installFromZip(): Promise<boolean> {
         const ok = await safeApi().agent.installCmdFromZip();
         if (ok) {
             await this.refresh();
         }
+        return !!ok
     }
 
     /**

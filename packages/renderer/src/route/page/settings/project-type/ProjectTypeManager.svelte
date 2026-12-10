@@ -47,8 +47,8 @@
 
   const placeholder = $derived(
     activeTab === "installed"
-      ? "搜索已安装的项目模板(支持拼音)…"
-      : "搜索在线项目模板…",
+      ? "搜索团队模板(支持拼音)…"
+      : "搜索在线团队模板…",
   );
 
   /**
@@ -72,11 +72,11 @@
       if (result.canceled) return;
 
       if (result.shadowedBuiltin) {
-        toast.warning(`已安装「${result.type.name}」，但覆盖了内置项目模板`, {
+        toast.warning(`已安装「${result.type.name}」，但覆盖了内置团队模板`, {
           description: "内置版本已暂时不可见；卸载该自定义版本后将恢复。",
         });
       } else {
-        toast.success(`已安装项目模板「${result.type.name}」`);
+        toast.success(`已安装团队模板「${result.type.name}」`);
       }
 
       refreshKey += 1;
@@ -101,15 +101,15 @@
         </span>
         <div class="min-w-0">
           <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-            项目模板
+            团队模板
           </h1>
           <p class="mt-1 text-xs text-muted-foreground">
-            在这里管理项目模板：每个模板都是一套现成办事流程。选一个照着走，卡住就叫<a
+            有项目？那就选个团队模板，组建AI团队：岗位、流程都是现成的，随时能调；想改、不会、拿不准，呼叫<a
               href="#/settings/commands"
               class="font-medium text-primary underline underline-offset-4 transition-colors hover:text-primary/80"
             >
               外援
-            </a>。
+            </a>搭把手。
           </p>
         </div>
       </div>
@@ -151,12 +151,12 @@
               value={scope}
               onValueChange={handleScopeChange}
               class="shrink-0 self-start rounded-xl lg:self-auto"
-              aria-label="按项目模板来源筛选"
+              aria-label="按团队模板来源筛选"
             >
               <ToggleGroup.Item
                 value="all"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="全部项目模板"
+                aria-label="全部团队模板"
               >
                 <IconLayoutGrid size={16} stroke={1.5} />
                 <span>全部</span>
@@ -164,7 +164,7 @@
               <ToggleGroup.Item
                 value="builtin"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅内置项目模板"
+                aria-label="仅内置团队模板"
                 title="内置：随应用提供"
               >
                 <IconBox size={16} stroke={1.5} />
@@ -173,7 +173,7 @@
               <ToggleGroup.Item
                 value="user"
                 class="gap-1.5 rounded-lg px-3 text-xs"
-                aria-label="仅我的项目模板"
+                aria-label="仅我的团队模板"
                 title="我的：由你安装"
               >
                 <IconUser size={16} stroke={1.5} />

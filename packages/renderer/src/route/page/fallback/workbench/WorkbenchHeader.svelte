@@ -104,13 +104,13 @@
 
 <header class="shrink-0 border-b border-border/50 bg-card/50 backdrop-blur-sm">
   <div class="flex items-center justify-between gap-4 px-4 py-3 sm:px-6">
-    <!-- 左：图标（点击编辑项目模板）+ 任务名 + 详情 -->
+    <!-- 左：图标（点击编辑团队模板）+ 任务名 + 详情 -->
     <div class="flex min-w-0 items-center gap-3">
       <button
         type="button"
         onclick={openProjectTypeEditor}
-        title="编辑项目模板"
-        aria-label="编辑项目模板"
+        title="编辑团队信息"
+        aria-label="编辑团队信息"
         class="group relative flex size-9 shrink-0 items-center justify-center rounded-xl border border-border/50 bg-background transition-colors duration-200 hover:border-primary/40 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <RuntimeIcon

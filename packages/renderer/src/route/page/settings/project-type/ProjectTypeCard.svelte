@@ -69,7 +69,7 @@
           class="group/icon flex size-12 shrink-0 items-center justify-center rounded-xl outline-hidden transition-all duration-150 {isBuiltin
             ? 'bg-primary/10 text-primary hover:bg-primary/20'
             : 'bg-muted text-muted-foreground hover:bg-muted/80'} focus-visible:ring-2 focus-visible:ring-primary/40"
-          aria-label="查看项目模板「{type.name}」详情"
+          aria-label="查看团队模板「{type.name}」详情"
         >
           <RuntimeIcon name={type.icon} size={24} />
         </Popover.Trigger>

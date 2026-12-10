@@ -7,10 +7,10 @@ import type { clientProjectType } from "@app/main/types";
  */
 export type { clientProjectType };
 
-/** 项目模板列表的来源筛选（与技能页 SkillScope 语义一致）。 */
+/** 团队模板列表的来源筛选（与技能页 SkillScope 语义一致）。 */
 export type ScopeFilter = "all" | "builtin" | "user";
 
-/** 在线项目模板：在本地字段基础上带安装态与统计信息。 */
+/** 在线团队模板：在本地字段基础上带安装态与统计信息。 */
 export type RemoteProjectType = clientProjectType & {
     installed: boolean;
     downloads?: number;

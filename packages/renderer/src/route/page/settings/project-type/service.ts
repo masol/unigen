@@ -10,7 +10,7 @@ import type {
 import type { clientProjectType, RemoteProjectType } from './types';
 
 
-/** 读取本机已安装的项目模板(main 进程扫描插件目录)。 */
+/** 读取本机已安装的团队模板(main 进程扫描插件目录)。 */
 export async function fetchInstalledProjectTypes(
     bForce?: boolean,
 ): Promise<clientProjectType[]> {
@@ -18,7 +18,7 @@ export async function fetchInstalledProjectTypes(
     return (result ?? []) as clientProjectType[];
 }
 
-/** 弹出文件选择框，选择项目模板 zip。取消或失败时返回 null。 */
+/** 弹出文件选择框，选择团队模板 zip。取消或失败时返回 null。 */
 export async function pickProjectTypeZip(): Promise<string | null> {
     try {
         const paths = await safeApi().system.openFile({
@@ -32,11 +32,11 @@ export async function pickProjectTypeZip(): Promise<string | null> {
 }
 
 /**
- * 安装指定 zip 项目模板。
+ * 安装指定 zip 团队模板。
  *
  * main 进程会在同名冲突或覆盖内置版本时通过 UI_clarify 询问；
  * 返回结果中的 `shadowedBuiltin` 为 true 时，UI 应使用 warning 提示
- * “已覆盖内置项目模板，卸载自定义版本后可恢复”。
+ * “已覆盖内置团队模板，卸载自定义版本后可恢复”。
  */
 export async function installProjectTypeFromZip(
     zipPath: string,
@@ -46,9 +46,9 @@ export async function installProjectTypeFromZip(
 }
 
 /**
- * 卸载指定项目模板。
+ * 卸载指定团队模板。
  *
- * 返回**删除后重新可见**的项目模板（通常是被 kcPath 版本遮蔽的 resourcePath
+ * 返回**删除后重新可见**的团队模板（通常是被 kcPath 版本遮蔽的 resourcePath
  * 内置版本）；调用方应把返回值补回当前列表。
  */
 export async function uninstallProjectType(
@@ -58,7 +58,7 @@ export async function uninstallProjectType(
 }
 
 /**
- * 导出（写入）本机已安装的项目模板为 zip。
+ * 导出（写入）本机已安装的团队模板为 zip。
  *
  * 保存位置由主进程 `dialog.showSaveDialog` 决定（Electron 中没有可用的
  * `<input type="file">` save dialog，`webUtils.getPathForFile` 只能读）。
@@ -91,5 +91,5 @@ export async function openInstallDirectory(): Promise<void> {
 export async function searchRemoteProjectTypes(
     _query: string,
 ): Promise<RemoteProjectType[]> {
-    throw new FeatureNotSupportedError('在线项目模板即将上线');
+    throw new FeatureNotSupportedError('在线团队模板即将上线');
 }

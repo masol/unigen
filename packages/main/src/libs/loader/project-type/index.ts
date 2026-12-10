@@ -121,7 +121,7 @@ async function removeProjectTypeDir(id: string, dir: string): Promise<void> {
 }
 
 /**
- * 安装项目模板。
+ * 安装团队模板。
  *
  * - 从 zip 中提取 entry.json 所在目录，剥离该前缀后解压到 kcPath/<id>；
  * - 保留 id（如 `blank`）直接拒绝，不允许通过 zip 覆盖；
@@ -231,7 +231,7 @@ export async function installProjectType(
 }
 
 /**
- * 导出已安装的项目模板为 zip。
+ * 导出已安装的团队模板为 zip。
  *
  * - 优先使用 kcPath 下的可写版本；
  * - 不存在时回退到 resourcePath 下的内置版本；
@@ -256,7 +256,7 @@ export async function exportProjectType(
         (await findProjectTypeDirById(knowledgeCenter.resourcePath, safeId));
 
     if (!sourceDir) {
-        throwUnprocessable(`项目模板不存在: ${safeId}`);
+        throwUnprocessable(`团队模板不存在: ${safeId}`);
     }
 
     const tempOutputPath = `${zipPath}.${randomUUID()}.tmp.zip`;
@@ -276,7 +276,7 @@ export async function exportProjectType(
 }
 
 /**
- * 读取 resourcePath 下同 id 的项目模板（若存在）。
+ * 读取 resourcePath 下同 id 的团队模板（若存在）。
  *
  * 用于卸载后告知客户端“内置版本重新可见”，客户端据此把该类型补回列表。
  */
@@ -296,7 +296,7 @@ async function readResourceProjectTypeOrEmpty(
 }
 
 /**
- * 卸载项目模板。
+ * 卸载团队模板。
  *
  * - kcPath 下存在目标路径时直接删除；
  * - 删除 kcPath 版本后，如果 resourcePath 下存在同 id，则返回该内置版本，
@@ -326,9 +326,9 @@ export async function uninstallProjectType(
 
     if (!app.isPackaged) {
         Logger.debug(
-            `[ProjectType] 开发环境忽略卸载内置项目模板请求: ${safeId}`,
+            `[ProjectType] 开发环境忽略卸载内置团队模板请求: ${safeId}`,
         );
-        throwUnprocessable(`开发环境不允许卸载内置项目模板: ${safeId}`);
+        throwUnprocessable(`开发环境不允许卸载内置团队模板: ${safeId}`);
     }
 
     const resourceDir = await findProjectTypeDirById(
@@ -336,7 +336,7 @@ export async function uninstallProjectType(
         safeId,
     );
     if (!resourceDir) {
-        throwUnprocessable(`项目模板不存在: ${safeId}`);
+        throwUnprocessable(`团队模板不存在: ${safeId}`);
     }
 
     await removeProjectTypeDir(safeId, resourceDir);

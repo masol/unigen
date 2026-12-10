@@ -52,20 +52,20 @@
 
   const emptyTitle = $derived.by(() => {
     if (trimmed) {
-      if (scope === "builtin") return "没有匹配的内置项目模板";
-      if (scope === "user") return "没有匹配的我的项目模板";
-      return "没有匹配的项目模板";
+      if (scope === "builtin") return "没有匹配的内置团队模板";
+      if (scope === "user") return "没有匹配的我的团队模板";
+      return "没有匹配的团队模板";
     }
-    if (scope === "builtin") return "暂无内置项目模板";
-    if (scope === "user") return "还没有添加我的项目模板";
-    return "尚未安装任何项目模板";
+    if (scope === "builtin") return "暂无内置团队模板";
+    if (scope === "user") return "还没有添加我的团队模板";
+    return "尚未安装任何团队模板";
   });
 
   const emptyDescription = $derived.by(() => {
     if (trimmed) return "换个关键词试试。";
-    if (scope === "builtin") return "内置项目模板随应用提供。";
+    if (scope === "builtin") return "内置团队模板随应用提供。";
     if (scope === "user")
-      return "把项目模板 zip 放入插件目录，或点击上方「安装项目模板」导入。";
+      return "把团队模板 zip 放入插件目录，或点击上方「安装团队模板」导入。";
     return "在「在线获取」中浏览安装，或把插件放入插件目录后点击刷新。";
   });
 
@@ -83,7 +83,7 @@
   async function handleUninstall(target: clientProjectType) {
     const isBuiltin = target.system === true;
     const confirmed = await confirmStore.request({
-      title: "卸载项目模板？",
+      title: "卸载团队模板？",
       message: isBuiltin
         ? `将从本机移除内置类型「${target.name}」——它由应用提供，删除后可通过重新安装应用或从在线获取恢复。已用该类型创建的项目不受影响。`
         : `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
@@ -106,7 +106,7 @@
 
         const restoredLabel = restored.map((type) => type.name).join("、");
         toast.warning(`已卸载「${target.name}」的自定义版本`, {
-          description: `内置项目模板「${restoredLabel}」已恢复显示。`,
+          description: `内置团队模板「${restoredLabel}」已恢复显示。`,
         });
       } else {
         toast.success(`已卸载「${target.name}」`);
@@ -167,7 +167,7 @@
     class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"
   >
     <p class="text-xs text-muted-foreground">
-      {#if isLoading}加载中…{:else}共 {filtered.length} 个项目模板{/if}
+      {#if isLoading}加载中…{:else}共 {filtered.length} 个团队模板{/if}
     </p>
     <div class="flex items-center gap-2">
       <Button

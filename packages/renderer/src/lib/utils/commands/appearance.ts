@@ -73,7 +73,7 @@ export const AppearanceBuildin = [
     },
     {
         id: 'appearance.showPacEditor',
-        label: '切换办事流程面板',
+        label: '切换团队管理面板',
         category: 'Appearance',
         handler: () => {
             toggleActivity("pac-editor")

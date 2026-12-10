@@ -147,9 +147,9 @@
       <IconFileText class="size-6 text-muted-foreground" stroke={1.5} />
     </div>
     <div class="space-y-1.5">
-      <p class="text-sm font-medium text-foreground">无办事流程</p>
+      <p class="text-sm font-medium text-foreground">无岗位</p>
       <p class="text-xs text-muted-foreground">
-        立即创建一个 index.md 开始
+        立即创建一个岗位
       </p>
     </div>
     <Button

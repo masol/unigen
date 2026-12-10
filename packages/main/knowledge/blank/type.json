@@ -1,8 +1,8 @@
 {
     "icon": "IconSquarePlus",
-    "statusText": "直通任务",
+    "statusText": "空白团队",
     "header": {
-        "title": "直通任务",
-        "detail": "不附加任意提示词，请求直通给大模型。"
+        "title": "空白团队",
+        "detail": "无预置岗位，从零搭自己的团队。"
     }
 }

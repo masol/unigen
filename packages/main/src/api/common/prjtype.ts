@@ -32,12 +32,12 @@ const installInputSchema = z.object({
 });
 
 const uninstallInputSchema = z.object({
-    id: z.string().min(1, '项目模板 id 不能为空'),
+    id: z.string().min(1, '团队模板 id 不能为空'),
 });
 
 const exportZipInputSchema = z.object({
-    id: z.string().min(1, '项目模板 id 不能为空'),
-    name: z.string(), // 项目模板的可读名称。 
+    id: z.string().min(1, '团队模板 id 不能为空'),
+    name: z.string(), // 团队模板的可读名称。 
 });
 
 const install = os
@@ -56,7 +56,7 @@ const uninstall = os
     });
 
 /**
- * 把本机已安装的项目模板 **导出**（写入）为用户指定的 zip。
+ * 把本机已安装的团队模板 **导出**（写入）为用户指定的 zip。
  *
  * 保存路径由主进程 `showSaveDialog` 决定（Electron 中 `<input type="file">`
  * 无法实现 save dialog，`webUtils.getPathForFile` 也只能读、不能写）。默认位置
@@ -74,8 +74,8 @@ const exportZip = os
             ctx,
             (parent) =>
                 dialog.showSaveDialog(parent, {
-                    title: `导出项目模板“${truncate(input.name, 9)}”`,
-                    message: `导出项目模板:${input.name}`,
+                    title: `导出团队模板“${truncate(input.name, 9)}”`,
+                    message: `导出团队模板:${input.name}`,
                     defaultPath,
                     filters: [{ name: 'Zip', extensions: ['zip'] }],
                     properties: [
@@ -94,7 +94,7 @@ const exportZip = os
         return { success: true, canceled: false, filePath };
     });
 
-// 获取系统当前安装的所有项目模板。
+// 获取系统当前安装的所有团队模板。
 const list = os
     .input(z.boolean().optional())
     .output(z.array(clientProjectTypeSchema))
@@ -130,7 +130,7 @@ const updateProjectMeta = os
         return await updateProjectTypeMeta(ctx.project, input);
     });
 
-// 将当前项目 meta 发布为全局项目模板。
+// 将当前项目 meta 发布为全局团队模板。
 const publishProjectMeta = os
     .input(z.void())
     .output(publishProjectTypeResultSchema)

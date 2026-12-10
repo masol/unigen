@@ -5,7 +5,7 @@ import { projectActivityDataSchema } from './project.js';
 import { projectRequirementSchema } from './requirement.js';
 
 /**
- * 项目模板元信息。
+ * 团队模板元信息。
  *
  * - `entry`：由项目级 `meta/type.txt` + `meta/type.json` 动态合成的 ProjectType；
  * - `type`：项目级 `meta/type.json` 的完整内容。
@@ -18,7 +18,7 @@ export const projectTypeMetaSchema = z.object({
 export type ProjectTypeMeta = z.infer<typeof projectTypeMetaSchema>;
 
 /**
- * 编辑项目模板元信息的输入。
+ * 编辑团队模板元信息的输入。
  *
  * - `id` 保存到 `meta/type.txt`；
  * - `name` / `description` 同步到 `type.json.header.title` / `header.detail`；
@@ -26,10 +26,10 @@ export type ProjectTypeMeta = z.infer<typeof projectTypeMetaSchema>;
  * - `requirements` 不参与 UI 编辑，原样保留；若显式传入则覆盖。
  */
 export const updateProjectTypeMetaInputSchema = z.object({
-    id: z.string().min(1, '项目模板 id 不能为空'),
-    name: z.string().min(1, '项目模板名称不能为空'),
+    id: z.string().min(1, '团队模板 id 不能为空'),
+    name: z.string().min(1, '团队模板名称不能为空'),
     description: z.string(),
-    icon: z.string().min(1, '项目模板图标不能为空'),
+    icon: z.string().min(1, '团队模板图标不能为空'),
     requirements: z.array(projectRequirementSchema).optional(),
 });
 
@@ -38,7 +38,7 @@ export type UpdateProjectTypeMetaInput = z.infer<
 >;
 
 /**
- * 项目模板安装 / 发布的结果。
+ * 团队模板安装 / 发布的结果。
  *
  * 用户取消时 `canceled: true` 且无 `type`；成功时 `canceled: false` 并返回操作后的类型。
  *
@@ -66,9 +66,9 @@ export type InstallProjectTypeResult = ProjectTypeMutationResult;
 export type PublishProjectTypeResult = ProjectTypeMutationResult;
 
 /**
- * 卸载项目模板的结果。
+ * 卸载团队模板的结果。
  *
- * 语义：返回**删除后重新可见**的项目模板。
+ * 语义：返回**删除后重新可见**的团队模板。
  *
  * - 删除的是 kcPath 下的用户安装版本且 resourcePath 无同 id ⇒ 空数组；
  * - 删除的是 kcPath 下的用户安装版本且 resourcePath 有同 id ⇒ 返回内置版本，
@@ -85,7 +85,7 @@ export type UninstallProjectTypeResult = z.infer<
 >;
 
 /**
- * 导出项目模板为 zip 的结果。
+ * 导出团队模板为 zip 的结果。
  *
  * - 用户在系统 **保存** 对话框中取消 ⇒ `{ success: false, canceled: true }`；
  * - 保存并压缩成功 ⇒ `{ success: true, canceled: false, filePath }`；

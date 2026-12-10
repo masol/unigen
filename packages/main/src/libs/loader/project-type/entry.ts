@@ -63,9 +63,9 @@ export async function writeProjectTypeEntryDocument(
 }
 
 /**
- * 将 entry.json 的基础元数据补全为客户端使用的项目模板。
+ * 将 entry.json 的基础元数据补全为客户端使用的团队模板。
  *
- * path 为项目模板实际所在目录；system 由调用方按路径来源传入：
+ * path 为团队模板实际所在目录；system 由调用方按路径来源传入：
  * kcPath 下为用户安装版本（false），resourcePath 下为内置版本（true）。
  */
 export function toClientProjectType(

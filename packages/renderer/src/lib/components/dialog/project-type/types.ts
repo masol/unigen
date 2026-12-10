@@ -7,14 +7,14 @@ export const BLANK_PROJECT_TYPE_ID = 'blank';
 /** 工作流工坊类型定义（本地内置，不依赖服务器返回） */
 export const BLANK_PROJECT_TYPE: ProjectType = {
     id: BLANK_PROJECT_TYPE_ID,
-    name: '直通对话',
-    description: '无默认工具、技能及知识库，对话透传给模型。',
+    name: '空白团队',
+    description: '无预置岗位，从零搭自己的团队。',
     icon: 'IconSquarePlus',
 };
 
 /** 「新建项目」对话框的返回值 */
 export interface CreateProjectResult {
-    /** 用户最终选中的项目模板 id */
+    /** 用户最终选中的团队模板 id */
     typeId: string;
     /** 用户填写的项目名称（已 trim，非空） */
     name: string;

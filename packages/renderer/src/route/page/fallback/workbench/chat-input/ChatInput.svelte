@@ -78,7 +78,7 @@
   let deleting = $derived(messageStore.isDeleting);
   let disabled = $derived(sending || reloading || deleting);
   let slashDisabled = $derived(disabled || !hasCommands);
-  let slashTitle = $derived(!hasCommands ? "当前项目模板未提供外援" : "外援");
+  let slashTitle = $derived(!hasCommands ? "当前团队未提供外援" : "外援");
   let canSend = $derived(hasContent && !disabled);
 
   /**

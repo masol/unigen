@@ -1,6 +1,6 @@
 // packages/main/src/types/shared/template/requirement.ts
 //
-// 项目模板（`type.json`）的「依赖需求」声明与检查结果协议。
+// 团队模板（`type.json`）的「依赖需求」声明与检查结果协议。
 //
 // 设计边界：
 //   - 本文件只描述**协议**（作者怎么声明需求、系统回报什么结果），

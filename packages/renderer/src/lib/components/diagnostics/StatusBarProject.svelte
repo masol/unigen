@@ -10,9 +10,9 @@
     path: string;
     /** 已截断的展示路径（如 …/foo/bar） */
     displayPath: string;
-    /** 项目模板图标名（来自 RuntimeIcon） */
+    /** 团队模板图标名（来自 RuntimeIcon） */
     activityIcon?: string;
-    /** 项目模板描述文本 */
+    /** 团队模板描述文本 */
     activityStatusText?: string;
     /** 应用版本号；与无项目态左侧保持一致 */
     appVersion: string;

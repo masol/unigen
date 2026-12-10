@@ -88,7 +88,7 @@
         const shouldSave = await confirmStore.request({
           title: "保存后刷新？",
           message:
-            "当前指南未保存。选择“继续”将先保存，再让 AI 加载最新办事流程；选择“取消”则不会刷新。",
+            "有【岗位说明书】未保存。选择“继续”将先保存，再加载最新团队手册；选择“取消”则不会刷新。",
           confirmLabel: "继续",
           variant: "question",
         });

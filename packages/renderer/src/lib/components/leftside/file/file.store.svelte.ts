@@ -240,10 +240,10 @@ class FileStore {
         try {
             const tree = await reCompile();
             if (!tree) {
-                this.#error = '为AI加载办事流程失败';
+                this.#error = '加载团队手册失败';
                 return false;
             }
-            toast.success("AI已加载最新办事流程")
+            toast.success("已加载最新团队手册")
             this.#tree = tree;
             log.info('[FileStore] reCompile');
             return true;

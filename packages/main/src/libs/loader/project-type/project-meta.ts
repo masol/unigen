@@ -63,7 +63,7 @@ async function readProjectActivityDataAt(
     return parseProjectActivityData(raw, filePath);
 }
 
-/** 从 meta/type.txt 读取项目模板 id（纯文本，单值）。 */
+/** 从 meta/type.txt 读取团队模板 id（纯文本，单值）。 */
 async function readProjectTypeId(prj: IProjectContext): Promise<string> {
     const filePath = prj.getPath([MetaDirname, TYPE_TXT]);
 
@@ -160,10 +160,10 @@ export async function updateProjectTypeMeta(
     const icon = input.icon.trim();
 
     if (!name) {
-        throw new Error('项目模板名称不能为空');
+        throw new Error('团队模板名称不能为空');
     }
     if (!icon) {
-        throw new Error('项目模板图标不能为空');
+        throw new Error('团队模板图标不能为空');
     }
 
     const existing = await readOptionalProjectActivityData(prj);
@@ -222,13 +222,13 @@ export async function updateProjectTypeMeta(
 }
 
 /**
- * 将当前项目 meta 发布为全局项目模板。
+ * 将当前项目 meta 发布为全局团队模板。
  *
  * 按约定：
  * - 项目侧没有 entry.json，发布时基于 meta/type.txt + meta/type.json 动态生成；
  * - 发布目标目录为 kcPath/<id>；
  * - 仅落盘动态生成的 entry.json、校验后的 type.json、以及 meta/pac/（若存在）；
- *   其它项目级文件忽略，避免把非项目模板资产带入 kc；
+ *   其它项目级文件忽略，避免把非团队模板资产带入 kc；
  * - 若 kcPath 或 resourcePath 下已存在同 id，则通过 UI_clarify(confirm) 询问是否覆盖；
  *   覆盖内置版本时明确提示“卸载自定义版本后可恢复”；
  *   写入始终只写 kcPath，不修改 resourcePath。

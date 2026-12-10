@@ -188,7 +188,7 @@
 
 <div class="flex flex-col gap-5">
   <div class="flex items-start justify-between gap-4">
-    <h2 class="text-lg font-medium text-foreground">编辑项目模板</h2>
+    <h2 class="text-lg font-medium text-foreground">编辑团队信息</h2>
     <Button
       variant="ghost"
       size="icon"
@@ -257,7 +257,7 @@
           <Input
             id="project-type-name"
             bind:value={form.name}
-            placeholder="项目模板名称"
+            placeholder="团队模板名称"
             class="h-12 rounded-xl border-border/50 text-sm"
           />
         </div>
@@ -318,7 +318,7 @@
         class="gap-1.5 rounded-xl"
         onclick={handlePublish}
         disabled={loading || busy || !original}
-        title="发布到全局类型库"
+        title="发布到团队模板库"
       >
         <IconUpload size={16} stroke={1.5} />
         发布
