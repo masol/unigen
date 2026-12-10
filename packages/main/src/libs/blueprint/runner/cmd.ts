@@ -11,6 +11,7 @@ import type { IRunnerContext } from '$types/blueprint/context.js';
 import { SpanStatusCode } from '@opentelemetry/api';
 import Logger from 'electron-log/main.js';
 import { getErrorMessage } from 'radashi';
+import { HistoryService } from "../services/history/service.js";
 import { TargetCmdService } from "../services/target-cmd/index.js";
 import { BaseRunner, withSpan } from './base.js';
 import { runCmd as doAIGC } from './commands/aigc/index.js';
@@ -174,6 +175,16 @@ export class CmdRunner extends BaseRunner {
                 // Logger.error(msg);
                 throwUnprocessable(msg);
             }
+        }
+
+        const nohist = !!ctx.cmd.args?.["nohist"];
+        const nofullhist = !!ctx.cmd.args?.["nofullhist"];
+        if (nohist || nofullhist) {
+            const srv = new HistoryService({
+                nohist,
+                nofullhist
+            })
+            ctx.services.register(srv);
         }
     }
 
