@@ -3,7 +3,7 @@ import { makePatches, stringifyPatches } from "@sanity/diff-match-patch";
 import { promises as fs } from "node:fs";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath } from "../path-utils.js";
+import { resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 const sourceSchema = z.discriminatedUnion("type", [
     z.object({
@@ -33,8 +33,8 @@ export type DiffOutput = z.infer<typeof outputSchema>;
 
 async function resolveSource(src: z.infer<typeof sourceSchema>): Promise<string> {
     if (src.type === "text") return src.text;
-    const abs = resolveReadPath(src.path);
-    return fs.readFile(abs, "utf8");
+    const { effectiveAbsolutePath } = resolveReadPathVfs(src.path);
+    return fs.readFile(effectiveAbsolutePath, "utf8");
 }
 
 export const diffTool: ToolDefinition<DiffInput, DiffOutput> = {

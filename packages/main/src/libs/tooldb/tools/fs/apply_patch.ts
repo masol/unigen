@@ -6,10 +6,7 @@ import {
 import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import {
-    toPreferredPath
-} from "../path-utils.js";
-import { resolveWritePathWithPermission } from "../permit-util.js";
+import { resolveWritePathVfs } from "./target-cmd-vfs.js";
 
 const inputSchema = z.object({
     path: z
@@ -55,8 +52,8 @@ export const applyPatchTool: ToolDefinition<ApplyPatchInput, ApplyPatchOutput> =
     inputSchema,
     outputSchema,
     execute: async ({ path, patch, allow_partial }) => {
-
-        const absPath = await resolveWritePathWithPermission(path);
+        const resolved = await resolveWritePathVfs(path);
+        const absPath = resolved.effectiveAbsolutePath;
 
         const original = await readFile(absPath, "utf8");
 
@@ -88,8 +85,8 @@ export const applyPatchTool: ToolDefinition<ApplyPatchInput, ApplyPatchOutput> =
         }
 
         return {
-            path: toPreferredPath(absPath),
-            absolutePath: absPath,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             applied,
             total,
             fullyApplied: applied === total,

@@ -2,7 +2,7 @@
 import { lstat, readlink, realpath } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toPreferredPath } from "../path-utils.js";
+import { resolveReadPathVfs, virtualizePath } from "./target-cmd-vfs.js";
 
 const inputSchema = z.object({
     path: z
@@ -40,12 +40,14 @@ export const statTool: ToolDefinition<StatInput, StatOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path }) => {
-        const absPath = resolveReadPath(path);
+        const resolved = resolveReadPathVfs(path);
+        const absPath = resolved.effectiveAbsolutePath;
+
         const st = await lstat(absPath);
 
         let real: string | null;
         try {
-            real = await realpath(absPath);
+            real = virtualizePath(await realpath(absPath));
         } catch {
             real = null;
         }
@@ -69,8 +71,8 @@ export const statTool: ToolDefinition<StatInput, StatOutput> = {
                         : "other";
 
         return {
-            path: toPreferredPath(absPath),
-            absolutePath: absPath,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             type,
             size: st.size,
             mode: st.mode,

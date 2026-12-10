@@ -3,13 +3,9 @@ import { cp, lstat, mkdir, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import {
-    resolveProjectWritePath,
-    resolveReadPath,
-    toPreferredPath,
-    toProjectRelative,
-} from "../path-utils.js";
+import { toProjectRelative } from "../path-utils.js";
 import { requirePermission } from "../permit-util.js";
+import { resolveReadPathVfs, resolveWritePathVfs } from "./target-cmd-vfs.js";
 
 const inputSchema = z.object({
     source: z
@@ -74,20 +70,23 @@ export const copyTool: ToolDefinition<CopyInput, CopyOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ source, destination, overwrite, move }) => {
-        const src = resolveReadPath(source);
-        const dest = resolveProjectWritePath(destination, {
-            allowRoot: true,
-        });
+        const srcResolved = resolveReadPathVfs(source);
+        const destResolved = await resolveWritePathVfs(destination);
+
+        const src = srcResolved.effectiveAbsolutePath;
+        const dest = destResolved.effectiveAbsolutePath;
+        const displaySrc = srcResolved.displayAbsolutePath;
+        const displayDest = destResolved.displayAbsolutePath;
 
         const sourceStat = await lstat(src);
         const destExists = await pathExists(dest);
 
         if (src === dest) {
             return {
-                source: toPreferredPath(src),
-                sourceAbsolutePath: src,
-                destination: toPreferredPath(dest),
-                destinationAbsolutePath: dest,
+                source: srcResolved.displayPath,
+                sourceAbsolutePath: displaySrc,
+                destination: destResolved.displayPath,
+                destinationAbsolutePath: displayDest,
                 type: sourceStat.isDirectory()
                     ? "directory"
                     : sourceStat.isFile()
@@ -119,10 +118,16 @@ export const copyTool: ToolDefinition<CopyInput, CopyOutput> = {
         // move=true 会 rm(src)，因此当 src 位于项目目录外时，这实际是一次
         // “写入/删除项目外路径”的操作，必须先获得「全部权限」。
         // 纯拷贝（move=false）不修改源，不受此限制。
-        if (move && toProjectRelative(src) === null) {
+        //
+        // 注意：VFS 重定向后，displaySrc 可能仍在项目内，但 src 已被重定向到
+        // 项目外；因此这里同时检查 displaySrc 与 effective src。
+        if (
+            move &&
+            (toProjectRelative(displaySrc) === null || toProjectRelative(src) === null)
+        ) {
             const approved = await requirePermission(
                 "all",
-                `移动项目目录外的文件（会删除源）: ${src}`,
+                `移动项目目录外的文件（会删除源）: ${displaySrc}`,
                 {
                     title: "需要「全部权限」",
                     destructive: true,
@@ -163,10 +168,10 @@ export const copyTool: ToolDefinition<CopyInput, CopyOutput> = {
                         : "other";
 
         return {
-            source: toPreferredPath(src),
-            sourceAbsolutePath: src,
-            destination: toPreferredPath(dest),
-            destinationAbsolutePath: dest,
+            source: srcResolved.displayPath,
+            sourceAbsolutePath: displaySrc,
+            destination: destResolved.displayPath,
+            destinationAbsolutePath: displayDest,
             type,
             overwritten: destExists,
             moved: move,

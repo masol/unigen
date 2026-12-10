@@ -2,10 +2,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import {
-    toPreferredPath
-} from "../path-utils.js";
-import { resolveWritePathWithPermission } from "../permit-util.js";
+import { resolveWritePathVfs } from "./target-cmd-vfs.js";
 
 const replacementSchema = z.object({
     old_text: z
@@ -77,7 +74,8 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path, replacements }) => {
-        const absPath = await resolveWritePathWithPermission(path);
+        const resolved = await resolveWritePathVfs(path);
+        const absPath = resolved.effectiveAbsolutePath;
 
         const original = await readFile(absPath, "utf8");
 
@@ -147,8 +145,8 @@ export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
         await writeFile(absPath, content, "utf8");
 
         return {
-            path: toPreferredPath(absPath),
-            absolutePath: absPath,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             bytesBefore,
             bytesWritten,
             changes,

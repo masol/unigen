@@ -3,7 +3,7 @@ import { createReadStream, promises as fs } from "node:fs";
 import { createInterface } from "node:readline";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toPreferredPath } from "../path-utils.js";
+import { resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 const MAX_RANGE_LINES = 2000;
 
@@ -78,7 +78,8 @@ export const readFileRangeTool: ToolDefinition<
     inputSchema,
     outputSchema,
     execute: async ({ path, start_line, end_line, line_count }) => {
-        const absPath = resolveReadPath(path);
+        const resolved = resolveReadPathVfs(path);
+        const absPath = resolved.effectiveAbsolutePath;
 
         const stat = await fs.stat(absPath);
         if (!stat.isFile()) {
@@ -119,8 +120,8 @@ export const readFileRangeTool: ToolDefinition<
         const end = Math.max(start - 1, actualEnd);
 
         return {
-            path: toPreferredPath(absPath),
-            absolutePath: absPath,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             startLine: start,
             endLine: end,
             totalLines,

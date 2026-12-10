@@ -3,10 +3,7 @@ import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import {
-    toPreferredPath
-} from "../path-utils.js";
-import { resolveWritePathWithPermission } from "../permit-util.js";
+import { resolveWritePathVfs } from "./target-cmd-vfs.js";
 
 const encodingSchema = z
     .enum(["utf-8", "base64"])
@@ -43,7 +40,7 @@ const outputSchema = z.object({
     path: z
         .string()
         .describe("后续工具优先使用的路径：项目目录 内为相对路径。"),
-    absolutePath: z.string().describe("实际写入的绝对路径。"),
+    absolutePath: z.string().describe("展示给模型的绝对路径。"),
     bytesWritten: z.number().int().nonnegative().describe("本次写入/追加的字节数。"),
     mode: z.enum(["overwrite", "append"]),
     encoding: z.enum(["utf-8", "base64"]),
@@ -84,7 +81,9 @@ export const writeFileTool: ToolDefinition<
     inputSchema,
     outputSchema,
     execute: async ({ path, content, append, encoding }) => {
-        const absPath = await resolveWritePathWithPermission(path);
+        const resolved = await resolveWritePathVfs(path);
+        const absPath = resolved.effectiveAbsolutePath;
+
         const data =
             encoding === "base64"
                 ? decodeBase64(content)
@@ -99,8 +98,8 @@ export const writeFileTool: ToolDefinition<
         }
 
         return {
-            path: toPreferredPath(absPath),
-            absolutePath: absPath,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             bytesWritten: data.byteLength,
             mode: append ? "append" : "overwrite",
             encoding,

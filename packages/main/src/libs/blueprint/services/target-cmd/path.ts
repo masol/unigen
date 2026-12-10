@@ -4,7 +4,12 @@ import * as nodePath from 'node:path';
 /**
  * PAC 标记段：`meta/pac`。
  *
- * 同时兼容 POSIX 与 Windows 分隔符；仅匹配完整路径段，避免 `metadata/pac` 之类误判。
+ * 匹配的是 **AI 视角的路径**——`<projectRoot>/meta/pac/...`。命令目录内部
+ * 没有 `meta` 段（实际路径是 `<cmdPath>/pac/...`），因此这里只负责识别
+ * "这是一次 PAC 请求"，真正的映射在 `resolveTargetPath` 里完成。
+ *
+ * 同时兼容 POSIX 与 Windows 分隔符；仅匹配完整路径段，避免 `metadata/pac`
+ * 之类误判。
  */
 const PAC_MARKER_RE = /(^|[\\/])meta[\\/]pac(?=$|[\\/])/;
 
@@ -14,12 +19,17 @@ export function hasPacMarker(inputPath: string): boolean {
 }
 
 /**
- * 将路径中的 PAC 前缀替换为目标命令目录。
+ * 将 AI 视角的 `.../meta/pac/...` 路径重定向到目标命令目录。
  *
- * 示例（targetPath = `/commands/foo`）：
- * - `/old/meta/pac/index.md` -> `/commands/foo/meta/pac/index.md`
- * - `/commands/foo/meta/pac/index.md` -> 原样返回（避免递归）
- * - `/old/pac/index.md` -> 原样返回（不含完整 `meta/pac` 段）
+ * 映射口径：
+ *   - AI 视角：`<projectRoot>/meta/pac/...`；
+ *   - 命令内部：`<cmdPath>/pac/...`（**没有** `meta` 段）。
+ *
+ * 示例（targetPath = `/cmds/agent-improver`）：
+ * - `/proj/meta/pac/index.md` → `/cmds/agent-improver/pac/index.md`
+ * - `/proj/meta/pac`          → `/cmds/agent-improver/pac`
+ * - `/cmds/agent-improver/pac/index.md` → 原样返回（已位于命令目录下，幂等）
+ * - `/proj/src/main.ts`（不含完整 `meta/pac` 段）→ 原样返回
  */
 export function resolveTargetPath(inputPath: string, targetPath: string): string {
     if (!inputPath) return inputPath;
@@ -27,7 +37,8 @@ export function resolveTargetPath(inputPath: string, targetPath: string): string
     const normalizedInput = nodePath.normalize(inputPath);
     const normalizedTarget = nodePath.normalize(targetPath);
 
-    // 已经位于目标命令目录下时不再重定向，这是避免 readdir 无限递归的关键。
+    // 已经位于目标命令目录下时不再重定向——这是避免 readdir 无限递归的关键。
+    // 命中该分支的路径包括 `<cmdPath>/pac/...`，命令内部不含 `meta` 段。
     if (isPathInside(normalizedInput, normalizedTarget)) {
         return normalizedInput;
     }
@@ -37,11 +48,17 @@ export function resolveTargetPath(inputPath: string, targetPath: string): string
         return normalizedInput;
     }
 
-    // match[1] 是 `meta` 前面的分隔符（或空串）；保留 `meta/pac` 及其后缀。
+    // match[0] 形如 `/meta/pac` 或 `\meta\pac`；match[1] 是 meta 前的分隔符。
+    // suffixStart 指向 `meta/pac` 的起始字符（m）。
     const suffixStart = match.index + match[1].length;
-    const suffix = normalizedInput.slice(suffixStart);
+    const afterMarker = normalizedInput.slice(suffixStart); // "meta/pac[/...]"
 
-    return nodePath.join(normalizedTarget, suffix);
+    // 命令目录下没有 `meta` 目录，PAC 直接位于 `<cmdPath>/pac`。
+    // 剥离开头的 `meta/`，把剩下的 `pac[/...]` 拼到命令目录后，得到
+    // `<cmdPath>/pac[/...]` —— 与真实目录结构严格一致。
+    const pacRelative = afterMarker.replace(/^meta[\\/]/, "");
+
+    return nodePath.join(normalizedTarget, pacRelative);
 }
 
 /**

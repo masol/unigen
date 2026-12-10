@@ -6,7 +6,8 @@ import { createInterface } from "node:readline";
 import pMap from "p-map";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toPreferredPath } from "../path-utils.js";
+import { toPreferredPath } from "../path-utils.js";
+import { mapEffectiveChildPath, resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 const matchSchema = z.object({
     file: z.string().describe("项目目录 内显示相对 项目目录 的路径，项目目录 外显示绝对路径。"),
@@ -148,7 +149,9 @@ export const grepTool: ToolDefinition<GrepInput, GrepOutput> = {
         limit,
         maxLinesPerFile,
     }) => {
-        const baseAbs = resolveReadPath(path);
+        const base = resolveReadPathVfs(path);
+        const baseAbs = base.effectiveAbsolutePath;
+        const displayBaseAbs = base.displayAbsolutePath;
 
         const stat = await fs.stat(baseAbs);
         if (!stat.isDirectory()) {
@@ -193,23 +196,31 @@ export const grepTool: ToolDefinition<GrepInput, GrepOutput> = {
         const truncated = allMatches.length > limit;
         const selected = allMatches.slice(0, limit);
 
-        const uniqueFiles = new Set(selected.map((m) => m.absolutePath));
+        const matches = selected.map((m) => {
+            const displayAbs = mapEffectiveChildPath(
+                m.absolutePath,
+                baseAbs,
+                displayBaseAbs,
+            );
 
-        const matches = selected.map((m) => ({
-            file: toPreferredPath(m.absolutePath),
-            absolutePath: m.absolutePath,
-            lineNumber: m.lineNumber,
-            column: m.column,
-            text: m.text,
-            match: m.match,
-        }));
+            return {
+                file: toPreferredPath(displayAbs),
+                absolutePath: displayAbs,
+                lineNumber: m.lineNumber,
+                column: m.column,
+                text: m.text,
+                match: m.match,
+            };
+        });
+
+        const matchedFiles = new Set(matches.map((m) => m.absolutePath)).size;
 
         return {
-            path: toPreferredPath(baseAbs),
-            absolutePath: baseAbs,
+            path: toPreferredPath(displayBaseAbs),
+            absolutePath: displayBaseAbs,
             pattern,
             flags,
-            matchedFiles: uniqueFiles.size,
+            matchedFiles,
             matches,
             truncated,
         };

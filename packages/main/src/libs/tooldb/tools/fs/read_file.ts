@@ -7,7 +7,8 @@ import { promises as fs } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toProjectRelative } from "../path-utils.js";
+import { toProjectRelative } from "../path-utils.js";
+import { resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 /** 内联给模型的单文件体积上限。超过只返回文本说明，避免撑爆请求体/上下文。 */
 const MAX_INLINE_BYTES = 20 * 1024 * 1024;
@@ -54,7 +55,11 @@ const inputSchema = z.object({
 const outputSchema = z.discriminatedUnion("kind", [
     z.object({
         kind: z.literal("text"),
-        path: z.string().describe("实际读取的绝对路径。"),
+        path: z.string().describe("展示给模型的绝对路径。"),
+        effectivePath: z
+            .string()
+            .optional()
+            .describe("内部实际读取路径；供工具实现使用，不应展示给模型。"),
         relativePath: z
             .string()
             .optional()
@@ -66,7 +71,11 @@ const outputSchema = z.discriminatedUnion("kind", [
     }),
     z.object({
         kind: z.literal("media"),
-        path: z.string().describe("实际读取的绝对路径。"),
+        path: z.string().describe("展示给模型的绝对路径。"),
+        effectivePath: z
+            .string()
+            .optional()
+            .describe("内部实际读取路径；供工具实现使用，不应展示给模型。"),
         relativePath: z
             .string()
             .optional()
@@ -139,20 +148,23 @@ export const fileMarkdownToolDef: ToolDefinition<
             throw new Error("path 不能为空。");
         }
 
-        const absPath = resolveReadPath(trimmed);
+        const resolved = resolveReadPathVfs(trimmed);
+        const absPath = resolved.effectiveAbsolutePath;
+        const displayAbsPath = resolved.displayAbsolutePath;
 
         const stat = await fs.stat(absPath);
         if (!stat.isFile()) {
             throw new Error(`不是普通文件: ${absPath}`);
         }
 
-        const relativePath = toProjectRelative(absPath) ?? undefined;
+        const relativePath = toProjectRelative(displayAbsPath) ?? undefined;
         const mimeType = await detectMime(absPath);
 
         if (convert !== "on" && isMedia(mimeType)) {
             return {
                 kind: "media",
-                path: absPath,
+                path: displayAbsPath,
+                effectivePath: absPath,
                 ...(relativePath ? { relativePath } : {}),
                 mime: mimeType,
             };
@@ -164,7 +176,8 @@ export const fileMarkdownToolDef: ToolDefinition<
             const markdown = await loadTextFileStrict(absPath, buffer);
             return {
                 kind: "text",
-                path: absPath,
+                path: displayAbsPath,
+                effectivePath: absPath,
                 ...(relativePath ? { relativePath } : {}),
                 mime: mimeType,
                 markdown,
@@ -178,7 +191,8 @@ export const fileMarkdownToolDef: ToolDefinition<
             const markdown = buffer.toString("utf-8");
             return {
                 kind: "text",
-                path: absPath,
+                path: displayAbsPath,
+                effectivePath: absPath,
                 ...(relativePath ? { relativePath } : {}),
                 mime: mimeType,
                 markdown,
@@ -188,7 +202,8 @@ export const fileMarkdownToolDef: ToolDefinition<
         if (convert === "off") {
             return {
                 kind: "media",
-                path: absPath,
+                path: displayAbsPath,
+                effectivePath: absPath,
                 ...(relativePath ? { relativePath } : {}),
                 mime: mimeType,
             };
@@ -197,7 +212,8 @@ export const fileMarkdownToolDef: ToolDefinition<
         const markdown = await loadTextFileStrict(absPath, buffer);
         return {
             kind: "text",
-            path: absPath,
+            path: displayAbsPath,
+            effectivePath: absPath,
             ...(relativePath ? { relativePath } : {}),
             mime: mimeType,
             markdown,
@@ -205,6 +221,7 @@ export const fileMarkdownToolDef: ToolDefinition<
     },
 
     toModelOutput: async ({ output }) => {
+        const effectivePath = output.effectivePath ?? output.path;
         const filename = basename(output.path);
         const mediaType = normalizeMediaType(output.mime);
         const preferredPath = output.relativePath ?? output.path;
@@ -228,7 +245,7 @@ export const fileMarkdownToolDef: ToolDefinition<
             };
         }
 
-        const { size } = await fs.stat(output.path);
+        const { size } = await fs.stat(effectivePath);
         if (size > MAX_INLINE_BYTES) {
             return {
                 type: "content",
@@ -244,7 +261,7 @@ export const fileMarkdownToolDef: ToolDefinition<
             };
         }
 
-        const bytes = await fs.readFile(output.path);
+        const bytes = await fs.readFile(effectivePath);
 
         if (mediaType.startsWith("image/")) {
             return {

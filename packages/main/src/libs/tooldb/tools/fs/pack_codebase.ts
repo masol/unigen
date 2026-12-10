@@ -7,7 +7,8 @@ import { promises as fs } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toProjectRelative } from "../path-utils.js";
+import { toProjectRelative } from "../path-utils.js";
+import { mapEffectiveChildPath, resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 const inputSchema = z.object({
     path: z
@@ -147,39 +148,52 @@ export const packCodebaseToolDef: ToolDefinition<
         dot,
     }) => {
         const trimmed = (rawPath ?? ".").trim() || ".";
-        const scanRootPath = resolveReadPath(trimmed);
+        const scan = resolveReadPathVfs(trimmed);
+        const scanRootPath = scan.effectiveAbsolutePath;
+        const displayScanRootPath = scan.displayAbsolutePath;
 
         const scanStat = await fs.stat(scanRootPath);
         if (!scanStat.isDirectory()) {
             throw new Error(`扫描路径不是目录: ${scanRootPath}`);
         }
 
-        let projectRootPath: string;
+        let displayProjectRootPath: string;
         if (rawProjectRoot) {
-            projectRootPath = resolveReadPath(rawProjectRoot);
-            const projectRootStat = await fs.stat(projectRootPath);
+            const projectRoot = resolveReadPathVfs(rawProjectRoot);
+            displayProjectRootPath = projectRoot.displayAbsolutePath;
+
+            const projectRootStat = await fs.stat(projectRoot.effectiveAbsolutePath);
             if (!projectRootStat.isDirectory()) {
-                throw new Error(`项目根目录不是目录: ${projectRootPath}`);
+                throw new Error(`项目根目录不是目录: ${projectRoot.effectiveAbsolutePath}`);
             }
         } else {
-            const defaultProjectRootPath = resolveReadPath(".");
+            const defaultProjectRoot = resolveReadPathVfs(".");
             // 扫描目录严格位于项目根之下 → 用项目根，让相对路径清晰；
             // 否则（项目根本身 / 项目外）回退到扫描目录本身，避免 `../`.
-            projectRootPath = isStrictlyInside(defaultProjectRootPath, scanRootPath)
-                ? defaultProjectRootPath
-                : scanRootPath;
+            displayProjectRootPath = isStrictlyInside(
+                defaultProjectRoot.displayAbsolutePath,
+                displayScanRootPath,
+            )
+                ? defaultProjectRoot.displayAbsolutePath
+                : displayScanRootPath;
         }
 
-        const result = await packCodebase(scanRootPath, projectRootPath, {
+        const result = await packCodebase(scanRootPath, displayProjectRootPath, {
             patterns: patterns && patterns.length > 0 ? patterns : undefined,
             ignore,
             instructions,
             maxFileBytes,
             maxTotalBytes,
             dot,
+            displayPathForFile: (absPath) =>
+                mapEffectiveChildPath(
+                    absPath,
+                    scanRootPath,
+                    displayScanRootPath,
+                ),
         });
 
-        const relativeRootPath = toProjectRelative(scanRootPath) ?? undefined;
+        const relativeRootPath = toProjectRelative(displayScanRootPath) ?? undefined;
 
         const skipped = result.files
             .filter((f): f is typeof f & { skippedReason: string } =>
@@ -192,8 +206,8 @@ export const packCodebaseToolDef: ToolDefinition<
             }));
 
         return {
-            rootPath: scanRootPath,
-            projectRootPath,
+            rootPath: displayScanRootPath,
+            projectRootPath: displayProjectRootPath,
             ...(relativeRootPath ? { relativeRootPath } : {}),
             fileCount: result.fileCount,
             totalBytes: result.totalBytes,

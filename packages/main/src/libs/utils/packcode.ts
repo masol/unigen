@@ -47,6 +47,19 @@ export interface PackCodebaseOptions {
     maxTotalBytes?: number;
     /** 是否包含点开头的隐藏文件/目录（node_modules、.git 仍在默认忽略内）。默认 false。 */
     dot?: boolean;
+    /**
+     * 自定义展示绝对路径解析器。
+     *
+     * 入参：
+     * - absolutePath：实际扫描到的绝对路径；
+     * - scanRelativePath：相对 scanRootDir 的路径（fast-glob 返回）。
+     *
+     * 返回：
+     * - 用于计算“展示路径”的绝对路径；packCodebase 会再计算它相对 displayRootDir 的路径。
+     *
+     * 典型用途：target-cmd VFS 下，实际扫描命令目录，但展示为项目侧 `meta/pac/...`。
+     */
+    displayPathForFile?: (absolutePath: string, scanRelativePath: string) => string;
 }
 
 export interface PackCodebaseFileEntry {
@@ -106,6 +119,7 @@ export async function packCodebase(
         maxFileBytes = DEFAULT_MAX_FILE_BYTES,
         maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
         dot = false,
+        displayPathForFile,
     } = options;
 
     const normalizedPatterns = patterns.length > 0 ? patterns : DEFAULT_PATTERNS;
@@ -143,9 +157,13 @@ export async function packCodebase(
 
     for (const scanRelativePath of scanRelativePaths) {
         const absPath = join(resolvedScanRootDir, scanRelativePath);
+
+        const displayAbsPath =
+            displayPathForFile?.(absPath, scanRelativePath) ?? absPath;
+
         const relToDisplay = relativeToOrSelf(
             resolvedDisplayRootDir,
-            absPath,
+            displayAbsPath,
             scanRelativePath,
         );
         displayPaths.push(relToDisplay);

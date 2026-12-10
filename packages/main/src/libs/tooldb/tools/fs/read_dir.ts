@@ -4,7 +4,8 @@ import { promises as fs } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import { resolveReadPath, toPreferredPath } from "../path-utils.js";
+import { toPreferredPath } from "../path-utils.js";
+import { mapEffectiveChildPath, resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 const entrySchema = z.object({
     name: z.string(),
@@ -73,7 +74,10 @@ export const readDirTool: ToolDefinition<ReadDirInput, ReadDirOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path, pattern, includeHidden, limit }) => {
-        const baseAbs = resolveReadPath(path);
+        const base = resolveReadPathVfs(path);
+        const baseAbs = base.effectiveAbsolutePath;
+        const displayBaseAbs = base.displayAbsolutePath;
+
         const stat = await fs.stat(baseAbs);
         if (!stat.isDirectory()) {
             throw new Error(`不是目录: ${baseAbs}`);
@@ -106,6 +110,11 @@ export const readDirTool: ToolDefinition<ReadDirInput, ReadDirOutput> = {
 
         const entries = selected.map((entry) => {
             const absPath = resolve(baseAbs, entry.path);
+            const displayAbsPath = mapEffectiveChildPath(
+                absPath,
+                baseAbs,
+                displayBaseAbs,
+            );
             const dirent = entry.dirent;
 
             let type: "file" | "directory" | "symlink" | "other" = "other";
@@ -119,8 +128,8 @@ export const readDirTool: ToolDefinition<ReadDirInput, ReadDirOutput> = {
 
             return {
                 name: entry.name,
-                path: toPreferredPath(absPath),
-                absolutePath: absPath,
+                path: toPreferredPath(displayAbsPath),
+                absolutePath: displayAbsPath,
                 type,
                 ...(entry.stats?.size !== undefined
                     ? { size: entry.stats.size }
@@ -132,8 +141,8 @@ export const readDirTool: ToolDefinition<ReadDirInput, ReadDirOutput> = {
         });
 
         return {
-            path: toPreferredPath(baseAbs),
-            absolutePath: baseAbs,
+            path: toPreferredPath(displayBaseAbs),
+            absolutePath: displayBaseAbs,
             pattern: globPattern,
             includeHidden,
             matchedCount: sorted.length,

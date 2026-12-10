@@ -10,7 +10,8 @@ import { TARGET_CMD_SERVICE_TYPE, type ITargetCmdService } from './types.js';
  * 目标命令 PAC 服务。
  *
  * 职责：当前 agent 操作的目标 PAC 发生变化时，由宿主创建新实例；
- * 该实例负责把任意 `.../meta/pac/...` 路径重定向到当前目标命令目录。
+ * 该实例负责把 AI 视角的 `.../meta/pac/...` 路径重定向到当前命令目录的
+ * `.../pac/...`（命令目录内部**没有** `meta` 段）。
  *
  * 该服务不持有外部资源，因此无需实现 `close`。
  */

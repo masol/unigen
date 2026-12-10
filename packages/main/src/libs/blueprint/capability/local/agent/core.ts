@@ -256,9 +256,46 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
         });
     }
 
+    /**
+     * 从 `ctx.cmd` 抽取根 agent 的结构化输入。
+     *
+     * **语义分层（关键修复）**：
+     * - `ctx.cmd.body` 才是根 agent 的真正输入（用户原话 / 用户录入的可读内容）。
+     *   它由 `loadInputVar` 在 renderPrompts/buildUserPrompt 内部直接读取，
+     *   完全独立于本函数。
+     * - `ctx.cmd.args` 是**命令解析的副产物**（如 `/ask --model gpt-4` →
+     *   `{ model: "gpt-4" }`），语义上属于 `{{command}}` / `{{args}}` 的
+     *   一部分，**不是**"用户输入"。它不应该冒充 `{{input}}`。
+     *
+     * 历史 bug：
+     * - 旧实现无条件把 `{...ctx.cmd.args}` 作为 `inputs` 喂给根 agent；
+     *   由于 `loadInputVar` 的判定优先级是"inputs 非空 → 用 inputs"，
+     *   `ctx.cmd.body` 会被 `args` 短路掉，导致"有参数时拿不到 body"。
+     * - 修复：**有 `body` 时不再把 `args` 当作 `inputs`**，让 `loadInputVar`
+     *   自然走 `body` 分支。
+     *
+     * 兼容性：
+     * - **只有 `args` 无 `body`**（如旧命令 / 某些脚本触发）时，仍把 `args`
+     *   作为 `inputs` 喂给 agent，避免破坏既有可运行性。
+     * - 子 agent（`runSubAgent` / `runWithInputs` 显式传 `rawInputs`）路径
+     *   完全不受本函数影响。
+     */
     private inputsFromCtx(ctx: IRunnerContext): Record<string, unknown> {
         const args = ctx.cmd?.args;
-        if (!args || typeof args !== "object" || Array.isArray(args)) {
+        const hasArgs = !!args
+            && typeof args === "object"
+            && !Array.isArray(args)
+            && Object.keys(args as Record<string, unknown>).length > 0;
+
+        // 根 agent 的真正输入是 body；body 存在时让 loadInputVar 走 body 分支，
+        // 不要把 args 冒充成 inputs。
+        const body = ctx.cmd?.body;
+        if (typeof body === "string" && body.length > 0) {
+            return {};
+        }
+
+        // body 为空时的兜底：只有 args 才回退（保持"只有 args 无 body"的老命令可用）。
+        if (!hasArgs) {
             return {};
         }
         return { ...(args as Record<string, unknown>) };

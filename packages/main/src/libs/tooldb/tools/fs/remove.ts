@@ -2,10 +2,7 @@
 import { lstat, rm } from "node:fs/promises";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
-import {
-    toPreferredPath
-} from "../path-utils.js";
-import { resolveWritePathWithPermission } from "../permit-util.js";
+import { resolveWritePathVfs } from "./target-cmd-vfs.js";
 
 const inputSchema = z.object({
     path: z
@@ -44,7 +41,9 @@ export const removeTool: ToolDefinition<RemoveInput, RemoveOutput> = {
     inputSchema,
     outputSchema,
     execute: async ({ path, recursive }) => {
-        const target = await resolveWritePathWithPermission(path);
+        const resolved = await resolveWritePathVfs(path);
+        const target = resolved.effectiveAbsolutePath;
+
         const stat = await lstat(target);
 
         const type: "file" | "directory" | "symlink" | "other" =
@@ -72,8 +71,8 @@ export const removeTool: ToolDefinition<RemoveInput, RemoveOutput> = {
         }
 
         return {
-            path: toPreferredPath(target),
-            absolutePath: target,
+            path: resolved.displayPath,
+            absolutePath: resolved.displayAbsolutePath,
             type,
             recursive,
         };
