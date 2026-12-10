@@ -104,7 +104,7 @@
             团队模板
           </h1>
           <p class="mt-1 text-xs text-muted-foreground">
-            有项目？那就选个团队模板，组建AI团队：岗位、流程都是现成的，随时能调；想改、不会、拿不准，呼叫<a
+            有项目？那就选个团队模板，组建AI团队：岗位、流程有变化，随时改；想改、不会、拿不准，呼叫<a
               href="#/settings/commands"
               class="font-medium text-primary underline underline-offset-4 transition-colors hover:text-primary/80"
             >

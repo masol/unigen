@@ -1,9 +1,9 @@
 {
     "icon": "IconPencilRuler",
-    "statusText": "智能体制作器",
+    "statusText": "团队搭建",
     "header": {
-        "title": "智能体制作器",
-        "detail": "指定输入/输出，构建一个智能体。"
+        "title": "团队搭建",
+        "detail": "指定任务类型(输入/输出)，搭建团队，并安装为团队模板。"
     },
     "requirements": [
         {

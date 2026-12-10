@@ -85,8 +85,8 @@
     const confirmed = await confirmStore.request({
       title: "卸载团队模板？",
       message: isBuiltin
-        ? `将从本机移除内置类型「${target.name}」——它由应用提供，删除后可通过重新安装应用或从在线获取恢复。已用该类型创建的项目不受影响。`
-        : `将从本机移除「${target.name}」。已用该类型创建的项目不受影响。`,
+        ? `将从本机移除内置模板「${target.name}」——它由Unigen提供，删除后可通过重新安装应用恢复。已用该模板创建的项目不受影响。`
+        : `将从本机移除「${target.name}」。已用该模板创建的项目不受影响。`,
     });
     if (!confirmed) return;
 

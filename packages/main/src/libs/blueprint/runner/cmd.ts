@@ -2,14 +2,16 @@
 
 import { parseCommandWithBody } from "$libs/blueprint/cmd-parse.js";
 import { runExternalCmd } from "$libs/cmd/executor.js";
+import { globalCmd } from "$libs/cmd/pool.js";
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
 import { ProjectDbKeys } from '$libs/utils/db/dbkeys.js';
-import { throwNotfound, throwPrecondition } from '$libs/utils/err.js';
+import { throwNotfound, throwPrecondition, throwUnprocessable } from '$libs/utils/err.js';
 import { delay } from '$libs/utils/promise.js';
 import type { IRunnerContext } from '$types/blueprint/context.js';
 import { SpanStatusCode } from '@opentelemetry/api';
 import Logger from 'electron-log/main.js';
 import { getErrorMessage } from 'radashi';
+import { TargetCmdService } from "../services/target-cmd/index.js";
 import { BaseRunner, withSpan } from './base.js';
 import { runCmd as doAIGC } from './commands/aigc/index.js';
 import { runCmd as doExport } from './commands/export/runCmd.js';
@@ -158,10 +160,35 @@ export class CmdRunner extends BaseRunner {
         }
     }
 
+    // 命令构建完毕后，这里开始创建对应的服务--如果命令参数有指定。
+    private async createSessionSrvs(ctx: IRunnerContext) {
+        const targetCmd: string | undefined = ctx.cmd.args?.["target-helper"];
+        if (targetCmd) {
+            // 读取命令值。
+            const cmd = (await globalCmd.get().findById(targetCmd)) || (await globalCmd.get().find(targetCmd));
+            if (cmd) {
+                const srv = new TargetCmdService(cmd);
+                ctx.services.register(srv);
+            } else {
+                const msg = `设置操作目标为外援${targetCmd}，但是此外援无效。`
+                // Logger.error(msg);
+                throwUnprocessable(msg);
+            }
+        }
+    }
+
     private async execute(userInput: string, ctx: IRunnerContext, args?: Record<string, unknown>): Promise<string> {
         const cmdInfo = parseCommandWithBody(userInput);
         ctx.cmd = cmdInfo;
         ctx.cmd.args = { ...ctx.cmd.args, ...args };
+
+        try {
+            await this.createSessionSrvs(ctx);
+        } catch (e) {
+            const errMsg = `创建会话级服务出错:${getErrorMessage(e)}`;
+            Logger.error(errMsg);
+            throwUnprocessable(errMsg);
+        }
 
         return withSpan(`CmdRunner.run`, async (span) => {
             span.setAttribute("command.userInput", userInput);

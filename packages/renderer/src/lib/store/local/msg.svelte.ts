@@ -1,7 +1,6 @@
 // packages/renderer/src/lib/store/local/msg.svelte.ts
-//
-// （文件其余部分不变，仅列出有变化片段，但按要求输出全文以保持一致性）
 
+import { diagnosticsStore } from "$lib/store/diagnostics.svelte";
 import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
@@ -51,6 +50,20 @@ const SELECTED_SKILLS_KEY = "selected_skills";
 
 const streamSide: StreamSideEffects = {
     bumpMessageCount: (delta, sid) => sessionStore.updMessageCount(delta, sid),
+    reportMessageError: (msg, from) => {
+        try {
+            diagnosticsStore.addProblem({
+                type: "error",
+                msg,
+                ...(from ? { from } : {}),
+            });
+        } catch (err) {
+            Logger.error(
+                "[MessageStore] diagnosticsStore.addProblem failed",
+                err,
+            );
+        }
+    },
 };
 
 class MessageStore {
@@ -457,6 +470,77 @@ class MessageStore {
         this.isAborting = state?.aborting ?? false;
     }
 
+    #buildUnpersistedErrorContent(detail: string): string {
+        const normalized = detail.trim() || "未知错误";
+        const head = normalized.startsWith("处理失败：")
+            ? normalized
+            : `处理失败：${normalized}`;
+
+        return `${head}\n\n提示：这条提示和触发它的输入不会保存到会话记录，重新加载会话后会丢失。`;
+    }
+
+    #appendLocalAssistantError(
+        state: RunState,
+        content: string,
+        targetMessages?: ChatMessage[] | null,
+    ): ChatMessage | null {
+        const target =
+            targetMessages ??
+            state.messages ??
+            (sessionStore.activeSessionId === state.sessionId
+                ? this.messages
+                : null);
+        if (!target) return null;
+
+        const msg: ChatMessage = {
+            id: newId(),
+            sessionId: state.sessionId,
+            role: "assistant",
+            content,
+            timestamp: Date.now(),
+            streaming: false,
+            isError: true,
+            traces: [],
+        };
+
+        target.push(msg);
+        state.localAssistantMessageCreated = true;
+        state.autoBlocked = true;
+        sessionStore.updMessageCount(1, state.sessionId);
+        return msg;
+    }
+
+    #finalizeMissingAssistantReply(state: RunState): void {
+        if (state.lastAssistantId || state.localAssistantMessageCreated) {
+            return;
+        }
+
+        const errors = (
+            Array.isArray(state.unassociatedErrors)
+                ? state.unassociatedErrors
+                : []
+        )
+            .map((e) => (typeof e === "string" ? e.trim() : ""))
+            .filter((e) => e.length > 0);
+
+        // 用户主动终止且没有任何错误信息时，不把“未收到 AI 回复”当成异常。
+        if (state.controller.signal.aborted && errors.length === 0) {
+            return;
+        }
+
+        const detail =
+            errors.length === 0
+                ? "本次没有收到 AI 回复，也没有收到明确错误信息。"
+                : errors.length === 1
+                    ? errors[0]
+                    : errors.map((e, i) => `${i + 1}. ${e}`).join("\n");
+
+        this.#appendLocalAssistantError(
+            state,
+            this.#buildUnpersistedErrorContent(detail),
+        );
+    }
+
     // ── Run lifecycle ───────────────────────────────────────────
     async AIResponse(userMessage: ChatMessage, mode: string | null = null): Promise<void> {
         if (this.isDeleting) {
@@ -509,6 +593,9 @@ class MessageStore {
             auto: autoRuntime,
             appendUserContent: shouldAppendFirstUserContent(autoRuntime),
             lastAssistantId: null,
+            unassociatedErrors: [],
+            localAssistantMessageCreated: false,
+            autoBlocked: false,
         };
 
         this.#runsBySession.set(sid, runState);
@@ -583,49 +670,37 @@ class MessageStore {
             } else {
                 const errText =
                     err instanceof Error ? err.message : String(err);
-                if (sessionStore.activeSessionId === sessionId) {
-                    const errorContent = `处理失败：${errText}`;
+                const targetMessages =
+                    sessionStore.activeSessionId === sessionId
+                        ? this.messages
+                        : state.messages;
+
+                if (targetMessages) {
                     if (
                         state.activeAssistantId &&
-                        findMessageIn(this.messages, state.activeAssistantId)
+                        findMessageIn(targetMessages, state.activeAssistantId)
                     ) {
                         applyStreamEvent(
-                            this.messages,
+                            targetMessages,
                             {
                                 type: "message.error",
                                 messageId: state.activeAssistantId,
-                                error: errorContent,
+                                error: `处理失败：${errText}`,
                             },
                             state,
                             streamSide,
                         );
                     } else {
                         state.activeAssistantId = null;
-                        this.addMessage({
-                            role: "assistant",
-                            isError: true,
-                            content: errorContent,
-                        });
+                        this.#appendLocalAssistantError(
+                            state,
+                            this.#buildUnpersistedErrorContent(errText),
+                            targetMessages,
+                        );
                     }
-                } else {
-                    if (state.messages) {
-                        const errorContent = `处理失败：${errText}`;
-                        if (
-                            state.activeAssistantId &&
-                            findMessageIn(state.messages, state.activeAssistantId)
-                        ) {
-                            applyStreamEvent(
-                                state.messages,
-                                {
-                                    type: "message.error",
-                                    messageId: state.activeAssistantId,
-                                    error: errorContent,
-                                },
-                                state,
-                                streamSide,
-                            );
-                        }
-                    }
+                }
+
+                if (sessionStore.activeSessionId !== sessionId) {
                     Logger.error("runCommand failed in background session", {
                         sessionId,
                         err,
@@ -661,6 +736,8 @@ class MessageStore {
                 }
             }
 
+            this.#finalizeMissingAssistantReply(state);
+
             const nextContent = this.#computeNextAutoContent(state);
 
             state.activeAssistantId = null;
@@ -686,7 +763,13 @@ class MessageStore {
     }
 
     #computeNextAutoContent(state: RunState): string | null {
-        if (!state.auto || state.controller.signal.aborted) return null;
+        if (
+            !state.auto ||
+            state.autoBlocked ||
+            state.controller.signal.aborted
+        ) {
+            return null;
+        }
 
         const assistantId = state.lastAssistantId;
         if (!assistantId) return null;
@@ -740,6 +823,9 @@ class MessageStore {
             auto: runtime,
             appendUserContent: false,
             lastAssistantId: null,
+            unassociatedErrors: [],
+            localAssistantMessageCreated: false,
+            autoBlocked: false,
         };
 
         this.#runsBySession.set(sid, state);
@@ -796,11 +882,11 @@ class MessageStore {
                 const msg =
                     "终止任务超时：未能确认主进程的任务已完全结束。为安全起见,请关闭全部窗口并重启应用。";
                 if (sessionStore.activeSessionId === state.sessionId) {
-                    this.addMessage({
-                        role: "assistant",
-                        isError: true,
-                        content: msg,
-                    });
+                    this.#appendLocalAssistantError(
+                        state,
+                        this.#buildUnpersistedErrorContent(msg),
+                        this.messages,
+                    );
                     toast.error(msg);
                 } else {
                     Logger.error(

@@ -84,9 +84,31 @@ export interface RunState {
     appendUserContent: boolean;
     /** 本轮最后启动的助手消息 id，用于 run 结束后判断是否触发自动续写。 */
     lastAssistantId: string | null;
+
+    /**
+     * 本次 run 中收到的、无法关联到具体消息的 message.error 文本。
+     *
+     * 典型场景：服务端下发 messageId 为空，或 messageId 对应消息尚未创建。
+     * 这类错误无法直接写到某条 AI 消息上，因此先缓存；若整轮结束时仍没有
+     * 任何 AI 回应，再由 run 结束时生成一条本地兜底错误消息。
+     */
+    unassociatedErrors: string[];
+
+    /**
+     * 本次 run 是否已经通过本地兜底创建过助手消息（不是 message.start 创建）。
+     *
+     * 本地兜底消息不会持久化；该标记用于避免 finally 阶段重复生成错误消息。
+     */
+    localAssistantMessageCreated: boolean;
+
+    /** 出现无关联错误 / 无 AI 回应后，阻止后续自动续写。 */
+    autoBlocked: boolean;
 }
 
 export interface StreamSideEffects {
     /** 消息计数变化时由 store 注入，避免纯函数直接依赖 sessionStore。 */
     bumpMessageCount: (delta: number, sessionId: string) => void;
+
+    /** 上报协议层 message.error，供 diagnostics 面板记录。 */
+    reportMessageError: (msg: string, from?: string) => void;
 }

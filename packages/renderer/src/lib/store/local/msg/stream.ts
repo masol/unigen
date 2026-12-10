@@ -83,11 +83,35 @@ export function applyStreamEvent(
             break;
         }
         case "message.error": {
+            side.reportMessageError(
+                event.error,
+                event.messageId || undefined,
+            );
+
+            const m = findMessageIn(messages, event.messageId);
+            if (!m) {
+                // messageId 为空，或对应消息尚未通过 message.start 创建：
+                // 这类错误无法挂到具体消息上，先缓存到当前 run。
+                // 若整轮结束仍没有任何 AI 回应，由 RunState 收尾逻辑生成
+                // 一条本地兜底错误消息，并阻止后续自动续写。
+                if (state) {
+                    const text =
+                        typeof event.error === "string"
+                            ? event.error.trim()
+                            : "";
+                    if (text) {
+                        state.unassociatedErrors.push(text);
+                    }
+                }
+                if (state && state.activeAssistantId === event.messageId) {
+                    state.activeAssistantId = null;
+                }
+                break;
+            }
+
             if (state && state.activeAssistantId === event.messageId) {
                 state.activeAssistantId = null;
             }
-            const m = findMessageIn(messages, event.messageId);
-            if (!m) break;
             m.streaming = false;
             m.isError = true;
             m.content = event.error;

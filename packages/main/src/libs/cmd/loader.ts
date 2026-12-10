@@ -48,9 +48,14 @@ export interface CmdOptions {
  * 用户既可能输入 `/translate`，也可能直接写 `translate`；
  * cmd.json 里的 id 通常是 `translate`，label 通常是 `/translate`。
  * 统一归一后再比较，避免"差一个斜杠就命不中"。
+ *
+ * 注意：运行时入参不保证一定是 string。这里必须做类型守卫，
+ * 不能直接 `(raw ?? '').trim()`，否则 number/object 等会抛
+ * `trim is not a function`。
  */
-export function normalizeCmdName(raw: string): string {
-    return (raw ?? '').trim().replace(/^\/+/, '').toLowerCase();
+export function normalizeCmdName(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw.trim().replace(/^\/+/, '').toLowerCase();
 }
 
 /**
@@ -58,10 +63,13 @@ export function normalizeCmdName(raw: string): string {
  *
  * 注意：大小写不敏感意味着 `abc` / `ABC` 两个命令目录只会命中先扫描到的那个。
  */
-export function matchCommand(cmd: ChatCommand, name: string): boolean {
+export function matchCommand(cmd: ChatCommand, name: unknown): boolean {
     const target = normalizeCmdName(name);
     if (!target) return false;
-    return normalizeCmdName(cmd.id) === target || normalizeCmdName(cmd.label) === target;
+    return (
+        normalizeCmdName(cmd.id) === target ||
+        normalizeCmdName(cmd.label) === target
+    );
 }
 
 /**
@@ -120,9 +128,11 @@ export class Cmd {
      * 未命中返回 null。
      */
     async find(name: string): Promise<ChatCommand | null> {
-        if (!name || !name.trim()) return null;
+        const target = normalizeCmdName(name);
+        if (!target) return null;
+
         const list = await this.getCommands();
-        return list.find((c) => matchCommand(c, name)) ?? null;
+        return list.find((c) => matchCommand(c, target)) ?? null;
     }
 
     /**
@@ -134,6 +144,7 @@ export class Cmd {
     async findById(id: string): Promise<ChatCommand | null> {
         const target = normalizeCmdName(id);
         if (!target) return null;
+
         const list = await this.getCommands();
         return list.find((c) => normalizeCmdName(c.id) === target) ?? null;
     }
@@ -147,7 +158,7 @@ export class Cmd {
     }
 
     async #scan(): Promise<ChatCommand[]> {
-        // id -> ChatCommand；后写入覆盖先写入
+        // normalized id -> ChatCommand；后写入覆盖先写入
         const merged = new Map<string, ChatCommand>();
 
         for (const root of this.#roots) {
@@ -166,7 +177,8 @@ export class Cmd {
             );
 
             for (const cmd of loaded) {
-                if (cmd) merged.set(cmd.id, cmd);
+                if (!cmd) continue;
+                merged.set(normalizeCmdName(cmd.id), cmd);
             }
         }
 

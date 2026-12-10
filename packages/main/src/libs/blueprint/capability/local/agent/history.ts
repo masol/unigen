@@ -220,13 +220,39 @@ function readSessionMessages(
             continue;
         }
 
-        if (m.role === "assistant" && !m.content) continue;
-        if (m.role === "assistant" && m.isError) {
+        if (m.role === "assistant") {
+            // isError 必须优先于空内容判断：
+            // 错误消息即使 content 为空，也要归一化为失败占位，
+            // 而不是被静默丢弃。
+            if (m.isError) {
+                staged.push({
+                    role: "assistant",
+                    mode: m.mode,
+                    id: m.id,
+                    model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
+                });
+                continue;
+            }
+
+            // 有 assistant 记录但正文为空：
+            // 不原样发送空 assistant，也不静默丢弃。
+            // 静默丢弃会让相邻 user 连排，破坏 user/assistant 交替；
+            // 用失败占位保持成对。这不是异常，不产生 warning/toast。
+            if (!m.content) {
+                staged.push({
+                    role: "assistant",
+                    mode: m.mode,
+                    id: m.id,
+                    model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
+                });
+                continue;
+            }
+
             staged.push({
                 role: "assistant",
                 mode: m.mode,
                 id: m.id,
-                model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
+                model: toModelMessage(m),
             });
             continue;
         }
@@ -548,9 +574,20 @@ export async function loadFullHistoryFromPrjDB(
 
         // assistant
         const hasTraces = Array.isArray(m.traces) && m.traces.length > 0;
-        if (!m.content && !hasTraces) continue; // 仍未落内容的占位
 
+        // isError 优先：即使 content 为空，也要用失败占位保留这一轮。
         if (m.isError) {
+            staged.push({
+                role: "assistant",
+                mode: m.mode,
+                id: m.id,
+                model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
+            });
+            continue;
+        }
+
+        // 无正文且无 trace：用占位保持成对；不告警。
+        if (!m.content && !hasTraces) {
             staged.push({
                 role: "assistant",
                 mode: m.mode,

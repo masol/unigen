@@ -187,12 +187,11 @@ export class PrjRunner extends BaseProjectController {
             try {
                 await runner.run(command.msg, ctx)
             } catch (e) {
-                const msg = `## 命令执行错误： 
-${getErrorMessage(e)}`;
+                const msg = getErrorMessage(e);
                 if (fnReport) {
                     fnReport({
                         type: "message.error",
-                        messageId: "0",
+                        messageId: "",
                         error: msg
                     });
                 }
@@ -201,7 +200,6 @@ ${getErrorMessage(e)}`;
                 ctx.fnReport = null;
             }
         });
-        ctx.fnReport = null;
-        ctx.clear();
+        await ctx.close();
     }
 }

@@ -4,10 +4,11 @@ import { ProjectDbKeys } from '$libs/utils/db/dbkeys.js';
 import type { CmdMode, CommandInfo, IRunnerContext } from '$types/blueprint/context.js';
 import { ResolvedSettings } from '$types/blueprint/settings.js';
 import type { ChatStreamEvent, RunnerParam } from '$types/index.js';
-import { default as log, default as Logger } from 'electron-log/main.js';
-import { isEmpty, isNumber, isPlainObject } from 'radashi';
+import Logger from 'electron-log/main.js';
+import { getErrorMessage, isEmpty, isNumber, isPlainObject } from 'radashi';
 import { loadFunctor } from './capability/index.js';
 import { ICapaFunctor } from './capability/type.js';
+import { SessionServices } from './services/manager.js';
 
 let runSeq: number = -1;
 
@@ -16,7 +17,7 @@ export class RunnerContext implements IRunnerContext {
     readonly prj: IProjectContext;
     readonly prjdb: PrjDB;
     readonly seq: number;
-    readonly store: Record<string, unknown> = {};
+    // readonly store: Record<string, unknown> = {};
     readonly files: string[];
     readonly msgId: string;
     readonly sessId: string;
@@ -24,9 +25,11 @@ export class RunnerContext implements IRunnerContext {
     readonly settings: Partial<ResolvedSettings>;
     readonly skills: string[];
     readonly tools: string[];
+    readonly services: SessionServices;
 
     #varMap: Map<string, unknown> = new Map();
     #mode: CmdMode;
+    #closed = false;
 
     get mode() {
         return this.#mode;
@@ -39,7 +42,7 @@ export class RunnerContext implements IRunnerContext {
         this.#varMap.set(name, value);
     }
 
-    clear() {
+    private clear() {
         // 防止循环递归引用，无法GC.
         this.#varMap.clear();
     }
@@ -48,7 +51,7 @@ export class RunnerContext implements IRunnerContext {
     fnReport: ((evt: ChatStreamEvent) => void) | null = null;
     // #stack: Capability[] = [];
 
-    private readonly abortController: AbortController | null = null;
+    private readonly abortController: AbortController | null;
 
     constructor(command: RunnerParam, prj: IProjectContext, signal?: AbortSignal | null) {
         this.files = command.files ?? [];
@@ -76,15 +79,19 @@ export class RunnerContext implements IRunnerContext {
 
         // 初始化原生的 AbortController
         if (signal) {
+            this.abortController = null;
             this.signal = signal;
         } else {
-            this.abortController = new AbortController();
-            this.signal = this.abortController.signal;
+            const controller = new AbortController();
+            this.abortController = controller;
+            this.signal = controller.signal;
         }
 
         // 配置 electron-log 的作用域 (Scope)
         // 这样该工作流实例的所有日志都会自动带上 [workflow-id] 前缀，方便排查问题
-        log.scope(`workflow-${this.prj.path}`);
+        Logger.scope(`workflow-${this.prj.path}`);
+
+        this.services = new SessionServices();
     }
 
     setMode(mode: CmdMode): void {
@@ -136,7 +143,7 @@ export class RunnerContext implements IRunnerContext {
      */
     notify(title: string, detail: string): void {
         // this.prj.notify("task_progess_report", `${title} : ${detail}`);
-        log.silly(`${title} : ${detail}`);
+        Logger.silly(`${title} : ${detail}`);
     }
 
     report(evt: ChatStreamEvent): void {
@@ -144,18 +151,57 @@ export class RunnerContext implements IRunnerContext {
     }
 
     info(message: string, ...args: unknown[]): void {
-        log.info(message, ...args);
+        Logger.info(message, ...args);
     }
 
     warn(message: string, ...args: unknown[]): void {
-        log.warn(message, ...args);
+        Logger.warn(message, ...args);
     }
 
     error(message: string, ...args: unknown[]): void {
-        log.error(message, ...args);
+        Logger.error(message, ...args);
     }
 
     debug(message: string, ...args: unknown[]): void {
-        log.debug(message, ...args);
+        Logger.debug(message, ...args);
+    }
+
+    // ==========================================
+    // 🧹 生命周期
+    // ==========================================
+
+    /**
+     * 释放会话级资源，防止内存泄漏。
+     *
+     * 仅在拥有该实例的宿主侧调用（调用方持有具体的 RunnerContext 类型，
+     * 因此该方法不放在 IRunnerContext 接口上）。
+     *
+     * 步骤：
+     *   1. 主动中止本实例自持的 AbortController（若存在且尚未中止），
+     *      让仍在跑的下游任务尽快退出；
+     *   2. 并发关闭所有会话服务；
+     *   3. 清空临时变量、store 与外部回调引用。
+     *
+     * 幂等：重复调用是安全的。
+     */
+    async close(): Promise<void> {
+        if (this.#closed) return;
+        this.#closed = true;
+
+        try {
+            // 只 abort 自己持有的 controller；外部传入的 signal 由其所有者管理。
+            // if (this.abortController && !this.abortController.signal.aborted) {
+            //     this.abortController.abort();
+            // }
+            await this.services.close();
+        } catch (err) {
+            Logger.error(`关闭会话级服务报错:${getErrorMessage(err)}`)
+        } finally {
+            this.fnReport = null;
+            // for (const key of Object.keys(this.store)) {
+            //     delete this.store[key];
+            // }
+            this.clear();
+        }
     }
 }

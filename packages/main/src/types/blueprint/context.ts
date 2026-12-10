@@ -1,6 +1,7 @@
 import { ICapaFunctor } from "$libs/blueprint/capability/type.js";
 import type { IProjectContext } from "$libs/project/type.js";
 import type { ChatStreamEvent } from "$types/shared/chat.js";
+import type { ISessionServices } from "./services.js";
 import { ResolvedSettings } from "./settings.js";
 
 
@@ -28,7 +29,7 @@ export interface IRunnerContext {
      * 已使用的变量名:
      * timestamp : 用户调用时传入的timestamp,属于用户消息的timestamp--user messsage在客户端创建.
      */
-    readonly store: Record<string, unknown>;
+    // readonly store: Record<string, unknown>;
     readonly msgId: string; // 触发此次任务的用户消息id,此变量是否移入store?
     readonly files: string[]; // 此次任务用户附加的附件，此变量是否移入store?
     readonly mode: CmdMode; // 此次任务的执行模式，此变量是否移入store?
@@ -42,6 +43,12 @@ export interface IRunnerContext {
 
     readonly prj: IProjectContext;
     cmd: CommandInfo;
+
+    /**
+     * 会话级服务容器（VFS / 长连接工具等）。
+     * 通过 `ctx.services.vfs` 等类型化访问器取用，避免在每个服务上做downcast。
+     */
+    readonly services: ISessionServices;
 
     /**
      * 内部或外部触发取消的方法（配合宿主环境使用）

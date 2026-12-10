@@ -95,6 +95,10 @@ class DiagnosticsStore {
         evtbus.on("toast", this.#onToast);
     }
 
+    addProblem(payload: Events["toast"]) {
+        this.#onToast(payload);
+    }
+
     /** 全部诊断，按最近出现时间倒序 */
     get all(): Diagnostic[] {
         return Object.values(this.#items).sort((a, b) => b.lastAt - a.lastAt);
