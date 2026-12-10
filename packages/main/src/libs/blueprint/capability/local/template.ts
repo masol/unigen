@@ -1,5 +1,9 @@
 // packages/main/src/libs/blueprint/capability/local/template.ts
 
+import {
+    HISTORY_SERVICE_TYPE,
+    type IHistoryService,
+} from "$libs/blueprint/services/history/service.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import Logger from "electron-log/main.js";
 import Handlebars, {
@@ -193,6 +197,26 @@ function isUseTemplate(c: CompiledPacAgent): boolean {
 const FULL_HISTORY_HELPER = "fullHistory";
 
 /**
+ * 读取当前会话的 history 服务（若存在）。
+ *
+ * 语义：
+ *   - 服务未注册 → 返回 null，调用方按"无限制"处理（保持既有行为）；
+ *   - 服务已注册 → 返回实例，调用方可读取 `nohist` / `nofullhist` 控制历史输出。
+ *
+ * 该函数只做**查询**，不改变服务状态；异常时静默降级为 null（服务异常不应
+ * 阻断模板渲染）。
+ */
+function getHistoryService(ctx: IRunnerContext): IHistoryService | null {
+    try {
+        if (!ctx.services?.has(HISTORY_SERVICE_TYPE)) return null;
+        return ctx.services.get<IHistoryService>(HISTORY_SERVICE_TYPE);
+    } catch (e) {
+        Logger.warn(`[PAC] 读取 history 服务失败，按无限制处理:`, e);
+        return null;
+    }
+}
+
+/**
  * 构建一次模板渲染所需的共享资源（context）与 helpers 工厂。
  *
  * 关键设计:
@@ -201,18 +225,25 @@ const FULL_HISTORY_HELPER = "fullHistory";
  *     不依赖 Handlebars 的任何异步路径。
  *  2. **history 支持 scope 参数**：预计算阶段已把「当前历史」「全部 histories 快照」
  *     准备好，helper 仅做按 key 分派。
- *  3. **fullHistory 惰性预计算**：仅当模板源码里出现 `fullHistory` 字面量时，
+ *  3. **history 服务拦截（关键）**：
+ *     - 若 `ctx.services` 中存在 history 服务且 `nohist === true`，
+ *       **所有** `{{history ...}}` 变体（含 `{{history "root"}}` / `{{history "sub/foo"}}`）
+ *       一律输出空数组；跳过 `loadHistoryForTemplate` / `buildHistoriesMap` 的昂贵 I/O。
+ *     - 若 `nofullhist === true`，`{{fullHistory ...}}`（含 `{{fullHistory "root"}}`）
+ *       输出空数组；跳过 `loadFullHistoryFromPrjDB` 的 withTraces 慢查询。
+ *     - 服务缺失时按"无限制"处理，保持既有行为。
+ *  4. **fullHistory 惰性预计算**：仅当模板源码里出现 `fullHistory` 字面量时，
  *     才读 PrjDB withTraces；否则保持空数组，避免每次渲染都多一次慢查询。
  *     该判断为字符串匹配（可能有 false positive，但 false positive 只是多读
  *     一次数据，不影响正确性）。
- *  4. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
+ *  5. **storage helper 同步化**：底层 PrjDB 读取本就同步（见 context/storage.ts），
  *     helper 直接返回 JsonValue。
- *  5. **fileContent / skillContent / packcode 异步占位符**：
+ *  6. **fileContent / skillContent / packcode 异步占位符**：
  *     - 路径解析 / 参数校验为同步，失败直接返回错误字符串；
  *     - 读取走异步 I/O，先同步返回占位符并推入当前渲染的 pending，
  *       渲染完成后统一替换；
  *     - 每个模板渲染用独立 pending（见 `RenderHelpers`）。
- *  6. 同时把预计算值放入 context（同名键），作为极端情况下 helper 未注册的
+ *  7. 同时把预计算值放入 context（同名键），作为极端情况下 helper 未注册的
  *     兜底（例如模板作者使用了 `{{#with input}}` 而非 subexpression 调用）。
  *
  * 编译期**不再**扫描模板变量：helper 是运行期被动调用的；未定义变量在
@@ -229,24 +260,45 @@ async function buildRenderBundle(
 ): Promise<RenderBundle> {
     const fm = c.config as Record<string, unknown>;
 
+    // history 服务拦截：控制 {{history ...}} / {{fullHistory ...}} 的输出。
+    // 服务缺失时按无限制处理（保持既有行为）。
+    const historyService = getHistoryService(ctx);
+    const nohist = historyService?.nohist === true;
+    const nofullhist = historyService?.nofullhist === true;
+
+    if (historyService && (nohist || nofullhist)) {
+        Logger.debug(
+            `[PAC] history 服务已生效: agent="${c.name}", ` +
+            `nohist=${nohist}, nofullhist=${nofullhist}`,
+        );
+    }
+
     // 预计算无参 helper 值（任何失败/降级逻辑已在各 loader 内部处理）。
     const inputVal = await loadInputVar(ctx, inputs, allowBodyFallback);
 
     // 当前 agent 历史（受 settings.history 约束）。
     // 与 `{{history}}` 无参调用一致。
-    const currentHistory = await loadHistoryForTemplate(ctx, state, c, isRoot);
+    // 若 nohist=true，跳过 I/O 直接置空。
+    const currentHistory = nohist
+        ? []
+        : await loadHistoryForTemplate(ctx, state, c, isRoot);
 
     // 按 scope 查找的历史快照：
     //   - "root"     → 根会话完整历史（PrjDB，不受 settings.history 约束）
     //   - "<sub/id>" → 指定子 agent 的内存历史（浅拷贝）
     // 供 `{{history "root"}}` / `{{history "sub/foo"}}` 使用。
-    const historiesMap = await buildHistoriesMap(ctx, state);
+    // 若 nohist=true，跳过 I/O 直接置空对象。
+    const historiesMap: Record<string, unknown[]> = nohist
+        ? {}
+        : await buildHistoriesMap(ctx, state);
 
-    // fullHistory 惰性预计算：仅当两份模板源码都未出现 "fullHistory" 字面量时
-    // 跳过 PrjDB withTraces 读；出现则读一次，供 system / user 复用。
-    const needFullHistory =
+    // fullHistory 惰性预计算：
+    //   - nofullhist=true 时强制置空（不关心模板是否引用）；
+    //   - 否则仅在两份模板源码出现 "fullHistory" 字面量时读取 PrjDB withTraces。
+    const needFullHistory = !nofullhist && (
         c.systemTemplate.includes(FULL_HISTORY_HELPER) ||
-        c.userTemplate.includes(FULL_HISTORY_HELPER);
+        c.userTemplate.includes(FULL_HISTORY_HELPER)
+    );
     const fullHistoryVal = needFullHistory
         ? await loadFullHistoryFromPrjDB(
             ctx,
@@ -266,6 +318,9 @@ async function buildRenderBundle(
      *   - 无参：Handlebars 传入 [HelperOptions]，pop 后长度 0 → scope=undefined
      *   - "root"：scope="root"，命中 historiesMap.root
      *   - "sub/foo"：scope="sub/foo"，命中 historiesMap["sub/foo"]
+     *
+     * nohist 拦截在此层**不再单独处理**：预计算阶段已把 currentHistory 与
+     * historiesMap 置空，本 helper 的返回值自然为空数组。
      */
     const historyHelper: HelperDelegate = (...args: unknown[]) => {
         void args.pop(); // 丢弃 HelperOptions
@@ -286,6 +341,8 @@ async function buildRenderBundle(
      *
      * 注意：即使模板中未出现 fullHistory，本 helper 也注册；返回空数组是安全
      * 的（用 {{#each}} 遍历空数组没有输出）。
+     * nofullhist 拦截在此层**不再单独处理**：预计算阶段已把 fullHistoryVal
+     * 置空，本 helper 的返回值自然为空数组。
      */
     const fullHistoryHelper: HelperDelegate = (...args: unknown[]) => {
         void args.pop(); // 丢弃 HelperOptions
@@ -630,6 +687,14 @@ export async function renderPrompts(
  *   全局 helper  : `{{isTruthyFlag value}}`（见 helpers.ts 的 PAC_GLOBAL_HELPERS，
  *                  随每次渲染合并，对所有 agent / 所有模板可见）
  *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等
+ *
+ * **history 服务拦截**：
+ *   若 `ctx.services` 中注册了 history 服务，则：
+ *     - `nohist: true`  → `{{history ...}}` 全族（含 `{{history "root"}}` /
+ *                         `{{history "sub/foo"}}`）输出空数组，且跳过历史读取 I/O；
+ *     - `nofullhist: true` → `{{fullHistory ...}}` 全族输出空数组，且跳过
+ *                            withTraces 慢查询。
+ *   服务缺失时按无限制处理，行为与既有版本一致。
  *
  * **调用注意**:helper 作为另一个 helper 的参数时必须用 subexpression 括号,
  * 例如 `{{#if ( input )}}`、`{{#each ( history )}}`、
