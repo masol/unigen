@@ -3,6 +3,7 @@
   "description": "film generator",
   "version": "0.0.9",
   "type": "module",
+  "license": "FSL-1.1-MIT",
   "author": {
     "email": "masol.li@gmail.com",
     "name": "lizhutang",
