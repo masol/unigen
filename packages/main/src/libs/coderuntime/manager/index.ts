@@ -29,11 +29,17 @@ import type {
     ToolSpec,
 } from "$libs/toolspec/types.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import {
+    codeRuntimeDir,
+    codeRuntimeDownloadDir,
+} from "$libs/utils/sys/dir.js";
 import { complete, fail, report } from "$libs/utils/task-progress.js";
 import type {
+    CodeRuntimeEngineId,
     CodeRuntimeEngineStatus,
 } from "$types/appconfig.js";
 import Logger from "electron-log/main.js";
+import { promises as fs } from "node:fs";
 import type {
     EngineRuntimeHandler,
     ReadyRuntime,
@@ -51,6 +57,16 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+/** 路径是否存在（`fs.access` 语义）。 */
+async function pathExists(target: string): Promise<boolean> {
+    try {
+        await fs.access(target);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 // ── 对外类型 ─────────────────────────────────────────────────────
 
 export interface CodeRuntimeInitOptions {
@@ -59,6 +75,26 @@ export interface CodeRuntimeInitOptions {
 
 export interface EnsureEngineOptions {
     registerTool?: RegisterToolFn;
+}
+
+/**
+ * `uninstallEngine` 的返回值。
+ *
+ * 区分字段是为了让调用方（UI / API）能翻译成用户友好的提示：
+ *   - `removedRoot` / `removedDownload`：磁盘上原本有没有东西、删没删；
+ *   - `alreadyAbsent`：一个都没有（幂等调用）；
+ *   - `failedRemovals`：磁盘删除过程报告了错误（此时仍写 `not_ready`，
+ *     但抛错给上层，避免"以为删了其实没删"）。
+ */
+export interface UninstallEngineResult {
+    /** 是否删除了可执行文件根目录（含原来是否存在的判断）。 */
+    removedRoot: boolean;
+    /** 是否删除了下载缓存目录（含原来是否存在的判断）。 */
+    removedDownload: boolean;
+    /** 两项都不存在时 `true`；用于幂等性判断。 */
+    alreadyAbsent: boolean;
+    /** 磁盘删除失败的项（人类可读）；空数组表示全部成功。 */
+    failedRemovals: string[];
 }
 
 // ── CodeRuntimeManager ──────────────────────────────────────────
@@ -118,6 +154,16 @@ export class CodeRuntimeManager {
      * 修改点：`getSync` → `await get`（命中缓存直接返回、未命中走
      * `loadSpecById` 单查并回填；与 `assertInstallable` 的缓存一致性
      * 由 SpecCache 内部 Map 保证）。
+     *
+     * ⚠️ 与 `uninstallEngine` 的边界：
+     *   - `removeToolspec`：只删 spec 文件（external/*.json）；不动运行时产物；
+     *   - `uninstallEngine`：只删运行时产物（rootDir / downloadDir）；
+     *     不动 spec 文件。
+     *   一个工具"完全清理"需要两步：
+     *     await uninstallEngine(id);   // 先清磁盘
+     *     await removeToolspec(id);    // 再删规范
+     *   内置 / programmatic spec 无法被 removeToolspec 删除，
+     *   但其运行时仍可被 uninstallEngine 清空（状态回 not_ready）。
      */
     async removeToolspec(
         id: string,
@@ -256,6 +302,143 @@ export class CodeRuntimeManager {
                 `${engineId} 运行时已停用。`,
             );
         }
+    }
+
+    // ── 卸载（删除已安装产物） ──────────────────────────────────
+
+    /**
+     * 卸载某个 engine 的**已安装产物**。
+     *
+     * 【语义边界】
+     *   - 仅清理"磁盘上装出来的东西"：可执行文件根目录 + 下载缓存；
+     *   - **不**触碰 `stableConfig.codeRuntime.engines[id]` 的意图字段
+     *     （enabled / version pin / archiveUrl / archiveSha256 / registry /
+     *     extractStripPrefix / executableRelativePath）；
+     *   - **不**删除 spec 文件（那是 `removeToolspec` 的职责）；
+     *   - 结束后状态回写 `not_ready`。
+     *
+     * 【为什么下载缓存也必须删】
+     *   `Pipeline.#stepDownload` 里 `skipExisting: true` 会复用旧归档；
+     *   若只删解压目录、不删缓存，用户"升级版本"时永远装出旧归档。
+     *   这是本次新增方法必须处理的核心动机。
+     *
+     * 【为什么先 disableEngine】
+     *   - 若用户此时正在安装（inflight），必须先 Abort 再等其结算，
+     *     否则会边删文件边写文件；
+     *   - 已注册的工具若继续存在，Next 次调用 `assertReady` → 磁盘已删
+     *     → 报错，但错误信息指向"运行时丢失"而不是"已卸载"，体验差；
+     *   - `disableEngine` 内部已经处理了取消 + 等结算 + 注销，
+     *     直接复用即可。
+     *
+     * 【幂等性】
+     *   - 两个目录都不存在时 `alreadyAbsent === true`，状态仍会写
+     *     `not_ready`（幂等地保留最终一致性），不抛错；
+     *   - 磁盘删除失败（例如 Windows 上文件被占用）时 `failedRemovals`
+     *     非空，且**会抛错**——但状态已写 `not_ready`（保证下次可重试），
+     *     `lastError` 记录了失败原因。
+     *
+     * 【为什么不删 status 记录本身】
+     *   把 engine 条目从 `codeRuntimeStatus.engines` 移除，会让 UI 上下次
+     *   渲染时"消失"——而用户期望"回到未启用状态"（仍能看到卡片、能重装），
+     *   所以是**写 not_ready 而非删除条目**。
+     */
+    async uninstallEngine(
+        engineId: string,
+    ): Promise<UninstallEngineResult> {
+        // ① 先停用：取消 inflight / Abort 安装 / 注销工具。
+        //    失败不阻断后续清理——检查 / 删磁盘不依赖"是否停用成功"。
+        try {
+            await this.disableEngine(engineId);
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] ${engineId} 卸载前置 disableEngine 失败（继续清理）：${errorMessage(error)}`,
+            );
+        }
+
+        // ② 计算路径。不依赖 spec：即使 spec 被删除也能清残。
+        const rootDir = codeRuntimeDir(engineId as CodeRuntimeEngineId);
+        const downloadDir = codeRuntimeDownloadDir(
+            engineId as CodeRuntimeEngineId,
+        );
+
+        const failedRemovals: string[] = [];
+
+        const removeOne = async (
+            target: string,
+            label: string,
+        ): Promise<boolean> => {
+            try {
+                const existed = await pathExists(target);
+                // `force: true`：目录不存在也不报错；
+                // `recursive: true`：删除整个子树。
+                await fs.rm(target, { recursive: true, force: true });
+                if (existed) {
+                    Logger.log(
+                        `[CodeRuntime] 已删除 ${engineId} ${label}：${target}`,
+                    );
+                }
+                return existed;
+            } catch (error) {
+                const message = `${label} 删除失败（${target}）：${errorMessage(error)}`;
+                failedRemovals.push(message);
+                Logger.warn(`[CodeRuntime] ${engineId} ${message}`);
+                return false;
+            }
+        };
+
+        const removedRoot = await removeOne(rootDir, "可执行文件目录");
+        const removedDownload = await removeOne(
+            downloadDir,
+            "下载缓存目录",
+        );
+        const alreadyAbsent = !removedRoot && !removedDownload;
+
+        // ③ 状态回写 not_ready：
+        //    - 清空 installedRoot / executablePath / verifiedVersion；
+        //    - 清空 phase / message / progress（避免 UI 停留在"上次安装到 60%"）；
+        //    - 磁盘删除失败时用 lastError 记录，便于排查；
+        //    - 全部成功时 lastError 清空。
+        this.#status.write(engineId, {
+            state: "not_ready",
+            installedRoot: null,
+            executablePath: null,
+            verifiedVersion: null,
+            phase: null,
+            message: null,
+            progress: null,
+            lastError:
+                failedRemovals.length > 0
+                    ? failedRemovals.join("\n")
+                    : null,
+        });
+        // ④ 重置进度节流：下次安装第一次 persistProgress 必然写盘。
+        this.#status.resetProgressThrottle(engineId);
+
+        // ⑤ 若磁盘删除失败，需要**抛错**：让上层知道"以为删了其实没删"。
+        //    但状态已被写成 not_ready（保底一致性），故调用方仍可通过
+        //    `getState(engineId)` 看到 not_ready + lastError。
+        if (failedRemovals.length > 0) {
+            throwUnprocessable(
+                `[CodeRuntime] ${engineId} 卸载未完全成功：` +
+                failedRemovals.join("；"),
+            );
+        }
+
+        // ⑥ 上报（与安装收尾对称）。全部成功才上报完成。
+        if (!alreadyAbsent) {
+            this.#emitCompleted(
+                engineId,
+                "preparing",
+                `${engineId} 已卸载。`,
+            );
+        }
+
+        return {
+            removedRoot,
+            removedDownload,
+            alreadyAbsent,
+            failedRemovals,
+        };
     }
 
     // ── 安装入口 ────────────────────────────────────────────────
