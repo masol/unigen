@@ -1,5 +1,6 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/rag/tools.ts
 import { ToolDefinition } from "$libs/tooldb/type.js";
+import { ensureSearch } from "$libs/utils/requirement/helper.js";
 import Logger from "electron-log/main.js";
 import { z } from "zod";
 import { buildAiTool } from "../../../builder.js";
@@ -9,7 +10,7 @@ import {
     queryAllKnowledgeToolName,
     queryKnowledgeToolName,
     searchKnowledgeBasesToolName,
-    searchSkillsToolName,
+    searchSkillsToolName
 } from "../names.js";
 import {
     listAllKnowledgeBases,
@@ -227,6 +228,8 @@ export const searchSkillsToolDef: ToolDefinition<
         const finalLimit = limit ?? DEFAULT_LIMIT;
         const hints: string[] = [];
 
+        await ensureSearch();
+
         let candidates: SkillSearchCandidate[] = [];
         try {
             candidates = (await searchSkillsAcross(query, finalLimit, {
@@ -303,6 +306,8 @@ export const searchKnowledgeBasesToolDef: ToolDefinition<
     outputSchema: kbSearchOutputSchema,
     execute: async ({ query, limit }) => {
         try {
+            await ensureSearch();
+
             const finalLimit = limit ?? DEFAULT_LIMIT;
             const q = query.trim();
 
@@ -371,6 +376,7 @@ export const queryKnowledgeToolDef: ToolDefinition<
     outputSchema: queryKnowledgeOutputSchema,
     execute: async ({ id, query, limit }) => {
         try {
+            await ensureSearch();
             const result = await queryKnowledgeById(
                 id,
                 query,
@@ -401,6 +407,7 @@ export const queryAllKnowledgeToolDef: ToolDefinition<
     outputSchema: queryAllKnowledgeOutputSchema,
     execute: async ({ query, limit }) => {
         try {
+            await ensureSearch();
             const chunks = await queryAllKnowledge(
                 query,
                 limit ?? DEFAULT_LIMIT,

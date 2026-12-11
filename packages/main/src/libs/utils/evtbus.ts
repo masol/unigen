@@ -27,6 +27,14 @@ const mitt: MittFactory = (
 export type MainEvents = {
     // "embed-changed": { old: string | null, new: string | null };
     // "rerank-changed": { old: string | null, new: string | null };
+
+    /**
+     * 嵌入模型就绪：索引重建完成，当前生效的 embed_model 已可服务。
+     *
+     * `model` 用于消费方校验「就绪的是不是我等待的那一个」，
+     * 避免旧模型延迟触发的 ready 事件被误判为本次切换完成。
+     */
+    "embedding:ready": { model: string };
 };
 
 export type MainEventName = keyof MainEvents;
@@ -67,7 +75,7 @@ class EventBus {
 
 /**
  * 主进程全局单例。
- * key 与 renderer 明确区分；globalThis 在主进程和渲染进程之间本来也不共享。
+ * key 与 renderer 明确区分；globalThis 在主进程和渲染进程之间本来就不共享。
  */
 const KEY = Symbol.for('unigen.main.evtbus');
 

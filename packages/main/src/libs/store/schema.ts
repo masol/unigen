@@ -75,6 +75,10 @@ export const configSchema: Schema<AppConfig> = {
         type: "boolean",
         default: true,
     },
+    autoSearchCfg: {
+        type: "boolean",
+        default: true,
+    },
     parallelRun: {
         type: "boolean",
         default: false,

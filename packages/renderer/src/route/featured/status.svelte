@@ -80,7 +80,6 @@
       path={projectStore.path}
       {displayPath}
       activityIcon={projectStore.icon}
-      activityStatusText={projectStore.activity?.statusText}
       {appVersion}
     />
   {:else}

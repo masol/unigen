@@ -60,6 +60,7 @@ export interface AppConfig {
     noAutoNoty: boolean; // 禁用非聚焦消息结束时的自动通知。
     rmblueprint: boolean; // 是否允许删除blueprint三表中的成员，默认false.
     showDevUI: boolean; // 是否显示开发用界面.
+    autoSearchCfg: boolean; // 是否自动设置搜索项。 -- 默认启用，设置为true禁用--此时各类搜索工具不再尝试自动安装rerank/embeding模型。
     keybindings: Record<string, string[]>;
     // 其他配置...
 

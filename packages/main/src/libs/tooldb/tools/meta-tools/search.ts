@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/search.ts
+import { ensureSearch } from "$libs/utils/requirement/helper.js";
 import { z } from "zod";
 import { buildAiTool } from "../../builder.js";
 import { globalToolDB } from "../../globaltooldb.js";
@@ -27,6 +28,14 @@ const searchInputSchema = z.object({
         .max(20)
         .optional()
         .describe("最多返回的工具数，默认 8"),
+    // searchInternet: z
+    //     .boolean()
+    //     .optional()
+    //     .describe(
+    //         `Whether to also search the public internet mcp catalog. Default false. ` +
+    //         `When true, results may include tools whose id starts with "webtool:". ` +
+    //         `Load them with load_too exactly like local skills.`,
+    //     ),
 });
 
 export type SearchInput = z.infer<typeof searchInputSchema>;
@@ -108,6 +117,9 @@ export const searchToolDef: ToolDefinition<SearchInput, SearchOutput> = {
         "启用 Rerank 时还会带 score（仅作参考，不具备跨查询可比性）。",
     inputSchema: searchInputSchema,
     execute: async ({ query, limit }) => {
+
+        await ensureSearch();
+
         const hits = await globalToolDB.searchTools(query, {
             limit: limit ?? 8,
         });

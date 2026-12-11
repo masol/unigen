@@ -2,6 +2,7 @@
 <script lang="ts">
   import * as Select from "$lib/components/ui/select";
   import { Separator } from "$lib/components/ui/separator";
+  import { Switch } from "$lib/components/ui/switch";
   import { configStore } from "$lib/store/config.svelte";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
@@ -14,8 +15,8 @@
     IconBrain,
     IconFileSearch,
     IconLoader2,
+    IconLockSearch,
   } from "@tabler/icons-svelte";
-  import { toast } from "svelte-sonner";
   import RuntimeProgress from "../code-runtime/RuntimeProgress.svelte";
   import SectionCard from "./SectionCard.svelte";
 
@@ -36,11 +37,11 @@
   // ═══════════════════════════════════════════════════════════
   type RefreshKind = "fts" | "embedding" | "rerank";
 
-  const REFRESH_LABEL: Record<RefreshKind, string> = {
-    fts: "全文检索索引",
-    embedding: "嵌入索引",
-    rerank: "重排模型",
-  };
+  // const REFRESH_LABEL: Record<RefreshKind, string> = {
+  //   fts: "全文检索索引",
+  //   embedding: "嵌入索引",
+  //   rerank: "重排模型",
+  // };
 
   /**
    * 服务端契约：先写配置（config.set / setEmbedModel / setReranModel），
@@ -61,6 +62,12 @@
   });
 
   /**
+   * 自动搜索配置是布尔开关，不属于 RefreshKind。
+   * 单独维护保存状态，避免把“配置写入”和“重建索引”混在同一个 running 里。
+   */
+  let savingAutoSearch = $state(false);
+
+  /**
    * 统一的刷新驱动器。只负责“发起 + 成功提示 + 收尾”，不阻塞页面。
    * 失败路径由 safeApi 统一完成异常处理与用户反馈，这里不重复提示。
    */
@@ -68,10 +75,10 @@
     if (running[kind]) return;
     running[kind] = true;
     try {
-      const ok = await refreshApi[kind]();
-      if (ok === true) {
-        toast.success(`${REFRESH_LABEL[kind]}已更新`);
-      }
+      await refreshApi[kind]();
+      // if (ok === true) {
+      //   toast.success(`${REFRESH_LABEL[kind]}已更新`);
+      // }
     } finally {
       running[kind] = false;
     }
@@ -229,6 +236,40 @@
   // ═══════════════════════════════════════════════════════════
   // Actions
   // ═══════════════════════════════════════════════════════════
+  async function applyAutoSearchCfg(enabled: boolean): Promise<void> {
+    if (savingAutoSearch) return;
+    if (enabled === configStore.autoSearchCfg) return;
+
+    savingAutoSearch = true;
+    try {
+      // 关闭自动配置会让检索退化为全文检索，需要显式确认；
+      // 开启只是恢复默认能力，不打断用户。
+      if (!enabled) {
+        const confirmed = await confirmStore.request({
+          title: "关闭后检索可能会退化",
+          message:
+            "关闭后，AI 发现需要搜索时不再自动配置嵌入与重排模型，检索可能退化为全文检索。确定要关闭吗？",
+          variant: "question",
+        });
+        if (!confirmed) return;
+      }
+
+      await configStore.setConfig("autoSearchCfg", enabled);
+
+      // 与现有 applyFtsTokenizer / applyEmbeddingModel 保持一致：
+      // setConfig 失败时不会回写本地状态，这里用状态比对判断是否真正落库。
+      if (configStore.autoSearchCfg !== enabled) return;
+
+      // toast.success(
+      //   enabled
+      //     ? "已开启自动搜索配置"
+      //     : "已关闭自动搜索配置，检索将退化为全文检索",
+      // );
+    } finally {
+      savingAutoSearch = false;
+    }
+  }
+
   async function applyFtsTokenizer(value: string): Promise<void> {
     if (ftsBusy) return;
     if (value === configStore.fts_tokenizer) return;
@@ -286,6 +327,39 @@
   <div
     class="rounded-2xl border border-border/50 bg-card shadow-sm overflow-hidden transition-all duration-200 hover:shadow-lg hover:border-border"
   >
+    <!-- ── Row: 自动搜索配置 ── -->
+    <div
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 p-6"
+    >
+      <div class="flex items-center gap-4 min-w-0">
+        <div
+          class="flex items-center justify-center size-9 rounded-lg bg-muted shrink-0"
+        >
+          <IconLockSearch
+            size={20}
+            stroke={1.5}
+            class="text-muted-foreground"
+          />
+        </div>
+        <div class="min-w-0">
+          <p class="text-sm font-medium text-foreground">搜索自动配置</p>
+          <p class="text-xs text-muted-foreground mt-0.5">
+            开启后，AI
+            发现需要搜索时会自动配置嵌入与重排模型；关闭后不再自动配置，检索将退化为全文检索。
+          </p>
+        </div>
+      </div>
+      <Switch
+        checked={configStore.autoSearchCfg}
+        onCheckedChange={(checked) => {
+          void applyAutoSearchCfg(checked);
+        }}
+        disabled={savingAutoSearch}
+        class="shrink-0"
+      />
+    </div>
+
+    <Separator class="bg-border/30" />
     <!-- ── Row: 全文检索分词 ── -->
     <div class="space-y-3 p-6">
       <div
@@ -413,8 +487,9 @@
 
       {#if embeddingLegacy}
         <p class="text-xs leading-relaxed text-amber-600">
-          当前配置的嵌入模型已不可用（本版本仅支持具备<b>嵌入</b
-          >能力的远程模型），请重新选择。
+          当前配置的嵌入模型已不可用（本版本仅支持具备<b>
+            嵌入
+          </b>能力的远程模型），请重新选择。
         </p>
       {/if}
 
@@ -496,8 +571,9 @@
 
       {#if rerankLegacy}
         <p class="text-xs leading-relaxed text-amber-600">
-          当前配置的重排模型已不可用（本版本仅支持具备<b>重排</b
-          >能力的远程模型），请重新选择。
+          当前配置的重排模型已不可用（本版本仅支持具备<b>
+            重排
+          </b>能力的远程模型），请重新选择。
         </p>
       {/if}
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import IndexStatusIndicator from "$lib/components/index-status/IndexStatusIndicator.svelte";
   import { RuntimeIcon } from "$lib/components/runtimeicon";
+  import { projectStore } from "$lib/store/project.svelte";
   import { safeApi } from "$lib/utils/api";
   import { IconFolder } from "@tabler/icons-svelte";
   import DiagnosticsPopover from "./DiagnosticsPopover.svelte";
@@ -12,19 +13,11 @@
     displayPath: string;
     /** 团队模板图标名（来自 RuntimeIcon） */
     activityIcon?: string;
-    /** 团队模板描述文本 */
-    activityStatusText?: string;
     /** 应用版本号；与无项目态左侧保持一致 */
     appVersion: string;
   }
 
-  let {
-    path,
-    displayPath,
-    activityIcon,
-    activityStatusText,
-    appVersion,
-  }: Props = $props();
+  let { path, displayPath, activityIcon, appVersion }: Props = $props();
 
   const versionText = $derived(appVersion ? `v${appVersion}` : "");
 
@@ -50,7 +43,7 @@
 
   <!-- 右侧：项目上下文 + 资源管理器定位（最右）。 -->
   <div class="flex min-w-0 items-center justify-end gap-3">
-    {#if activityIcon || activityStatusText}
+    {#if activityIcon || projectStore.title}
       <div
         class="flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
       >
@@ -61,9 +54,9 @@
             stroke={1.5}
           />
         {/if}
-        {#if activityStatusText}
-          <span class="max-w-40 truncate" title={activityStatusText}>
-            {activityStatusText}
+        {#if projectStore.title}
+          <span class="max-w-40 truncate" title={projectStore.title}>
+            {projectStore.title}
           </span>
         {/if}
       </div>

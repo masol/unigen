@@ -47,6 +47,7 @@ class ConfigStore {
     #disableHA = $state<boolean>(false)
     #showDevUI = $state<boolean>(false)
     #noAutoNoty = $state<boolean>(false);
+    #autoSearchCfg = $state<boolean>(true);
     #parallelRun = $state<boolean>(false)
     #telemetry = $state<string>("");
     #concurrency = $state<number>(12);
@@ -91,6 +92,7 @@ class ConfigStore {
     get rmblueprint() { return this.#rmblueprint }
     get showDevUI() { return this.#showDevUI }
     get noAutoNoty() { return this.#noAutoNoty }
+    get autoSearchCfg() { return this.#autoSearchCfg }
     get parallelRun() { return this.#parallelRun }
     get telemetry() { return this.#telemetry }
     get concurrency() { return this.#concurrency }
@@ -221,6 +223,9 @@ class ConfigStore {
             case 'noAutoNoty':
                 this.#noAutoNoty = value as AppConfig['noAutoNoty'];
                 break;
+            case 'autoSearchCfg':
+                this.#autoSearchCfg = value as AppConfig['autoSearchCfg'];
+                break;
             case 'parallelRun':
                 this.#parallelRun = value as AppConfig['parallelRun'];
                 break;
@@ -330,6 +335,7 @@ class ConfigStore {
         this.#rmblueprint = config.rmblueprint
         this.#showDevUI = config.showDevUI
         this.#noAutoNoty = config.noAutoNoty
+        this.#autoSearchCfg = config.autoSearchCfg
         this.#parallelRun = config.parallelRun
         this.#telemetry = config.telemetry
         this.#concurrency = config.concurrency

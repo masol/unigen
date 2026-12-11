@@ -1,5 +1,7 @@
 import { getSmartImage } from "$libs/model/index.js";
 import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { ensureModel } from "$libs/utils/requirement/model.js";
+import { ModelTags } from "$types/shared/model.js";
 import { generateImage } from "ai";
 import Logger from "electron-log/main.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -130,6 +132,11 @@ export const renderImageTool: ToolDefinition<RenderImageInput, RenderImageOutput
     outputSchema,
     execute: async ({ prompt, outputPath, width, height, referenceImages, seed }) => {
         const ctx = getRunnerContext();
+
+        const result = await ensureModel([ModelTags.ImageGeneration]);
+        if (!result.ok) {
+            throw new Error(`[render_image] 加载绘图模型出错,${result.reason}:${result.check?.reason}:${result.check?.message}`);
+        }
 
         const w = width ?? 1024;
         const h = height ?? 1024;
