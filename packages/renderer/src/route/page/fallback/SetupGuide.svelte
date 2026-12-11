@@ -69,18 +69,18 @@
   const highlights = [
     {
       icon: IconClipboardText,
-      title: "从团队模板组建团队",
-      desc: "团队模板包含了团队工作手册：有哪些岗位、怎么分工、事怎么办。选一个组建团队，可看可改可执行。",
+      title: "团队：选模板，装上就干",
+      desc: "团队模板里写好了有哪些岗位、谁先干、干完交给谁。选一个组建团队就能交活；没有合适的，建空白团队先跑起来再补。",
     },
     {
       icon: IconAdjustments,
-      title: "AI 照手册办事",
-      desc: "岗位干什么、事怎么办，都在团队工作手册里。AI 不自作主张。",
+      title: "说明书：规矩用大白话写",
+      desc: "每个岗位一份说明书：干什么、用什么工具、干到什么程度算完。不用写代码，怎么跟同事交代就怎么写。",
     },
     {
       icon: IconPlugConnected,
-      title: "哪不对，改哪",
-      desc: "一个岗位一份说明书，可加可减；说明书直接用大白话改。AI 按手册办事，结果更稳。",
+      title: "外援：说哪不对，它改说明书",
+      desc: "看结果，说哪儿不对——说不清怎么改也行。外援翻到对应说明书改掉，下次运行就按新规矩来。",
     },
   ];
 
@@ -137,12 +137,11 @@
     <ul
       class="mt-3 list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-muted-foreground"
     >
-      <li>一个项目，一个主目标，AI团队照着工作手册干。</li>
+      <li>一个项目，一个主目标，团队照着说明书干。</li>
+      <li>说明书用大白话写：有哪些岗位、怎么分工、事怎么办，可看可改。</li>
       <li>
-        工作手册用大白话写：有哪些岗位、怎么分工、事怎么办，可看可改。
+        说哪不对，外援改说明书，下次按新的来；改岗位、找问题、帮沟通也能叫它。
       </li>
-      <li>改岗位、调说明书、找问题、帮沟通，呼叫外援协助。</li>
-      <li>找不到合适团队模板？用“空白团队”从零建团队。</li>
     </ul>
   </div>
 
@@ -179,7 +178,9 @@
   <div
     class="space-y-4 rounded-2xl border border-border/50 bg-card p-6 shadow-sm lg:p-8"
   >
-    <p class="text-xs text-muted-foreground">和常见 Agent（自调度）的区别</p>
+    <h3 class="text-sm font-medium text-foreground">
+      和常见 Agent（自调度）的区别
+    </h3>
 
     <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
       {#each agentComparison as item (item.title)}
