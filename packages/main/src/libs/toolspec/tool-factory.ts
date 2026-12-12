@@ -565,7 +565,7 @@ function buildOutputSchema(tool: ToolSpecTool): z.ZodTypeAny {
         return jsonSchemaToZod(tool.output.shape);
     }
     return z
-        .object({
+        .looseObject({
             exit_code: z.number(),
             stdout: z.string(),
             stderr: z.string(),
@@ -577,7 +577,6 @@ function buildOutputSchema(tool: ToolSpecTool): z.ZodTypeAny {
             output_size: z.number().optional(),
             warnings: z.array(z.string()).default([]),
         })
-        .passthrough();
 }
 
 export function createToolsFromSpec(

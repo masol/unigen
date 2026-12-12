@@ -89,13 +89,12 @@ const platformMapSchema = <T extends z.ZodTypeAny>(value: T) =>
     z.record(z.string(), value);
 
 export const toolSpecExecutableSchema = z
-    .object({
+    .looseObject({
         name: z.string().min(1),
         relativePath: platformMapSchema(z.string().min(1)),
         locate: toolSpecLocateModeSchema.optional(),
         chmodMode: z.number().int().nonnegative().optional(),
     })
-    .passthrough();
 export type ToolSpecExecutable = z.infer<
     typeof toolSpecExecutableSchema
 >;
@@ -151,7 +150,7 @@ function normalizeLegacyExecutables(value: unknown): unknown {
 }
 
 const toolSpecInstallObjectSchema = z
-    .object({
+    .looseObject({
         strategy: toolSpecInstallStrategySchema,
         primaryExecutable: z.string().min(1),
         executables: z
@@ -159,11 +158,10 @@ const toolSpecInstallObjectSchema = z
             .min(1),
 
         baseUrls: z
-            .object({
+            .looseObject({
                 official: z.array(z.string()).optional(),
                 china: z.array(z.string()).optional(),
             })
-            .passthrough()
             .optional(),
         archivePath: platformMapSchema(z.string()).optional(),
         archiveExt: platformMapSchema(
@@ -184,7 +182,6 @@ const toolSpecInstallObjectSchema = z
             z.string(),
         ).optional(),
     })
-    .passthrough()
     .refine(
         (install) =>
             install.executables.some(
@@ -213,26 +210,24 @@ export const toolSpecInstallSchema = z.preprocess(
 export type ToolSpecInstall = z.infer<typeof toolSpecInstallSchema>;
 
 export const toolSpecDetectSchema = z
-    .object({
+    .looseObject({
         binaryNames: platformMapSchema(
             z.array(z.string().min(1)).min(1),
         ),
         extraDirs: z.array(z.string()).optional(),
     })
-    .passthrough();
 export type ToolSpecDetect = z.infer<typeof toolSpecDetectSchema>;
 
 export const toolSpecVerifySchema = z
-    .object({
+    .looseObject({
         argv: z.array(z.string()).min(1),
         timeoutMs: z.number().int().nonnegative().optional(),
         parser: toolSpecVerifyParserSchema.optional(),
     })
-    .passthrough();
 export type ToolSpecVerify = z.infer<typeof toolSpecVerifySchema>;
 
 export const toolSpecExecSchema = z
-    .object({
+    .looseObject({
         mode: toolSpecExecModeSchema,
         inlineFlag: z.string().min(1).optional(),
         tempSuffix: z.string().min(1).optional(),
@@ -246,30 +241,27 @@ export const toolSpecExecSchema = z
         envProvider: z.enum(["none", "uv", "python"]).optional(),
         binaryRef: z.string().min(1).optional(),
     })
-    .passthrough();
 export type ToolSpecExec = z.infer<typeof toolSpecExecSchema>;
 
 export const toolSpecOutputSchema = z
-    .object({
+    .looseObject({
         report: toolSpecReportModeSchema.optional(),
         shape: toolSpecJsonSchema.optional(),
     })
-    .passthrough();
 export type ToolSpecOutput = z.infer<typeof toolSpecOutputSchema>;
 
 export const toolSpecToolSchema = z
-    .object({
+    .looseObject({
         name: z.string().min(1),
         description: z.string().min(1),
         inputSchema: toolSpecJsonSchema,
         exec: toolSpecExecSchema,
         output: toolSpecOutputSchema.optional(),
     })
-    .passthrough();
 export type ToolSpecTool = z.infer<typeof toolSpecToolSchema>;
 
 export const toolSpecSchema = z
-    .object({
+    .looseObject({
         id: z.string().min(1),
         name: z.string().min(1),
         kind: toolSpecKindSchema,
@@ -286,7 +278,6 @@ export const toolSpecSchema = z
         verify: toolSpecVerifySchema,
         tools: z.array(toolSpecToolSchema).min(1),
     })
-    .passthrough()
     .refine(
         (spec) =>
             spec.install.strategy !== "system" ||

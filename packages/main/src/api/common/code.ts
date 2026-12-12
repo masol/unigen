@@ -13,13 +13,16 @@ import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import type { LoadedToolSpec } from "$libs/toolspec/types.js";
 import { toolSpecSchema } from "$libs/toolspec/types.schema.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import { WindowService } from "$libs/utils/window.js";
 import type {
     CodeRuntimeConfig,
     CodeRuntimeEngineConfig,
     CodeRuntimeEngineStatus
 } from "$types/appconfig.js";
 import { os } from "@orpc/server";
+import { dialog } from "electron";
 import Logger from "electron-log/main.js";
+import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import type { RpcContext } from "../type.js";
 import {
@@ -27,10 +30,7 @@ import {
     runtimeInfoFromSpec,
     type RuntimeInfo,
 } from "./code.cfg.js";
-import {
-    formatToolspecError,
-    pickToolspecFile,
-} from "./code.toolspec.js";
+import { formatToolspecError } from "./code.toolspec.js";
 
 // ── 配置归一化 ──────────────────────────────────────────────────
 
@@ -191,10 +191,23 @@ const packageRowSchema = z.object({
     status: packageStatusSchema,
 });
 
+const installFromFileResultSchema = z.discriminatedUnion("type", [
+    z.object({
+        type: z.literal("toolspec"),
+        value: runtimeEntrySchema,
+    }),
+    z.object({
+        type: z.literal("package"),
+        value: packageRowSchema,
+    }),
+]);
+
 type RuntimeState = z.infer<typeof runtimeStateSchema>;
 type RuntimeEntry = z.infer<typeof runtimeEntrySchema>;
 type RuntimeTestResult = z.infer<typeof runtimeTestResultSchema>;
 type ToolspecRow = z.infer<typeof toolspecRowSchema>;
+type PackageRow = z.infer<typeof packageRowSchema>;
+type InstallFromFileResult = z.infer<typeof installFromFileResultSchema>;
 
 // ── 状态合成 ────────────────────────────────────────────────────
 
@@ -270,6 +283,155 @@ function specToEntry(
         state: toRuntimeState(id, engineCfg, enabled),
         removable: spec.source === "external",
     };
+}
+
+// ── 统一 JSON 导入辅助 ──────────────────────────────────────────
+
+interface PickedJsonFile {
+    filePath: string;
+    raw: string;
+    json: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return (
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+    );
+}
+
+/**
+ * 仅做“像不像 package spec”的轻量判断，真正的 package 校验交给
+ * `installPackageSpecFromJson`，避免这里重复维护一套输入校验规则。
+ */
+function looksLikePackageSpec(value: unknown): boolean {
+    if (!isRecord(value)) return false;
+    if (typeof value.manager === "string") return true;
+    return (
+        typeof value.package === "string" &&
+        typeof value.executable === "string"
+    );
+}
+
+async function pickJsonFile(
+    context: RpcContext,
+): Promise<PickedJsonFile | null> {
+    const result = await WindowService.instance.withModalWindow(
+        context,
+        (parent) =>
+            dialog.showOpenDialog(parent, {
+                title: "导入工具规范或软件包（JSON）",
+                buttonLabel: "导入",
+                properties: ["openFile", "dontAddToRecent"],
+                filters: [
+                    {
+                        name: "JSON 文件",
+                        extensions: ["json"],
+                    },
+                ],
+            }),
+    );
+
+    if (result.canceled || result.filePaths.length === 0) {
+        return null;
+    }
+
+    const filePath = result.filePaths[0];
+    if (!filePath) return null;
+
+    let raw: string;
+    try {
+        raw = await readFile(filePath, "utf8");
+    } catch (error) {
+        throw new Error(
+            `读取 JSON 文件失败：${formatToolspecError(error)}`,
+            { cause: error },
+        );
+    }
+
+    const normalized = raw.replace(/^\uFEFF/u, "");
+    let json: unknown;
+    try {
+        json = JSON.parse(normalized);
+    } catch (error) {
+        throw new Error(
+            `JSON 文件不是合法 JSON：${formatToolspecError(error)}`,
+            { cause: error },
+        );
+    }
+
+    return { filePath, raw: normalized, json };
+}
+
+async function findToolspec(id: string): Promise<LoadedToolSpec> {
+    const specs = await codeRuntimeManager.listToolspecs();
+    const loaded = specs.find((item) => item.spec.id === id);
+    if (!loaded) {
+        throw new Error(`工具规范 "${id}" 导入后未出现在列表中。`);
+    }
+    return loaded;
+}
+
+async function findPackageRow(id: string): Promise<PackageRow> {
+    const manager = await getPackageManager();
+    const rows = await manager.listStatus({ installedOnly: false });
+    const row = rows.find((item) => item.spec.id === id);
+    if (!row) {
+        throw new Error(`软件包 "${id}" 安装后未出现在列表中。`);
+    }
+    return row;
+}
+
+async function installPackageFromPickedJson(
+    picked: PickedJsonFile,
+): Promise<InstallFromFileResult> {
+    const result = await installPackageSpecFromJson(picked.raw);
+    if (result.status.status !== "ready") {
+        const reason =
+            result.status.status === "failed"
+                ? result.status.error
+                : "安装未完成";
+        throw new Error(
+            `软件包 "${result.id ?? "未知"}" 安装失败：${reason}`,
+        );
+    }
+
+    const fallbackId =
+        isRecord(picked.json) && typeof picked.json.id === "string"
+            ? picked.json.id
+            : undefined;
+    const packageId = result.id ?? fallbackId;
+    if (!packageId) {
+        throw new Error("软件包安装完成，但无法确定其 id。");
+    }
+
+    return {
+        type: "package",
+        value: await findPackageRow(packageId),
+    };
+}
+
+async function installToolspecFromPickedJson(
+    picked: PickedJsonFile,
+): Promise<InstallFromFileResult> {
+    const spec = toolSpecSchema.parse(picked.json);
+    await codeRuntimeManager.addToolspec(spec);
+
+    const loaded = await findToolspec(spec.id);
+    return {
+        type: "toolspec",
+        value: specToEntry(loaded, readCodeRuntimeConfig()),
+    };
+}
+
+async function installPickedJson(
+    picked: PickedJsonFile,
+): Promise<InstallFromFileResult> {
+    if (looksLikePackageSpec(picked.json)) {
+        return installPackageFromPickedJson(picked);
+    }
+    return installToolspecFromPickedJson(picked);
 }
 
 // ── Procedures ──────────────────────────────────────────────────
@@ -520,54 +682,18 @@ const listToolspecs = os
         });
     });
 
-const addToolspec = os
-    .input(
-        z.object({
-            spec: z.record(z.string(), z.unknown()),
-        }),
-    )
-    .output(
-        z.object({
-            ok: z.boolean(),
-            id: z.string().optional(),
-            error: z.string().optional(),
-        }),
-    )
-    .handler(async ({ input }) => {
-        try {
-            const spec = toolSpecSchema.parse(input.spec);
-            await codeRuntimeManager.addToolspec(spec);
-            return { ok: true, id: spec.id };
-        } catch (error) {
-            return {
-                ok: false,
-                error: formatToolspecError(error),
-            };
-        }
-    });
-
-const addToolspecFromFile = os
+// 统一导入入口：选择一个 JSON 文件后，根据内容分派到 toolspec / package。
+// 为兼容现有 renderer 调用，导出名仍保留 addToolspecFromFile；
+// 建议后续把对外的 procedure 名改为 installFromFile。
+const installFromFile = os
     .input(z.void())
-    .output(runtimeEntrySchema.nullable())
-    .handler(async ({ context }): Promise<RuntimeEntry | null> => {
+    .output(installFromFileResultSchema.nullable())
+    .handler(async ({ context }): Promise<InstallFromFileResult | null> => {
         const ctx = context as RpcContext;
         try {
-            const picked = await pickToolspecFile(ctx);
+            const picked = await pickJsonFile(ctx);
             if (!picked) return null;
-
-            await codeRuntimeManager.addToolspec(picked.spec);
-
-            const specs = await codeRuntimeManager.listToolspecs();
-            const loaded = specs.find(
-                (item) => item.spec.id === picked.spec.id,
-            );
-            if (!loaded) {
-                throw new Error(
-                    `工具规范 "${picked.spec.id}" 导入后未出现在列表中。`,
-                );
-            }
-
-            return specToEntry(loaded, readCodeRuntimeConfig());
+            return await installPickedJson(picked);
         } catch (error) {
             throwUnprocessable(formatToolspecError(error));
         }
@@ -706,41 +832,13 @@ const uninstallPackage = os
         }
     });
 
-const installPackageFromJson = os
-    .input(z.object({ json: z.string().min(1) }))
-    .output(
-        z.object({
-            ok: z.boolean(),
-            id: z.string().optional(),
-            status: packageStatusSchema.optional(),
-            error: z.string().optional(),
-        }),
-    )
-    .handler(async ({ input }) => {
-        try {
-            const result = await installPackageSpecFromJson(input.json);
-            return {
-                ok: result.status.status === "ready",
-                id: result.id,
-                status: result.status,
-            };
-        } catch (error) {
-            return {
-                ok: false,
-                error: error instanceof Error ? error.message : String(error),
-            };
-        }
-    });
-
 export default {
     listRuntimes,
     setRuntimeEnabled,
     testRuntime,
     listToolspecs,
-    addToolspec,
-    addToolspecFromFile,
     removeToolspec,
+    installFromFile,
     listPackages,
     uninstallPackage,
-    installPackageFromJson,
 };

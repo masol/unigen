@@ -105,7 +105,7 @@ function buildObject(input: JsonSchema): z.ZodType {
     if (additional === false) {
         obj = obj.strict();
     } else {
-        obj = obj.passthrough();
+        obj = obj.loose();
     }
     return decorate(obj, input);
 }
