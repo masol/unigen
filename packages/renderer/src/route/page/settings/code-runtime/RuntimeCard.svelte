@@ -9,6 +9,8 @@
     IconCheck,
     IconChevronDown,
     IconCode,
+    IconLoader2,
+    IconTrash,
     IconX,
   } from "@tabler/icons-svelte";
   import { fade } from "svelte/transition";
@@ -32,9 +34,23 @@
     task?: TaskSnapshot;
     /** 禁用中/安装中 → 禁用按钮，避免重复触发。 */
     busy?: boolean;
+    /** 是否允许删除该工具规范（仅 external spec）。 */
+    removable?: boolean;
+    /** 正在删除工具规范。 */
+    removing?: boolean;
     onToggle: (enabled: boolean) => Promise<boolean>;
+    onRemove?: () => void;
   };
-  let { info, runtimeState, task, busy = false, onToggle }: Props = $props();
+  let {
+    info,
+    runtimeState,
+    task,
+    busy = false,
+    removable = false,
+    removing = false,
+    onToggle,
+    onRemove,
+  }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const detailId = `code-runtime-detail-${info.id}`;
@@ -265,6 +281,25 @@
       因此在窄窗口下也不会把内容顶出卡片。
     -->
     <div class="flex min-w-0 items-center gap-2">
+      {#if removable && !enabled && !unavailable}
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-8 shrink-0 rounded-xl text-muted-foreground/60 transition-all duration-200 hover:bg-destructive/10 hover:text-destructive focus-visible:bg-destructive/10 focus-visible:text-destructive"
+          disabled={busy || removing}
+          aria-busy={removing}
+          aria-label={removing ? `正在删除 ${info.name}` : `删除 ${info.name}`}
+          title="删除工具规范"
+          onclick={() => onRemove?.()}
+        >
+          {#if removing}
+            <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+          {:else}
+            <IconTrash size={16} stroke={1.5} />
+          {/if}
+        </Button>
+      {/if}
+
       {#if unavailable}
         <span
           class="shrink-0 whitespace-nowrap rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"

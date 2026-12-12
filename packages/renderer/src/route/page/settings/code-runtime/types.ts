@@ -40,6 +40,11 @@ export interface CodeRuntimeState {
 export interface CodeRuntimeEntry {
     info: CodeRuntimeInfo;
     state: CodeRuntimeState;
+    /**
+     * 是否允许删除该工具规范（仅 external spec 为 true）。
+     * builtin / programmatic 不可删除。
+     */
+    removable?: boolean;
 }
 
 export interface CodeRuntimeTestResult {
@@ -48,3 +53,59 @@ export interface CodeRuntimeTestResult {
     elapsedMs: number;
     error?: string;
 }
+
+/** 软件 / 包切换 tab。 */
+export type CodeRuntimeTab = 'software' | 'packages';
+
+/** listToolspecs 返回的行；用于补齐 listRuntimes 未覆盖的扩展工具。 */
+export interface ToolspecRow {
+    id: string;
+    name: string;
+    kind: CodeRuntimeKind;
+    tagline: string;
+    badge?: string;
+    icon?: string;
+    approximateDownloadMB?: number;
+    testSnippet: string;
+    specSource: 'builtin' | 'programmatic' | 'external';
+    removable: boolean;
+    enabled: boolean;
+    state: CodeRuntimeState;
+}
+
+export type PackageManager = 'uv' | 'npm';
+
+export interface PackageSpec {
+    id: string;
+    name: string;
+    manager: PackageManager;
+    package: string;
+    executable: string;
+    argvTemplate?: string[];
+    timeoutMs?: number;
+    description?: string;
+    managerPath?: string;
+}
+
+export interface PackageState {
+    manager: PackageManager;
+    package: string;
+    lastEnsuredAt: number;
+    version?: string;
+    lastError?: string;
+}
+
+export type PackageStatus =
+    | { status: 'ready'; executablePath: string; version?: string }
+    | { status: 'installing' }
+    | { status: 'failed'; error: string };
+
+export interface PackageRow {
+    spec: PackageSpec;
+    state?: PackageState;
+    status: PackageStatus;
+}
+
+export type InstalledFromFileResult =
+    | { type: 'toolspec'; value: CodeRuntimeEntry }
+    | { type: 'package'; value: PackageRow };

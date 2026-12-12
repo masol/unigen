@@ -1,9 +1,12 @@
 // packages/main/src/libs/blueprint/capability/local/loader.ts
-import type { ToolRow } from "$libs/searchsrv/index.js";
-import { GlobalSearchDB } from "$libs/searchsrv/index.js";
 import { globalToolDB, type ToolMeta } from "$libs/tooldb/index.js";
 import { throwNotfound } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
+import {
+    resolveMcpServerToolRows,
+    resolveToolMeta,
+    resolveToolMetas,
+} from "./ensure.js";
 import { probeMcpMetadata } from "./mcp.js";
 import type { LocalMcpConfig, LocalMcpToolInfo, PacToolConfig } from "./type.js";
 
@@ -79,22 +82,19 @@ function parseMcpBulkPattern(raw: string): McpBulkPattern | null {
 }
 
 /**
- * 按 `McpBulkPattern` 从 LanceDB 读取工具元数据。
+ * 按 `McpBulkPattern` 从 searchdb 读取工具元数据。
  *
- * 数据源选择：
- * - `serverId !== "*"`：走 `ToolTable.listMcpServerTools`，SQL 下推
- *   `WHERE server_id = ?`，命中 btree 索引；
- * - `serverId === "*"`：走 `ToolTable.listToolsByScope({ source: "mcp" })`，
- *   内存按 `metadata.source === "mcp"` 过滤。
+ * **检索 + ensure 的编排全部收敛在 `resolveMcpServerToolRows`**：
+ *   - 先按原路径查 searchdb（`listMcpServerTools` / `listToolsByScope`）；
+ *   - 首次为空 + serverId 明确 → 触发 MCP ensure；
+ *   - ensure 成功后重读；
+ *   - 读取异常返回 null。
  *
- * 每个 `ToolRow` 通过 `globalToolDB.getToolMeta` 规范化为 `ToolMeta`：
- * 复用 tooldb 对 MCP / builtin 的统一解析路径（含 `llmName` 推导、
- * `inputSchema` 反序列化等），避免本层重复实现一套易错逻辑。
- *
- * 失败策略：
- * - 表未就绪 / LanceDB 异常 → 返回空 map 并告警，**不阻断**编译
- *   （与既有 `search` 未命中分支一致）；
- * - 行命中但 `getToolMeta` 全部返回 null（极端情况：schema 漂移）→ 同样返回空。
+ * 本函数只负责：
+ *   - name 过滤（`namePattern`）；
+ *   - 每行的 `ToolMeta` 反序列化（`getToolMeta`）；
+ *   - key 推导 + 重名去重（与既有行为保持一致）；
+ *   - alias 应用（单工具时 alias 直接作为 key；多工具时作为前缀）。
  *
  * 不做分页：MCP 单 server 工具数量级通常 ≤ 50，一次性读全量再内存过滤
  * 比 SQL LIKE 更可控（`server_id` 已建 btree 索引，过滤成本可忽略）。
@@ -103,18 +103,12 @@ async function loadMcpServerToolsBulk(
     pattern: McpBulkPattern,
     alias: string | undefined,
 ): Promise<LoadResult> {
-    const toolTable = GlobalSearchDB.instance.tool;
+    const rows = await resolveMcpServerToolRows(pattern.serverId, {
+        reason: "pac.loadMcpServerToolsBulk",
+    });
 
-    let rows: ToolRow[];
-    try {
-        rows = pattern.serverId === "*"
-            ? await toolTable.listToolsByScope({ source: "mcp" })
-            : await toolTable.listMcpServerTools(pattern.serverId);
-    } catch (e) {
-        Logger.warn(
-            `[PAC] 批量加载 MCP 工具失败: serverId=${pattern.serverId}`,
-            e,
-        );
+    // 读取异常（LanceDB / searchsrv 未就绪等）：与既有行为一致，返回空以不阻断编译。
+    if (rows === null) {
         return { kind: "meta", tools: {} };
     }
 
@@ -173,22 +167,20 @@ async function loadMcpServerToolsBulk(
  * 外部工具加载:builtin / search / mcp_local。
  * agent 类型由 compiler 递归处理,不在此处。
  *
- * 全局 MCP 不再作为独立配置类型：agent 侧统一通过 builtin 的全局 id 引用，
- * builtin / mcp 的来源差异由 tooldb 隔离。
- *
  * builtin.id 支持多种可引用标识（按优先级）：
  * - 全局 id（推荐，最稳定）：builtin::xxx / mcp::<serverId>::<name>
  * - 唯一 llmName
  * - 唯一原始 name
  * - 唯一 MCP 简写：mcp:<name>（<name> 即 tool_table.name，MCP 原始函数名）
- * - **MCP 批量**：
- *     - mcp:<serverId>:*        该 server 下全部工具
- *     - mcpq:<serverId>:<regex> 该 server 下 name 匹配 regex 的工具
- *     - mcp:*:*                 全部 MCP server 的全部工具
- *     - mcpq:*:<regex>          全部 MCP server 中 name 匹配 regex 的工具
- *   （详见 `parseMcpBulkPattern`）
+ * - **MCP 批量**：见 `parseMcpBulkPattern`。
  *
- * 匹配到多个工具时全部挂载；重名场景建议使用全局 id 或唯一 llmName。
+ * 检索 + 兜底：
+ *   - 单工具（非批量） → `resolveToolMetas`，内部**先 getToolMetas**，
+ *     未命中且 identifier 明确 MCP 形态时**再走 MCP ensure**；
+ *   - 批量 → `loadMcpServerToolsBulk`，内部走 `resolveMcpServerToolRows`
+ *     （同样先 searchdb、未命中再 ensure）；
+ *   - 非 MCP 形态的 identifier（`builtin::xxx` / llmName / name）未命中时，
+ *     **不会**触发 ensure —— 与旧行为一致，由 `throwNotfound` 走既有 warn+toast。
  */
 export async function loadExternalTools(
     cfg: Exclude<PacToolConfig, { type: "agent" }>,
@@ -220,17 +212,16 @@ export async function loadExternalTools(
             await waitToolDB();
 
             // 优先识别 MCP 批量语法；未命中再走既有单 id 解析路径。
-            // 两者语义由语法严格区分：
-            //   - `mcp:<name>`        → 单工具 name 简写（既有）
-            //   - `mcp:<serverId>:*`  → server 全量（新增）
-            //   - `mcpq:<serverId>:<regex>` → server 子集（新增）
-            //   - `mcp:*:*`           → 跨 server 全量（新增）
             const bulk = parseMcpBulkPattern(cfg.id);
             if (bulk) {
                 return loadMcpServerToolsBulk(bulk, cfg.alias);
             }
 
-            const metas = await globalToolDB.getToolMetas(cfg.id);
+            // 单工具解析：内部**先检索**，未命中 + MCP 形态时才 ensure。
+            const metas = await resolveToolMetas(cfg.id, {
+                reason: "pac.loadExternalTools",
+            });
+
             if (metas.length === 0) {
                 throwNotfound(
                     `[PAC] 全局工具不存在或引用有歧义: ${cfg.id}。` +
@@ -243,10 +234,14 @@ export async function loadExternalTools(
             const out: Record<string, ToolMeta> = {};
             const prefix = cfg.alias ? `${cfg.alias}_` : "";
             for (const meta of metas) {
+                // key 推导对齐 loadMcpServerToolsBulk 的 fallback 链：
+                // llmName → name → id，避免 ensure 返回值缺 llmName 时产生
+                // 字面量 "undefined" 作为工具名。
+                const baseName = meta.llmName || meta.name || meta.id;
                 let key =
                     metas.length === 1
-                        ? (cfg.alias ?? meta.llmName)
-                        : `${prefix}${meta.llmName}`;
+                        ? (cfg.alias ?? baseName)
+                        : `${prefix}${baseName}`;
                 if (key in out) {
                     let n = 2;
                     while (`${key}_${n}` in out) n++;
@@ -282,24 +277,16 @@ export interface ExtraToolLoadResult {
  * 加载运行期显式追加的工具 id 列表（典型来自 `ctx.tools`）。
  *
  * 行为与 `loadExternalTools` 的 builtin 分支保持一致（单一真相源）：
- *   - 单个 id：`globalToolDB.getToolMeta`（tooldb 内部已支持 builtin::xxx /
- *     mcp::<sid>::<name> / llmName / mcp:<name> 简写等多种形态）；
- *   - MCP 批量：复用 `parseMcpBulkPattern` + `loadMcpServerToolsBulk`，支持：
- *       mcp:<serverId>:*        → 该 server 全量
- *       mcpq:<serverId>:<regex> → 该 server 内 name 匹配
- *       mcp:*:*                 → 所有 MCP server 全量
- *       mcpq:*:<regex>          → 所有 MCP server 内 name 匹配
+ *   - 单个 id：`resolveToolMeta`（内部**先 getToolMeta**，未命中 + MCP
+ *     形态时**才 ensure**；非 MCP 形态保持原"未找到即 fail"语义）；
+ *   - MCP 批量：复用 `parseMcpBulkPattern` + `loadMcpServerToolsBulk`。
  *
  * 设计取舍：
- *   - **不在此处 toast**：`extraToolIds` 会被不同的 agent / 不同调用方共享，
- *     若在 loader 层 toast 容易重复；由 `materializeTools` 汇总一次上报，
- *     语义与 `loadToolRefs` 的编译期 toast 对齐。
- *   - **不调用 waitToolDB**：运行期工具库已就绪（编译期已等待过）；
- *     若真异常由 `getToolMeta` / `loadMcpServerToolsBulk` 吞后进入 failed，
- *     走 "警告 + toast" 路径，无需再引入一次 "编译就绪" 的误导性日志。
- *   - **串行处理**：多个 id 之间保持串行，保证 key 冲突（同名工具）时
- *     后项被跳过的行为确定；批量展开内部（`loadMcpServerToolsBulk`）
- *     使用 `Promise.all` 并发读元数据，不受影响。
+ *   - **不在此处 toast**：`extraToolIds` 会被不同 agent / 调用方共享，
+ *     若在 loader 层 toast 容易重复；由 `materializeTools` 汇总一次上报。
+ *   - **不调用 waitToolDB**：运行期工具库已就绪（编译期已等待过）。
+ *   - **串行处理**：多个 id 串行，保证 key 冲突（同名工具）时行为确定；
+ *     批量展开内部并发读元数据不受影响。
  */
 export async function loadExtraToolIds(
     rawIds: readonly string[],
@@ -327,8 +314,7 @@ export async function loadExtraToolIds(
                 }
                 for (const [fallbackKey, meta] of Object.entries(loaded.tools)) {
                     // 批量展开时的 key 计算：优先 llmName，其次 name / id；
-                    // 与 loadMcpServerToolsBulk 内部的 baseName 推导一致，
-                    // 且不会把批量 id（如 mcp:xxx:*）当作单工具 key 使用。
+                    // 与 loadMcpServerToolsBulk 内部的 baseName 推导一致。
                     const key = meta.llmName || meta.name || meta.id || fallbackKey;
                     if (key in tools) {
                         Logger.warn(
@@ -341,7 +327,10 @@ export async function loadExtraToolIds(
                 continue;
             }
 
-            const live = await globalToolDB.getToolMeta(id);
+            // 单工具路径：resolveToolMeta 内部先检索、未命中 + MCP 形态才 ensure。
+            const live = await resolveToolMeta(id, {
+                reason: "pac.loadExtraToolIds",
+            });
             if (!live) {
                 failed.push(id);
                 continue;

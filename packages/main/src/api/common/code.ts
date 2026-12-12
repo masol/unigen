@@ -321,7 +321,7 @@ async function pickJsonFile(
         context,
         (parent) =>
             dialog.showOpenDialog(parent, {
-                title: "导入工具规范或软件包（JSON）",
+                title: "导入软件或包规范（JSON）",
                 buttonLabel: "导入",
                 properties: ["openFile", "dontAddToRecent"],
                 filters: [

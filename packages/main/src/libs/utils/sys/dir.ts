@@ -158,6 +158,9 @@ export function getBuildinPath(name: string, ...sub: string[]): string {
         case 'task_dir':
             basePath = join(configService().get("task_dir"));
             break
+        case 'code-runtime':
+            basePath = codeRuntimeDir();
+            break;
         default:
             try {
                 // @ts-expect-error 无类型。

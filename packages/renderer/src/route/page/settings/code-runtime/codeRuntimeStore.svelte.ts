@@ -1,0 +1,312 @@
+import { safeApi } from '$lib/utils/api';
+import type {
+    CodeRuntimeEntry,
+    CodeRuntimeTab,
+    InstalledFromFileResult,
+    PackageRow,
+    ToolspecRow,
+} from './types';
+
+function toolspecRowToEntry(row: ToolspecRow): CodeRuntimeEntry {
+    return {
+        info: {
+            id: row.id,
+            name: row.name,
+            kind: row.kind,
+            tagline: row.tagline,
+            icon: row.icon,
+            badge: row.badge,
+            approximateDownloadMB: row.approximateDownloadMB,
+            testSnippet: row.testSnippet,
+            available: true,
+        },
+        state: row.state,
+        removable: row.removable,
+    };
+}
+
+class CodeRuntimeStore {
+    /** 软件列表：listRuntimes + listToolspecs 中未出现在 listRuntimes 的部分。 */
+    software = $state.raw<CodeRuntimeEntry[]>([]);
+
+    /** 包列表：由 uv / npm 管理，无启用状态。 */
+    packages = $state.raw<PackageRow[]>([]);
+
+    activeTab = $state<CodeRuntimeTab>('software');
+
+    loadingSoftware = $state(false);
+    loadingPackages = $state(false);
+    installing = $state(false);
+    error = $state('');
+
+    /** 首次成功加载标记：后续每次进入页面不再重复拉取。 */
+    #initialized = false;
+    #softwareSeq = 0;
+    #packageSeq = 0;
+    #refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+    #pendingEnabled = $state<Record<string, boolean>>({});
+    #removingSoftwareIds = $state<string[]>([]);
+    #removingPackageIds = $state<string[]>([]);
+
+    /**
+     * 页面首次挂载时调用。
+     *
+     * 只成功加载一次；后续进入页面不再重复请求服务器。运行时状态由
+     * `task:update` 事件驱动（见 CodeRuntimePanel 中的 effect，本 store
+     * 通过 `scheduleSoftwareRefresh()` 处理），软件/包的新增与删除由
+     * 对应的 API 返回值直接合并到列表，不依赖重新拉取。只有显式点击
+     * 「刷新」才会重新请求服务器（`refreshAll()`）。
+     *
+     * 若首次加载失败（例如主进程未就绪），`#initialized` 保持 false，
+     * 下次进入页面会自动重试。
+     */
+    async init(): Promise<void> {
+        if (this.#initialized) return;
+        await this.refreshAll();
+        if (!this.error) {
+            this.#initialized = true;
+        }
+    }
+
+    /**
+     * 主动刷新：重新拉取软件与包（对应界面上的「刷新」按钮）。
+     * 这是唯一会同时重载软件与包的全量操作入口。
+     */
+    async refreshAll(): Promise<void> {
+        this.error = '';
+        await Promise.all([this.loadSoftware(), this.loadPackages()]);
+    }
+
+    async loadSoftware(): Promise<void> {
+        const seq = ++this.#softwareSeq;
+        this.loadingSoftware = true;
+        try {
+            const [runtimes, toolspecs] = await Promise.all([
+                safeApi().code.listRuntimes(),
+                safeApi().code.listToolspecs(),
+            ]);
+
+            if (seq !== this.#softwareSeq) return;
+
+            if (runtimes === null && toolspecs === null) {
+                this.error = this.error || '加载软件列表失败，请重试。';
+                return;
+            }
+
+            const base = (runtimes ?? []) as CodeRuntimeEntry[];
+            const seen = new Set(base.map((entry) => entry.info.id));
+            const extra = ((toolspecs ?? []) as ToolspecRow[])
+                .filter((row) => !seen.has(row.id))
+                .map(toolspecRowToEntry);
+
+            this.software = [...base, ...extra];
+        } finally {
+            if (seq === this.#softwareSeq) {
+                this.loadingSoftware = false;
+            }
+        }
+    }
+
+    async loadPackages(): Promise<void> {
+        const seq = ++this.#packageSeq;
+        this.loadingPackages = true;
+        try {
+            const result = await safeApi().code.listPackages({
+                installedOnly: true,
+            });
+
+            if (seq !== this.#packageSeq) return;
+
+            if (result === null) {
+                this.error = this.error || '加载包列表失败，请重试。';
+                return;
+            }
+
+            this.packages = result as PackageRow[];
+        } finally {
+            if (seq === this.#packageSeq) {
+                this.loadingPackages = false;
+            }
+        }
+    }
+
+    async setEnabled(
+        entry: CodeRuntimeEntry,
+        enabled: boolean,
+    ): Promise<boolean> {
+        const id = entry.info.id;
+        if (this.#pendingEnabled[id]) return false;
+
+        this.#pendingEnabled[id] = true;
+        try {
+            const updated = await safeApi().code.setRuntimeEnabled({
+                id,
+                enabled,
+            });
+            if (!updated) return false;
+
+            this.software = this.software.map((row) =>
+                row.info.id === id ? (updated as CodeRuntimeEntry) : row,
+            );
+            return true;
+        } finally {
+            this.#pendingEnabled[id] = false;
+        }
+    }
+
+    /**
+     * 从本地 JSON 导入工具规范或包。
+     *
+     * 返回值本身已经包含新条目的完整数据，直接合并进对应列表即可，不需要
+     * 重新拉取。同时切换到对应 tab，让用户立刻看到结果。
+     */
+    async installFromFile(): Promise<InstalledFromFileResult | null> {
+        if (this.installing) return null;
+
+        this.installing = true;
+        try {
+            const result = await safeApi().code.installFromFile();
+            if (result === null) return null;
+
+            if (result.type === 'toolspec') {
+                const entry = result.value as CodeRuntimeEntry;
+                const index = this.software.findIndex(
+                    (row) => row.info.id === entry.info.id,
+                );
+                if (index >= 0) {
+                    this.software = this.software.map((row, i) =>
+                        i === index ? entry : row,
+                    );
+                } else {
+                    this.software = [...this.software, entry];
+                }
+                this.activeTab = 'software';
+            } else {
+                const pkg = result.value as PackageRow;
+                const index = this.packages.findIndex(
+                    (row) => row.spec.id === pkg.spec.id,
+                );
+                if (index >= 0) {
+                    this.packages = this.packages.map((row, i) =>
+                        i === index ? pkg : row,
+                    );
+                } else {
+                    this.packages = [...this.packages, pkg];
+                }
+                this.activeTab = 'packages';
+            }
+
+            return result as InstalledFromFileResult;
+        } finally {
+            this.installing = false;
+        }
+    }
+
+    async removeToolspec(id: string): Promise<{
+        ok: boolean;
+        reason?: string;
+    }> {
+        if (this.#removingSoftwareIds.includes(id)) {
+            return { ok: false };
+        }
+
+        this.#removingSoftwareIds = [...this.#removingSoftwareIds, id];
+        try {
+            const result = await safeApi().code.removeToolspec({ id });
+            if (result === null) return { ok: false };
+            if (result.deleted) {
+                this.software = this.software.filter(
+                    (row) => row.info.id !== id,
+                );
+                return { ok: true };
+            }
+            return { ok: false, reason: result.reason };
+        } finally {
+            this.#removingSoftwareIds = this.#removingSoftwareIds.filter(
+                (item) => item !== id,
+            );
+        }
+    }
+
+
+    async openDirectory(): Promise<boolean> {
+        const result = await safeApi().system.showItemInFolder({
+            path: '::code-runtime',
+        });
+
+        return result !== null;
+    }
+
+
+    async uninstallPackage(id: string): Promise<{
+        ok: boolean;
+        error?: string;
+    }> {
+        if (this.#removingPackageIds.includes(id)) {
+            return { ok: false };
+        }
+
+        this.#removingPackageIds = [...this.#removingPackageIds, id];
+        try {
+            const result = await safeApi().code.uninstallPackage({ id });
+            if (result === null) return { ok: false };
+            if (result.removed) {
+                this.packages = this.packages.filter(
+                    (row) => row.spec.id !== id,
+                );
+                return { ok: true };
+            }
+            return { ok: false, error: result.error };
+        } finally {
+            this.#removingPackageIds = this.#removingPackageIds.filter(
+                (item) => item !== id,
+            );
+        }
+    }
+
+    isSoftwarePending(id: string): boolean {
+        return this.#pendingEnabled[id] === true;
+    }
+
+    isSoftwareRemoving(id: string): boolean {
+        return this.#removingSoftwareIds.includes(id);
+    }
+
+    isPackageRemoving(id: string): boolean {
+        return this.#removingPackageIds.includes(id);
+    }
+
+    /**
+     * 由 `code-runtime:*` 任务结束事件触发的 software 范围轻量刷新。
+     *
+     * 存在的意义：`setRuntimeEnabled(id, true)` 的返回值立即返回，只表示
+     * “已进入准备中”；真正的 ready / failed 状态由主进程的安装任务在后台
+     * 完成。`task:update` 事件会通知任务结束，但事件本身不携带最终的
+     * runtime state，因此这里做一次仅针对 software 的重载来收敛状态。
+     *
+     * 只影响 software 列表（不包含 packages，`installedOnly` 的真实包列表
+     * 通过 install/uninstall 返回值维护），避免无谓的全量刷新。
+     *
+     * 若后续主进程提供 `codeRuntime:update` 之类的细粒度推送事件，可直接
+     * 用事件 payload 更新 store，替换掉这里的一致性收敛逻辑。
+     */
+    scheduleSoftwareRefresh(): void {
+        if (this.#refreshTimer) return;
+        this.#refreshTimer = setTimeout(() => {
+            this.#refreshTimer = null;
+            void this.loadSoftware();
+        }, 120);
+    }
+
+    cancelScheduledRefresh(): void {
+        if (!this.#refreshTimer) return;
+        clearTimeout(this.#refreshTimer);
+        this.#refreshTimer = null;
+    }
+}
+
+const KEY = Symbol.for('unigen.renderer.codeRuntimeStore');
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const codeRuntimeStore: CodeRuntimeStore = ((globalThis as any)[KEY] ??=
+    new CodeRuntimeStore());

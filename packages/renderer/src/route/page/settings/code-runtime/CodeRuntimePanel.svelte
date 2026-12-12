@@ -1,87 +1,127 @@
 <script lang="ts">
+  import { Button } from "$lib/components/ui/button";
   import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Skeleton } from "$lib/components/ui/skeleton";
-  import { messageStore } from "$lib/store/local/msg.svelte";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
-  import { safeApi } from "$lib/utils/api";
-  import { IconApps } from "@tabler/icons-svelte";
+  import { confirmStore } from "$lib/store/ui/confirm.svelte";
+  import {
+    IconAlertTriangle,
+    IconApps,
+    IconFileZip,
+    IconFolderOpen,
+    IconLoader2,
+    IconPackage,
+    IconRefresh,
+  } from "@tabler/icons-svelte";
   import { onDestroy, onMount } from "svelte";
-  import { cubicInOut } from "svelte/easing";
-  import { fade } from "svelte/transition";
+  import { toast } from "svelte-sonner";
+  import { codeRuntimeStore } from "./codeRuntimeStore.svelte";
+  import CodeRuntimeToolbar from "./CodeRuntimeToolbar.svelte";
+  import PackageCard from "./PackageCard.svelte";
   import RuntimeCard from "./RuntimeCard.svelte";
-  import WarningCard from "./WarningCard.svelte";
-  import type { CodeRuntimeEntry } from "./types";
+  import type { CodeRuntimeEntry, PackageRow } from "./types";
 
-  let entries = $state<CodeRuntimeEntry[]>([]);
-  let loading = $state(true);
-  let pending = $state<Record<string, boolean>>({});
+  const refreshing = $derived(
+    codeRuntimeStore.loadingSoftware || codeRuntimeStore.loadingPackages,
+  );
 
-  let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-
-  // 非响应式去重表：只在 $effect 内读写，避免引入不必要的 SvelteSet。
-  // 记录每个 code-runtime 任务最近一次被观察到的终态，用于触发一次刷新。
   const settledTasks: Record<string, string> = {};
 
   function taskIdOf(id: string): string {
     return `code-runtime:${id}`;
   }
 
-  async function load(showLoading = true): Promise<void> {
-    if (showLoading) loading = true;
-    try {
-      const result = await safeApi().code.listRuntimes();
-      if (result) entries = result;
-    } finally {
-      if (showLoading) loading = false;
+  async function showSafetyNotice(): Promise<void> {
+    await confirmStore.request({
+      title: "安全须知",
+      markdown: true,
+      hideCancel: true,
+      confirmLabel: "我知道了",
+      variant: "warning",
+      size: "xl2",
+      message: `这里的「软件」指允许 AI 调用的本机工具、运行时与包。软件安装、启动时会经过权限校验；技能附带的脚本如果请求调用这些软件，也同样走这条校验链路。
+
+但需要特别注意：Python、Node.js、Bash 等代码类软件本身就能执行任意脚本。AI 或技能可以借助它们编写新代码，从而绕过入口处的权限限制。这是本机工具无法完全消除的风险。
+
+建议：
+- 只安装和使用来源可信的模型、技能与工具；
+- 不安装未知来源的技能，使用外援检查技能；
+- 对高风险任务优先使用云端沙盒或人工审查。
+
+云端沙盒可以降低 AI 误操作及部分恶意技能的影响，但会增加延迟，并可能产生费用。`,
+    });
+  }
+
+  async function handleInstallFromFile(): Promise<void> {
+    const result = await codeRuntimeStore.installFromFile();
+    if (!result) return;
+
+    if (result.type === "toolspec") {
+      toast.success(`工具「${result.value.info.name}」已导入`);
+    } else {
+      toast.success(`包「${result.value.spec.name}」已导入`);
     }
   }
 
-  function scheduleReload(): void {
-    if (refreshTimer) return;
-    refreshTimer = setTimeout(() => {
-      refreshTimer = undefined;
-      void load(false);
-    }, 120);
+  async function handleRemoveSoftware(entry: CodeRuntimeEntry): Promise<void> {
+    if (!entry.removable) return;
+
+    const confirmed = await confirmStore.request({
+      title: "删除工具规范",
+      message: `确定删除「${entry.info.name}」吗？删除后该扩展工具会从列表中移除，已下载的运行时文件不会自动清理。`,
+      variant: "warning",
+      destructive: true,
+      confirmLabel: "删除",
+    });
+    if (!confirmed) return;
+
+    const result = await codeRuntimeStore.removeToolspec(entry.info.id);
+    if (result.ok) {
+      toast.success("已删除工具规范");
+    } else if (result.reason) {
+      toast.error(result.reason);
+    }
   }
 
-  async function setEnabled(
-    entry: CodeRuntimeEntry,
-    enabled: boolean,
-  ): Promise<boolean> {
-    const id = entry.info.id;
-    if (pending[id]) return false;
-    pending[id] = true;
-    try {
-      const updated = await safeApi().code.setRuntimeEnabled({ id, enabled });
-      // safeApi 不会抛异常，失败时返回 null 且已经通过 toast 报错。
-      // 此时保持原样（不修改 entries、不触发额外刷新），由本地乐观状态回滚。
-      if (!updated) return false;
-      entries = entries.map((row) => (row.info.id === id ? updated : row));
-      return true;
-    } finally {
-      pending[id] = false;
+  async function handleRemovePackage(pkg: PackageRow): Promise<void> {
+    const confirmed = await confirmStore.request({
+      title: "卸载包",
+      message: `确定卸载「${pkg.spec.name}」吗？依赖该包的工具可能无法继续运行。`,
+      variant: "warning",
+      destructive: true,
+      confirmLabel: "卸载",
+    });
+    if (!confirmed) return;
+
+    const result = await codeRuntimeStore.uninstallPackage(pkg.spec.id);
+    if (result.ok) {
+      toast.success("包已卸载");
+    } else if (result.error) {
+      toast.error(result.error);
     }
   }
 
   onMount(() => {
-    void load();
+    // 首次加载一次即可；后续进入页面不再刷新，依赖 store 缓存 + 事件驱动。
+    void codeRuntimeStore.init();
   });
 
   onDestroy(() => {
-    if (refreshTimer) clearTimeout(refreshTimer);
+    codeRuntimeStore.cancelScheduledRefresh();
   });
 
   /**
-   * 安装 / 停用任务的状态以主进程推送的 task:update 为准（RuntimeCard 直接读
-   * taskProgressStore）。当某个 code-runtime 任务结束后，这里触发一次
-   * 列表刷新，把 entries 中的 state 收敛为最终的 ready / failed / disabled；
-   * 同时把内建工具列表刷新一遍，让 AI 侧立刻看到新注册 / 已注销的工具。
+   * 服务器状态收敛：
+   *
+   * 只监听 `code-runtime:*` 任务结束事件（completed / failed / cancelled），
+   * 触发一次 software 范围的轻量 reload；packages 的状态由 install /
+   * uninstall 返回值直接合并，不走事件驱动。全量 `refreshAll()` 仅由「刷新」
+   * 按钮调用。这样既保留了软件安装完成后自动收敛为 ready 的能力，也避免了
+   * 任意任务完成都触发全量刷新的浪费。
    */
   $effect(() => {
-    for (const entry of entries) {
-      const taskId = taskIdOf(entry.info.id);
-      const task = taskProgressStore.get(taskId);
-      if (!task) continue;
+    for (const task of taskProgressStore.all) {
+      if (!task.id.startsWith("code-runtime:")) continue;
 
       const status = task.status;
       if (
@@ -93,66 +133,188 @@
       }
 
       const stamp = `${status}:${task.finishedAt ?? task.updatedAt}`;
-      if (settledTasks[taskId] === stamp) continue;
-      settledTasks[taskId] = stamp;
-      scheduleReload();
-      void messageStore.init();
+      if (settledTasks[task.id] === stamp) continue;
+      settledTasks[task.id] = stamp;
+
+      codeRuntimeStore.scheduleSoftwareRefresh();
     }
   });
 </script>
 
 <div class="flex h-full w-full flex-col overflow-hidden bg-background">
   <header class="shrink-0 border-b border-border/50 px-8 py-6 lg:px-12 lg:py-8">
-    <div class="flex items-center gap-4">
-      <div
-        class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10"
-      >
-        <IconApps size={24} stroke={1.5} class="text-primary" />
+    <div
+      class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div class="flex min-w-0 items-center gap-4">
+        <div
+          class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10"
+        >
+          <IconApps size={24} stroke={1.5} class="text-primary" />
+        </div>
+        <div class="min-w-0">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <h1 class="text-2xl font-semibold tracking-tight text-foreground">
+              软件
+            </h1>
+            <Button
+              variant="ghost"
+              size="icon"
+              class="size-8 shrink-0 rounded-xl text-amber-600/70 transition-all duration-200 hover:bg-amber-500/10 hover:text-amber-700"
+              aria-label="安全须知"
+              title="安全须知"
+              onclick={() => void showSafetyNotice()}
+            >
+              <IconAlertTriangle size={16} stroke={1.5} />
+            </Button>
+          </div>
+          <p class="mt-1 text-xs text-muted-foreground">
+            AI 可用的本机软件与包。AI 帮你管，你能查看，也能调整。
+          </p>
+        </div>
       </div>
-      <div class="min-w-0">
-        <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-          软件
-        </h1>
-        <p class="mt-1 text-xs text-muted-foreground">
-          AI 可用的本机软件。 AI 帮你管。 你能查看，也能调整。
-        </p>
+
+      <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-9 shrink-0 rounded-xl text-muted-foreground/70 transition-all duration-200 hover:text-foreground"
+          aria-label="打开本地软件目录"
+          title="打开本地软件目录"
+          onclick={() => codeRuntimeStore.openDirectory()}
+        >
+          <IconFolderOpen size={16} stroke={1.5} />
+        </Button>
+
+        <Button
+          variant="ghost"
+          size="icon"
+          class="size-9 shrink-0 rounded-xl text-muted-foreground/70 transition-all duration-200 hover:text-foreground"
+          aria-label="刷新列表"
+          title="刷新列表"
+          disabled={refreshing}
+          onclick={() => void codeRuntimeStore.refreshAll()}
+        >
+          {#if refreshing}
+            <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+          {:else}
+            <IconRefresh size={16} stroke={1.5} />
+          {/if}
+        </Button>
+
+        <Button
+          class="gap-2 rounded-xl"
+          disabled={codeRuntimeStore.installing}
+          aria-busy={codeRuntimeStore.installing}
+          title="从本地 JSON 导入工具规范或包"
+          onclick={() => void handleInstallFromFile()}
+        >
+          {#if codeRuntimeStore.installing}
+            <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
+            导入中
+          {:else}
+            <IconFileZip size={16} stroke={1.5} />
+            本地添加
+          {/if}
+        </Button>
       </div>
     </div>
   </header>
 
   <div class="min-h-0 flex-1">
     <ScrollArea class="h-full">
-      <div class="space-y-8 px-8 py-8 lg:px-12">
-        <WarningCard />
+      <div class="space-y-6 px-8 py-8 lg:px-12">
+        <CodeRuntimeToolbar
+          activeTab={codeRuntimeStore.activeTab}
+          softwareCount={codeRuntimeStore.software.length}
+          packageCount={codeRuntimeStore.packages.length}
+          onTabChange={(tab) => (codeRuntimeStore.activeTab = tab)}
+        />
 
-        {#if loading}
-          <div class="space-y-3">
-            {#each Array(2) as _, i (i)}
-              <Skeleton class="h-28 rounded-2xl" />
-            {/each}
-          </div>
-        {:else if entries.length === 0}
+        {#if codeRuntimeStore.error}
           <div
-            in:fade={{ duration: 180, easing: cubicInOut }}
-            class="rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
+            role="alert"
+            class="flex animate-fade-in flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-destructive/5 p-4 text-xs text-destructive"
           >
-            当前版本暂未提供可用的本机工具。
+            <span class="min-w-0 wrap-break-word">
+              {codeRuntimeStore.error}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              class="rounded-xl text-xs"
+              onclick={() => void codeRuntimeStore.refreshAll()}
+            >
+              重试
+            </Button>
           </div>
+        {/if}
+
+        {#if codeRuntimeStore.activeTab === "software"}
+          {#if codeRuntimeStore.loadingSoftware && codeRuntimeStore.software.length === 0}
+            <div class="space-y-3">
+              {#each Array(2) as _, i (i)}
+                <Skeleton class="h-28 rounded-2xl" />
+              {/each}
+            </div>
+          {:else if codeRuntimeStore.software.length === 0}
+            <div
+              class="animate-fade-in rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
+            >
+              当前没有可用的本机软件。可以从本地导入工具规范，或等待运行时提供。
+            </div>
+          {:else}
+            <div class="space-y-3">
+              {#each codeRuntimeStore.software as entry (entry.info.id)}
+                <RuntimeCard
+                  info={entry.info}
+                  runtimeState={entry.state}
+                  task={taskProgressStore.get(taskIdOf(entry.info.id))}
+                  busy={codeRuntimeStore.isSoftwarePending(entry.info.id)}
+                  removable={entry.removable === true}
+                  removing={codeRuntimeStore.isSoftwareRemoving(entry.info.id)}
+                  onToggle={(enabled) =>
+                    codeRuntimeStore.setEnabled(entry, enabled)}
+                  onRemove={() => void handleRemoveSoftware(entry)}
+                />
+              {/each}
+            </div>
+          {/if}
         {:else}
-          <div
-            class="space-y-3"
-            in:fade={{ duration: 180, easing: cubicInOut }}
-          >
-            {#each entries as entry (entry.info.id)}
-              <RuntimeCard
-                info={entry.info}
-                runtimeState={entry.state}
-                task={taskProgressStore.get(taskIdOf(entry.info.id))}
-                busy={Boolean(pending[entry.info.id])}
-                onToggle={(enabled) => setEnabled(entry, enabled)}
-              />
-            {/each}
-          </div>
+          {#if codeRuntimeStore.loadingPackages && codeRuntimeStore.packages.length === 0}
+            <div
+              class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
+            >
+              {#each Array(4) as _, i (i)}
+                <Skeleton class="h-48 rounded-2xl" />
+              {/each}
+            </div>
+          {:else if codeRuntimeStore.packages.length === 0}
+            <div
+              class="animate-fade-in rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
+            >
+              <div class="mb-3 flex justify-center">
+                <IconPackage
+                  size={24}
+                  stroke={1.5}
+                  class="text-muted-foreground"
+                />
+              </div>
+              还没有安装任何包。包由 npm / uv 等软件管理，安装后即生效；也可以从本地导入包规范。
+            </div>
+          {:else}
+            <div
+              class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
+            >
+              {#each codeRuntimeStore.packages as pkg (pkg.spec.id)}
+                <PackageCard
+                  {pkg}
+                  removing={codeRuntimeStore.isPackageRemoving(pkg.spec.id)}
+                  onRemove={() => void handleRemovePackage(pkg)}
+                />
+              {/each}
+            </div>
+          {/if}
         {/if}
 
         <div class="h-8"></div>

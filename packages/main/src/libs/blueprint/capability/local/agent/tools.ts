@@ -1,8 +1,9 @@
 // file: agent/tools.ts
-import { globalToolDB, toAiTool } from "$libs/tooldb/index.js";
+import { toAiTool } from "$libs/tooldb/index.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import { tool, type Tool } from "ai";
 import Logger from "electron-log/main.js";
+import { resolveToolMeta } from "../ensure.js";
 import { loadExtraToolIds } from "../loader.js";
 import { connectLocalMcp, type LocalMcpClient } from "../mcp.js";
 import type { CompiledPacAgent, JsonValue } from "../type.js";
@@ -81,13 +82,18 @@ export async function materializeTools(
                 );
             }
         } else if (ref.meta) {
-            const live = await globalToolDB.getToolMeta(ref.meta.id);
+            // 运行期解析：`resolveToolMeta` 内部**先 getToolMeta**（既有路径），
+            // 未命中且 identifier 是 MCP 形态时才尝试 MCP ensure——
+            // 纯 builtin / 未前缀标识不会触发 ensure，与旧行为一致。
+            const live = await resolveToolMeta(ref.meta.id, {
+                reason: "pac.materializeTools",
+            });
             if (live) {
                 out[ref.key] = toAiTool(live);
             } else {
                 Logger.warn(
-                    `[PAC] ${compiled.name}: 工具 ${ref.meta.id} 已不在工具库中` +
-                    `(MCP server 断开或被移除?),本次运行跳过`,
+                    `[PAC] ${compiled.name}: 工具 ${ref.meta.id} 在当前 tooldb / MCP 中均不可用` +
+                    `(MCP server 断开且自动加载失败?),本次运行跳过`,
                 );
             }
         }
@@ -110,7 +116,7 @@ export async function materializeTools(
         }
 
         if (loaded.failed.length > 0) {
-            // 与 execution.ts 的 to`ast 报警保持一致的形态；
+            // 与 execution.ts 的 toast 报警保持一致的形态；
             // 但这是"部分工具缺失"而非任务失败，因此使用 warning 而非 error。
             const detail = loaded.failed.join("、");
             Logger.warn(

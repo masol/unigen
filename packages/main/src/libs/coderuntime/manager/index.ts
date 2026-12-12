@@ -31,6 +31,21 @@
 //   `RuntimeResolver.assertReady` 内部自愈逻辑（含系统兜底）依然保留，
 //   但它现在只在 enabled === true 时才会被触达（Pipeline.run 已有
 //   enabled 判断，manager.assertReady 亦加了本道校验）。
+//
+// 【init 幂等】
+//   `init()` 是应用启动编排入口，被 `app.whenReady()` 等路径调用。
+//   历史实现没有幂等保护，导致：
+//     - 两次 init 会各自跑一遍 `ensureEngine` 循环；
+//     - `#inflight` 只合并"正在跑"的 ensureEngine，对"已 settle 的"
+//       不生效（`#enqueue` 里的 `prev.then(job, job)` 会在 prev 已
+//       resolve 时**立即**重跑 job）；
+//     - 结果是每个 id 的 `detectSystemExecutable`（spawn / fs.stat +
+//       fs.access 47 目录）被调两次，日志出现成对重复。
+//   修复：`#initPromise` 记录进行中的 init，并发调用直接复用；
+//   **且** init 一旦完成就不再重跑（一次性语义）——若未来需要"重跑
+//   安装"，应显式提供 `reinit()`，而不是复用 `init`。
+//   这样 `init()` 内部的 `ensureEngine` 循环对每个 id 只跑一次，
+//   `detectSystemExecutable` 每个 id 只探测一次。
 
 import { stableConfig } from "$libs/store/stable.js";
 import { globalToolDB } from "$libs/tooldb/globaltooldb.js";
@@ -135,6 +150,31 @@ export class CodeRuntimeManager {
     #chains = new Map<string, Promise<unknown>>();
     #inflight = new Map<string, Promise<CodeRuntimeEngineStatus>>();
     #controllers = new Map<string, AbortController>();
+
+    /**
+     * `init()` 的进行中 / 已完成 promise。
+     *
+     * 语义（一次性）：
+     *   - 首次调用 → 创建 promise 并缓存；
+     *   - 再次调用（无论首次是否完成）→ 直接返回同一个 promise；
+     *   - 一旦 settle，**永不重置**。
+     *
+     * 为什么需要：
+     *   - 历史实现里 `init()` 没有幂等保护，`app.whenReady()` / 热重载 /
+     *     多窗口等路径可能触发两次 `init()`；
+     *   - `ensureEngine` 的 `#inflight` 只合并"**正在跑**"的调用；对于
+     *     "已经 settle"的调用，`#enqueue` 的 `prev.then(job, job)` 会
+     *     **立即**重跑 `#dispatchPipeline`；
+     *   - 结果是每个 id 的 `detectSystemExecutable`（spawn / fs.stat +
+     *     fs.access 47 个目录）被调两次，日志出现成对重复。
+     *
+     * 为什么不清空：
+     *   - `init` 是启动编排，进程生命周期内**只应跑一次**；
+     *   - 若未来需要"重跑安装"，应显式提供 `reinit()`（例如先
+     *     `disableEngine` 全部，再 `init()`），而不是让 `init` 自身
+     *     可重入 —— 后者会让"init 被误多次调用"变成静默行为。
+     */
+    #initPromise: Promise<void> | null = null;
 
     // ── spec 加载 ────────────────────────────────────────────────
 
@@ -592,52 +632,76 @@ export class CodeRuntimeManager {
 
     // ── 启动编排 ────────────────────────────────────────────────
 
+    /**
+     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑
+     * `ensureEngine`。
+     *
+     * **一次性语义**：进程生命周期内只跑一次；并发 / 后续调用直接
+     * `await #initPromise`（见字段注释）。
+     *
+     * 历史实现没有幂等保护，导致两次 `init()` 会各自跑一遍
+     * `ensureEngine` 循环 —— 而 `#inflight` 只合并"**正在跑**"的调用，
+     * 对"已经 settle"的不生效（`#enqueue` 的 `prev.then(job, job)`
+     * 会在 prev 已 resolve 时**立即**重跑 job）。结果是每个 id 的
+     * `detectSystemExecutable` 被探测两次，日志成对重复。
+     *
+     * 修复：首次调用创建 `#initPromise` 并缓存；后续调用直接复用。
+     * 一旦 settle，`#initPromise` **不重置** —— 若未来需要"重跑安装"，
+     * 应显式提供 `reinit()`（例如先 `disableEngine` 全部，再 `init`），
+     * 而不是让 `init` 自身可重入。
+     */
     async init(opts: CodeRuntimeInitOptions = {}): Promise<void> {
-        try {
-            this.#status.normalizeStale();
-            await this.#specs.load();
+        if (this.#initPromise) return this.#initPromise;
 
-            const cfg = stableConfig().get("codeRuntime");
-            const enabledIds: string[] = [];
-            for (const [id, engineCfg] of Object.entries(
-                cfg.engines ?? {},
-            )) {
-                if (engineCfg?.enabled) enabledIds.push(id);
-            }
-            if (enabledIds.length === 0) {
-                Logger.log(
-                    "[CodeRuntime] 没有启用任何工具；跳过安装与工具注册。",
-                );
-                return;
-            }
+        this.#initPromise = (async () => {
+            try {
+                this.#status.normalizeStale();
+                await this.#specs.load();
 
-            const registerTool: RegisterToolFn =
-                opts.registerTool ??
-                ((def: ToolDefinition<unknown, unknown>) =>
-                    globalToolDB.register(def));
-
-            let failureCount = 0;
-            for (const id of enabledIds) {
-                try {
-                    await this.ensureEngine(id, { registerTool });
-                } catch (error) {
-                    failureCount += 1;
-                    Logger.error(
-                        `[CodeRuntime] ${id} 初始化失败，相关工具本次未注册：${errorMessage(error)}`,
-                    );
+                const cfg = stableConfig().get("codeRuntime");
+                const enabledIds: string[] = [];
+                for (const [id, engineCfg] of Object.entries(
+                    cfg.engines ?? {},
+                )) {
+                    if (engineCfg?.enabled) enabledIds.push(id);
                 }
-            }
+                if (enabledIds.length === 0) {
+                    Logger.log(
+                        "[CodeRuntime] 没有启用任何工具；跳过安装与工具注册。",
+                    );
+                    return;
+                }
 
-            Logger.log(
-                failureCount === 0
-                    ? "[CodeRuntime] 初始化完成。"
-                    : `[CodeRuntime] 初始化完成，${failureCount} 个工具失败（详见日志）。`,
-            );
-        } catch (error) {
-            Logger.error(
-                `[CodeRuntime] 初始化编排失败（已兜底，不影响启动）：${errorMessage(error)}`,
-            );
-        }
+                const registerTool: RegisterToolFn =
+                    opts.registerTool ??
+                    ((def: ToolDefinition<unknown, unknown>) =>
+                        globalToolDB.register(def));
+
+                let failureCount = 0;
+                for (const id of enabledIds) {
+                    try {
+                        await this.ensureEngine(id, { registerTool });
+                    } catch (error) {
+                        failureCount += 1;
+                        Logger.error(
+                            `[CodeRuntime] ${id} 初始化失败，相关工具本次未注册：${errorMessage(error)}`,
+                        );
+                    }
+                }
+
+                Logger.log(
+                    failureCount === 0
+                        ? "[CodeRuntime] 初始化完成。"
+                        : `[CodeRuntime] 初始化完成，${failureCount} 个工具失败（详见日志）。`,
+                );
+            } catch (error) {
+                Logger.error(
+                    `[CodeRuntime] 初始化编排失败（已兜底，不影响启动）：${errorMessage(error)}`,
+                );
+            }
+        })();
+
+        return this.#initPromise;
     }
 }
 
