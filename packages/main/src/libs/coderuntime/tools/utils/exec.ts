@@ -27,7 +27,7 @@ export interface RunCommandOptions {
     args: readonly string[];
     cwd: string;
     env?: NodeJS.ProcessEnv;
-    timeoutMs: number;
+    timeoutMs: number | undefined;
     stdin?: "ignore" | "inherit";
 }
 

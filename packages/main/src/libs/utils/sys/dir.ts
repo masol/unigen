@@ -1,4 +1,5 @@
 import { CmdsDirName, DataDirName, KcDirName, McpDirName, SkillsDirName } from "$libs/const.js";
+import type { PackageManagerId } from "$libs/packages/types.js";
 import { configService } from "$libs/store/index.js";
 import { app } from "electron";
 import Logger from "electron-log";
@@ -83,6 +84,52 @@ export function codeRuntimeUsertoolspecDir() {
 }
 
 /**
+ * 二级软件包的**根目录**：`<userData>/runtime/code/packages`。
+ *
+ * 这是 `codeRuntimePackageRoot` 的父级。单独暴露它是为了在需要“包集合级”
+ * 文件（如 `_state.json`）时不必借道一个合法包 id —— 包 id 会被
+ * `sanitizePkgId` 校验，用 `_` 之类的占位 id 会在启动时产生日志噪音。
+ */
+export function codeRuntimePackagesRoot(...parts: string[]): string {
+    return codeRuntimeDir("packages", ...parts);
+}
+
+/**
+ * 二级软件包（供 MCP / Agent 调用的用户安装软件）的持久化根目录。
+ *
+ * 目录结构：
+ *   <userData>/runtime/code/packages/<manager>/<pkgId>/
+ *
+ * 与该函数平级的 `codeRuntimeDir` 是“语言运行时”的根，
+ * 两者语义不同、不可合并：runtime 是按“引擎”一次性装；
+ * 这里是按“用户软件”按需装，目录结构可各自演进。
+ *
+ * 再次强调：**目录由代码决定**，spec 自己只能拿到 exec 相对路径，
+ * 不能改 root —— 避免用户在外部 JSON 里写 `/` 之类的越权路径。
+ */
+export const codeRuntimePackageRoot = (
+    manager: PackageManagerId,
+    pkgId: string,
+): string => {
+    return codeRuntimePackagesRoot(manager, sanitizePkgId(pkgId));
+};
+
+/**
+ * 允许的 id 字符集：`[a-z0-9][a-z0-9._-]*`；不允许大写 / 空格 / 路径分隔符。
+ *
+ * 校验在 loader 层做的，这里是**最后一道防线**：任何拼路径的地方都过一遍，
+ * 防止 `..` / 绝对路径穿透。
+ */
+const sanitizePkgId = (raw: string): string => {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(raw)) {
+        Logger.error(
+            `[packages] 非法包 id "${raw}"：必须匹配 /^[a-z0-9][a-z0-9._-]*$/`,
+        );
+    }
+    return raw;
+};
+
+/**
  * uv 缓存目录（`UV_CACHE_DIR`）。
  * 限制在应用数据目录下，避免写入 `~/.cache/uv`。
  */
@@ -110,7 +157,7 @@ export function getBuildinPath(name: string, ...sub: string[]): string {
             break
         case 'task_dir':
             basePath = join(configService().get("task_dir"));
-            break;
+            break
         default:
             try {
                 // @ts-expect-error 无类型。

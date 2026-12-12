@@ -3,9 +3,16 @@
 // 代码运行时 / 本机工具对 renderer 暴露的 oRPC 接口。
 
 import { codeRuntimeManager } from "$libs/coderuntime/index.js";
+import {
+    getPackageManager,
+    installPackageFromJson as installPackageSpecFromJson,
+    packagesUninstall,
+} from "$libs/packages/index.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import type { LoadedToolSpec } from "$libs/toolspec/types.js";
+import { toolSpecSchema } from "$libs/toolspec/types.schema.js";
+import { throwUnprocessable } from "$libs/utils/err.js";
 import type {
     CodeRuntimeConfig,
     CodeRuntimeEngineConfig,
@@ -14,11 +21,16 @@ import type {
 import { os } from "@orpc/server";
 import Logger from "electron-log/main.js";
 import { z } from "zod";
+import type { RpcContext } from "../type.js";
 import {
     runtimeIdSchema,
     runtimeInfoFromSpec,
     type RuntimeInfo,
 } from "./code.cfg.js";
+import {
+    formatToolspecError,
+    pickToolspecFile,
+} from "./code.toolspec.js";
 
 // ── 配置归一化 ──────────────────────────────────────────────────
 
@@ -103,6 +115,16 @@ const runtimeInfoSchema = z.object({
 const runtimeEntrySchema = z.object({
     info: runtimeInfoSchema,
     state: runtimeStateSchema,
+    /**
+     * 是否允许删除“工具规范 / 来源”。
+     *
+     * 仅 external spec 为 true；builtin / programmatic 不可被 removeToolspec
+     * 删除。客户端可用它控制“删除工具规范”按钮。
+     *
+     * 注意：这不等于“是否可卸载已安装运行时产物”。运行时产物卸载是另一个
+     * 语义；若要暴露，需要额外 `installed` / `uninstallEngine` API。
+     */
+    removable: z.boolean(),
 });
 
 const runtimeTestResultSchema = z.object({
@@ -126,6 +148,47 @@ const toolspecRowSchema = z.object({
     removable: z.boolean(),
     enabled: z.boolean(),
     state: runtimeStateSchema,
+});
+
+const packageSpecSchema = z.object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    manager: z.enum(["uv", "npm"]),
+    package: z.string().min(1),
+    executable: z.string().min(1),
+    argvTemplate: z.array(z.string()).optional(),
+    timeoutMs: z.number().nonnegative().optional(),
+    description: z.string().optional(),
+    managerPath: z.string().optional(),
+});
+
+const packageStateSchema = z.object({
+    manager: z.enum(["uv", "npm"]),
+    package: z.string(),
+    lastEnsuredAt: z.number(),
+    version: z.string().optional(),
+    lastError: z.string().optional(),
+});
+
+const packageStatusSchema = z.discriminatedUnion("status", [
+    z.object({
+        status: z.literal("ready"),
+        executablePath: z.string(),
+        version: z.string().optional(),
+    }),
+    z.object({
+        status: z.literal("installing"),
+    }),
+    z.object({
+        status: z.literal("failed"),
+        error: z.string(),
+    }),
+]);
+
+const packageRowSchema = z.object({
+    spec: packageSpecSchema,
+    state: packageStateSchema.optional(),
+    status: packageStatusSchema,
 });
 
 type RuntimeState = z.infer<typeof runtimeStateSchema>;
@@ -205,6 +268,7 @@ function specToEntry(
     return {
         info: specToRuntimeInfo(spec),
         state: toRuntimeState(id, engineCfg, enabled),
+        removable: spec.source === "external",
     };
 }
 
@@ -471,25 +535,41 @@ const addToolspec = os
     )
     .handler(async ({ input }) => {
         try {
-            const rawId = (input.spec as { id?: unknown }).id;
-            if (typeof rawId !== "string" || !rawId.trim()) {
-                return {
-                    ok: false,
-                    error: '工具规范缺少有效 "id" 字段',
-                };
-            }
-            await codeRuntimeManager.addToolspec(
-                input.spec as unknown as Parameters<
-                    typeof codeRuntimeManager.addToolspec
-                >[0],
-            );
-            return { ok: true, id: rawId };
+            const spec = toolSpecSchema.parse(input.spec);
+            await codeRuntimeManager.addToolspec(spec);
+            return { ok: true, id: spec.id };
         } catch (error) {
             return {
                 ok: false,
-                error:
-                    error instanceof Error ? error.message : String(error),
+                error: formatToolspecError(error),
             };
+        }
+    });
+
+const addToolspecFromFile = os
+    .input(z.void())
+    .output(runtimeEntrySchema.nullable())
+    .handler(async ({ context }): Promise<RuntimeEntry | null> => {
+        const ctx = context as RpcContext;
+        try {
+            const picked = await pickToolspecFile(ctx);
+            if (!picked) return null;
+
+            await codeRuntimeManager.addToolspec(picked.spec);
+
+            const specs = await codeRuntimeManager.listToolspecs();
+            const loaded = specs.find(
+                (item) => item.spec.id === picked.spec.id,
+            );
+            if (!loaded) {
+                throw new Error(
+                    `工具规范 "${picked.spec.id}" 导入后未出现在列表中。`,
+                );
+            }
+
+            return specToEntry(loaded, readCodeRuntimeConfig());
+        } catch (error) {
+            throwUnprocessable(formatToolspecError(error));
         }
     });
 
@@ -504,8 +584,33 @@ const removeToolspec = os
     )
     .handler(async ({ input }) => {
         try {
+            const specs = await codeRuntimeManager.listToolspecs();
+            const spec = specs.find(
+                (item) => item.spec.id === input.id,
+            );
+            if (!spec) {
+                return {
+                    ok: false,
+                    deleted: false,
+                    reason: `未知的工具：${input.id}`,
+                };
+            }
+            if (spec.source !== "external") {
+                return {
+                    ok: false,
+                    deleted: false,
+                    reason: `内置工具 "${input.id}" 不可删除。`,
+                };
+            }
+
             const cfg = readCodeRuntimeConfig();
-            if (cfg.engines[input.id]?.enabled) {
+            const engineConfig = cfg.engines[input.id];
+            const engines: CodeRuntimeConfig["engines"] = {
+                ...cfg.engines,
+            };
+            let configChanged = false;
+
+            if (engineConfig?.enabled) {
                 try {
                     await codeRuntimeManager.disableEngine(input.id);
                 } catch (error) {
@@ -516,14 +621,31 @@ const removeToolspec = os
                         }`,
                     );
                 }
-                const engines = { ...cfg.engines };
-                delete engines[input.id];
+                engines[input.id] = {
+                    ...engineConfig,
+                    enabled: false,
+                };
+                configChanged = true;
+            }
+
+            if (configChanged) {
                 stableConfig().set("codeRuntime", { engines });
             }
 
             const result = await codeRuntimeManager.removeToolspec(
                 input.id,
             );
+
+            // 只有 spec 文件确实删除成功后才清理 engine 配置；
+            // 若删除失败，至少保留“已停用”的配置，避免状态与磁盘不一致。
+            if (
+                result.deleted &&
+                Object.prototype.hasOwnProperty.call(engines, input.id)
+            ) {
+                delete engines[input.id];
+                stableConfig().set("codeRuntime", { engines });
+            }
+
             return {
                 ok: result.deleted,
                 deleted: result.deleted,
@@ -539,11 +661,86 @@ const removeToolspec = os
         }
     });
 
+// ── 二级软件包管理 API ──────────────────────────────────────────
+
+const listPackages = os
+    .input(
+        z
+            .object({
+                installedOnly: z.boolean().optional(),
+            })
+            .optional(),
+    )
+    .output(z.array(packageRowSchema))
+    .handler(async ({ input }) => {
+        const manager = await getPackageManager();
+        const rows = await manager.listStatus({
+            installedOnly: input?.installedOnly ?? true,
+        });
+        return rows.map((row) => ({
+            spec: row.spec,
+            state: row.state,
+            status: row.status,
+        }));
+    });
+
+const uninstallPackage = os
+    .input(z.object({ id: z.string().min(1) }))
+    .output(
+        z.object({
+            ok: z.boolean(),
+            removed: z.boolean(),
+            error: z.string().optional(),
+        }),
+    )
+    .handler(async ({ input }) => {
+        try {
+            const { removed } = await packagesUninstall(input.id);
+            return { ok: removed, removed };
+        } catch (error) {
+            return {
+                ok: false,
+                removed: false,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+
+const installPackageFromJson = os
+    .input(z.object({ json: z.string().min(1) }))
+    .output(
+        z.object({
+            ok: z.boolean(),
+            id: z.string().optional(),
+            status: packageStatusSchema.optional(),
+            error: z.string().optional(),
+        }),
+    )
+    .handler(async ({ input }) => {
+        try {
+            const result = await installPackageSpecFromJson(input.json);
+            return {
+                ok: result.status.status === "ready",
+                id: result.id,
+                status: result.status,
+            };
+        } catch (error) {
+            return {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+
 export default {
     listRuntimes,
     setRuntimeEnabled,
     testRuntime,
     listToolspecs,
     addToolspec,
+    addToolspecFromFile,
     removeToolspec,
+    listPackages,
+    uninstallPackage,
+    installPackageFromJson,
 };

@@ -7,6 +7,7 @@
   import autoAnimate from "@formkit/auto-animate";
   import { location, push } from "@keenmate/svelte-spa-router";
   import {
+    IconApps,
     IconBooks,
     IconBrain,
     IconChevronDown,
@@ -22,7 +23,6 @@
     IconSettings,
     IconSettingsOff,
     IconSparkles,
-    IconTerminal2,
   } from "@tabler/icons-svelte";
   import { debounce } from "radashi";
   import { settingsPanelStore } from "./settingStore.svelte";
@@ -224,10 +224,41 @@
           ],
         },
         {
+          id: "sandbox",
+          label: "云端主机",
+          description: "AI自主维护SSH云主机",
+          icon: IconCloud,
+          path: "sandbox",
+          keywords: ["sandbox", "cloud", "云", "云端", "隔离", "远程", "code"],
+        },
+      ],
+    },
+    {
+      id: "api",
+      label: "AI 能力",
+      icon: IconPlayHandball,
+      items: [
+        {
+          id: "api-skill",
+          label: "技能",
+          description: "管理AI做事的方法",
+          icon: IconSparkles,
+          path: "api/skill",
+          keywords: ["rag", "skill", "tool", "技能", "function calling"],
+        },
+        {
+          id: "api-mcp",
+          label: "MCP",
+          description: "管理AI可用的扩展工具",
+          icon: IconPlugConnected,
+          path: "api/mcp",
+          keywords: ["MCP", "tool", "插件", "function calling"],
+        },
+        {
           id: "code-runtime",
-          label: "本机工具",
-          description: "管理AI可使用的本机工具",
-          icon: IconTerminal2,
+          label: "软件",
+          description: "管理AI的可用软件",
+          icon: IconApps,
           path: "code-runtime",
           // 由 App.svelte 注册的 "code-runtime:" 前缀汇总
           longTaskKey: "code-runtime",
@@ -246,37 +277,6 @@
             "csv",
             "脚本沙箱",
           ],
-        },
-        {
-          id: "sandbox",
-          label: "云端主机",
-          description: "AI自主维护SSH云主机",
-          icon: IconCloud,
-          path: "sandbox",
-          keywords: ["sandbox", "cloud", "云", "云端", "隔离", "远程", "code"],
-        },
-      ],
-    },
-    {
-      id: "api",
-      label: "AI 能力",
-      icon: IconPlayHandball,
-      items: [
-        {
-          id: "api-mcp",
-          label: "MCP",
-          description: "管理AI的可用工具",
-          icon: IconPlugConnected,
-          path: "api/mcp",
-          keywords: ["MCP", "tool", "插件", "function calling"],
-        },
-        {
-          id: "api-skill",
-          label: "技能",
-          description: "管理AI做事的方法",
-          icon: IconSparkles,
-          path: "api/skill",
-          keywords: ["rag", "skill", "tool", "技能", "function calling"],
         },
         {
           id: "api-knowlege",

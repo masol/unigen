@@ -4,7 +4,7 @@
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { safeApi } from "$lib/utils/api";
-  import { IconTerminal2 } from "@tabler/icons-svelte";
+  import { IconApps } from "@tabler/icons-svelte";
   import { onDestroy, onMount } from "svelte";
   import { cubicInOut } from "svelte/easing";
   import { fade } from "svelte/transition";
@@ -107,14 +107,14 @@
       <div
         class="flex size-11 shrink-0 items-center justify-center rounded-xl bg-primary/10"
       >
-        <IconTerminal2 size={24} stroke={1.5} class="text-primary" />
+        <IconApps size={24} stroke={1.5} class="text-primary" />
       </div>
       <div class="min-w-0">
         <h1 class="text-2xl font-semibold tracking-tight text-foreground">
-          本机工具
+          软件
         </h1>
         <p class="mt-1 text-xs text-muted-foreground">
-          管理 AI 可调用的本机工具。
+          AI 可用的本机软件。 AI 帮你管。 你能查看，也能调整。
         </p>
       </div>
     </div>

@@ -77,7 +77,7 @@
           </Button>
         </div>
         <p class="mt-1 text-xs text-muted-foreground">
-          管理做事方法，AI 遇到相关工作，会遵守这些方法
+          这里是AI的做事方法。 AI 帮你管。 你能查看，也能调整。
         </p>
       </div>
     </div>

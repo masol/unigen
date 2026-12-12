@@ -41,7 +41,7 @@
           MCP 服务
         </h1>
         <p class="mt-1 text-xs text-muted-foreground">
-          配置工具，需要时，AI 会使用这些工具完成任务
+          这里是AI的扩展工具配置。 AI 帮你管。 你能查看，也能调整。
         </p>
 
         <div

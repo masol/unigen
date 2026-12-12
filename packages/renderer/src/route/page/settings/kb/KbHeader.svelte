@@ -41,7 +41,7 @@
           知识库
         </h1>
         <p class="mt-1 text-xs text-muted-foreground">
-          管理你的偏好与专属资料，AI 需要时会引用这些内容
+          你的偏好和资料放这里。AI 帮你管。你能查看，也能调整。
         </p>
 
         <div
