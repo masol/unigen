@@ -66,6 +66,26 @@
 //   摘要只挑与“动作”相关的核心字段，**不展示** headers / env /
 //   dependencies，避免在权限窗泄露 token 或引入无关信息。
 //
+// 为什么新增 `purpose` 参数（本次改进）
+// ----------------------------------
+//   工具调用场景（AI 请求）：`input` 是 AI 请求的工具入参（command /
+//   code / url 等），`summarizeInputForPermission` 可以直接从里面筛
+//   出「本次要执行的动作」展示给用户；
+//   包管理场景（packages 层请求）：`input` 是包管理器的入参（id /
+//   spec），不是「用户意图的自然语言描述」；此时展示 `input` 的展开会
+//   让用户困惑（"安装 jq 的 code 是什么？"）。
+//
+//   因此提供 `purpose`：**调用方自行提供一句用户可读的意图描述**，
+//   优先级高于 `input.summary`。
+//     - 工具调用：不传 purpose（走 input.summary 兜底）；
+//     - packages：传 `"安装软件包 jq（通过 uv）"`。
+//
+//   语义约定：
+//     - `purpose` **只影响权限窗的展示文案**，**不影响**任何安装 /
+//       就绪判断，也不写入任何状态；
+//     - `purpose` 的拼装优先级：`purpose` > `input.summary`；二者**不
+//       叠加**（避免重复展示）。
+//
 // 为什么写入必须用 immutable 写法
 // ------------------------------
 //   历史实现里写过：
@@ -144,8 +164,27 @@ export interface EnsureEngineReadyOptions {
      * 仅用于权限确认窗口里展示“本次要执行什么”。**不参与**就绪 / 安装
      * 判断，也不写入任何状态；仅在 `requirePermission` 的 reason 里被
      * 引用一次。
+     *
+     * 若同时提供了 `purpose`，本字段被忽略（见 `purpose` 注释）。
      */
     input?: unknown;
+
+    /**
+     * 本次请求的「用户可读意图描述」（可选）。
+     *
+     * 用于非工具调用场景（例如 packages 包管理）向用户展示「为什么要
+     * 弹这个权限窗」。**优先于 `input.summary`**。
+     *
+     * 语义：
+     *   - 纯展示用，不影响任何安装 / 就绪判断；
+     *   - 拼进 reason 后**不会**再追加 `input.summary`（避免重复展示）；
+     *   - 应由调用方提供一句简短、用户可读的话（例如
+     *     `"安装软件包 jq（通过 uv）"`）。
+     *
+     * 未提供时：退回到 `summarizeInputForPermission(input)` 的摘要展示
+     * （与历史行为一致，供工具调用场景使用）。
+     */
+    purpose?: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -452,37 +491,37 @@ async function triggerAndWaitInstall(engineId: string): Promise<void> {
  *   2. 未启用 + 有项目 → **先做来源可用性预检**（等同 UI 启用路径的
  *      `assertInstallable`）；预检通过后弹 `config` 权限窗；同意则把
  *      enabled **永久写入**到 unigen 配置（落盘后重启依然生效）；
- *      权限窗里同时展示本次要执行的内容；
+ *      权限窗里同时展示本次要执行的内容（`purpose` 或 input 摘要）；
  *   3. 未启用 + 无项目 → **抛错**：无法弹权限窗；不允许静默启用。
  *
- * 为什么无项目时拒绝
- * ------------------
+ * 【为什么无项目时拒绝】
+ * --------------------------------------------------------------
  *   历史实现是“跳过权限、直接 set enabled”，这会把用户“我压根没启用
  *   bash”这个事实静默改写为“已启用”，造成权限绕过。现在改为拒绝，
  *   提示用户在 UI 中手动启用，或先打开项目再重试。这尊重用户显式意图。
  *
- * 为什么权限 reason 同时包含“启用 / 安装”和“本次要执行的内容”
+ * 【关于 packages 场景的无项目约束】
  * --------------------------------------------------------------
- *   用户的问题不是“要不要用 bash”这么抽象，而是“我要跑的这条命令
- *   是不是我看得懂、能接受的东西”。只给出“启用 + 下载”会让用户看不
- *   到具体动作，只能盲点。把命令 / 代码 / 下载 URL 一并展示后，
- *   用户可以一眼确认“就是这条命令”，也能在事后核对。
+ *   本次新增的 `purpose` 参数**不改变**「无项目 → 拒绝」的语义：
+ *   - 授权窗需要 UI 上下文（`requirePermission` 内部依赖项目权限策略），
+ *     无项目时无法可靠弹出；
+ *   - 保守做法是拒绝，让用户看到明确错误；
+ *   - 若未来需要「软件设置页（无项目）也能装包」，应在产品层面确认
+ *     `requirePermission` 在无项目上下文下的语义，再放开本闸口，而不是
+ *     在本次任务里静默放宽。
  *
- * 为什么措辞必须点明"永久启用"与"修改 unigen 配置"
- * -----------------------------------------------
- *   `requirePermission("config", ...)` 的授权是**本次操作的临时级别**
- *   （不修改项目默认权限级别）；但本次操作产生的**副作用是永久的**
- *   （`enabled = true` 写入配置文件，重启后依然生效）。
- *   若文案写成"仅本次授权启用"，用户会误以为"下次调用仍需再次批准"或
- *   "只是临时用一下"，与"配置被改了"这一事实不符；配合客户端
- *   `RuntimeCard`、写盘后要过一轮 listRuntimes 才会变成 ready 的观感，
- *   更容易让人以为"没启用"。
- *   因此这里**显式写明**：会修改 unigen 配置、启用状态永久生效、
- *   项目默认权限级别不变。
+ * 【为什么权限 reason 优先用 purpose 而非 input.summary】
+ * --------------------------------------------------------------
+ *   工具调用场景：input 是 AI 的工具入参（command / code / url），
+ *   `summarizeInputForPermission` 可以从中挑出"动作"展示给用户；
+ *   包管理场景：input 是包管理器的入参（id / spec），展开对用户无意义，
+ *   应该用一句用户可读的意图描述（"安装软件包 jq（通过 uv）"）。
+ *   两种情况由调用方通过 `purpose` 区分，本函数只负责「二选一」。
  */
 async function requestPermissionAndEnable(
     engineId: string,
     input: unknown,
+    purpose: string | undefined,
 ): Promise<void> {
     if (isEngineEnabled(engineId)) return;
 
@@ -514,9 +553,18 @@ async function requestPermissionAndEnable(
         `在 unigen 配置中**永久启用**内建工具「${engineId}」` +
         `（首次启用会自动下载并安装对应运行时；启用状态会写入配置文件，` +
         `重启后依然生效，后续工具调用无需再次请求此权限）。`;
-    const summary = summarizeInputForPermission(input);
-    const reason = summary
-        ? `${baseReason}\n\n本次要执行的内容：\n${summary}`
+
+    // 拼装 reason 的"本次要做的事"段落：
+    //   - 有 purpose：直接用（packages 场景，短句即可）；
+    //   - 无 purpose：用 input 摘要（工具调用场景，AI 请求的具体动作）；
+    //   - 都无：退回纯 baseReason。
+    // 二者**不叠加**——避免权限窗内容过长且语义重复。
+    const trimmedPurpose = typeof purpose === "string" ? purpose.trim() : "";
+    const detail = trimmedPurpose
+        ? trimmedPurpose
+        : summarizeInputForPermission(input);
+    const reason = detail
+        ? `${baseReason}\n\n本次要执行的内容：\n${detail}`
         : baseReason;
 
     const approved = await requirePermission(
@@ -591,12 +639,19 @@ async function requestPermissionAndEnable(
  * const runtime = await ctx.resolveRuntime();  // 此刻必成功
  * ```
  *
+ * packages 调用方（安装 jq 等包时）：
+ * ```ts
+ * await ensureEngineReadyOrThrow("python", {
+ *     purpose: `安装软件包 ${spec.package}（通过 ${spec.manager}）`,
+ * });
+ * ```
+ *
  * 语义：
  *   - 已启用 + 已就绪：`assertReady` 直接成功 → 立即返回（0 额外开销、
  *     不申请权限）；
  *   - 未启用：**不**走快路径；进入慢路径：先 assertInstallable 预检
  *     → 申请权限 → **永久写入** enabled = true → 安装 → 等待；
- *     权限窗口里会展示本 input 派生的“本次要执行的内容”；
+ *     权限窗口里会展示 `purpose`（若提供）或本 input 派生的内容；
  *     无项目时无法申请权限 → 抛错；
  *   - 已启用 + 未就绪：直接走慢路径安装（内部 `requestPermissionAndEnable`
  *     因 `enabled === true` 走快速 return，不弹窗也不预检）；
@@ -630,10 +685,10 @@ export async function ensureEngineReadyOrThrow(
     const promise = (async () => {
         // ② 预检 + 权限 + 永久写配置：已启用则内部直接返回；未启用则
         //    先 `assertInstallable`（与 UI 启用路径一致），再申请权限
-        //    （无项目时拒绝），权限窗里带上 input 派生的“本次要执行的内容”，
-        //    批准后**永久写入** enabled = true。
+        //    （无项目时拒绝），权限窗里展示 `purpose`（若提供）或
+        //    input 派生内容，批准后**永久写入** enabled = true。
         //    一旦进入 await，其它并发调用已通过 pending 复用。
-        await requestPermissionAndEnable(engineId, opts.input);
+        await requestPermissionAndEnable(engineId, opts.input, opts.purpose);
 
         // ③ 触发安装并等待就绪事件 / 状态。
         await triggerAndWaitInstall(engineId);

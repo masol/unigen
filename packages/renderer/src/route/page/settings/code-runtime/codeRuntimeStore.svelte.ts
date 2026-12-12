@@ -52,14 +52,10 @@ class CodeRuntimeStore {
     /**
      * 页面首次挂载时调用。
      *
-     * 只成功加载一次；后续进入页面不再重复请求服务器。运行时状态由
-     * `task:update` 事件驱动（见 CodeRuntimePanel 中的 effect，本 store
-     * 通过 `scheduleSoftwareRefresh()` 处理），软件/包的新增与删除由
-     * 对应的 API 返回值直接合并到列表，不依赖重新拉取。只有显式点击
-     * 「刷新」才会重新请求服务器（`refreshAll()`）。
+     * 只成功加载一次；后续进入页面不再重复请求服务器。
      *
-     * 若首次加载失败（例如主进程未就绪），`#initialized` 保持 false，
-     * 下次进入页面会自动重试。
+     * **不带 force** —— 首次 `listPackages` 走 server 端 probe + 缓存，
+     * 后续若用户不点刷新则一直用 server 端缓存。
      */
     async init(): Promise<void> {
         if (this.#initialized) return;
@@ -70,12 +66,21 @@ class CodeRuntimeStore {
     }
 
     /**
-     * 主动刷新：重新拉取软件与包（对应界面上的「刷新」按钮）。
-     * 这是唯一会同时重载软件与包的全量操作入口。
+     * 主动刷新。
+     *
+     * **force 语义**：
+     *   - 未传 / false → `listPackages` 使用 server 端缓存
+     *                    （首次 init 走这里，先 probe 一次填缓存）；
+     *   - true → 跳过缓存，全量 probe（用户点「刷新」按钮走这里）。
+     *
+     * `loadSoftware` 不涉及缓存（`listRuntimes` / `listToolspecs` 本身足够便宜）。
      */
-    async refreshAll(): Promise<void> {
+    async refreshAll(opts: { force?: boolean } = {}): Promise<void> {
         this.error = '';
-        await Promise.all([this.loadSoftware(), this.loadPackages()]);
+        await Promise.all([
+            this.loadSoftware(),
+            this.loadPackages({ force: opts.force }),
+        ]);
     }
 
     async loadSoftware(): Promise<void> {
@@ -108,12 +113,20 @@ class CodeRuntimeStore {
         }
     }
 
-    async loadPackages(): Promise<void> {
+    /**
+     * 加载包列表。
+     *
+     * **force 语义**（与 server 端 listPackages 一致）：
+     *   - 未传 / false → 使用 server 端缓存（不 probe）；
+     *   - true → 跳过缓存，全量 probe。
+     */
+    async loadPackages(opts: { force?: boolean } = {}): Promise<void> {
         const seq = ++this.#packageSeq;
         this.loadingPackages = true;
         try {
             const result = await safeApi().code.listPackages({
                 installedOnly: true,
+                force: opts.force,
             });
 
             if (seq !== this.#packageSeq) return;
@@ -229,16 +242,6 @@ class CodeRuntimeStore {
         }
     }
 
-
-    async openDirectory(): Promise<boolean> {
-        const result = await safeApi().system.showItemInFolder({
-            path: '::code-runtime',
-        });
-
-        return result !== null;
-    }
-
-
     async uninstallPackage(id: string): Promise<{
         ok: boolean;
         error?: string;
@@ -265,6 +268,14 @@ class CodeRuntimeStore {
         }
     }
 
+    async openDirectory(): Promise<boolean> {
+        const result = await safeApi().system.showItemInFolder({
+            path: '::code-runtime',
+        });
+
+        return result !== null;
+    }
+
     isSoftwarePending(id: string): boolean {
         return this.#pendingEnabled[id] === true;
     }
@@ -285,11 +296,8 @@ class CodeRuntimeStore {
      * 完成。`task:update` 事件会通知任务结束，但事件本身不携带最终的
      * runtime state，因此这里做一次仅针对 software 的重载来收敛状态。
      *
-     * 只影响 software 列表（不包含 packages，`installedOnly` 的真实包列表
-     * 通过 install/uninstall 返回值维护），避免无谓的全量刷新。
-     *
-     * 若后续主进程提供 `codeRuntime:update` 之类的细粒度推送事件，可直接
-     * 用事件 payload 更新 store，替换掉这里的一致性收敛逻辑。
+     * **只刷新 software** —— packages 由 install/uninstall 返回值直接合并
+     * 到列表，不依赖事件驱动（且包状态不与 coderuntime 任务耦合）。
      */
     scheduleSoftwareRefresh(): void {
         if (this.#refreshTimer) return;

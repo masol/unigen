@@ -1,6 +1,11 @@
 // packages/main/src/api/common/code.ts
 //
 // 代码运行时 / 本机工具对 renderer 暴露的 oRPC 接口。
+//
+// 本次改动只有一处：`listPackages` 的 input schema 增加 `force` 字段，与
+// `PackageManager.listStatus({ force })` 对齐。语义：
+//   - 未传 / false：用 manager 的 `#statusCache`（无 probe IO）；
+//   - true：跳过缓存，全量 probe（前端「刷新」按钮用）。
 
 import { codeRuntimeManager } from "$libs/coderuntime/index.js";
 import {
@@ -120,9 +125,6 @@ const runtimeEntrySchema = z.object({
      *
      * 仅 external spec 为 true；builtin / programmatic 不可被 removeToolspec
      * 删除。客户端可用它控制“删除工具规范”按钮。
-     *
-     * 注意：这不等于“是否可卸载已安装运行时产物”。运行时产物卸载是另一个
-     * 语义；若要暴露，需要额外 `installed` / `uninstallEngine` API。
      */
     removable: z.boolean(),
 });
@@ -303,7 +305,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * 仅做“像不像 package spec”的轻量判断，真正的 package 校验交给
- * `installPackageSpecFromJson`，避免这里重复维护一套输入校验规则。
+ * `installPackageSpecFromJson`。
  */
 function looksLikePackageSpec(value: unknown): boolean {
     if (!isRecord(value)) return false;
@@ -375,7 +377,11 @@ async function findToolspec(id: string): Promise<LoadedToolSpec> {
 
 async function findPackageRow(id: string): Promise<PackageRow> {
     const manager = await getPackageManager();
-    const rows = await manager.listStatus({ installedOnly: false });
+    // 导入后立即查询：带 force 保证反映"刚刚装好"的状态。
+    const rows = await manager.listStatus({
+        installedOnly: false,
+        force: true,
+    });
     const row = rows.find((item) => item.spec.id === id);
     if (!row) {
         throw new Error(`软件包 "${id}" 安装后未出现在列表中。`);
@@ -789,11 +795,23 @@ const removeToolspec = os
 
 // ── 二级软件包管理 API ──────────────────────────────────────────
 
+/**
+ * 列出已安装的软件包。
+ *
+ * **force 语义**：
+ *   - 未传 / false → 使用 `PackageManager.#statusCache`（0 次 probe）；
+ *   - true → 跳过缓存，全量 probe（前端「刷新」按钮用）。
+ *
+ * 只读操作，**不触发授权**：
+ *   - runtime 未启用 / 未就绪 → 该包返回 `failed`（"尚未安装"），不弹窗；
+ *   - 授权只在 `packagesEnsure` / `packagesExec` 内部触发（用户明确意图）。
+ */
 const listPackages = os
     .input(
         z
             .object({
                 installedOnly: z.boolean().optional(),
+                force: z.boolean().optional(),
             })
             .optional(),
     )
@@ -802,6 +820,7 @@ const listPackages = os
         const manager = await getPackageManager();
         const rows = await manager.listStatus({
             installedOnly: input?.installedOnly ?? true,
+            force: input?.force ?? false,
         });
         return rows.map((row) => ({
             spec: row.spec,

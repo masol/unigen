@@ -39,7 +39,7 @@
       confirmLabel: "我知道了",
       variant: "warning",
       size: "xl2",
-      message: `这里的「软件」指允许 AI 调用的本机工具、运行时与包。软件安装、启动时会经过权限校验；技能附带的脚本如果请求调用这些软件，也同样走这条校验链路。
+      message: `这里的「软件」特指允许 AI 调用的本机软件。软件安装、启动时会经过权限校验；技能附带的脚本如果请求调用这些软件，也同样走这条校验链路。
 
 但需要特别注意：Python、Node.js、Bash 等代码类软件本身就能执行任意脚本。AI 或技能可以借助它们编写新代码，从而绕过入口处的权限限制。这是本机工具无法完全消除的风险。
 
@@ -115,9 +115,7 @@
    *
    * 只监听 `code-runtime:*` 任务结束事件（completed / failed / cancelled），
    * 触发一次 software 范围的轻量 reload；packages 的状态由 install /
-   * uninstall 返回值直接合并，不走事件驱动。全量 `refreshAll()` 仅由「刷新」
-   * 按钮调用。这样既保留了软件安装完成后自动收敛为 ready 的能力，也避免了
-   * 任意任务完成都触发全量刷新的浪费。
+   * uninstall 返回值直接合并，不走事件驱动。
    */
   $effect(() => {
     for (const task of taskProgressStore.all) {
@@ -179,13 +177,16 @@
           variant="ghost"
           size="icon"
           class="size-9 shrink-0 rounded-xl text-muted-foreground/70 transition-all duration-200 hover:text-foreground"
-          aria-label="打开本地软件目录"
-          title="打开本地软件目录"
+          aria-label="打开技能目录"
+          title="打开技能目录"
           onclick={() => codeRuntimeStore.openDirectory()}
         >
           <IconFolderOpen size={16} stroke={1.5} />
         </Button>
-
+        <!--
+          用户点「刷新」= 明确的"我要看最新状态"意图 → 传 force: true。
+          server 端会跳过缓存，全量 probe；完成后用新结果覆盖缓存。
+        -->
         <Button
           variant="ghost"
           size="icon"
@@ -193,7 +194,7 @@
           aria-label="刷新列表"
           title="刷新列表"
           disabled={refreshing}
-          onclick={() => void codeRuntimeStore.refreshAll()}
+          onclick={() => void codeRuntimeStore.refreshAll({ force: true })}
         >
           {#if refreshing}
             <IconLoader2 size={16} stroke={1.5} class="animate-spin" />
@@ -243,7 +244,7 @@
               variant="outline"
               size="sm"
               class="rounded-xl text-xs"
-              onclick={() => void codeRuntimeStore.refreshAll()}
+              onclick={() => void codeRuntimeStore.refreshAll({ force: true })}
             >
               重试
             </Button>
