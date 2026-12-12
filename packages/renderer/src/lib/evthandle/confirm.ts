@@ -120,6 +120,13 @@ export async function handleConfirmClarify(
     evt: ConfirmClarifyEvent,
 ): Promise<void> {
     const request = decodeConfirmRequest(evt.question, evt.options);
+
+    safeApi().project.notify_user({
+        msg: `有信息需要您确认。`,
+        // current: sid === sessionStore.activeSessionId,
+        duration: 15000,
+    }).catch(console.log)
+
     const answer = await confirmStore.request(request);
 
     await safeApi().project.clarify({

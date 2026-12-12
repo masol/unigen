@@ -37,6 +37,7 @@ import { fetchUrlTool } from "./tools/net/fetch_url.js";
 import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
+import { buildBuiltinProcTools } from "./tools/proc/index.js";
 import type { ToolDefinition } from "./type.js";
 
 /**
@@ -105,6 +106,7 @@ export function getBuiltinTools(): ToolDefinition<unknown, unknown>[] {
         fetchUrlTool,
         // 进程
         execTool,
+        ...buildBuiltinProcTools(),
         // 媒体
         renderImageTool,
         // 交互

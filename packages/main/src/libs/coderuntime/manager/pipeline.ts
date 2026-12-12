@@ -39,6 +39,7 @@ import { sha256FileHex } from "$libs/loader/hash.js";
 import { probeUrls, sortByLatency } from "$libs/loader/probe.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import { evtbus } from "$libs/utils/evtbus.js";
 import {
     codeRuntimeDir,
     codeRuntimeDownloadDir,
@@ -334,6 +335,7 @@ export class Pipeline {
                 `${engineId} 运行时初始化失败。`,
                 message,
             );
+            this.#emitFailed(engineId, message);
             return throwUnprocessable(message);
         }
 
@@ -358,6 +360,7 @@ export class Pipeline {
                 "verifying",
                 `${engineId} 运行时已就绪。`,
             );
+            this.#emitReady(engineId);
             return this.status.read(engineId);
         }
 
@@ -417,6 +420,7 @@ export class Pipeline {
                 lastError: null,
             });
             const doneStatus = this.status.read(engineId);
+            this.#emitReady(engineId);
 
             try {
                 await this.registrar.register(engineId, registerTool);
@@ -960,6 +964,7 @@ export class Pipeline {
                 progress: null,
                 verifiedVersion: null,
             });
+            this.#emitCanceled(engineId, "安装已取消。");
             safeFail(
                 taskId,
                 `${engineId} 安装已取消。`,
@@ -994,6 +999,7 @@ export class Pipeline {
                     "verifying",
                     `${engineId} 已回退到系统已安装的运行时。`,
                 );
+                this.#emitReady(engineId);
                 return this.status.read(engineId);
             }
         } catch (fallbackException) {
@@ -1021,6 +1027,7 @@ export class Pipeline {
             executablePath: null,
             lastError: message,
         });
+        this.#emitFailed(engineId, message);
         safeFail(taskId, `${engineId} 运行时初始化失败。`, message);
         return throwUnprocessable(message);
     }
@@ -1062,5 +1069,52 @@ export class Pipeline {
         const taskId = `code-runtime:${engineId}`;
         safeReport(taskId, phase, message, 100);
         safeComplete(taskId, message);
+    }
+
+    /**
+     * 广播 `code-runtime:ready`。
+     *
+     * 必须由 Pipeline 在“状态已写为 ready”之后调用；懒安装等待者收到
+     * 事件后会立即 `assertReady()`，因此顺序不能反过来。
+     */
+    #emitReady(engineId: string): void {
+        try {
+            const status = this.status.read(engineId);
+            evtbus.emit("code-runtime:ready", {
+                engineId,
+                executablePath: status.executablePath ?? "",
+                verifiedVersion: status.verifiedVersion,
+            });
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] 广播 code-runtime:ready 失败：${errorMessage(error)}`,
+            );
+        }
+    }
+
+    #emitFailed(engineId: string, message: string): void {
+        try {
+            evtbus.emit("code-runtime:failed", {
+                engineId,
+                message,
+            });
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] 广播 code-runtime:failed 失败：${errorMessage(error)}`,
+            );
+        }
+    }
+
+    #emitCanceled(engineId: string, reason: string): void {
+        try {
+            evtbus.emit("code-runtime:canceled", {
+                engineId,
+                reason,
+            });
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] 广播 code-runtime:canceled 失败：${errorMessage(error)}`,
+            );
+        }
     }
 }

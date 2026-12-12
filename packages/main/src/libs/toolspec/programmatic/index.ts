@@ -7,12 +7,12 @@
 // 不会发生：builtin 与 programmatic 的 id 集合应保持不重叠）。
 
 import type { ToolSpec } from "../types.js";
-// import { aria2Spec } from "./aria2.js";
-// import { ffmpegSpec } from "./ffmpeg.js";
+import { aria2Spec } from "./aria2.js";
 import { bashSpec } from "./bash.js";
+import { ffmpegSpec } from "./ffmpeg.js";
 import { nodejsSpec } from "./nodejs.js";
 import { pythonSpec } from "./python.js";
 
 export async function loadProgrammaticSpecs(): Promise<ToolSpec[]> {
-    return [nodejsSpec, pythonSpec, bashSpec]; //aria2Spec, ffmpegSpec, 
+    return [nodejsSpec, pythonSpec, bashSpec, aria2Spec, ffmpegSpec,];
 }

@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 import {
-    resolveProjectWritePath,
-    toPreferredPath,
+    toPreferredPath
 } from "../path-utils.js";
+import { resolveWritePathWithPermission } from "../permit-util.js";
 
 const MAX_INLINE_CHARS = 200_000;
 const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
@@ -129,7 +129,7 @@ export const fetchUrlTool: ToolDefinition<FetchUrlInput, FetchUrlOutput> = {
     name: "fetch_url",
     description:
         "发起 HTTP 请求并可选返回响应内容。**cwd 是项目目录**：" +
-        "output_path 必须位于 项目目录 内。默认 smart 转换：纯文本直接返回，二进制文档(pdf,word等)转 Markdown，" +
+        "output_path 需位于 项目目录 内，否则会请求用户授权。默认 smart 转换：纯文本直接返回，二进制文档(pdf,word等)转 Markdown，" +
         "媒体不内联。convert=off 时仅返回原始文本或要求保存到 output_path。",
     inputSchema,
     outputSchema,
@@ -195,7 +195,7 @@ export const fetchUrlTool: ToolDefinition<FetchUrlInput, FetchUrlOutput> = {
 
             let outputAbs: string | undefined;
             if (output_path) {
-                outputAbs = resolveProjectWritePath(output_path);
+                outputAbs = await resolveWritePathWithPermission(output_path);
                 await fs.mkdir(join(outputAbs, ".."), { recursive: true });
                 await fs.writeFile(outputAbs, buffer);
             }

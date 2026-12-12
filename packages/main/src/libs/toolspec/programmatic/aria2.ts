@@ -7,6 +7,14 @@
 //   已安装的 aria2c。`archivePath` 里不写这两个平台，
 //   `hasDefaultArchive()` 会自动返回 false，`detectSystemExecutable()`
 //   兜底探测 PATH。
+//
+// 【关于 `allowNoProject`】
+//   `save_path` 支持相对项目根路径与绝对路径：有项目时相对项目根解析，
+//   无项目时必须传绝对路径（`shared.ts#resolveRuntimePath` 会退化到
+//   `process.cwd()` 并打 warn）。因此 `allowNoProject: true`：无项目时
+//   仍允许调用（用户用绝对路径即可），有项目时默认 cwd 为项目根。
+//   之前此字段误写成 `false`，会导致无项目时调用被直接拒绝，与文档
+//   注释“未打开项目时必须传绝对路径”的语义冲突。本次修正。
 
 import type { ToolSpec } from "../types.js";
 
@@ -137,7 +145,7 @@ export const aria2Spec: ToolSpec = {
                 cwd: "project",
                 stdin: "ignore",
                 timeoutMs: 1800000,
-                allowNoProject: false,
+                allowNoProject: true,
                 envProvider: "none",
             },
             output: { report: "utility" },

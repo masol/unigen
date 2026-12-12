@@ -74,7 +74,7 @@ export const writeFileTool: ToolDefinition<
     name: "write_file",
     description:
         "写入文件到 cwd。**cwd 是项目目录**：优先传相对 项目目录 的路径；" +
-        "绝对路径必须位于 项目目录 内，`..` 逃逸 项目目录 会被拒绝。默认覆盖已有文件；" +
+        "绝对路径必须位于 项目目录 内，`..` 逃逸 项目目录 会要求用户授权。默认覆盖已有文件；" +
         "append=true 时追加。encoding=utf-8 写文本；" +
         "encoding=base64 会先解码再以二进制写入，适合图片/压缩包/字体等非文本文件。" +
         "父目录会自动创建，无需单独 mkdir。",

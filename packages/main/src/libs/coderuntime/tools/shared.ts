@@ -1,9 +1,18 @@
 // packages/main/src/libs/coderuntime/tools/shared.ts
 //
 // 各语言运行工具共享的路径/输出辅助。
+//
+// 【项目上下文来源】
+//   本文件统一使用 `getRunnerContextWithNull()?.prj` 获取项目：
+//     - 该值由 AsyncLocalStorage 提供，反映“当前执行所在的 runner”；
+//     - 不使用 `getCurrentProject()`：后者面向 UI 全局状态，在并发 Agent
+//       执行中不可靠（即使有项目也可能拿到 null）。
+//
+//   仅在确实拿不到项目上下文时才走“无项目”分支。是否允许“无项目执行”
+//   由 tool spec 的 `exec.allowNoProject` 决定（见 tool-factory.ts），
+//   本文件所有路径解析函数遵循“有项目走项目、无项目退化 / 抛错”的统一语义。
 
 import { getRunnerContextWithNull } from "$libs/project/controllers/runner.js";
-import { getCurrentProject } from "$libs/utils/api/index.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
 import { isAbsolute, resolve as resolvePath } from "node:path";
@@ -13,7 +22,7 @@ import { isAbsolute, resolve as resolvePath } from "node:path";
  *
  * 语义约定：
  * - 绝对路径：原样返回；
- * - 项目已打开：`prj.getPath(raw)`；
+ * - 项目已打开（runner 上下文存在）：`prj.getPath(raw)`；
  * - 项目未打开：相对路径退化为基于主进程 cwd 的绝对路径，便于不依赖
  *   项目路径的场景（如测试、只读绝对路径）继续执行。**仅执行期可如此**；
  *   任何"安装 / 写入 / 读取 / 创建 venv"等环境准备，调用方必须改用
@@ -26,7 +35,7 @@ export function resolveRuntimePath(raw: string): string {
     if (!trimmed) return trimmed;
     if (isAbsolute(trimmed)) return trimmed;
 
-    const prj = getCurrentProject();
+    const prj = getRunnerContextWithNull()?.prj;
     if (prj) {
         const resolved = prj.getPath(trimmed);
         Logger.debug(`[CodeRuntime] resolveRuntimePath(project) → ${resolved}`);
@@ -58,7 +67,7 @@ export function resolveRequiredProjectPath(
     }
     if (isAbsolute(trimmed)) return trimmed;
 
-    const prj = getCurrentProject();
+    const prj = getRunnerContextWithNull()?.prj;
     if (!prj) {
         throwUnprocessable(
             `无法解析相对路径 "${raw}"（${action}）：当前未打开项目。` +
@@ -77,7 +86,7 @@ export function resolveRequiredProjectPath(
  * 允许无项目执行内联 code 的调用方请改用 `prepareRunContext`。
  */
 export function getRequiredProjectRoot(action: string): string {
-    const prj = getCurrentProject();
+    const prj = getRunnerContextWithNull()?.prj;
     if (!prj) {
         throwUnprocessable(
             `当前未打开项目，无法${action}。请先打开或创建项目后再调用。`,

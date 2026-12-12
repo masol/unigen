@@ -76,36 +76,37 @@ export interface ResolveProjectWriteOptions {
     allowRoot?: boolean;
 }
 
-/**
- * 写路径：严格限制在 cwd 内。
- *
- * - 相对路径：相对 cwd 解析；`..` 逃逸 cwd 会被拒绝。
- * - 绝对路径：必须位于 cwd 内；位于 cwd 外直接拒绝，不再静默改写。
- */
-export function resolveProjectWritePath(
-    rawPath: string,
-    options: ResolveProjectWriteOptions = {},
-): string {
-    const raw = rawPath.trim();
-    if (!raw) {
-        throw new Error("path 不能为空。");
-    }
+// /**
+//  * 写路径：严格限制在 cwd 内。
+//  *
+//  * - 相对路径：相对 cwd 解析；`..` 逃逸 cwd 会被拒绝。
+//  * - 绝对路径：必须位于 cwd 内；位于 cwd 外直接拒绝，不再静默改写。
+//  */
 
-    const root = getCurrentCwd();
-    const target = isAbsolute(raw) ? normalize(raw) : resolve(root, raw);
+// function resolveProjectWritePath(
+//     rawPath: string,
+//     options: ResolveProjectWriteOptions = {},
+// ): string {
+//     const raw = rawPath.trim();
+//     if (!raw) {
+//         throw new Error("path 不能为空。");
+//     }
 
-    if (!isInside(root, target)) {
-        throw new Error(
-            `路径超出当前工作目录（cwd），已拒绝: ${rawPath}。写操作只能发生在 cwd 内。`,
-        );
-    }
+//     const root = getCurrentCwd();
+//     const target = isAbsolute(raw) ? normalize(raw) : resolve(root, raw);
 
-    if (!options.allowRoot && target === root) {
-        throw new Error("路径不能是 cwd 根目录本身。");
-    }
+//     if (!isInside(root, target)) {
+//         throw new Error(
+//             `路径超出当前工作目录（cwd），已拒绝: ${rawPath}。写操作只能发生在 cwd 内。`,
+//         );
+//     }
 
-    return target;
-}
+//     if (!options.allowRoot && target === root) {
+//         throw new Error("路径不能是 cwd 根目录本身。");
+//     }
+
+//     return target;
+// }
 
 /** 返回相对 cwd 的路径；不在 cwd 内时返回 null。 */
 export function toProjectRelative(absPath: string): string | null {

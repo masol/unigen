@@ -223,9 +223,9 @@ const getReqModels = os
  */
 const notify_user = os
     .input(z.object({
-        sid: z.string(),
+        // sid: z.string().optional(),
         msg: z.string(),
-        current: z.boolean(), // 指示 sid 是否是当前激活 session。如果是且聚焦，则不通知用户。
+        // current: z.boolean(), // 指示 sid 是否是当前激活 session。如果是且聚焦，则不通知用户。
         duration: z.number().min(1000).default(8000).optional(), // 通知持续时间。
         title: z.string().optional(),
     }))
@@ -239,7 +239,8 @@ const notify_user = os
             return false;
         }
 
-        if (input.current && window.isFocused()) {
+        // if (input.current && window.isFocused()) {
+        if (window.isFocused()) {
             // Logger.debug('current && focused!!');
             return false;
         }

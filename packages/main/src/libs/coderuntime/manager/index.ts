@@ -13,8 +13,24 @@
 //       产生假阴性（如把有归档的工具当作无归档、放过"删除内置"）。
 //   需要 spec 数据的地方统一 `await #specs.get(id)`（缓存未命中时按 id
 //   单查并回填）；需要"批量列表"的地方先 `#specs.load()`。
-//   `#specs.getSync()` 仅在本类内部用于"已确认加载后的纯内存映射"场景
-//   （目前不存在，保留了 `SpecCache` 接口但本类不再使用）。
+//
+// 【evtbus 广播】
+//   本类在"引擎失败 / 取消"收敛点发布 `code-runtime:*` 事件；
+//   就绪事件由 `Pipeline` 在状态写 `ready` 后发布，供工具层懒安装等待
+//   使用。广播点：
+//     - `Pipeline` 内部就绪 / 失败 / 取消（含回退系统运行时）；
+//     - `disableEngine`（取消 / 停用）；
+//     - `uninstallEngine`（走 disableEngine 分支）。
+//
+// 【enabled 闸口】
+//   `assertReady` 是公开 API，被懒安装层 / 工具内部 `resolveRuntime`
+//   调用。**必须在入口处拒绝 enabled === false 的调用**，否则：
+//     - `RuntimeResolver.assertReady` 的系统兜底自愈会在未启用时被触发，
+//       探测到系统已安装的运行时并写 ready，绕过用户显式启用意图；
+//     - 未来新增调用点若误用 assertReady，将形成权限绕过通道。
+//   `RuntimeResolver.assertReady` 内部自愈逻辑（含系统兜底）依然保留，
+//   但它现在只在 enabled === true 时才会被触达（Pipeline.run 已有
+//   enabled 判断，manager.assertReady 亦加了本道校验）。
 
 import { stableConfig } from "$libs/store/stable.js";
 import { globalToolDB } from "$libs/tooldb/globaltooldb.js";
@@ -29,6 +45,7 @@ import type {
     ToolSpec,
 } from "$libs/toolspec/types.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import { evtbus } from "$libs/utils/evtbus.js";
 import {
     codeRuntimeDir,
     codeRuntimeDownloadDir,
@@ -241,7 +258,31 @@ export class CodeRuntimeManager {
 
     // ── 工具执行入口 ────────────────────────────────────────────
 
+    /**
+     * 断言引擎 ready 并返回 `ReadyRuntime`。
+     *
+     * **第一行必须校验 enabled**：
+     *   - `RuntimeResolver.assertReady` 的语义是“尽力自愈”（磁盘自愈 +
+     *     系统运行时兜底）；如果未启用也允许调用，就会在 `status` 为
+     *     `not_ready` 且当前平台无内置归档时（例如 Linux / macOS 上的
+     *     bash），探测系统已安装的运行时并**写 ready** —— 有意的系统
+     *     兜底自愈会变成对用户“未启用”意图的静默绕过；
+     *   - 未来任何新增调用点若把 `assertReady` 当“探测一下是否可用”用，
+     *     本道校验都能守住。
+     *
+     * 正常流程：
+     *   - 已启用 → 走 resolver（磁盘 / 系统兜底）；
+     *   - 未启用 → 抛错，由上层（懒安装层）翻译成“请先启用”。
+     */
     async assertReady(engineId: string): Promise<ReadyRuntime> {
+        const enabled =
+            stableConfig().get("codeRuntime")?.engines?.[engineId]
+                ?.enabled === true;
+        if (!enabled) {
+            throw new Error(
+                `[CodeRuntime] 工具 [${engineId}] 尚未启用；请先启用后再调用。`,
+            );
+        }
         const handler = await this.#resolveEngine(engineId);
         return this.#resolver.assertReady(engineId, handler);
     }
@@ -301,6 +342,14 @@ export class CodeRuntimeManager {
                 "preparing",
                 `${engineId} 运行时已停用。`,
             );
+            // 停用 ≠ 取消；对等待者而言是"不会成功"的信号。
+            this.#emitCanceled(engineId, "用户停用了该运行时。");
+        } else {
+            // 主动 abort 也视为取消 —— 等待者不能无限等下去。
+            this.#emitCanceled(
+                engineId,
+                "安装被中止（用户停用 / 卸载或切换版本）。",
+            );
         }
     }
 
@@ -320,33 +369,15 @@ export class CodeRuntimeManager {
      * 【为什么下载缓存也必须删】
      *   `Pipeline.#stepDownload` 里 `skipExisting: true` 会复用旧归档；
      *   若只删解压目录、不删缓存，用户"升级版本"时永远装出旧归档。
-     *   这是本次新增方法必须处理的核心动机。
      *
      * 【为什么先 disableEngine】
-     *   - 若用户此时正在安装（inflight），必须先 Abort 再等其结算，
-     *     否则会边删文件边写文件；
-     *   - 已注册的工具若继续存在，Next 次调用 `assertReady` → 磁盘已删
-     *     → 报错，但错误信息指向"运行时丢失"而不是"已卸载"，体验差；
-     *   - `disableEngine` 内部已经处理了取消 + 等结算 + 注销，
-     *     直接复用即可。
-     *
-     * 【幂等性】
-     *   - 两个目录都不存在时 `alreadyAbsent === true`，状态仍会写
-     *     `not_ready`（幂等地保留最终一致性），不抛错；
-     *   - 磁盘删除失败（例如 Windows 上文件被占用）时 `failedRemovals`
-     *     非空，且**会抛错**——但状态已写 `not_ready`（保证下次可重试），
-     *     `lastError` 记录了失败原因。
-     *
-     * 【为什么不删 status 记录本身】
-     *   把 engine 条目从 `codeRuntimeStatus.engines` 移除，会让 UI 上下次
-     *   渲染时"消失"——而用户期望"回到未启用状态"（仍能看到卡片、能重装），
-     *   所以是**写 not_ready 而非删除条目**。
+     *   - 若用户此时正在安装（inflight），必须先 Abort 再等其结算；
+     *   - 已注册的工具若继续存在，null 调用会报"运行时丢失"，体验差；
+     *   - `disableEngine` 内部已经处理了取消 + 等结算 + 注销。
      */
     async uninstallEngine(
         engineId: string,
     ): Promise<UninstallEngineResult> {
-        // ① 先停用：取消 inflight / Abort 安装 / 注销工具。
-        //    失败不阻断后续清理——检查 / 删磁盘不依赖"是否停用成功"。
         try {
             await this.disableEngine(engineId);
         } catch (error) {
@@ -355,7 +386,6 @@ export class CodeRuntimeManager {
             );
         }
 
-        // ② 计算路径。不依赖 spec：即使 spec 被删除也能清残。
         const rootDir = codeRuntimeDir(engineId as CodeRuntimeEngineId);
         const downloadDir = codeRuntimeDownloadDir(
             engineId as CodeRuntimeEngineId,
@@ -369,8 +399,6 @@ export class CodeRuntimeManager {
         ): Promise<boolean> => {
             try {
                 const existed = await pathExists(target);
-                // `force: true`：目录不存在也不报错；
-                // `recursive: true`：删除整个子树。
                 await fs.rm(target, { recursive: true, force: true });
                 if (existed) {
                     Logger.log(
@@ -393,11 +421,6 @@ export class CodeRuntimeManager {
         );
         const alreadyAbsent = !removedRoot && !removedDownload;
 
-        // ③ 状态回写 not_ready：
-        //    - 清空 installedRoot / executablePath / verifiedVersion；
-        //    - 清空 phase / message / progress（避免 UI 停留在"上次安装到 60%"）；
-        //    - 磁盘删除失败时用 lastError 记录，便于排查；
-        //    - 全部成功时 lastError 清空。
         this.#status.write(engineId, {
             state: "not_ready",
             installedRoot: null,
@@ -411,12 +434,8 @@ export class CodeRuntimeManager {
                     ? failedRemovals.join("\n")
                     : null,
         });
-        // ④ 重置进度节流：下次安装第一次 persistProgress 必然写盘。
         this.#status.resetProgressThrottle(engineId);
 
-        // ⑤ 若磁盘删除失败，需要**抛错**：让上层知道"以为删了其实没删"。
-        //    但状态已被写成 not_ready（保底一致性），故调用方仍可通过
-        //    `getState(engineId)` 看到 not_ready + lastError。
         if (failedRemovals.length > 0) {
             throwUnprocessable(
                 `[CodeRuntime] ${engineId} 卸载未完全成功：` +
@@ -424,13 +443,13 @@ export class CodeRuntimeManager {
             );
         }
 
-        // ⑥ 上报（与安装收尾对称）。全部成功才上报完成。
         if (!alreadyAbsent) {
             this.#emitCompleted(
                 engineId,
                 "preparing",
                 `${engineId} 已卸载。`,
             );
+            this.#emitCanceled(engineId, "运行时已卸载。");
         }
 
         return {
@@ -516,7 +535,18 @@ export class CodeRuntimeManager {
 
     // ── 事件包装 ────────────────────────────────────────────────
 
-    #emitCompleted(engineId: string, phase: string, message: string): void {
+    /**
+     * 任务进度完成上报（**不**广播 `code-runtime:ready`）。
+     *
+     * `disableEngine` / `uninstallEngine` 也会调用本方法把进度条收尾；
+     * 这些场景显然不是“运行时已就绪”。就绪事件统一由 `Pipeline` 在
+     * 状态写为 `ready` 后发布，避免“停用/卸载”被等待者误判为就绪。
+     */
+    #emitCompleted(
+        engineId: string,
+        phase: string,
+        message: string,
+    ): void {
         const taskId = `code-runtime:${engineId}`;
         try {
             report(taskId, phase, message, 100);
@@ -535,6 +565,27 @@ export class CodeRuntimeManager {
         } catch (error) {
             Logger.warn(
                 `[CodeRuntime] 上报失败失败：${errorMessage(error)}`,
+            );
+        }
+
+        try {
+            evtbus.emit("code-runtime:failed", {
+                engineId,
+                message: `${message}\n${detail}`.trim(),
+            });
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] 广播 code-runtime:failed 失败：${errorMessage(error)}`,
+            );
+        }
+    }
+
+    #emitCanceled(engineId: string, reason: string): void {
+        try {
+            evtbus.emit("code-runtime:canceled", { engineId, reason });
+        } catch (error) {
+            Logger.warn(
+                `[CodeRuntime] 广播 code-runtime:canceled 失败：${errorMessage(error)}`,
             );
         }
     }

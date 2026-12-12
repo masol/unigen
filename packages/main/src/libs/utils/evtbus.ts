@@ -35,6 +35,46 @@ export type MainEvents = {
      * 避免旧模型延迟触发的 ready 事件被误判为本次切换完成。
      */
     "embedding:ready": { model: string };
+
+    /**
+     * 代码运行时引擎就绪。
+     *
+     * 语义：该引擎通过 `RuntimeResolver.assertReady` 或安装流程后，
+     * 状态已写为 `ready`；工具层可安全调用 `assertReady` 获取
+     * `ReadyRuntime`。
+     *
+     * payload 里的 `executablePath` 是该次就绪时观测到的主入口路径，
+     * 消费方可以据此做"等待的是不是同一个入口"的强校验（与
+     * `embedding:ready.model` 的设计意图一致）。
+     */
+    "code-runtime:ready": {
+        engineId: string;
+        executablePath: string;
+        verifiedVersion?: string;
+    };
+
+    /**
+     * 代码运行时引擎安装 / 验证失败。
+     *
+     * 触发点：`Pipeline.#handleError` 收敛到 `failed`（包括"回退系统运行时
+     * 也失败"）；或者 `uninstallEngine` 写 `not_ready` 时（后者是
+     * "用户主动卸载"，语义上是 `canceled` 不是 `failed`，见下）。
+     */
+    "code-runtime:failed": {
+        engineId: string;
+        message: string;
+    };
+
+    /**
+     * 代码运行时引擎被取消 / 卸载。
+     *
+     * 触发点：`disableEngine`（用户停用 / 卸载前置），或安装过程中
+     * `AbortSignal` 触发。消费方应视为"本次等待终止，不要重试"。
+     */
+    "code-runtime:canceled": {
+        engineId: string;
+        reason: string;
+    };
 };
 
 export type MainEventName = keyof MainEvents;

@@ -1,6 +1,18 @@
 // packages/main/src/libs/toolspec/programmatic/bash.ts
 //
 // Bash（Linux / macOS 系统 bash；Windows 用 MSYS2）程序预置 spec。
+//
+// 【关于 `allowNoProject`】
+//   `run_bash` 是通用命令执行器，命令内容不依赖项目根；相对的“默认
+//   cwd”才是项目根（`tool-factory.ts#cwdFromMode` 在无项目时退化为
+//   `process.cwd()`）。因此 `allowNoProject: true`：无项目时仍可执行
+//   `bash -lc "..."`（在 Windows 上即 MSYS2 `-c "..."`），有项目时
+//   以项目根为默认 cwd。
+//
+//   之前此字段误写成 `false`（历史笔误，与 `python` / `nodejs` /
+//   `ffmpeg` 不一致），会导致 `assertSandboxForProjectOnlyFields`
+//   在无项目时直接拒绝 `run_bash`，用户看到 "当前未打开项目，无法
+//   执行本工具"。本次修正。
 
 import type { ToolSpec } from "../types.js";
 
@@ -154,7 +166,7 @@ export const bashSpec: ToolSpec = {
                 cwd: "project",
                 stdin: "ignore",
                 timeoutMs: 300000,
-                allowNoProject: false,
+                allowNoProject: true,
                 envProvider: "none",
             },
             output: { report: "default" },

@@ -908,9 +908,14 @@ class MessageStore {
             if (configStore.noAutoNoty) return;
             const sess = sessionStore.getSession(sessionId);
             if (!sess || !sess.title) return;
-            const doSwitch = await safeApi().project.notify_user({ sid: sessionId, msg: `任务已结束：${sess.title || ""}`, current: sessionId === sessionStore.activeSessionId });
+            const doSwitch = await safeApi().project.notify_user({
+                msg: `任务已结束：${sess.title || ""}`,
+                // current: sessionId === sessionStore.activeSessionId
+            });
             if (doSwitch === true) {
                 await sessionStore.setActiveSession(sessionId);
+            } else if (sessionId !== sessionStore.activeSessionId) {
+                // 不是当前会话，提示一下么？
             }
         } catch (err) {
             Logger.error("[MessageStore] chat.onEnd 同步抛错", getErrorMessage(err));

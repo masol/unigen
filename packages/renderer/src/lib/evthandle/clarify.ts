@@ -1,6 +1,5 @@
 import ClarifyDialog from "$lib/components/dialog/ClarifyDialog.svelte";
 import { sessionStore } from "$lib/store/local/session.store.svelte";
-import { projectStore } from "$lib/store/project.svelte";
 import { dialogStore } from "$lib/store/ui/dialog.svelte";
 import { safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
@@ -18,9 +17,9 @@ export function setupClarify() {
         if (sid) {
             const sess = sessionStore.getSession(sid)
             safeApi().project.notify_user({
-                sid,
-                msg: `项目${projectStore.name}中的任务${sess?.title},AI需要您提供额外信息`,
-                current: sid === sessionStore.activeSessionId,
+                // sid,
+                msg: `任务${sess?.title}:AI需要您提供额外信息`,
+                // current: sid === sessionStore.activeSessionId,
                 duration: 15000,
             }).catch(console.log)
         }
