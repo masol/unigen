@@ -1,5 +1,5 @@
 import { getSmartImage } from "$libs/model/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { ensureModel } from "$libs/utils/requirement/model.js";
 import { ModelTags } from "$types/shared/model.js";
 import { generateImage } from "ai";

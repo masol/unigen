@@ -1,13 +1,11 @@
 // packages/main/src/libs/store/index.ts
 // electron/store/configStore.ts
-import { mcpRoute } from '$libs/mcp/route.js';
-import { bootMcpTools } from '$libs/mcp/sync.js';
-import { globalToolDB } from '$libs/tooldb/globaltooldb.js';
 import { getCurrentProject } from '$libs/utils/api/index.js';
+import evtbus from '$libs/utils/evtbus.js';
 import { broadcast } from '$libs/utils/rpcevt.js';
 import type { ITelemetryService } from '$libs/utils/telemetry/telemetry.interface.js';
-import { AppConfig } from '$types/appconfig.js';
-import { Provider } from '$types/index.js';
+import type { AppConfig } from '$types/appconfig.js';
+import type { Provider } from '$types/index.js';
 import type { McpServerConfig } from '$types/shared/mcp.js';
 import { app } from 'electron';
 import Store from 'electron-store';
@@ -143,7 +141,7 @@ class ConfigService {
         });
 
         if (mcpChanged) {
-            bootMcpTools(mcpRoute, globalToolDB, config.mcpServers)
+            evtbus.emit("config:mcpChanged", { mcpcfg: config.mcpServers })
         }
     }
 
@@ -217,7 +215,7 @@ class ConfigService {
         if (key === "mcpServers") {
             const servers = value as AppConfig["mcpServers"];
             if (!isEqual(servers, mcp_old)) {
-                bootMcpTools(mcpRoute, globalToolDB, servers);
+                evtbus.emit("config:mcpChanged", { mcpcfg: servers })
             }
         }
 

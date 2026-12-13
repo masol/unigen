@@ -34,7 +34,7 @@
 //     原始输出（仅标题 + 描述 + 正文），不引入任何多余提示。
 //   - 该说明只用于“注入正文”场景；显式注入扩展文件时保持原行为。
 
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { loadSkillById } from "$libs/tooldb/tools/meta-tools/rag/index.js";
 import Logger from "electron-log/main.js";
 import fs from "node:fs";

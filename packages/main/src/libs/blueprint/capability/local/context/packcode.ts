@@ -30,7 +30,7 @@ import {
     type TargetCmdVfsContext,
 } from "$libs/blueprint/services/target-cmd/vfs.js";
 import { AgentDirName, MetaDirname } from "$libs/const.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import type { IProjectContext } from "$libs/project/type.js";
 import { packCodebase } from "$libs/utils/packcode.js";
 import Logger from "electron-log/main.js";

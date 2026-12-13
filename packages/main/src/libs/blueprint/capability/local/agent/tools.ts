@@ -1,5 +1,5 @@
 // file: agent/tools.ts
-import { toAiTool } from "$libs/tooldb/index.js";
+import { toAiTool } from "$libs/tooldb/to-ai-tool.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import { tool, type Tool } from "ai";
 import Logger from "electron-log/main.js";

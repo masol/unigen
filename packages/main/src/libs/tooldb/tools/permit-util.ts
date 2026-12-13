@@ -18,7 +18,7 @@
 // 手动切换项目级默认权限。
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import type { IProjectContext } from "$libs/project/type.js";
 import { ProjectDbKeys } from "$libs/utils/db/dbkeys.js";
 import { user_confirm } from "$libs/utils/ui/confirm.js";

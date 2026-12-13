@@ -1,10 +1,9 @@
 import { configService } from "$libs/store/index.js";
-import { searchToolsToolName } from "$libs/tooldb/index.js";
+import { searchToolsToolName } from "$libs/tooldb/tools/meta-tools/names.js";
 import Logger from "electron-log";
 import { ensureEmbedding } from "./embedding.js";
 import { ensureRerank } from "./rerank.js";
 import type { EnsureResult, LabeledEnsureResult } from "./types.js";
-
 type EnsureFailureResult = Extract<EnsureResult, { ok: false }>;
 
 /** 格式化单条失败，给 formatEnsureFailure 用。 */

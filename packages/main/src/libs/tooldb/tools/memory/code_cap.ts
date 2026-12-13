@@ -7,7 +7,7 @@
 
 import { makeCodeName } from "$libs/blueprint/capability/is.js";
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import type { NewCapability } from "$types/blueprint/capability.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";

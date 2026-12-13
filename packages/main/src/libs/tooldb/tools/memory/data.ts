@@ -5,7 +5,7 @@
 
 import { metagFromJson, MetagJson } from "$libs/blueprint/metag/is.js";
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
 import type { NewCapability } from "$types/blueprint/capability.js";
 import type { NewChatMessage } from "$types/shared/chat.js";

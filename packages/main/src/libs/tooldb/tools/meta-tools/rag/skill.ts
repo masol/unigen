@@ -1,6 +1,6 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/rag/skill.ts
 import { installSkill } from "$libs/loader/skill/install.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import {
     skillFinderManager,
     type DownloadAuthHeaders,

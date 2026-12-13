@@ -18,6 +18,7 @@ import { tokenStore } from '$libs/store/tokenstore.js';
 import { initGlobalToolDB } from '$libs/tooldb/bootstrap.js';
 import { globalToolDB } from '$libs/tooldb/index.js';
 import { syncToolsToSearchDB } from '$libs/tooldb/search-sync.js';
+import { setupEvthandle } from '$libs/utils/evthandle/index.js';
 import { broadcast } from '$libs/utils/rpcevt.js';
 import { themeFile } from '$libs/utils/sys/dir.js';
 import { report, type TaskWarning } from '$libs/utils/task-progress.js';
@@ -84,6 +85,7 @@ function collectSearchDegradationWarnings(): TaskWarning[] {
 
 class UnigenModule implements AppModule {
     async enable({ app }: ModuleContext): Promise<void> {
+        setupEvthandle()
         const tooldbPromise = initGlobalToolDB();
         const initTokenStore = tokenStore().init();
         await app.whenReady();

@@ -19,7 +19,7 @@ import {
     globalCmd,
     projectCmd,
 } from '$libs/cmd/pool.js';
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { toast } from "$libs/utils/ui/toast.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ChatCommand } from "$types/shared/api/cmds.js";

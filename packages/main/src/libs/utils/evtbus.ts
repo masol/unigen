@@ -1,4 +1,5 @@
 // src/main/evtbus.ts
+import type { McpServerConfig } from "$types/index.js";
 import type { Emitter } from "mitt";
 import * as mittNS from "mitt";
 
@@ -74,6 +75,10 @@ export type MainEvents = {
     "code-runtime:canceled": {
         engineId: string;
         reason: string;
+    };
+
+    "config:mcpChanged": {
+        mcpcfg: McpServerConfig[];
     };
 };
 

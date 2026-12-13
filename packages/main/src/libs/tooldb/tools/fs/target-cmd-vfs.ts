@@ -5,7 +5,7 @@ import {
     virtualizeAbsolutePath,
     type TargetCmdVfsContext,
 } from "$libs/blueprint/services/target-cmd/vfs.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { resolveReadPath, toPreferredPath } from "../path-utils.js";
 import { resolveWritePathWithPermission } from "../permit-util.js";
 

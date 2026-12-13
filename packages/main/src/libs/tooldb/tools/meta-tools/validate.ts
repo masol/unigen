@@ -1,5 +1,5 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/validate.ts
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import Logger from "electron-log/main.js";
 import { loads } from "json-repair-js";
 import { randomUUID } from "node:crypto";

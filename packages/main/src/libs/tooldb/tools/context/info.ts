@@ -5,7 +5,7 @@
 // 用 category 选择视角，只返回该视角的少量字段；
 // 不把内部运行对象整体注入会话，也不在描述中暴露私有类型名。
 
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { metaDirName } from "$libs/project/type.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";

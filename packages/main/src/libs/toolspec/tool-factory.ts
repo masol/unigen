@@ -21,7 +21,7 @@
 //          的 npm 安装到 project 目录（npm install --save）；
 //        - 其它：暂不支持（显式抛错，避免静默丢失依赖）。
 
-import { getRunnerContextWithNull } from "$libs/project/controllers/runner.js";
+import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";

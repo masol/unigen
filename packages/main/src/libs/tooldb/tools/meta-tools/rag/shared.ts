@@ -1,6 +1,6 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/rag/shared.ts
 import { LanceDB } from "$libs/project/controllers/lance/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import {
     getGlobalRerankService,
     getGlobalSearchDB,

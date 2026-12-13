@@ -5,7 +5,7 @@
 // 文件内容走 fs 系列工具。
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext } from "$libs/project/controllers/runner.js";
+import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 

@@ -1,5 +1,5 @@
 // packages/main/src/libs/search/skill/skill-hub.ts
-import { getRunnerContext } from '$libs/project/controllers/runner.js';
+import { getRunnerContext } from '$libs/project/controllers/tls.js';
 import Logger from 'electron-log/main.js';
 import { aggregateSearch } from './aggregate.js';
 import type { SkillFinderApiClientOptions } from './api-client.js';

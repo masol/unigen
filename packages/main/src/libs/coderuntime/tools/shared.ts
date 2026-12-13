@@ -12,7 +12,7 @@
 //   由 tool spec 的 `exec.allowNoProject` 决定（见 tool-factory.ts），
 //   本文件所有路径解析函数遵循“有项目走项目、无项目退化 / 抛错”的统一语义。
 
-import { getRunnerContextWithNull } from "$libs/project/controllers/runner.js";
+import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
 import { isAbsolute, resolve as resolvePath } from "node:path";

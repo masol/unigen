@@ -6,28 +6,13 @@ import { appLife } from "$libs/utils/tapable/applife.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ChatStreamEvent, RunnerParam } from "$types/index.js";
 import type { ChatCommand } from "$types/shared/api/cmds.js";
-import { AsyncLocalStorage } from "async_hooks";
 import Logger from "electron-log/main.js";
 import pTimeout from "p-timeout";
 import { getErrorMessage } from "radashi";
 import type { IProjectContext } from "../type.js";
 import { BaseProjectController } from "./base.js";
-
-const RUNNER_CONTEXT_TLS_KEY = Symbol.for('unigen.singleton.runnerContextTLS');
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const runnerContextTLS: AsyncLocalStorage<IRunnerContext> = ((globalThis as any)[RUNNER_CONTEXT_TLS_KEY] ??= new AsyncLocalStorage<IRunnerContext>());
-
-export function getRunnerContextWithNull(): IRunnerContext | null {
-    return runnerContextTLS.getStore() ?? null;
-}
-
-export function getRunnerContext(): IRunnerContext {
-    const ctx = getRunnerContextWithNull();
-    if (!ctx) {
-        throwPrecondition("getRunnerContext()无法获取 IRunnerContext");
-    }
-    return ctx;
-}
+import { runnerContextTLS } from "./tls.js";
+// export { getRunnerContext, getRunnerContextWithNull } from './tls.js';
 
 type ActiveCmd = {
     runner: CmdRunner;
