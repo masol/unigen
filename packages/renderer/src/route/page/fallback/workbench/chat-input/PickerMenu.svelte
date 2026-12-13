@@ -600,7 +600,7 @@
             <p
               class="px-2 pt-1 pb-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/70"
             >
-              {kind === "tools" ? "全部工具" : "全部技能"}
+              {kind === "tools" ? "单个MCP工具" : "全部技能"}
             </p>
           {/if}
           <div class="flex flex-col gap-0.5" use:autoAnimate>

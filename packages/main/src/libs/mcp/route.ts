@@ -1,10 +1,7 @@
 // packages/main/src/libs/mcp/route.ts
 import { appLife } from "$libs/utils/tapable/applife.js";
-import {
-    getCatalogEntry,
-    listCatalogEntries,
-    type CatalogEntry
-} from "./catalog/index.js";
+import type { CatalogEntry } from "./catalog/index.js";
+import { getCatalogEntry, listCatalogEntries } from "./catalog/store.js";
 import { McpConnectionPool } from "./connection.js";
 import type {
     McpConnectionLease,
@@ -38,6 +35,10 @@ export {
  * - 生命周期：close / listServerTools
  *
  * 与 tooldb 的协作由 `$libs/mcp-sync` 编排，本层不依赖 tooldb。
+ *
+ * catalog 数据源：由 `mcp/catalog/store.ts` 从 searchsrv 的 `mcp_catalog`
+ * 表读取；`listCatalog` / `getCatalog` 因此为异步方法。UI 侧若为同步调用
+ * 需改造为 await。
  *
  * 生命周期：构造时注册 `appLife.beforeQuit`，应用退出时自动 `close()`，
  * 清理所有连接与 idle 计时器。使用 Symbol 标记保证同一实例只注册一次。
@@ -110,20 +111,24 @@ export class McpRoute {
     /**
      * 列出全部内建预置 MCP 服务。
      *
-     * 供 UI 展示"可一键添加的 MCP"清单；同时被 `ensureServer` 使用。
-     * 返回新数组快照（每次调用构造），调用方可自由排序 / 过滤。
+     * 数据源已迁移到 searchsrv 的 `mcp_catalog` 表；
+     * searchdb 未就绪时回退到扫描 data 目录。
      *
-     * 同步方法：catalog 是纯静态数据，无 IO；若未来引入"用户自定义
-     * catalog 文件"之类动态来源，再升级为异步 + 缓存。
+     * 供 UI 展示"可一键添加的 MCP"清单；同时被 `ensureServer` 使用。
+     * 返回新数组快照，调用方可自由排序 / 过滤。
+     *
+     * **异步**：因为要从 LanceDB 读取；UI 侧调用需 await。
      */
-    listCatalog(): CatalogEntry[] {
+    async listCatalog(): Promise<CatalogEntry[]> {
         return listCatalogEntries();
     }
 
     /**
      * 按 id 查找内建预置 MCP 服务的条目；不存在返回 undefined。
+     *
+     * **异步**：因为要从 LanceDB 读取；UI 侧调用需 await。
      */
-    getCatalog(id: string): CatalogEntry | undefined {
+    async getCatalog(id: string): Promise<CatalogEntry | undefined> {
         return getCatalogEntry(id);
     }
 

@@ -50,18 +50,18 @@
 //   - `##forbidden##` 表示"用户永久禁止自动获取"，后续直接失败不再弹窗；
 //   - 用户"拒绝"仅本次放弃（不写任何东西），下次 ensure 仍会重新询问。
 
-import { tokenStore } from "$libs/store/tokenstore.js";
+import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
 import { FORBIDDEN_SECRET, askSecret } from "$libs/utils/ui/ask-secret.js";
 import type { McpServerConfig } from "$types/shared/mcp.js";
 import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 import {
-    getCatalogEntry,
     isCatalogWeb,
     type CatalogLocalServer,
     type CatalogWebApiKeyAuth,
     type CatalogWebServer,
 } from "./catalog/index.js";
+import { getCatalogEntry } from "./catalog/store.js";
 import { mcpRoute } from "./route.js";
 import type {
     McpEnsureOptions,
@@ -69,12 +69,9 @@ import type {
     McpToolDescriptor,
 } from "./type.js";
 
-// `tokenStore.get` 需要带前缀的完整 key；`setAtKey` 内部自动加前缀，
-// 因此 storageKey 与 setAtKey 的入参是同一个带前缀的 key（不做二次转换）。
-const STORE_KEY_PREFIX = "key:v1:" as const;
 
 function storageKeyFor(catalogId: string): string {
-    return `${STORE_KEY_PREFIX}mcp:catalog:${catalogId}`;
+    return `${TOKEN_KEY_PREFIX}mcp:catalog:${catalogId}`;
 }
 
 // ── identifier 解析 ──────────────────────────────────────────
@@ -285,12 +282,13 @@ export async function ensureMcpServer(
     }
 
     // ── 场景 3：配置不存在 → 走 catalog ────────────────────
-    const entry = getCatalogEntry(serverId);
+    // catalog 已迁移到 searchsrv：从 LanceDB 按 id 读取完整 CatalogEntry。
+    const entry = await getCatalogEntry(serverId);
     if (!entry) {
         throw new Error(
             `[MCP-Ensure] 未知的 MCP server: "${serverId}"。` +
             `它不在当前配置中，也不在 catalog 内建池中；` +
-            `请先在配置里手动添加，或在 catalog/local.ts / catalog/web.ts 中登记。`,
+            `请先在配置里手动添加，或在数据的 mcp-catalog 目录中登记 JSON 条目。`,
         );
     }
 

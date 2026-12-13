@@ -101,7 +101,6 @@
       // 初始化事件机制。唯一返回 windowsId 的机会。
       const wid = await setupEvt();
       windowStore.init(wid);
-      const mcataInit = mcpCatalog.load();
 
       // 订阅 task:update 并补拉历史快照（弥补主进程早期广播在
       // renderer 订阅前已丢失的竞态，详见 taskProgressStore.init）。
@@ -127,7 +126,6 @@
         i18nStore.init(),
         setupEvtHanle(),
         recentProjectsStore.load(),
-        mcataInit,
       ]);
       await projectStore.init();
 
@@ -144,7 +142,11 @@
       });
 
       // 系统自举完成，数据就绪，开始初始化依赖数据的部分。
-      await Promise.all([messageStore.init(), commandsStore.init()]);
+      await Promise.all([
+        messageStore.init(),
+        mcpCatalog.load(), // 当前存入数据库，需要收到就绪信号之后加载。
+        commandsStore.init(),
+      ]);
 
       await windowStore.maximize();
 

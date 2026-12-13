@@ -15,7 +15,13 @@ import {
     scanKnowledgeBaseDirectories,
     type ScannedKnowledgeBase,
 } from "./kb-loader.js";
-import { KB_CATALOG_TABLE, KB_PREFIX, SKILL_TABLE, TOOL_TABLE } from "./schema.js";
+import {
+    KB_CATALOG_TABLE,
+    KB_PREFIX,
+    MCP_CATALOG_TABLE,
+    SKILL_TABLE,
+    TOOL_TABLE,
+} from "./schema.js";
 import {
     SearchDbBase,
     type EmbeddingReindexProgressReporter,
@@ -24,6 +30,7 @@ import type { SearchTableBase } from "./search-table-base.js";
 import { parseSkillFile, scanSkillsFromDirectory } from "./skill-loader.js";
 import { KbRegistry } from "./tables/kb-registry.js";
 import { KbTable } from "./tables/kb-table.js";
+import { McpCatalogTable } from "./tables/mcp-catalog-table.js";
 import { SkillTable, type SkillInput } from "./tables/skill-table.js";
 import { ToolTable } from "./tables/tool-table.js";
 
@@ -36,6 +43,7 @@ export class GlobalSearchDB extends SearchDbBase {
 
     #tool: ToolTable | null = null;
     #skill: SkillTable | null = null;
+    #mcpCatalog: McpCatalogTable | null = null;
     #kb: KbRegistry | null = null;
 
     protected dbPath(): string {
@@ -58,6 +66,15 @@ export class GlobalSearchDB extends SearchDbBase {
             );
         }
         return this.#skill;
+    }
+
+    get mcpCatalog(): McpCatalogTable {
+        if (!this.#mcpCatalog) {
+            throw new Error(
+                "[Search] mcp_catalog 表未就绪：请先调用 open()。",
+            );
+        }
+        return this.#mcpCatalog;
     }
 
     get kb(): KbRegistry {
@@ -297,7 +314,7 @@ export class GlobalSearchDB extends SearchDbBase {
     }
 
     /**
-     * 无论是否配置 embed_model 都初始化 tool/skill/kb。
+     * 无论是否配置 embed_model 都初始化 tool/skill/mcp_catalog/kb。
      * - 已存在表：直接打开，FTS 可用
      * - 不存在表：无 embedding 时用 1 维占位向量建空表，FTS 可用；
      *   之后配置 embedding 会由 onEmbeddingChanged -> reindexAll 重建
@@ -323,6 +340,10 @@ export class GlobalSearchDB extends SearchDbBase {
         await this.#skill.init();
         await this.#skill.alignVectorSize();
 
+        this.#mcpCatalog ??= new McpCatalogTable(this, MCP_CATALOG_TABLE);
+        await this.#mcpCatalog.init();
+        await this.#mcpCatalog.alignVectorSize();
+
         this.#kb ??= new KbRegistry(this);
         await this.#kb.restore();
     }
@@ -334,14 +355,12 @@ export class GlobalSearchDB extends SearchDbBase {
      * 维度不匹配或语义漂移而失效。
      *
      * 顺序：
-     *   1. onEmbeddingReady：初始化 tool/skill/kb 注册表（含 kb 恢复加载）
-     *   2. kb.reindexCatalog：catalog 使用独立 schema，必须单独重建，
-     *      不能走 KbTable 通用路径（否则 catalog 会被 KbTable schema 覆盖）
-     *   3. reindexAll：重建 tool/skill/kb 数据表（catalog 已在 2 中处理，
-     *      从 isManagedTable 中排除以避免误处理）
+     *   1. onEmbeddingReady：初始化 tool/skill/mcp_catalog/kb 注册表
+     *   2. kb.reindexCatalog：catalog 使用独立 schema，必须单独重建
+     *   3. reindexAll：重建剩余 managed 数据表
      *
-     * 这是低频操作（仅用户显式刷新或首次就绪 / embedding 变化时触发），
-     * 不是"无意义的全量"。
+     * mcp_catalog 与 tool/skill 一样走通用重建路径，因此排除在
+     * kb.reindexCatalog 之外，由 reindexAll 处理。
      */
     protected async onEmbeddingChanged(
         previous: EmbeddingState | null,
@@ -445,7 +464,7 @@ export class GlobalSearchDB extends SearchDbBase {
     /**
      * 收集需要重建 FTS 索引的表。
      *
-     * - tool / skill：固定表；
+     * - tool / skill / mcp_catalog：固定表；
      * - kb_catalog：独立 catalog 表；
      * - kb_*：知识库 chunk 表，可能尚未加载，需要按表名解析。
      *
@@ -470,6 +489,11 @@ export class GlobalSearchDB extends SearchDbBase {
                 continue;
             }
 
+            if (name === MCP_CATALOG_TABLE) {
+                tables.push(this.mcpCatalog);
+                continue;
+            }
+
             if (name === KB_CATALOG_TABLE) {
                 tables.push(await this.kb.getCatalogTable());
                 continue;
@@ -491,9 +515,17 @@ export class GlobalSearchDB extends SearchDbBase {
      * 若在此处命中，会被 resolveManagedTable 兜底成 KbTable，
      * 进而被 KbTable schema 的 staging table 覆盖，导致 catalog
      * 字段丢失。catalog 由 kb.reindexCatalog 单独处理。
+     *
+     * mcp_catalog 与 tool / skill 同构，走通用重建路径。
      */
     private isManagedTable(name: string): boolean {
-        if (name === TOOL_TABLE || name === SKILL_TABLE) return true;
+        if (
+            name === TOOL_TABLE ||
+            name === SKILL_TABLE ||
+            name === MCP_CATALOG_TABLE
+        ) {
+            return true;
+        }
         if (name === KB_CATALOG_TABLE) return false;
         return name.startsWith(KB_PREFIX);
     }
@@ -503,6 +535,7 @@ export class GlobalSearchDB extends SearchDbBase {
     ): Promise<SearchTableBase> {
         if (name === TOOL_TABLE) return this.tool;
         if (name === SKILL_TABLE) return this.skill;
+        if (name === MCP_CATALOG_TABLE) return this.mcpCatalog;
 
         const loaded = this.kb
             .entries()
@@ -553,10 +586,12 @@ export class GlobalSearchDB extends SearchDbBase {
     close(): void {
         this.#tool?.close();
         this.#skill?.close();
+        this.#mcpCatalog?.close();
         this.#kb?.closeAll();
 
         this.#tool = null;
         this.#skill = null;
+        this.#mcpCatalog = null;
         this.#kb = null;
 
         super.close();

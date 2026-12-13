@@ -252,7 +252,6 @@ const searchTools = os
                 input.query,
             )}, offset=${input.offset}, items=${items.length}, hasMore=${hasMore}`,
         );
-
         return {
             items,
             hasMore,
@@ -326,7 +325,7 @@ const listMcpCatalog = os
     .input(z.void())
     .output(mcpCatalogOutputSchema)
     .handler(async () => {
-        const items = mcpRoute.listCatalog().map((entry) => ({
+        const items = (await mcpRoute.listCatalog()).map((entry) => ({
             id: entry.id,
             name: entry.name,
             description: entry.description,

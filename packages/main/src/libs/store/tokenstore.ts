@@ -41,7 +41,7 @@ import { randomUUID } from 'node:crypto';
 const SINGLETON_KEY = Symbol.for('unigen.singleton.encTokenStore');
 const ENC_PREFIX = 'enc:v1:' as const;
 const PLAIN_PREFIX = 'plain:v1:' as const;
-const KEY_PREFIX = 'key:v1:' as const;
+export const TOKEN_KEY_PREFIX = 'key:v1:' as const;
 
 class EncTokenStore {
     /**
@@ -204,7 +204,7 @@ class EncTokenStore {
             Logger.warn('[EncTokenStore] setAtKey 收到空 key，已忽略。');
             return rawKey;
         }
-        const key = rawKey.startsWith(KEY_PREFIX) ? rawKey : KEY_PREFIX + rawKey;
+        const key = rawKey.startsWith(TOKEN_KEY_PREFIX) ? rawKey : TOKEN_KEY_PREFIX + rawKey;
 
         this.memory.set(key, token);
 
@@ -231,7 +231,7 @@ class EncTokenStore {
      */
     deleteAtKey(rawKey: string): void {
         if (!rawKey) return;
-        const key = rawKey.startsWith(KEY_PREFIX) ? rawKey : KEY_PREFIX + rawKey;
+        const key = rawKey.startsWith(TOKEN_KEY_PREFIX) ? rawKey : TOKEN_KEY_PREFIX + rawKey;
 
         this.memory.delete(key);
 
@@ -259,7 +259,7 @@ class EncTokenStore {
     // ── key 判定 / 生成 ─────────────────────────────────────
 
     private isTokenKey(value: unknown): value is string {
-        return typeof value === 'string' && value.startsWith(KEY_PREFIX);
+        return typeof value === 'string' && value.startsWith(TOKEN_KEY_PREFIX);
     }
 
     /**
@@ -275,12 +275,12 @@ class EncTokenStore {
 
     private createKey(): string {
         try {
-            return KEY_PREFIX + randomUUID();
+            return TOKEN_KEY_PREFIX + randomUUID();
         } catch (err) {
             // 极端情况下 randomUUID 失败；key 不是秘密，回退到时间戳 + 随机串。
             Logger.warn('[EncTokenStore] randomUUID failed; falling back to timestamp key.', err);
             return (
-                KEY_PREFIX +
+                TOKEN_KEY_PREFIX +
                 Date.now().toString(36) +
                 '-' +
                 Math.random().toString(36).slice(2)

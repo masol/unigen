@@ -3,6 +3,7 @@ import { intereg } from '$libs/blueprint/index.js';
 import { globalCmd } from '$libs/cmd/index.js';
 import { codeRuntimeManager } from '$libs/coderuntime/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
+import { syncMcpCatalogFromDataCenter } from '$libs/mcp/catalog/store.js';
 import { mcpRoute } from '$libs/mcp/index.js';
 import { bootMcpTools } from '$libs/mcp/sync.js';
 import {
@@ -139,6 +140,7 @@ class UnigenModule implements AppModule {
             searchDb.syncSystemKC(),
             searchDb.syncSystemSkills(),
             syncToolsToSearchDB(),
+            syncMcpCatalogFromDataCenter(),
             // 全局命令池初始化：扫描 <userData|resources>/data/cmds。
             // 与检索同步并行；若扫描失败不影响整体启动（Cmd 内部已兜底单目录/单文件错误）。
             globalCmd.init(),

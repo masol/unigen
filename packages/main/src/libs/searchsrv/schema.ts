@@ -17,6 +17,15 @@ export const KB_PREFIX = "kb_";
 export const KB_CATALOG_TABLE = "kb_catalog";
 
 /**
+ * MCP catalog 检索表。
+ *
+ * 与 kb_catalog 的设计一致：只索引 name + description 决定“是否命中”，
+ * 完整 CatalogEntry 作为 metadata 保存，命中后由 `mcp/catalog/store.ts`
+ * 反序列化回 CatalogEntry，供 `ensure` / UI 使用。
+ */
+export const MCP_CATALOG_TABLE = "mcp_catalog";
+
+/**
  * tool 表上 "所属 MCP server" 的列名。
  *
  * 非 MCP 工具（builtin / 其它）使用 `TOOL_NO_SERVER_ID`（空串）占位。
@@ -85,6 +94,20 @@ export function getKbCatalogSchema(vecSize: number): Schema {
         new Field("name", new Utf8(), false),
         new Field("description", new Utf8(), false),
         new Field("text", new Utf8(), false),
+        new Field("created_at", new Utf8(), false),
+        new Field("updated_at", new Utf8(), false),
+    ]);
+}
+
+/** MCP catalog 检索表：name/description 参与召回；metadata 保存完整 CatalogEntry。 */
+export function getMcpCatalogSchema(vecSize: number): Schema {
+    return new Schema([
+        new Field("id", new Utf8(), false),
+        vectorField(vecSize),
+        new Field("name", new Utf8(), false),
+        new Field("description", new Utf8(), false),
+        new Field("text", new Utf8(), false),
+        new Field("metadata", new Utf8(), false),
         new Field("created_at", new Utf8(), false),
         new Field("updated_at", new Utf8(), false),
     ]);

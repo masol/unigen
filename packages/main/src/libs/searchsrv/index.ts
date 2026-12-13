@@ -250,3 +250,13 @@ async function runFtsReindexInternal(): Promise<void> {
 function formatError(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
+
+export { withIndexActivity } from "./index-status.js";
+export { MCP_CATALOG_TABLE } from "./schema.js";
+export { McpCatalogTable } from "./tables/mcp-catalog-table.js";
+export type {
+    McpCatalogInput,
+    McpCatalogRow,
+    McpCatalogSummary
+} from "./tables/mcp-catalog-table.js";
+

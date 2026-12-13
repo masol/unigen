@@ -377,7 +377,7 @@
             <p
               class="px-2 pt-1 pb-1.5 text-[10px] font-medium uppercase tracking-wider text-muted-foreground/70"
             >
-              全部
+              单个MCP工具
             </p>
           {/if}
           <div class="flex flex-col gap-0.5" use:autoAnimate>
