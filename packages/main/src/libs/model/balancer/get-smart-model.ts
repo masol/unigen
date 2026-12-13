@@ -9,7 +9,7 @@ import {
 import { wrapLanguageModel } from 'ai';
 import Logger from 'electron-log/main.js';
 import { getErrorMessage } from 'radashi';
-import { createModel } from '../index.js';
+import { createModel } from '../factory/chat.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
 import { getLimiter, syncAndGetProviders } from './pool-registry.js';
 import { DEFAULT_HOLD_TIMEOUT_MS } from './provider-pool.js';

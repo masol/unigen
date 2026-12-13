@@ -7,7 +7,7 @@ import {
     ImageModelV4Result,
 } from '@ai-sdk/provider';
 import Logger from 'electron-log/main.js';
-import { createImageModel } from '../index.js';
+import { createImageModel } from '../factory/image/index.js';
 import { getImageOptsTransformer } from '../opts-transform/registry.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
 import { getLimiter, syncAndGetProviders } from './pool-registry.js';
