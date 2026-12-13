@@ -8,7 +8,7 @@
     });
 
   分步流程（Stepper）：
-    [0] 连接 —— 传输协议、URL/命令、鉴权、请求头
+    [0] 连接 —— 传输协议、URL/命令、鉴权、请求头、前置应用（仅 http/sse）
     [1] 测试 —— 从 Step 0 前进进入时自动测试；成功后方可继续
                 从 Step 2 回退进入时保留历史测试结果，不自动重测
     [2] 确认 —— 名称（可修改）、服务 ID（只读）、启用开关（均为持久化字段）
@@ -17,11 +17,21 @@
     id        —— 本地唯一标识；新建时由服务器握手返回的 name 派生，编辑时不可修改
     name      —— 名称；默认值为 `无名称[${id}]`，可修改
     enabled   —— 是否启用
-    transport —— 连接参数
+    transport —— 连接参数（含可选 `prerequisiteCommand` / `issuerUrl`）
+
+  前置应用 UI 原则：
+    - 默认折叠在 http/sse 分支的末尾，不抢视觉焦点；
+    - 已有值时自动展开，便于编辑查看；
+    - 输入框上不做"必须填写"等强制表达，纯可选。
+
+  OAuth 鉴权：
+    - 通过 McpAuthField 的 "OAuth" tab 输入 issuer URL，复用同一输入框；
+    - 当前版本尚未支持动态发现，仅存储；测试时会收到明确的报错。
 -->
 <script lang="ts">
   import * as Alert from "$lib/components/ui/alert";
   import { Button } from "$lib/components/ui/button";
+  import * as Collapsible from "$lib/components/ui/collapsible";
   import {
     DialogDescription,
     DialogFooter,
@@ -41,21 +51,23 @@
   import {
     IconAlertCircle,
     IconAlertTriangle,
+    IconChevronDown,
     IconChevronLeft,
     IconChevronRight,
     IconLoader2,
     IconRefresh,
+    IconTerminal2,
   } from "@tabler/icons-svelte";
-  import type { AuthMode } from "./McpAuthField.svelte";
   import McpAuthField, {
-    buildAuthHeaders,
-    parseAuthFromHeaders,
+    buildAuth,
+    parseAuth,
+    type AuthMode,
   } from "./McpAuthField.svelte";
   import { testMcpConnection } from "./mcpConnection";
-  import type { HeaderPair } from "./McpHeaderEditor.svelte";
   import McpHeaderEditor, {
     pairsToRecord,
     recordToPairs,
+    type HeaderPair,
   } from "./McpHeaderEditor.svelte";
   import { mcpStore } from "./mcpstore.svelte";
   import McpTestResult from "./McpTestResult.svelte";
@@ -86,7 +98,19 @@
       ? initialTransport.headers
       : undefined;
 
-  const parsed = parseAuthFromHeaders(initialHeaders);
+  const initialIssuerUrl =
+    initialTransport &&
+    (initialTransport.type === "sse" || initialTransport.type === "http")
+      ? initialTransport.issuerUrl
+      : undefined;
+
+  const initialPrereq =
+    initialTransport &&
+    (initialTransport.type === "sse" || initialTransport.type === "http")
+      ? (initialTransport.prerequisiteCommand ?? "")
+      : "";
+
+  const parsed = parseAuth(initialHeaders, initialIssuerUrl);
 
   // ── 表单状态 ──
   let id = $state(server?.id ?? "");
@@ -112,10 +136,14 @@
   );
 
   let authMode = $state<AuthMode>(parsed.authMode);
-  let authToken = $state(parsed.authToken);
+  let authValue = $state(parsed.authValue);
   let headerPairs = $state<HeaderPair[]>(
     recordToPairs(parsed.remaining, () => crypto.randomUUID()),
   );
+
+  // 前置应用：默认折叠；已有值时自动展开（编辑场景）
+  let prereqCommand = $state(initialPrereq);
+  let prereqOpen = $state(!!initialPrereq);
 
   // ── 测试状态 ──
   let testing = $state(false);
@@ -214,7 +242,9 @@
       command: command.trim(),
       argsText: argsText.trim(),
       authMode,
-      authToken: authMode === "none" ? "" : authToken,
+      authValue: authMode === "none" ? "" : authValue,
+      prerequisiteCommand:
+        transportType === "stdio" ? "" : prereqCommand.trim(),
       headerPairs: headerPairs
         .filter((p) => p.key.trim())
         .map((p) => ({ k: p.key.trim(), v: p.value })),
@@ -262,18 +292,22 @@
       };
     }
 
-    const authHeaders = buildAuthHeaders(authMode, authToken);
+    const auth = buildAuth(authMode, authValue);
     const custom = pairsToRecord(headerPairs);
 
     const headers: Record<string, string> = { ...custom };
-    for (const [key, value] of Object.entries(authHeaders)) {
+    for (const [key, value] of Object.entries(auth.headers)) {
       headers[key] = value;
     }
+
+    const prereq = prereqCommand.trim();
 
     return {
       type: transportType,
       url: url.trim(),
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(prereq ? { prerequisiteCommand: prereq } : {}),
+      ...(auth.issuerUrl ? { issuerUrl: auth.issuerUrl } : {}),
     };
   }
 
@@ -505,8 +539,62 @@
           />
         </div>
 
-        <McpAuthField bind:authMode bind:authToken />
+        <McpAuthField bind:authMode bind:authValue />
         <McpHeaderEditor bind:headerPairs />
+
+        <!--
+          前置应用：默认折叠且极低调 —— 视觉上仅一个展开图标 + 一行灰字，
+          不参与"连接参数"主流程，避免抢占注意力。已有值时自动展开，
+          让编辑者能立即看到。
+        -->
+        <Collapsible.Root bind:open={prereqOpen}>
+          <Collapsible.Trigger>
+            {#snippet child({ props })}
+              <button
+                {...props}
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-1 py-1 text-[11px] text-muted-foreground/80 transition-colors duration-200 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0"
+              >
+                <IconChevronDown
+                  size={12}
+                  stroke={1.5}
+                  class={`transition-transform duration-200 ${prereqOpen ? "rotate-180" : ""}`}
+                />
+                <IconTerminal2 size={12} stroke={1.5} />
+                <span>{prereqOpen ? "隐藏前置应用" : "前置应用（可选）"}</span>
+                {#if !prereqOpen && prereqCommand.trim()}
+                  <span class="ml-1 truncate font-mono opacity-70">
+                    · {prereqCommand.trim()}
+                  </span>
+                {/if}
+              </button>
+            {/snippet}
+          </Collapsible.Trigger>
+
+          <Collapsible.Content>
+            <div
+              class="mt-2 space-y-1.5 rounded-xl border border-border/50 bg-muted/20 p-3"
+            >
+              <p class="text-[11px] text-muted-foreground">
+                在连接该 MCP 之前，先在本机通过 shell
+                启动此命令；进程退出即视为失败。
+              </p>
+              <Input
+                bind:value={prereqCommand}
+                placeholder="例如：docker compose up -d my-mcp"
+                class="rounded-lg font-mono text-xs"
+              />
+              {#if prereqCommand.trim()}
+                <p
+                  class="flex items-center gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+                >
+                  <IconAlertTriangle size={12} stroke={1.5} />
+                  该配置将在本机启动额外进程，请确认命令来源可信。
+                </p>
+              {/if}
+            </div>
+          </Collapsible.Content>
+        </Collapsible.Root>
       {/if}
     </div>
   {:else if currentStep === 1}

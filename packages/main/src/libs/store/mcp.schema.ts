@@ -45,6 +45,17 @@ const sseTransportSchema = {
             minLength: 1,
         },
         headers: stringRecordSchema,
+        /** 前置应用：连接前必须启动的本机进程命令。 */
+        prerequisiteCommand: {
+            type: 'string',
+            minLength: 1,
+        },
+        /** OAuth 2.0 issuer URL（尚未支持，仅存储）。 */
+        issuerUrl: {
+            type: 'string',
+            minLength: 1,
+            format: 'uri',
+        },
     },
 } as const;
 
@@ -62,6 +73,17 @@ const httpTransportSchema = {
             minLength: 1,
         },
         headers: stringRecordSchema,
+        /** 前置应用：连接前必须启动的本机进程命令。 */
+        prerequisiteCommand: {
+            type: 'string',
+            minLength: 1,
+        },
+        /** OAuth 2.0 issuer URL（尚未支持，仅存储）。 */
+        issuerUrl: {
+            type: 'string',
+            minLength: 1,
+            format: 'uri',
+        },
     },
 } as const;
 

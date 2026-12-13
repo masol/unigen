@@ -10,19 +10,38 @@ export const mcpStdioTransportSchema = z
     })
     .strict();
 
+/**
+ * sse / http 传输共享的远端字段（唯一真相源）。
+ * 若未来两者开始分化，只在对应 schema 中追加字段即可。
+ */
+const mcpRemoteTransportBaseFields = {
+    url: z.string().min(1),
+    headers: z.record(z.string(), z.string()).optional(),
+    /**
+     * 前置应用：连接前必须启动的本机进程命令（通过 shell 执行）。
+     * 连接建立前进程退出即视为失败；进程存活但 15 秒内仍无法连接
+     * 也视为失败。仅在 sse / http 传输下生效。
+     */
+    prerequisiteCommand: z.string().trim().min(1).optional(),
+    /**
+     * OAuth 2.0 issuer URL（discovery 文档根地址）。
+     * 当前版本尚未支持动态发现；写入后会在连接/测试时直接报错，
+     * 仅作为配置存储以便将来启用。
+     */
+    issuerUrl: z.url().optional(),
+} satisfies z.ZodRawShape;
+
 export const mcpSseTransportSchema = z
     .object({
         type: z.literal('sse'),
-        url: z.string().min(1),
-        headers: z.record(z.string(), z.string()).optional(),
+        ...mcpRemoteTransportBaseFields,
     })
     .strict();
 
 export const mcpHttpTransportSchema = z
     .object({
         type: z.literal('http'),
-        url: z.string().min(1),
-        headers: z.record(z.string(), z.string()).optional(),
+        ...mcpRemoteTransportBaseFields,
     })
     .strict();
 
@@ -120,3 +139,80 @@ export type McpConnectionTestResult = z.infer<
 export type McpToolInfo = z.infer<typeof mcpToolInfoSchema>;
 export type McpResourceInfo = z.infer<typeof mcpResourceInfoSchema>;
 export type McpPromptInfo = z.infer<typeof mcpPromptInfoSchema>;
+
+
+// ─────────────────────────────────────────────────────────────
+// 运行时状态广播（主进程 → 渲染进程）
+// ─────────────────────────────────────────────────────────────
+//
+// 设计原则：
+//   - 全量快照（不搞增量补丁）—— 客户端拿到 payload 直接覆盖渲染；
+//     广播有丢失可能（renderer 未就绪 / 事件过快），全量快照使
+//     "任意一条消息都可以完整重建 UI"，无需客户端维护 diff 状态；
+//   - 数值字段都以 “服务 / 连接 / 进程” 三个维度暴露，
+//     对应状态条上的三个计数；
+//   - timestamp 供客户端去重 / 排序，业务不需要用。
+
+/**
+ * 单个 MCP server 的运行时快照（供状态条 / 详情面板使用）。
+ */
+export interface McpServiceInfo {
+    /** 服务标识（= config.id）。 */
+    serverId: string;
+    /** 展示名（可能缺省；UI 用 `name ?? serverId` 兜底）。 */
+    name?: string;
+    transport: 'http' | 'sse' | 'stdio';
+    /** 是否在配置中处于启用状态（`enabled !== false`）。 */
+    enabled: boolean;
+    /** 当前是否有一个活跃的连接（state === "ready"）。 */
+    connected: boolean;
+    /**
+     * 该 server 的连接是否占用一个本机进程：
+     *   - stdio：占用（MCP 服务端进程本身）；
+     *   - http/sse + prerequisiteCommand：占用（前置进程）；
+     *   - http/sse 无前置：不占用（纯远程网络）。
+     * 仅当 `connected === true` 时该项对“运行进程数”有贡献。
+     */
+    usesLocalProcess: boolean;
+}
+
+/**
+ * 聚合统计。字段命名即为状态条上的展示量。
+ */
+export interface McpServiceStats {
+    /** 配置中登记的 server 总数（含 disabled）。 */
+    totalServers: number;
+    /** 启用中的 server 数（`enabled !== false`）。 */
+    enabledServers: number;
+    /** 当前有活跃连接的 server 数。 */
+    connectedServers: number;
+    /** 当前占用本机进程的连接数（stdio / 有前置命令）。 */
+    localProcessCount: number;
+    /** 每个 server 的运行时快照；与 `totalServers` 同序。 */
+    servers: McpServiceInfo[];
+}
+
+/**
+ * 广播事件类型：
+ *   - connected      某个 server 刚建立连接；
+ *   - disconnected   某个 server 的连接被关闭（idle / 配置变更 / 退出）；
+ *   - config-changed 配置发生变更（新增 / 删除 / 启用 / 禁用 / 修改）。
+ *
+ * 客户端可以忽略 kind 直接使用 stats 全量刷新；kind 仅用于日志 / 精细提示。
+ */
+export type McpServiceEventKind =
+    | 'connected'
+    | 'disconnected'
+    | 'config-changed';
+
+/**
+ * `mcp-service` 广播事件 payload。客户端监听示例见文档。
+ */
+export interface McpServiceBroadcastPayload {
+    kind: McpServiceEventKind;
+    /** 与本次 kind 相关的 serverId（若适用）。 */
+    serverId?: string;
+    stats: McpServiceStats;
+    /** 事件发生时刻（epoch ms）。 */
+    timestamp: number;
+}

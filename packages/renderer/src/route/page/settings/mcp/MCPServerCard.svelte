@@ -50,6 +50,22 @@
   const isStdio = $derived(server.transport.type === "stdio");
   const isSse = $derived(server.transport.type === "sse");
 
+  /** 有前置应用（仅 http/sse 支持）：意味着连接前需先启动本机进程。 */
+  const prereqCommand = $derived(
+    server.transport.type === "http" || server.transport.type === "sse"
+      ? (server.transport.prerequisiteCommand?.trim() ?? "")
+      : "",
+  );
+  const hasPrereq = $derived(prereqCommand.length > 0);
+
+  /**
+   * 是否涉及本机进程。
+   * - stdio 本身就是本机进程；
+   * - http/sse 有前置时，本机也会起进程。
+   * 这是"网络 / 进程"维度的判定基准：true=进程，false=纯网络。
+   */
+  const involvesLocalProcess = $derived(isStdio || hasPrereq);
+
   /** 名称可能为空串，退回服务标识兜底 */
   const displayName = $derived(server.name?.trim() || server.id);
 
@@ -61,25 +77,29 @@
       : server.transport.url,
   );
 
-  // 协议图标容器配色：以「形状 + 色调」编码传输协议，取代原先统一的占位图标。
+  // ── 双维度视觉编码 ──
+  //
+  // 维度一（本地 / 远程）：由图标形状本身承载 ——
+  //   stdio → Terminal2（本机进程）
+  //   sse   → Broadcast（远程广播）
+  //   http  → World（远程网络）
+  // 维度二（进程 / 网络）：由图标容器背景 + 前景色承载 ——
+  //   涉及本机进程 → amber（暖色，警示"将有本机进程"）
+  //   纯网络       → sky  （冷色，纯远程网络请求）
   const iconBoxClass = $derived(
     isDisabled
       ? "bg-muted"
-      : isStdio
+      : involvesLocalProcess
         ? "bg-amber-500/10"
-        : isSse
-          ? "bg-sky-500/10"
-          : "bg-primary/10",
+        : "bg-sky-500/10",
   );
 
   const iconFgClass = $derived(
     isDisabled
       ? "text-muted-foreground/50"
-      : isStdio
+      : involvesLocalProcess
         ? "text-amber-600 dark:text-amber-400"
-        : isSse
-          ? "text-sky-600 dark:text-sky-400"
-          : "text-primary",
+        : "text-sky-600 dark:text-sky-400",
   );
 
   // ── 服务标识复制 ──
@@ -128,11 +148,9 @@
     copyTimer = setTimeout(() => (copied = false), 1600);
   }
 
-  $effect(
-    () => () => {
-      if (copyTimer) clearTimeout(copyTimer);
-    },
-  );
+  $effect(() => () => {
+    if (copyTimer) clearTimeout(copyTimer);
+  });
 
   // ── 连接测试 ──
   let testState = $state<"idle" | "loading" | "success" | "error">("idle");
@@ -236,8 +254,8 @@
     <div
       class={[
         "relative flex items-center gap-3 p-6 transition-colors duration-200",
-        isStdio && "bg-amber-500/5 dark:bg-amber-400/5",
-        isStdio && (open ? "rounded-t-2xl" : "rounded-2xl"),
+        involvesLocalProcess && "bg-amber-500/5 dark:bg-amber-400/5",
+        involvesLocalProcess && (open ? "rounded-t-2xl" : "rounded-2xl"),
       ]}
     >
       <Collapsible.Trigger>
@@ -254,10 +272,10 @@
       <div
         class="pointer-events-none relative z-10 flex min-w-0 flex-1 items-center gap-4"
       >
-        <!-- 协议图标：唯一的协议标识（形状 + 色调），不再是统一占位图标 -->
+        <!-- 协议图标：本地/远程维度（形状）+ 进程/网络维度（色） -->
         <div
           role="img"
-          aria-label={`传输协议 ${transportLabel}`}
+          aria-label={`传输协议 ${transportLabel}${involvesLocalProcess ? "，涉及本机进程" : "，纯网络请求"}`}
           class={[
             "flex size-10 shrink-0 items-center justify-center rounded-xl transition-colors duration-200",
             iconBoxClass,
@@ -291,6 +309,17 @@
               >
                 <IconCloudOff size={12} stroke={1.5} class="mr-1" />
                 已禁用
+              </Badge>
+            {/if}
+
+            {#if hasPrereq}
+              <Badge
+                variant="secondary"
+                class="shrink-0 rounded-lg border-none bg-amber-500/10 text-xs text-amber-700 dark:text-amber-400"
+                title={`连接前将启动：${prereqCommand}`}
+              >
+                <IconTerminal2 size={12} stroke={1.5} class="mr-1" />
+                前置进程
               </Badge>
             {/if}
 
@@ -330,12 +359,15 @@
               {endpoint}
             </p>
 
-            {#if isStdio}
+            {#if involvesLocalProcess}
               <span
                 class="flex shrink-0 items-center gap-1 text-xs text-amber-600 opacity-80 dark:text-amber-400"
+                title={hasPrereq
+                  ? `连接前将在本机启动进程：${prereqCommand}`
+                  : "stdio 将在本机启动进程"}
               >
                 <IconAlertTriangle size={12} stroke={1.5} />
-                <span class="hidden sm:inline">stdio 将在本机启动进程</span>
+                <span class="hidden sm:inline">将在本机启动进程</span>
                 <span class="sm:hidden">本机进程</span>
               </span>
             {/if}
@@ -383,6 +415,22 @@
               {endpoint}
             </p>
           </div>
+
+          {#if hasPrereq}
+            <div
+              class="rounded-xl border border-amber-500/20 bg-amber-500/5 p-4 sm:col-span-2"
+            >
+              <p
+                class="flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-400"
+              >
+                <IconTerminal2 size={12} stroke={1.5} />
+                前置应用（连接前将在本机启动）
+              </p>
+              <p class="mt-1 break-all font-mono text-xs text-foreground">
+                {prereqCommand}
+              </p>
+            </div>
+          {/if}
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-3">

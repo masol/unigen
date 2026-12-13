@@ -1,5 +1,9 @@
 // packages/main/src/libs/mcp/connection.ts
 import { SerializedQueue } from "$libs/utils/async-queue.js";
+import type {
+    McpServiceInfo,
+    McpServiceStats,
+} from "$types/shared/mcp.js";
 import type { Tool } from "ai";
 import Logger from "electron-log/main.js";
 import { randomUUID } from "node:crypto";
@@ -31,6 +35,8 @@ import { wrapMcpTool } from "./wrap.js";
 
 const CLOSE_CONCURRENCY = 4;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+/** 同一 (serverId, message) 的 warning 在这一时间窗内不重复 emit（毫秒）。 */
+const WARNING_DEDUPE_WINDOW_MS = 60_000;
 
 interface ConfigRecord {
     cfg: McpServerConfig;
@@ -51,6 +57,27 @@ interface Entry {
     idleTimer?: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * 连接池对外事件。
+ *
+ * 设计动机：把“运行时状态变化”与“连接实现细节”解耦。
+ * 上层（route.ts）订阅事件，向 renderer 广播 `mcp-service`
+ * 并在需要时通过 toast 提醒用户 —— 连接池本身不关心 project 上下文。
+ */
+export type McpConnectionPoolEventKind =
+    | "connected"
+    | "disconnected"
+    | "config-changed"
+    | "warning";
+
+export interface McpConnectionPoolEvent {
+    kind: McpConnectionPoolEventKind;
+    /** 与本次动作相关的 serverId（warning 必有）。 */
+    serverId?: string;
+    /** 仅 kind === "warning"：面向用户的、无堆栈的人话消息。 */
+    message?: string;
+}
+
 export interface McpConnectionPoolOptions {
     /** 测试注入点，默认走真实连接。 */
     connect?: typeof connectMcpServer;
@@ -62,6 +89,17 @@ export interface McpConnectionPoolOptions {
      * 设为 0 或负数表示不超时（不推荐）。
      */
     idleTimeoutMs?: number;
+    /**
+     * 状态变化回调。
+     *
+     * 契约：
+     *   - 由 pool 在状态变更点**同步**调用；回调本身的异步/异常不得
+     *     影响 pool 的状态机，调用方须自行 catch / fire-and-forget；
+     *   - 不保证按调用顺序串行（pool 内部的 SerializedQueue 会串行
+     *     状态变更，但 onEvent 立即返回，不与状态变更同频）；
+     *   - 可能在最早期（init）或最末期（close）触发，订阅方须容忍。
+     */
+    onEvent?: (event: McpConnectionPoolEvent) => void;
 }
 
 /**
@@ -89,6 +127,9 @@ export class McpConnectionPool {
     readonly #connect: typeof connectMcpServer;
     readonly #close: typeof closeMcpClient;
     readonly #idleTimeoutMs: number;
+    readonly #onEvent?: (event: McpConnectionPoolEvent) => void;
+    /** 相同 (serverId, message) 的 warning 去重。 */
+    readonly #warningAt = new Map<string, number>();
     #closed = false;
     #generation = 0;
 
@@ -97,6 +138,36 @@ export class McpConnectionPool {
         this.#close = opts.close ?? closeMcpClient;
         this.#idleTimeoutMs =
             opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+        this.#onEvent = opts.onEvent;
+    }
+
+    // ---------- 事件 ----------
+
+    #emit(event: McpConnectionPoolEvent): void {
+        if (!this.#onEvent) return;
+        try {
+            this.#onEvent(event);
+        } catch (e) {
+            Logger.warn(`[MCP] onEvent 回调异常:`, e);
+        }
+    }
+
+    /**
+     * 触发一次 warning（会自动去重）。
+     *
+     * 去重策略：同一 (serverId, message 前 120 字符) 在
+     * WARNING_DEDUPE_WINDOW_MS 内只 emit 一次 —— 目的：
+     * idle 超时后的反复重连、多次 tool 调用同时打同一 server、
+     * 崩溃重启时的雪崩式 toast。
+     */
+    #emitWarning(serverId: string, message: string): void {
+        if (!this.#onEvent) return;
+        const key = `${serverId}:${message.slice(0, 120)}`;
+        const now = Date.now();
+        const last = this.#warningAt.get(key);
+        if (last && now - last < WARNING_DEDUPE_WINDOW_MS) return;
+        this.#warningAt.set(key, now);
+        this.#emit({ kind: "warning", serverId, message });
     }
 
     // ---------- 配置对齐（不连接） ----------
@@ -104,14 +175,18 @@ export class McpConnectionPool {
     async init(servers: McpServerConfig[] = []): Promise<SetServersResult> {
         return this.#queue.add(async () => {
             this.#closed = false;
-            return this.#setServersNow(servers);
+            const result = await this.#setServersNow(servers);
+            this.#emit({ kind: "config-changed" });
+            return result;
         });
     }
 
     async setServers(servers: McpServerConfig[]): Promise<SetServersResult> {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
-            return this.#setServersNow(servers);
+            const result = await this.#setServersNow(servers);
+            this.#emit({ kind: "config-changed" });
+            return result;
         });
     }
 
@@ -151,6 +226,7 @@ export class McpConnectionPool {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
             const changed = await this.#upsertNow(cfg);
+            if (changed) this.#emit({ kind: "config-changed" });
             return { changed };
         });
     }
@@ -159,6 +235,7 @@ export class McpConnectionPool {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
             await this.#removeNow(serverId);
+            this.#emit({ kind: "config-changed" });
         });
     }
 
@@ -203,31 +280,42 @@ export class McpConnectionPool {
         cfg: McpServerConfig,
         key: string,
     ): Promise<Entry> {
-        const { client, tools } = await this.#connect(cfg);
-        const descriptors: McpToolDescriptor[] = Object.entries(tools).map(
-            ([name, raw]) => ({
-                serverId: cfg.id,
-                name,
-                description: resolveMcpToolDescription(raw),
-                configFingerprint: key,
-                tool: wrapMcpTool({
+        try {
+            const { client, tools } = await this.#connect(cfg);
+            const descriptors: McpToolDescriptor[] = Object.entries(tools).map(
+                ([name, raw]) => ({
                     serverId: cfg.id,
                     name,
-                    raw,
-                    call: this.callTool.bind(this),
+                    description: resolveMcpToolDescription(raw),
+                    configFingerprint: key,
+                    tool: wrapMcpTool({
+                        serverId: cfg.id,
+                        name,
+                        raw,
+                        call: this.callTool.bind(this),
+                    }),
                 }),
-            }),
-        );
-        return {
-            serverId: cfg.id,
-            cfgKey: key,
-            generation: ++this.#generation,
-            client,
-            tools,
-            descriptors,
-            refCount: 0,
-            state: "ready",
-        };
+            );
+            return {
+                serverId: cfg.id,
+                cfgKey: key,
+                generation: ++this.#generation,
+                client,
+                tools,
+                descriptors,
+                refCount: 0,
+                state: "ready",
+            };
+        } catch (e) {
+            const name = cfg.name?.trim() || cfg.id;
+            const detail =
+                e instanceof Error ? e.message : String(e ?? "未知错误");
+            this.#emitWarning(
+                cfg.id,
+                `MCP 服务「${name}」连接失败：${detail}。该服务的工具将暂时不可用。`,
+            );
+            throw e;
+        }
     }
 
     async #ensureEntry(serverId: string): Promise<Entry> {
@@ -249,6 +337,7 @@ export class McpConnectionPool {
         const entry = await this.#connectEntry(cfg.cfg, cfg.key);
         this.#entries.set(serverId, entry);
         Logger.debug(`[MCP] [${serverId}] 已连接（懒加载）。`);
+        this.#emit({ kind: "connected", serverId });
         return entry;
     }
 
@@ -366,6 +455,7 @@ export class McpConnectionPool {
         entry.state = "closed";
         entry.closePromise = this.#close(entry.serverId, entry.client);
         await entry.closePromise;
+        this.#emit({ kind: "disconnected", serverId: entry.serverId });
     }
 
     // ---------- 调用 ----------
@@ -427,6 +517,55 @@ export class McpConnectionPool {
                 };
             });
         });
+    }
+
+    /**
+     * 返回当前运行时统计快照（进程数 / 连接数 / 每个 server 详情）。
+     *
+     * 不走 SerializedQueue —— 状态是只读的，且我们希望在 pending
+     * 长连接发生时也尽快返回。允许瞬时不一致（正连接中的 entry
+     * 会短暂显示 connected=false，下一秒 connected 事件后即可纠正）。
+     *
+     * 供 `route.ts` 组装 `mcp-service` 广播 payload。
+     */
+    getStats(): McpServiceStats {
+        const servers: McpServiceInfo[] = [];
+        let enabledServers = 0;
+        let connectedServers = 0;
+        let localProcessCount = 0;
+
+        for (const [id, rec] of this.#configs) {
+            const cfg = rec.cfg;
+            const enabled = cfg.enabled !== false;
+            if (enabled) enabledServers++;
+
+            const entry = this.#entries.get(id);
+            const connected = entry?.state === "ready";
+            if (connected) connectedServers++;
+
+            const transportType = cfg.transport.type;
+            const usesLocalProcess =
+                transportType === "stdio" ||
+                !!cfg.transport.prerequisiteCommand?.trim();
+            if (connected && usesLocalProcess) localProcessCount++;
+
+            servers.push({
+                serverId: id,
+                ...(cfg.name ? { name: cfg.name } : {}),
+                transport: transportType,
+                enabled,
+                connected,
+                usesLocalProcess,
+            });
+        }
+
+        return {
+            totalServers: this.#configs.size,
+            enabledServers,
+            connectedServers,
+            localProcessCount,
+            servers,
+        };
     }
 
     // ---------- 生命周期 ----------

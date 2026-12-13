@@ -1,39 +1,60 @@
 <!--
-  鉴权字段：选择 MCP 鉴权方式（无 / Bearer / API Key）并输入 Token 值。
+  鉴权字段：选择 MCP 鉴权方式（无 / Bearer / API Key / OAuth）并输入对应值。
 
   - 组件本身只负责 UI 与双向绑定；
   - 与之配对的反解析/构建函数放在 <script module> 中，供父组件复用，
-    保证"编辑时反解析、提交时合并"的语义只存在一处。
+    保证"编辑时反解析、提交时合并"的语义只存在一处；
+  - OAuth 模式复用同一个输入框，但语义变为 issuer URL
+    （OAuth 2.0 discovery 根）；该模式尚未支持，仅存储配置。
 -->
 <script module lang="ts">
-  export type AuthMode = "none" | "bearer" | "x-api-key";
+  export type AuthMode = "none" | "bearer" | "x-api-key" | "oauth";
 
   export const AUTH_OPTIONS: { value: AuthMode; label: string }[] = [
     { value: "none", label: "无" },
     { value: "bearer", label: "Bearer Token" },
     { value: "x-api-key", label: "API Key" },
+    { value: "oauth", label: "OAuth" },
   ];
 
-  export function authHeaderName(mode: AuthMode): string {
-    return mode === "bearer" ? "Authorization" : "X-API-Key";
+  /** 返回该鉴权方式对应的 header 名；OAuth / none 无 header。 */
+  export function authHeaderName(mode: AuthMode): string | undefined {
+    switch (mode) {
+      case "bearer":
+        return "Authorization";
+      case "x-api-key":
+        return "X-API-Key";
+      default:
+        return undefined;
+    }
   }
 
   /**
-   * 从 headers 反解析鉴权：
-   * - `Authorization: Bearer <token>` 识别为 bearer
-   * - `X-API-Key: <key>` 识别为 x-api-key
-   * - 其余（含非 Bearer 形态的 Authorization）保留到 remaining
+   * 从 headers / issuerUrl 反解析鉴权：
+   * - 若显式提供 `issuerUrl` → oauth（优先）。
+   * - `Authorization: Bearer <token>` → bearer。
+   * - `X-API-Key: <key>` → x-api-key。
+   * - 其余（含非 Bearer 形态的 Authorization）保留到 remaining。
    */
-  export function parseAuthFromHeaders(
+  export function parseAuth(
     headers: Record<string, string> | undefined,
+    issuerUrl: string | undefined,
   ): {
     authMode: AuthMode;
-    authToken: string;
+    authValue: string;
     remaining: Record<string, string>;
   } {
+    if (issuerUrl) {
+      return {
+        authMode: "oauth",
+        authValue: issuerUrl,
+        remaining: { ...(headers ?? {}) },
+      };
+    }
+
     const remaining: Record<string, string> = {};
     let authMode: AuthMode = "none";
-    let authToken = "";
+    let authValue = "";
     let consumed = false;
 
     if (headers) {
@@ -44,7 +65,7 @@
           const match = value.match(/^Bearer\s+(.+)$/i);
           if (match) {
             authMode = "bearer";
-            authToken = match[1];
+            authValue = match[1];
             consumed = true;
             continue;
           }
@@ -52,7 +73,7 @@
 
         if (!consumed && lower === "x-api-key") {
           authMode = "x-api-key";
-          authToken = value;
+          authValue = value;
           consumed = true;
           continue;
         }
@@ -61,51 +82,70 @@
       }
     }
 
-    return { authMode, authToken, remaining };
+    return { authMode, authValue, remaining };
   }
 
   /**
-   * 构建鉴权相关请求头。authMode 为 none 或 token 为空时不产生 header。
-   * 调用方负责与自定义请求头合并（鉴权优先）。
+   * 根据鉴权方式构造鉴权相关输出：
+   * - bearer / x-api-key → 返回请求头；
+   * - oauth → 返回 `issuerUrl`（不做任何 header 注入）；
+   * - none / 空值 → 全部为空。
    */
-  export function buildAuthHeaders(
-    authMode: AuthMode,
-    authToken: string,
-  ): Record<string, string> {
-    const headers: Record<string, string> = {};
-    const token = authToken.trim();
+  export function buildAuth(
+    mode: AuthMode,
+    value: string,
+  ): { headers: Record<string, string>; issuerUrl: string | undefined } {
+    const trimmed = value.trim();
+    if (!trimmed) return { headers: {}, issuerUrl: undefined };
 
-    if (authMode === "bearer" && token) {
-      headers["Authorization"] = `Bearer ${token}`;
-    } else if (authMode === "x-api-key" && token) {
-      headers["X-API-Key"] = token;
+    switch (mode) {
+      case "bearer":
+        return {
+          headers: { Authorization: `Bearer ${trimmed}` },
+          issuerUrl: undefined,
+        };
+      case "x-api-key":
+        return {
+          headers: { "X-API-Key": trimmed },
+          issuerUrl: undefined,
+        };
+      case "oauth":
+        return { headers: {}, issuerUrl: trimmed };
+      default:
+        return { headers: {}, issuerUrl: undefined };
     }
-
-    return headers;
   }
 </script>
 
 <script lang="ts">
   import { Input } from "$lib/components/ui/input";
   import { Label } from "$lib/components/ui/label";
-  import { IconKey } from "@tabler/icons-svelte";
+  import { IconAlertTriangle, IconKey } from "@tabler/icons-svelte";
 
   let {
     authMode = $bindable<AuthMode>("none"),
-    authToken = $bindable(""),
+    authValue = $bindable(""),
   }: {
     authMode?: AuthMode;
-    authToken?: string;
+    authValue?: string;
   } = $props();
+
+  const isOAuth = $derived(authMode === "oauth");
 
   const hint = $derived(
     authMode === "bearer"
       ? "Authorization: Bearer <token>"
-      : "X-API-Key: <key>",
+      : authMode === "x-api-key"
+        ? "X-API-Key: <key>"
+        : "OAuth 2.0 issuer URL",
   );
 
   const placeholder = $derived(
-    authMode === "bearer" ? "sk-..." : "your-api-key",
+    authMode === "bearer"
+      ? "sk-..."
+      : authMode === "x-api-key"
+        ? "your-api-key"
+        : "https://auth.example.com",
   );
 </script>
 
@@ -135,18 +175,36 @@
 
   {#if authMode !== "none"}
     <div class="space-y-1">
-      <p class="text-[11px] text-muted-foreground">
-        将写入请求头
-        <code class="rounded bg-muted px-1 py-0.5 font-mono">{hint}</code>
-      </p>
+      {#if isOAuth}
+        <p class="text-[11px] text-muted-foreground">
+          OAuth 2.0 发行方地址（需支持 discovery 文档）
+        </p>
+      {:else}
+        <p class="text-[11px] text-muted-foreground">
+          将写入请求头
+          <code class="rounded bg-muted px-1 py-0.5 font-mono">{hint}</code>
+        </p>
+      {/if}
+
       <Input
-        type="password"
-        bind:value={authToken}
+        type={isOAuth ? "url" : "password"}
+        bind:value={authValue}
         {placeholder}
         class="rounded-lg font-mono"
         autocomplete="off"
-        aria-label={authHeaderName(authMode)}
+        aria-label={authHeaderName(authMode) ?? "OAuth issuer URL"}
       />
+
+      {#if isOAuth}
+        <p
+          class="flex items-start gap-1 text-[11px] text-amber-600 dark:text-amber-400"
+        >
+          <IconAlertTriangle size={12} stroke={1.5} class="mt-0.5 shrink-0" />
+          <span>
+            OAuth 动态发现尚未支持，当前仅存储配置；请暂用 Bearer / API Key。
+          </span>
+        </p>
+      {/if}
     </div>
   {/if}
 </div>

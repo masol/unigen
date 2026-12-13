@@ -1,7 +1,21 @@
 // packages/main/src/libs/mcp/type.ts
 import type { Tool } from "ai";
 
-export type { McpServerConfig } from "$types/shared/mcp.js";
+// ─────────────────────────────────────────────────────────────
+// 配置 / 工具调用相关类型（模块内定义的）
+// ─────────────────────────────────────────────────────────────
+//
+// 通过 re-export 集中暴露 shared 层的配置与运行时状态类型，
+// 让 `route.ts` 等下游从 `./type.js` 一次性拿全 —— 避免下游为了
+// 拿到 `McpServiceStats` 等类型而被迫同时 import 两个物理路径。
+
+export type {
+    McpServerConfig,
+    McpServiceBroadcastPayload,
+    McpServiceEventKind,
+    McpServiceInfo,
+    McpServiceStats
+} from "$types/shared/mcp.js";
 
 export interface McpToolCallOptions {
     toolCallId?: string;

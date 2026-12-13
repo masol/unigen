@@ -1,13 +1,21 @@
 // packages/main/src/libs/mcp/route.ts
+import { broadcast } from "$libs/utils/rpcevt.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
+import { toast } from "$libs/utils/ui/toast.js";
+import type { McpServiceBroadcastPayload } from "$types/shared/mcp.js";
+import Logger from "electron-log/main.js";
 import type { CatalogEntry } from "./catalog/index.js";
 import { getCatalogEntry, listCatalogEntries } from "./catalog/store.js";
-import { McpConnectionPool } from "./connection.js";
+import {
+    McpConnectionPool,
+    type McpConnectionPoolEvent,
+} from "./connection.js";
 import type {
     McpConnectionLease,
     McpEnsureOptions,
     McpServerConfig,
     McpServerToolSnapshot,
+    McpServiceStats,
     McpToolBinding,
     McpToolCallOptions,
     McpToolDescriptor,
@@ -24,6 +32,21 @@ export {
     McpToolNotFoundError
 } from "./errors.js";
 
+export type {
+    McpConnectionPoolEvent,
+    McpConnectionPoolEventKind,
+    McpConnectionPoolOptions
+} from "./connection.js";
+
+/**
+ * `toast(prj, ...)` 的第一个参数类型。
+ *
+ * 直接使用 `Parameters<typeof toast>[0]` 而非 import IProjectContext，
+ * 避免在 mcp 层硬编码 project 类型的物理路径；`toast` 签名变化时
+ * 这里会自动跟随。
+ */
+type ToastProject = Parameters<typeof toast>[0];
+
 /**
  * MCP 路由门面。
  *
@@ -31,32 +54,39 @@ export {
  * - 显式发现（连接）：discoverTools
  * - 真实调用（惰性连接）：acquire / callTool
  * - 自动配置（catalog / 凭证 / 安装）：ensureServer / ensureTool
- * - catalog 查询：listCatalog / getCatalog（供 UI 展示"可选预置 MCP"）
+ * - catalog 查询：listCatalog / getCatalog
+ * - 运行时统计：getServiceStats（供 UI 主动拉取，broadcast 之外的兜底）
  * - 生命周期：close / listServerTools
  *
  * 与 tooldb 的协作由 `$libs/mcp-sync` 编排，本层不依赖 tooldb。
  *
- * catalog 数据源：由 `mcp/catalog/store.ts` 从 searchsrv 的 `mcp_catalog`
- * 表读取；`listCatalog` / `getCatalog` 因此为异步方法。UI 侧若为同步调用
- * 需改造为 await。
+ * 运行时状态广播：
+ *   每当连接建立 / 关闭 / 配置变化，connection pool 通过 onEvent
+ *   通知本门面；本门面组装全量快照并通过 `broadcast({ name: "mcp-service" })`
+ *   推送给 renderer，用于状态条展示。
  *
- * 生命周期：构造时注册 `appLife.beforeQuit`，应用退出时自动 `close()`，
- * 清理所有连接与 idle 计时器。使用 Symbol 标记保证同一实例只注册一次。
+ * 警告提醒：
+ *   前置进程失败 / MCP 连接失败视为「警告」（工具暂时不可用，非任务终止）。
+ *   通过 `getRunnerContextWithNull()?.prj` 取得当前项目上下文后，调用
+ *   `toast(prj, "warning", msg, "MCP中心")` 在状态条问题区呈现。
+ *   若当前无活动项目（返回 null / prj 缺失），降级为纯日志，不打扰用户。
  *
- * 标记使用 `Symbol.for` 全局注册：
- * - 只在单个模块副本内有效的话，tree-shake 后可能出现两份模块、
- *   各自持有一份 `Symbol()`，导致同一 McpRoute 实例被重复注册 hook；
- * - `Symbol.for` 让所有副本共享同一 key。
+ * 生命周期：构造时注册 `appLife.beforeQuit`，应用退出时自动 `close()`。
  */
 const LIFECYCLE_HOOKED = Symbol.for(
     "unigen.mcpRoute.lifecycleHooked",
 );
 
+const MCP_SERVICE_BROADCAST_NAME = "mcp-service";
+const TOAST_FROM = "MCP中心";
+
 export class McpRoute {
     readonly #pool: McpConnectionPool;
 
     constructor() {
-        this.#pool = new McpConnectionPool();
+        this.#pool = new McpConnectionPool({
+            onEvent: (ev) => this.#onPoolEvent(ev),
+        });
 
         const self = this as unknown as Record<symbol, boolean>;
         if (!self[LIFECYCLE_HOOKED]) {
@@ -64,6 +94,76 @@ export class McpRoute {
             appLife.beforeQuit.tapPromise("McpRoute", () => this.close());
         }
     }
+
+    // ── 事件接线（broadcast + toast） ────────────────────────
+
+    #onPoolEvent(ev: McpConnectionPoolEvent): void {
+        if (ev.kind === "warning") {
+            void this.#notifyWarning(ev.serverId, ev.message);
+            return;
+        }
+        void this.#broadcastServiceState(ev);
+    }
+
+    async #broadcastServiceState(
+        ev: McpConnectionPoolEvent,
+    ): Promise<void> {
+        try {
+            const stats = this.#pool.getStats();
+            const payload: McpServiceBroadcastPayload = {
+                kind:
+                    ev.kind === "connected"
+                        ? "connected"
+                        : ev.kind === "disconnected"
+                            ? "disconnected"
+                            : "config-changed",
+                ...(ev.serverId ? { serverId: ev.serverId } : {}),
+                stats,
+                timestamp: Date.now(),
+            };
+            broadcast({
+                name: MCP_SERVICE_BROADCAST_NAME,
+                srcId: -1,
+                payload,
+            });
+        } catch (e) {
+            Logger.warn(`[MCP] 广播 mcp-service 失败:`, e);
+        }
+    }
+
+    async #notifyWarning(
+        serverId: string | undefined,
+        message: string | undefined,
+    ): Promise<void> {
+        if (!message) return;
+
+        // 无论 prj 是否存在，都先落主进程日志 —— 便于排查。
+        Logger.warn(`[MCP] [${serverId ?? "?"}] ${message}`);
+
+        // 动态 import 以维持 "mcp 层不静态引用 project 层" 的约定；
+        // warning 属于冷路径，重复 import 命中 ESM 缓存，成本接近零。
+        let prj: ToastProject | undefined;
+        try {
+            const { getRunnerContextWithNull } = await import(
+                "$libs/project/controllers/runner.js"
+            );
+            prj = getRunnerContextWithNull()?.prj;
+        } catch (e) {
+            Logger.warn(`[MCP] 获取项目上下文失败，跳过 toast:`, e);
+            return;
+        }
+
+        // 无活动项目 → 不打扰用户（与产品策略一致）。
+        if (!prj) return;
+
+        try {
+            toast(prj, "warning", message, TOAST_FROM);
+        } catch (e) {
+            Logger.warn(`[MCP] 触发 toast 失败:`, e);
+        }
+    }
+
+    // ── 配置 / 生命周期 ──────────────────────────────────────
 
     init(servers: McpServerConfig[] = []): Promise<SetServersResult> {
         return this.#pool.init(servers);
@@ -102,32 +202,26 @@ export class McpRoute {
         return this.#pool.listServerTools();
     }
 
+    /**
+     * 主动拉取运行时统计。
+     *
+     * 用途：renderer 首次挂载 / 重新挂载时同步初始状态。
+     * broadcast 覆盖「增量变化」；本方法覆盖「全量基线」。
+     */
+    getServiceStats(): McpServiceStats {
+        return this.#pool.getStats();
+    }
+
     close(): Promise<void> {
         return this.#pool.close();
     }
 
     // ── catalog：预置 MCP 服务查询 ───────────────────────────
 
-    /**
-     * 列出全部内建预置 MCP 服务。
-     *
-     * 数据源已迁移到 searchsrv 的 `mcp_catalog` 表；
-     * searchdb 未就绪时回退到扫描 data 目录。
-     *
-     * 供 UI 展示"可一键添加的 MCP"清单；同时被 `ensureServer` 使用。
-     * 返回新数组快照，调用方可自由排序 / 过滤。
-     *
-     * **异步**：因为要从 LanceDB 读取；UI 侧调用需 await。
-     */
     async listCatalog(): Promise<CatalogEntry[]> {
         return listCatalogEntries();
     }
 
-    /**
-     * 按 id 查找内建预置 MCP 服务的条目；不存在返回 undefined。
-     *
-     * **异步**：因为要从 LanceDB 读取；UI 侧调用需 await。
-     */
     async getCatalog(id: string): Promise<CatalogEntry | undefined> {
         return getCatalogEntry(id);
     }
@@ -141,9 +235,6 @@ export class McpRoute {
      *   - 配置缺失 → catalog 构建（含凭证 / 安装）→ 写入 ConfigService；
      *   - 配置存在但 enabled=false → 申请 config 权限 → 启用；
      *   - 配置存在且 enabled=true → 幂等 upsert，不做额外动作。
-     *
-     * 动态 import `./ensure.js` 以避免与 ensure.ts 中静态 import 的
-     * `mcpRoute` 形成模块循环。
      */
     async ensureServer(
         serverId: string,
