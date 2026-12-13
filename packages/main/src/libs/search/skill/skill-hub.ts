@@ -7,6 +7,7 @@ import { SkillFinderApiClient } from './api-client.js';
 import { SkillApiError } from './errors.js';
 import { ClawHubSearchProvider } from './providers/clawhub-provider.js';
 import { MeyoSearchProvider } from './providers/meyo-provider.js';
+import { ModelScopeSearchProvider } from './providers/modelscope-provider.js';
 import type { SkillSearchProvider } from './providers/provider.js';
 import { SkillHubSearchProvider } from './providers/skillhub-provider.js';
 import type {
@@ -18,11 +19,13 @@ import type {
 
 // 保持公共 API 稳定：
 // - `MeyoSearchProvider` 已迁至 `providers/meyo-provider.ts`；
+// - `ModelScopeSearchProvider` 位于 `providers/modelscope-provider.ts`；
 // - `toHandle` 已迁至 `download-handle.ts`；
 // - `SkillSearchProvider` 接口由 `providers/provider.ts` 收口（本文件只是 re-export）。
 // 这里统一 re-export，外部 `import { X } from './skill-hub.js'` 路径不变。
 export { toHandle } from './download-handle.js';
 export { MeyoSearchProvider } from './providers/meyo-provider.js';
+export { ModelScopeSearchProvider } from './providers/modelscope-provider.js';
 export type { SkillSearchProvider };
 
 /**
@@ -64,12 +67,18 @@ export interface SkillHubOptions extends SkillFinderApiClientOptions {
     enableSkillHub?: boolean;
     /** 是否启用 ClawHub（OpenClaw）搜索源。默认 true。 */
     enableClawHub?: boolean;
+    /** 是否启用 ModelScope（ModelScope Skills Center）搜索源。默认 true。 */
+    enableModelScope?: boolean;
     /** SkillHub 的 `X-API-Key`（可选；不配置则不带）。 */
     skillHubApiKey?: string;
     /** 覆盖 SkillHub base URL。 */
     skillHubBaseUrl?: string;
     /** 覆盖 ClawHub base URL。 */
     clawHubBaseUrl?: string;
+    /** ModelScope 站点根地址（默认 https://modelscope.cn；国际站 https://www.modelscope.ai）。 */
+    modelScopeEndpoint?: string;
+    /** ModelScope API token；未配置时读取 MODELSCOPE_API_KEY。 */
+    modelScopeApiKey?: string;
     /** 禁用某些 provider（按 id）。 */
     disabledProviders?: string[];
     /** 聚合层默认总预算（毫秒）。 */
@@ -158,6 +167,16 @@ export class SkillHub {
             this.register(
                 new ClawHubSearchProvider(api, {
                     baseUrl: options.clawHubBaseUrl,
+                    userAgent: options.userAgent,
+                }),
+            );
+        }
+
+        if (options.enableModelScope !== false && !disabled.has('modelscope')) {
+            this.register(
+                new ModelScopeSearchProvider(api, {
+                    endpoint: options.modelScopeEndpoint,
+                    apiKey: options.modelScopeApiKey,
                     userAgent: options.userAgent,
                 }),
             );
@@ -264,7 +283,7 @@ export class SkillHub {
             Logger.warn(
                 `[Skill.Search] 没有可用的搜索源；已注册 provider=` +
                 `${JSON.stringify(Array.from(this.providers.keys()))}，` +
-                `请检查 enableSkillHub / enableClawHub / disabledProviders 配置。`,
+                `请检查 enableSkillHub / enableClawHub / enableModelScope / disabledProviders 配置。`,
             );
             return {
                 community: [],
@@ -295,11 +314,11 @@ export class SkillHub {
             );
 
             // 步骤 1：收集「出现在最终结果里」的 **全部** provider（同一 provider 去重）。
-            // 关键点：不按 `supportsDownloadAuth` 过滤。SkillHub / ClawHub 虽然
-            // 不需要 Authorization，但它们的 zipUrl 仍必须落库，否则
+            // 关键点：不按 `supportsDownloadAuth` 过滤。SkillHub / ClawHub / ModelScope
+            // 虽然公开下载可能不需要 Authorization，但它们的 zipUrl 仍必须落库，否则
             // `loadWebSkillById` 无法从 handle 反查下载入口，网络技能会直接
-            // 卡在"未找到下载凭据"。二者 buildDownloadAuthHeaders 都是纯同步
-            // 轻量实现（只带 UA），不会引入额外 IO。
+            // 卡在"未找到下载凭据"。三者 buildDownloadAuthHeaders 都是纯同步
+            // 轻量实现（最多带 UA / token），不会引入额外 IO。
             const byId = new Map(providers.map((p) => [p.id, p]));
             const neededProviders = new Map<string, SkillSearchProvider>();
             for (const item of aggregated.items) {
@@ -308,7 +327,7 @@ export class SkillHub {
                 neededProviders.set(provider.id, provider);
             }
 
-            // 步骤 2：并行计算 auth headers。provider 数量少（≤3），
+            // 步骤 2：并行计算 auth headers。provider 数量少（≤4），
             // `buildDownloadAuthHeaders()` 本身轻量（最多一次磁盘读取），
             // `Promise.allSettled` 一次性发起不会带来额外开销。
             // 语义：单源失败被跳过，不影响其它源；该源之后下载自然失败，
@@ -340,7 +359,7 @@ export class SkillHub {
             }
 
             // 步骤 3：**所有**命中的 zipUrl 都写入会话 map。headers 可能是
-            // 完整 Bearer（Meyo），也可能仅是 UA（SkillHub / ClawHub）。
+            // 完整 Bearer（Meyo / ModelScope），也可能仅是 UA（SkillHub / ClawHub）。
             // 下载组件从 `resolveDownloadAuth(handle)` 读到即为此处内容，
             // 缺失 Authorization 的源下载时自然不带 Bearer —— 这是预期行为。
             // 同时保存 name / description，供 `loadWebSkillById` 权限请求展示；

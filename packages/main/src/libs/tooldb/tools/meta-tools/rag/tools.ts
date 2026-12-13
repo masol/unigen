@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/rag/tools.ts
+import { stableConfig } from "$libs/store/stable.js";
 import { ToolDefinition } from "$libs/tooldb/type.js";
 import { ensureSearch } from "$libs/utils/requirement/helper.js";
 import Logger from "electron-log/main.js";
@@ -96,27 +97,34 @@ const queryAllKnowledgeOutputSchema = z.object({
     hint: z.string().optional(),
 });
 
-const searchSkillsInputSchema = z.object({
-    query: z
-        .string()
-        .min(1)
-        .describe(`Natural-language description of the capability or task scenario, e.g. "extract tables from PDF steps", "code review workflow". Do not pass a skill name.`),
-    limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(20)
-        .optional()
-        .describe(`Maximum number of skills to return. Default 8.`),
-    searchInternet: z
-        .boolean()
-        .optional()
-        .describe(
-            `Whether to also search the public internet skill catalog. Default false. ` +
-            `When true, results may include web skills whose id starts with "webskill:". ` +
-            `Load them with load_skill exactly like local skills.`,
-        ),
-});
+function buildSearchSkillsInputSchema() {
+    const isChina = stableConfig().get("isChina");
+
+    return z.object({
+        query: z
+            .string()
+            .min(1)
+            .describe(
+                `Description of the capability or task scenario, e.g. "extract tables from PDF steps", "code review workflow". Do not pass a skill name. Use concise keywords for the query.` +
+                (isChina ? " Prefer Chinese keywords for the query." : ""),
+            ),
+        limit: z
+            .number()
+            .int()
+            .min(1)
+            .max(20)
+            .optional()
+            .describe(`Maximum number of skills to return. Default 8.`),
+        searchInternet: z
+            .boolean()
+            .optional()
+            .describe(
+                `Whether to also search the public internet skill catalog. Default false. ` +
+                `When true, results may include web skills whose id starts with "webskill:". ` +
+                `Load them with load_skill exactly like local skills.`,
+            ),
+    });
+}
 
 const loadSkillInputSchema = z.object({
     id: z
@@ -183,7 +191,7 @@ const queryAllKnowledgeInputSchema = z.object({
         .describe("Maximum number of chunks to return. Default 8."),
 });
 
-type SearchSkillsInput = z.infer<typeof searchSkillsInputSchema>;
+type SearchSkillsInput = z.infer<ReturnType<typeof buildSearchSkillsInputSchema>>;
 type SearchSkillsOutput = z.infer<typeof skillSearchOutputSchema>;
 type SkillRefOutput = z.infer<typeof skillRefSchema>;
 type LoadSkillInput = z.infer<typeof loadSkillInputSchema>;
@@ -221,11 +229,14 @@ export const searchSkillsToolDef: ToolDefinition<
 > = {
     name: searchSkillsToolName,
     description:
-        'Search the skill index for a reusable capability. Use when you need a procedure, method, workflow, or best practice for a node, or when unsure whether an existing skill covers it. Do not use to find tools (use search_tools) or facts/preferences (use query_all_knowledge). Describe the capability or task scenario in natural language; do not guess skill names. Returns: id, name, description, ranked by relevance. On a hit, call load_skill with the id. Do not infer skill content from name. Set searchInternet: true to also search the public internet skill catalog; internet skill ids use the webskill: prefix and are loaded with the same load_skill interface. When searchInternet is true, internet results define the relevance order; if a local skill has the same name as an internet result, the local version is shown at that position instead (no duplicate), and remaining local skills are appended after internet results.',
-    inputSchema: searchSkillsInputSchema,
+        'Search the skill index for a reusable capability. Use when you need a procedure, method, workflow, or best practice for a node, or when unsure whether an existing skill covers it. Do not use to find tools (use search_tools) or facts/preferences (use query_all_knowledge). Describe the capability or task scenario using concise keywords; do not guess skill names. Returns: id, name, description, ranked by relevance. On a hit, call load_skill with the id. Do not infer skill content from name. Set searchInternet: true to also search the public internet skill catalog; internet skill ids use the webskill: prefix and are loaded with the same load_skill interface. When searchInternet is true, internet results define the relevance order; if a local skill has the same name as an internet result, the local version is shown at that position instead (no duplicate), and remaining local skills are appended after internet results.',
+    get inputSchema() {
+        return buildSearchSkillsInputSchema();
+    },
     outputSchema: skillSearchOutputSchema,
     execute: async ({ query, limit, searchInternet }) => {
         const finalLimit = limit ?? DEFAULT_LIMIT;
+        const searchInternetEnabled = searchInternet === true;
         const hints: string[] = [];
 
         await ensureSearch();
@@ -233,7 +244,7 @@ export const searchSkillsToolDef: ToolDefinition<
         let candidates: SkillSearchCandidate[] = [];
         try {
             candidates = (await searchSkillsAcross(query, finalLimit, {
-                webSearch: searchInternet === true,
+                webSearch: searchInternetEnabled,
             })) as SkillSearchCandidate[];
         } catch (error) {
             const message = errorMessage(error);
@@ -261,7 +272,7 @@ export const searchSkillsToolDef: ToolDefinition<
 
         if (skills.length === 0) {
             hints.push(NO_SKILL_HINT);
-            if (searchInternet !== true) {
+            if (!searchInternetEnabled) {
                 hints.push(
                     "If the capability may come from the public internet skill catalog, retry with searchInternet: true.",
                 );

@@ -70,6 +70,7 @@
     "memoize": "^11.0.0",
     "mime": "^4.1.2",
     "mitt": "^3.0.1",
+    "openid-client": "^6.9.1",
     "p-map": "^7.1.1",
     "p-timeout": "^8.1.0",
     "pingmeup": "^2.0.3",

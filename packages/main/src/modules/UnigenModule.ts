@@ -13,6 +13,7 @@ import {
 } from '$libs/searchsrv/index.js';
 import { configService } from '$libs/store/index.js';
 import { checkAndUpdateIsChina } from '$libs/store/ip.js';
+import { tokenStore } from '$libs/store/tokenstore.js';
 import { initGlobalToolDB } from '$libs/tooldb/bootstrap.js';
 import { globalToolDB } from '$libs/tooldb/index.js';
 import { syncToolsToSearchDB } from '$libs/tooldb/search-sync.js';
@@ -83,6 +84,7 @@ function collectSearchDegradationWarnings(): TaskWarning[] {
 class UnigenModule implements AppModule {
     async enable({ app }: ModuleContext): Promise<void> {
         const tooldbPromise = initGlobalToolDB();
+        const initTokenStore = tokenStore().init();
         await app.whenReady();
         report(STARTUP_TASK_ID, "app-ready", "应用就绪，正在加载基础组件...", 10);
 
@@ -140,6 +142,7 @@ class UnigenModule implements AppModule {
             // 全局命令池初始化：扫描 <userData|resources>/data/cmds。
             // 与检索同步并行；若扫描失败不影响整体启动（Cmd 内部已兜底单目录/单文件错误）。
             globalCmd.init(),
+            initTokenStore,
         ])
         report(
             STARTUP_TASK_ID,

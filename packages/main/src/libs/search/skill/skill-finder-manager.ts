@@ -22,9 +22,12 @@ export interface SkillFinderManagerOptions extends SkillFinderApiClientOptions {
     // ── 以下透传给 SkillHub，允许上层按需开关 / 覆盖 ──
     enableSkillHub?: boolean;
     enableClawHub?: boolean;
+    enableModelScope?: boolean;
     skillHubApiKey?: string;
     skillHubBaseUrl?: string;
     clawHubBaseUrl?: string;
+    modelScopeEndpoint?: string;
+    modelScopeApiKey?: string;
     disabledProviders?: string[];
     aggregateTimeoutMs?: number;
     perProviderTimeoutMs?: number;
@@ -40,14 +43,15 @@ export interface SkillFinderManagerOptions extends SkillFinderApiClientOptions {
  * 只做搜索，并为后续下载/安装组件暴露：
  * - `community[i].zipUrl`：下载地址（不含 token）；
  * - `community[i].downloadHandle`：会话级句柄；
- * - `community[i].source`：来源 provider id（`meyo` / `skillhub` / `clawhub`）；
+ * - `community[i].source`：来源 provider id（`meyo` / `skillhub` / `clawhub` / `modelscope`）；
+ * - `community[i].installCommand`：源提供的推荐安装命令（当前仅 ModelScope 提供）；
  * - `resolveDownloadAuth()`：根据 url / handle 取请求头；
  * - `clearSessionAuth()`：会话结束可选清理。
  *
  * 安装/卸载/解压/版本检查等能力全部由外部组件完成，本模块不提供。
  *
- * 多源变更：`SkillHub` 默认注册 Meyo + SkillHub + ClawHub；
- * 可通过 `disabledProviders` / `enableSkillHub` / `enableClawHub` 关闭。
+ * 多源变更：`SkillHub` 默认注册 Meyo + SkillHub + ClawHub + ModelScope；
+ * 可通过 `disabledProviders` / `enableSkillHub` / `enableClawHub` / `enableModelScope` 关闭。
  */
 export class SkillFinderManager {
     readonly api: SkillFinderApiClient;

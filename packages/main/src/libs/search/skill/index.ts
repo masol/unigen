@@ -5,7 +5,7 @@
  * 关键契约：
  * - `skillFinderManager` 是**进程级单例**（`Symbol.for` + `globalThis`，防止 tree-shake 多入口重复构造）。
  * - 单例内部**不持有**任何会话状态；所有 ctx 访问都发生在调用方法内部（现取现用）。
- * - **多源接入**：默认启用 Meyo + SkillHub（Tencent）+ ClawHub（OpenClaw）；
+ * - **多源接入**：默认启用 Meyo + SkillHub（Tencent）+ ClawHub（OpenClaw）+ ModelScope；
  *   聚合层负责排序/去重/截断；单源失败静默降级，只有全失败才返回 error。
  * - 搜索结果 `community[i]` 携带 `source` + `zipUrl` + `downloadHandle`；
  *   外部下载组件通过 `resolveDownloadAuth(zipUrlOrHandle)` 拿 auth headers。
@@ -78,6 +78,11 @@ export {
 export type { SkillFinderManagerOptions } from './skill-finder-manager.js';
 
 export { ClawHubSearchProvider } from './providers/clawhub-provider.js';
+export { ModelScopeSearchProvider } from './providers/modelscope-provider.js';
+export type {
+    ModelScopeDownloadUrlContext,
+    ModelScopeSearchProviderOptions
+} from './providers/modelscope-provider.js';
 export type { SkillSearchProvider as SkillSearchProviderInterface } from './providers/provider.js';
 export { SkillHubSearchProvider } from './providers/skillhub-provider.js';
 

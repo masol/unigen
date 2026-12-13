@@ -78,7 +78,7 @@ export interface AggregateSearchOutput {
  * - Meyo（DeepSkill Market）的 `/skills/search/deep` 是服务端深度语义搜索，
  *   官方 Python 脚本对同一接口设置 `timeout=60`（deep_skill_search.py），
  *   实测正常返回通常在 5~15s 之间浮动，20s 能容纳网络抖动与服务端负载波动；
- * - SkillHub / ClawHub 是普通关键字检索，正常 100~500ms 返回；
+ * - SkillHub / ClawHub / ModelScope 是普通关键字检索，正常 100~500ms 返回；
  *   20s 只是"上界"，`pTimeout` 不会为了等满 20s 而阻塞，会以实际 settle 时间为准；
  * - 统一预算避免了"按源分档"带来的配置复杂度，也避免了"没有实测数据支撑的
  *   经验值时"的调参陷阱（历史上 4s 一刀切让 Meyo 全量超时即为例证）。
@@ -373,6 +373,9 @@ function describeError(error: unknown): { type: string; message: string } {
  * 补充：本层同时负责生成 `downloadHandle`（`toHandle(\`${source}:${id}\`)`），
  * provider 侧无需、也**不应**关心句柄格式；这保证无论接入多少源，
  * 会话 auth map 的 handle 语义都是稳定的。
+ *
+ * `skillMdUrl` / `installCommand` 只做透传，不参与排序——它们描述的是
+ * 下载/安装回退路径，与"相关性"正交。
  */
 function dedupeAndRank(
     outcomes: readonly ProviderOutcome[],
@@ -418,6 +421,8 @@ function dedupeAndRank(
                     reason: hit.reason,
                     zipUrl: hit.zipUrl,
                     downloadHandle: toHandle(`${hit.source}:${hit.id}`),
+                    skillMdUrl: hit.skillMdUrl,
+                    installCommand: hit.installCommand,
                     homepage: hit.homepage,
                     version: hit.version,
                     ownerHandle: hit.ownerHandle,
