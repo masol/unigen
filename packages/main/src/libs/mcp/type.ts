@@ -7,9 +7,14 @@ import type { Tool } from "ai";
 //
 // 通过 re-export 集中暴露 shared 层的配置与运行时状态类型，
 // 让 `route.ts` 等下游从 `./type.js` 一次性拿全 —— 避免下游为了
-// 拿到 `McpServiceStats` 等类型而被迫同时 import 两个物理路径。
+// 拿到 `McpServiceStats` / `McpProcessPoolStats` 等类型而被迫同时
+// import 两个物理路径。
 
 export type {
+    McpProcessBroadcastPayload,
+    McpProcessCommandInfo,
+    McpProcessEventKind,
+    McpProcessPoolStats,
     McpServerConfig,
     McpServiceBroadcastPayload,
     McpServiceEventKind,
@@ -30,6 +35,11 @@ export interface McpToolCallOptions {
  * - 调用方必须在 finally 中 release()；
  * - tools 是原始 AI SDK Tool，调用期间连接不会被关闭；
  * - callTool 是带租约的便捷调用，不会重复 acquire。
+ *
+ * **注意**：这里的 "连接" 仅指 MCP 客户端连接；它所依赖的前置进程
+ * 由 `PrerequisitePool` 独立管理，通过 `Entry.prerequisiteLease`
+ * 与连接生命周期绑定 —— 租约 release 会触发前置进程池的引用计数
+ * 递减，但前置进程实际关闭由它自己的 idle 计时器决定。
  */
 export interface McpConnectionLease {
     readonly serverId: string;

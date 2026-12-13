@@ -216,3 +216,81 @@ export interface McpServiceBroadcastPayload {
     /** 事件发生时刻（epoch ms）。 */
     timestamp: number;
 }
+
+// ─────────────────────────────────────────────────────────────
+// 前置进程池运行时广播（主进程 → 渲染进程）
+// ─────────────────────────────────────────────────────────────
+//
+// 与 `mcp-service` 的关系：
+//   - `mcp-service` 描述「谁在用 MCP」（连接维度）；
+//   - `mcp-process` 描述「本机跑了几个前置进程」（进程维度）。
+//
+// 两者独立广播、结构对称；客户端可以并行订阅：
+//   - 只关心连接 → 监听 `mcp-service` + `mcpRoute.getServiceStats()`；
+//   - 关心实际进程 / PID → 监听 `mcp-process` + `mcpRoute.getProcessStats()`。
+//
+// 为什么不用事件中心统一推送：
+//   - 全量快照（非增量）保证客户端无论收到哪条都能完整重建 UI；
+//   - 分频广播允许两池各自按需调度，互不影响；
+//   - 失败隔离：一个 channel 的异常不影响另一个。
+
+/**
+ * 单个前置命令的运行快照。
+ */
+export interface McpProcessCommandInfo {
+    /** 完整的前置命令字符串（shell）。用作进程池的 key。 */
+    command: string;
+    /** 进程是否仍在运行（`!exited`）。 */
+    running: boolean;
+    /** 进程 PID；进程尚未成功启动 / 已退出时为 undefined。 */
+    pid?: number;
+    /**
+     * 当前被多少个 MCP 连接引用。
+     * - >0：正在被使用，不会被 idle 超时关闭；
+     * - =0：进入 idle 计时（若计时器已到期会被终止）。
+     */
+    refCount: number;
+}
+
+/**
+ * 前置进程池聚合统计。
+ */
+export interface McpProcessPoolStats {
+    /** 池中登记的命令数（含 idle 中、等待关闭的）。 */
+    totalCommands: number;
+    /** 实际存活的进程数。 */
+    runningProcesses: number;
+    /** 被至少一个连接引用的进程数（refCount > 0）。 */
+    referencedProcesses: number;
+    /** 每个命令的详细信息；遍历顺序为插入顺序。 */
+    commands: McpProcessCommandInfo[];
+}
+
+/**
+ * `mcp-process` 广播事件类型。
+ *
+ * - started：进程刚被 spawn，即将投入连接建立流程；
+ * - exited：进程已退出（含自然退出 / 崩溃 / idle 终止 / close()）。
+ *
+ * 客户端可以忽略 kind 直接使用 stats 全量刷新；kind 仅用于日志 / 精细提示。
+ */
+export type McpProcessEventKind = "started" | "exited";
+
+/**
+ * `mcp-process` 广播事件 payload。
+ *
+ * 字段语义与 `McpServiceBroadcastPayload` 对齐：
+ *   - 全量 stats：客户端收到后直接覆盖渲染；
+ *   - command / pid：用于「本次事件的主角」定位（可选精细提示）；
+ *   - timestamp：供去重 / 排序。
+ */
+export interface McpProcessBroadcastPayload {
+    kind: McpProcessEventKind;
+    /** 与本次 kind 相关的完整前置命令字符串。 */
+    command: string;
+    /** 与本次 kind 相关的进程 PID（started 时通常有）。 */
+    pid?: number;
+    stats: McpProcessPoolStats;
+    /** 事件发生时刻（epoch ms）。 */
+    timestamp: number;
+}

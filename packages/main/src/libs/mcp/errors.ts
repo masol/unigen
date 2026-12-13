@@ -42,3 +42,16 @@ export class McpLeaseReleasedError extends McpRouteError {
         super(`MCP 连接租约已释放: ${serverId}`);
     }
 }
+
+/**
+ * 前置进程池已关闭。
+ *
+ * 触发场景：
+ *   - 应用退出后仍尝试 `acquire`；
+ *   - 配置热更新时旧池被替换、新调用打到旧池（不应发生，防御性报错）。
+ */
+export class McpPrerequisitePoolClosedError extends McpRouteError {
+    constructor() {
+        super("MCP 前置进程池已关闭。");
+    }
+}

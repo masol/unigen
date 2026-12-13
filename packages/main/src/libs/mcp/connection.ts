@@ -22,6 +22,14 @@ import {
     McpToolNotExecutableError,
     McpToolNotFoundError,
 } from "./errors.js";
+import {
+    broadcastMcpService,
+    notifyMcpWarning,
+} from "./notify.js";
+import {
+    PrerequisitePool,
+    type PrerequisiteLease,
+} from "./prerequisite-pool.js";
 import { stableStringify } from "./stable.js";
 import type {
     McpConnectionLease,
@@ -55,14 +63,18 @@ interface Entry {
     closePromise?: Promise<void>;
     /** 引用归零后启动的 idle 计时器；再次 acquire 会清除。 */
     idleTimer?: ReturnType<typeof setTimeout>;
+    /** 池化路径下由 `PrerequisitePool.acquire` 取得的前置进程租约。 */
+    prerequisiteLease?: PrerequisiteLease;
 }
 
 /**
  * 连接池对外事件。
  *
- * 设计动机：把“运行时状态变化”与“连接实现细节”解耦。
- * 上层（route.ts）订阅事件，向 renderer 广播 `mcp-service`
- * 并在需要时通过 toast 提醒用户 —— 连接池本身不关心 project 上下文。
+ * 默认消费路径（两者都在 `notify.ts` 中实现）：
+ *   - `warning` → `notifyMcpWarning`（同步触发 toast + 日志）；
+ *   - 其它      → `broadcastMcpService`（`mcp-service` 全量快照）。
+ *
+ * 如需在测试或旁路场景中拦截，可注入 `onEvent` 覆盖默认行为。
  */
 export type McpConnectionPoolEventKind =
     | "connected"
@@ -90,14 +102,22 @@ export interface McpConnectionPoolOptions {
      */
     idleTimeoutMs?: number;
     /**
-     * 状态变化回调。
+     * 前置进程池。默认 `new PrerequisitePool()`（连接池自持、自关闭）。
+     * **推荐**：由 `McpRoute` 注入共享实例（便于路由暴露
+     * `getProcessStats()` 与统一 `close()`）。
+     */
+    prerequisitePool?: PrerequisitePool;
+    /**
+     * 状态变化回调，覆盖默认 `notify.ts` 的消费逻辑。
      *
      * 契约：
      *   - 由 pool 在状态变更点**同步**调用；回调本身的异步/异常不得
      *     影响 pool 的状态机，调用方须自行 catch / fire-and-forget；
      *   - 不保证按调用顺序串行（pool 内部的 SerializedQueue 会串行
      *     状态变更，但 onEvent 立即返回，不与状态变更同频）；
-     *   - 可能在最早期（init）或最末期（close）触发，订阅方须容忍。
+     *   - 可能在最早期（init）或最末期（close）触发，订阅方须容忍；
+     *   - **生产环境应留空**（默认走 `notify.ts`；测试场景注入假事件
+     *     接收器以避免真实广播 / toast）。
      */
     onEvent?: (event: McpConnectionPoolEvent) => void;
 }
@@ -110,6 +130,14 @@ export interface McpConnectionPoolOptions {
  *   - discoverTools / acquire / callTool 触发惰性连接；
  *   - 连接被引用期间（refCount > 0）不关闭；
  *   - 引用归零后启动 idle 计时器，超时关闭；再次 acquire 取消计时器并复用。
+ *
+ * 前置进程：
+ *   - 在 `#connectEntry` 中按 `transport.prerequisiteCommand` 向
+ *     `PrerequisitePool` acquire，并把租约挂在 Entry 上；
+ *   - `#closeEntry` 中先关 MCP 客户端、再释放租约；
+ *   - 池的 idle 关闭与连接池的 idle 关闭各自独立：
+ *     连接池 idle → 释放前置租约 → 进程池 idle 后再 close 进程；
+ *     多个 server 共享同一前置命令时，refCount 保证不会被过早关闭。
  *
  * 状态机：
  *   ready    ── retire ──▶ draining ── refCount==0 ──▶ closed
@@ -128,6 +156,8 @@ export class McpConnectionPool {
     readonly #close: typeof closeMcpClient;
     readonly #idleTimeoutMs: number;
     readonly #onEvent?: (event: McpConnectionPoolEvent) => void;
+    readonly #prerequisitePool: PrerequisitePool;
+    readonly #ownsPrerequisitePool: boolean;
     /** 相同 (serverId, message) 的 warning 去重。 */
     readonly #warningAt = new Map<string, number>();
     #closed = false;
@@ -139,17 +169,46 @@ export class McpConnectionPool {
         this.#idleTimeoutMs =
             opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
         this.#onEvent = opts.onEvent;
+        this.#ownsPrerequisitePool = !opts.prerequisitePool;
+        this.#prerequisitePool =
+            opts.prerequisitePool ?? new PrerequisitePool();
     }
 
     // ---------- 事件 ----------
 
+    /** 默认消费路径：`onEvent` 有值走覆盖，否则走 `notify.ts`。 */
     #emit(event: McpConnectionPoolEvent): void {
-        if (!this.#onEvent) return;
         try {
-            this.#onEvent(event);
+            if (this.#onEvent) {
+                this.#onEvent(event);
+                return;
+            }
+            this.#defaultNotify(event);
         } catch (e) {
-            Logger.warn(`[MCP] onEvent 回调异常:`, e);
+            Logger.warn(`[MCP] emit 异常:`, e);
         }
+    }
+
+    #defaultNotify(event: McpConnectionPoolEvent): void {
+        if (event.kind === "warning") {
+            void notifyMcpWarning(
+                event.serverId ?? "?",
+                event.message,
+            );
+            return;
+        }
+        const kind =
+            event.kind === "connected"
+                ? "connected"
+                : event.kind === "disconnected"
+                    ? "disconnected"
+                    : "config-changed";
+        broadcastMcpService({
+            kind,
+            ...(event.serverId ? { serverId: event.serverId } : {}),
+            stats: this.getStats(),
+            timestamp: Date.now(),
+        });
     }
 
     /**
@@ -161,7 +220,6 @@ export class McpConnectionPool {
      * 崩溃重启时的雪崩式 toast。
      */
     #emitWarning(serverId: string, message: string): void {
-        if (!this.#onEvent) return;
         const key = `${serverId}:${message.slice(0, 120)}`;
         const now = Date.now();
         const last = this.#warningAt.get(key);
@@ -280,8 +338,21 @@ export class McpConnectionPool {
         cfg: McpServerConfig,
         key: string,
     ): Promise<Entry> {
+        // 前置进程：仅 http/sse 且声明 prerequisiteCommand 时启用。
+        // 由 `PrerequisitePool` 池化；本层只持有租约，不负责 spawn / terminate。
+        const prereqCmd = extractPrerequisiteCommand(cfg);
+        let prerequisiteLease: PrerequisiteLease | undefined;
+
         try {
-            const { client, tools } = await this.#connect(cfg);
+            if (prereqCmd) {
+                prerequisiteLease =
+                    await this.#prerequisitePool.acquire(prereqCmd);
+            }
+
+            const { client, tools } = await this.#connect(
+                cfg,
+                prerequisiteLease?.process,
+            );
             const descriptors: McpToolDescriptor[] = Object.entries(tools).map(
                 ([name, raw]) => ({
                     serverId: cfg.id,
@@ -305,8 +376,10 @@ export class McpConnectionPool {
                 descriptors,
                 refCount: 0,
                 state: "ready",
+                prerequisiteLease,
             };
         } catch (e) {
+            prerequisiteLease?.release();
             const name = cfg.name?.trim() || cfg.id;
             const detail =
                 e instanceof Error ? e.message : String(e ?? "未知错误");
@@ -453,7 +526,14 @@ export class McpConnectionPool {
             return;
         }
         entry.state = "closed";
-        entry.closePromise = this.#close(entry.serverId, entry.client);
+        entry.closePromise = (async () => {
+            try {
+                await this.#close(entry.serverId, entry.client);
+            } finally {
+                // 先关 MCP 客户端再释放前置租约，避免"进程没了但客户端还在等"。
+                entry.prerequisiteLease?.release();
+            }
+        })();
         await entry.closePromise;
         this.#emit({ kind: "disconnected", serverId: entry.serverId });
     }
@@ -526,7 +606,11 @@ export class McpConnectionPool {
      * 长连接发生时也尽快返回。允许瞬时不一致（正连接中的 entry
      * 会短暂显示 connected=false，下一秒 connected 事件后即可纠正）。
      *
-     * 供 `route.ts` 组装 `mcp-service` 广播 payload。
+     * **前置进程统计**：
+     *   - `localProcessCount` 仍是「占用本机进程的**已连接** server 数」
+     *     （向后兼容）；
+     *   - 精确的「进程数 / PID / 引用计数」由 `PrerequisitePool.getStats()`
+     *     提供，路由通过 `getProcessStats()` 暴露。
      */
     getStats(): McpServiceStats {
         const servers: McpServiceInfo[] = [];
@@ -579,10 +663,34 @@ export class McpConnectionPool {
             this.#entries.clear();
             this.#configs.clear();
 
-            // #closeEntry 内会清理 idleTimer；#retireEntry 也走 #closeEntry。
+            // #closeEntry 内会清理 idleTimer 并释放 prerequisiteLease；
+            // #retireEntry 也走 #closeEntry。
             await pMap(entries, (entry) => this.#retireEntry(entry), {
                 concurrency: CLOSE_CONCURRENCY,
             });
+
+            // 自持的前置进程池由本池负责关闭；外部注入的由调用方负责。
+            if (this.#ownsPrerequisitePool) {
+                await this.#prerequisitePool.close();
+            }
         });
     }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 内部工具
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 从 server 配置中提取前置命令（仅 http/sse 运输支持）。
+ *
+ * 单独抽出，便于测试与两侧（connectEntry / prerequisites）使用一致。
+ */
+function extractPrerequisiteCommand(
+    cfg: McpServerConfig,
+): string | undefined {
+    const t = cfg.transport;
+    if (t.type !== "http" && t.type !== "sse") return undefined;
+    const cmd = t.prerequisiteCommand?.trim();
+    return cmd && cmd.length > 0 ? cmd : undefined;
 }
