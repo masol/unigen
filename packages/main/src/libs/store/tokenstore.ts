@@ -5,20 +5,24 @@
 // - 对外职责收敛为同步内存 Map：`get(key)` 同步返回明文字符串。
 // - 对外接口：
 //   1. `init()`：异步从持久化恢复内存数据。
-//   2. `get(key)`：同步读取明文 value。key 为 set/syncSet 返回的存储 key。
+//   2. `get(key)`：同步读取明文 value。key 为 set/syncSet/setAtKey 返回的存储 key。
 //   3. `set(newToken, oldTokenKey?)`：异步加密并持久化，返回存储 key；不抛异常。
 //   4. `syncSet(newToken, oldTokenKey?)`：同步加密并持久化，返回存储 key；不抛异常。
+//   5. `setAtKey(rawKey, token)`：使用**确定性 key**覆盖式保存，返回存储 key。
+//   6. `deleteAtKey(rawKey)`：删除指定 key（内存 + 持久化），幂等。
 // - key/value 的业务规则由外部维护，本模块不关心 kind/entry/field 等语义。
 //
 // 存储 key 语义：
-// - 存储 key 格式为 `key:v1:<uuid>`。
+// - 存储 key 格式为 `key:v1:<suffix>`。
+// - `set/syncSet` 的 `<suffix>` 是 uuid；`setAtKey` 的 `<suffix>` 是调用方
+//   提供的业务 key（如 `mcp:catalog:<id>`）。
 // - `set/syncSet` 会返回该 key，调用方保存 key，后续通过 `get(key)` 读取明文 token。
-// - 如果传入的 newToken 本身已经是 `key:v1:` 前缀，视为调用方传回了已有存储 key：
+// - 如果传入的 newToken 本身就是 `key:v1:` 前缀，视为调用方传回了已有存储 key：
 //   直接返回该 key，不写入内存、不落盘。
-// - 否则优先复用有效 oldTokenKey；旧 key 无效时新建 key。
+// - `set/syncSet` 优先复用有效 oldTokenKey；旧 key 无效时新建 key。
 //
 // 持久化格式：
-// - key：`key:v1:<uuid>`，仅作为存储标识，不是密文。
+// - key：`key:v1:<suffix>`，仅作为存储标识，不是密文。
 // - value：`enc:v1:<base64>`：safeStorage 加密后的密文。
 // - value：`plain:v1:<原值>`：无法使用 OS 级加密时的明文降级格式。
 // - value 无前缀：兼容旧版本直接保存的裸 base64 密文。
@@ -26,7 +30,8 @@
 // 安全边界：
 // - 仅主进程使用。
 // - Linux 回退到 `basic_text` 后端时，按需求降级为明文持久化，并 Logger.warn 一次。
-// - `set()` / `syncSet()` 不抛异常；加密失败或落盘失败时，至少保证当前进程内内存值已更新。
+// - `set()` / `syncSet()` / `setAtKey()` 不抛异常；加密失败或落盘失败时，
+//   至少保证当前进程内内存值已更新。
 
 import { safeStorage } from 'electron';
 import Logger from 'electron-log/main.js';
@@ -41,7 +46,7 @@ const KEY_PREFIX = 'key:v1:' as const;
 class EncTokenStore {
     /**
      * 底层持久化仍是扁平 `Record<string, string>`。
-     * key 为 `key:v1:<uuid>` 或旧版无前缀业务 key。
+     * key 为 `key:v1:<suffix>` 或旧版无前缀业务 key。
      * value 为带前缀的密文或明文降级值。
      */
     private store: Store<Record<string, string>>;
@@ -94,7 +99,7 @@ class EncTokenStore {
         });
     }
 
-    /** 同步读取明文 value。key 为 set/syncSet 返回的存储 key。 */
+    /** 同步读取明文 value。key 为 set/syncSet/setAtKey 返回的存储 key。 */
     get(key: string): string | undefined {
         return this.memory.get(key);
     }
@@ -175,6 +180,69 @@ class EncTokenStore {
         }
 
         return key;
+    }
+
+    /**
+     * 使用**确定性 key** 覆盖式保存 token。
+     *
+     * 与 set/syncSet 的差异：
+     * - set/syncSet 每次调用可能返回新 key（首次）或复用 oldTokenKey；
+     *   —— 语义上"每次调用创建一个逻辑 token 条目"。
+     * - setAtKey 总是覆盖指定 key，不做任何推断；适合
+     *   "按业务 id 派生 storage key" 的场景（如 MCP catalog 按 `id` 派生
+     *   `mcp:catalog:<id>`），既保证幂等，也避免内存 Map 无限增长。
+     *
+     * 参数：
+     * - `rawKey`：无需带 `key:v1:` 前缀（内部补全）；若已带则原样使用。
+     * - `token`：明文 value。
+     *
+     * 返回：完整存储 key（可被 `get` / `deleteAtKey` 使用）。
+     * 不抛异常；加密 / 落盘失败仅 warn，内存值已更新。
+     */
+    setAtKey(rawKey: string, token: string): string {
+        if (!rawKey) {
+            Logger.warn('[EncTokenStore] setAtKey 收到空 key，已忽略。');
+            return rawKey;
+        }
+        const key = rawKey.startsWith(KEY_PREFIX) ? rawKey : KEY_PREFIX + rawKey;
+
+        this.memory.set(key, token);
+
+        try {
+            const encoded = this.encodeForStorageSync(token);
+            this.store.set(key, encoded);
+        } catch (err) {
+            Logger.warn(
+                `[EncTokenStore] Failed to persist "${key}" via setAtKey; value remains only in memory.`,
+                err
+            );
+        }
+
+        return key;
+    }
+
+    /**
+     * 删除指定 key（内存 + 持久化）。
+     *
+     * 幂等：key 不存在时静默成功。
+     * 用于"撤销 / 重置凭证"的冷路径。
+     *
+     * 参数：`rawKey` 语义与 `setAtKey` 一致（前缀可省略）。
+     */
+    deleteAtKey(rawKey: string): void {
+        if (!rawKey) return;
+        const key = rawKey.startsWith(KEY_PREFIX) ? rawKey : KEY_PREFIX + rawKey;
+
+        this.memory.delete(key);
+
+        try {
+            this.store.delete(key);
+        } catch (err) {
+            Logger.warn(
+                `[EncTokenStore] Failed to delete "${key}" from persistent store.`,
+                err
+            );
+        }
     }
 
     // ── 串行队列 ────────────────────────────────────────────

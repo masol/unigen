@@ -21,6 +21,7 @@
   import { windowStore } from "$lib/store/window.svelte";
   import { eventToCombo } from "$lib/utils/commands/keycode";
   import { highlightThemeCss } from "$lib/utils/highlight";
+  import { mcpCatalog } from "$lib/utils/mcp-catalog";
   import { ModeWatcher } from "mode-watcher";
   import pTimeout from "p-timeout";
   import { onDestroy, onMount } from "svelte";
@@ -100,6 +101,7 @@
       // 初始化事件机制。唯一返回 windowsId 的机会。
       const wid = await setupEvt();
       windowStore.init(wid);
+      const mcataInit = mcpCatalog.load();
 
       // 订阅 task:update 并补拉历史快照（弥补主进程早期广播在
       // renderer 订阅前已丢失的竞态，详见 taskProgressStore.init）。
@@ -125,6 +127,7 @@
         i18nStore.init(),
         setupEvtHanle(),
         recentProjectsStore.load(),
+        mcataInit,
       ]);
       await projectStore.init();
 

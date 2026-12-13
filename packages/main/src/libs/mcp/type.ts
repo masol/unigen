@@ -42,7 +42,7 @@ export interface McpToolDescriptor {
      * 产生该 descriptor 时对应 MCP server 配置的稳定指纹。
      *
      * 由 `stableStringify(cfg)` 生成，用于 tooldb 持久化后，
-     * 启动期跨重启判断“停机期间配置是否变化”。
+     * 启动期跨重启判断"停机期间配置是否变化"。
      */
     configFingerprint?: string;
     tool: Tool;
@@ -65,4 +65,52 @@ export interface SetServersResult {
     changed: string[];
     removed: string[];
     unchanged: string[];
+}
+
+// ─────────────────────────────────────────────────────────────
+// ensure 相关（自动配置）
+// ─────────────────────────────────────────────────────────────
+
+/** `McpRoute.ensureTool` / `ensureServer` 的调用选项。 */
+export interface McpEnsureOptions {
+    /**
+     * 触发原因；仅用于日志 / 诊断，不参与行为决策。
+     * 约定值："pac.loadExternalTools" / "pac.loadExtraToolIds" /
+     *         "pac.materializeTools"。
+     */
+    reason?: string;
+    /** 调用方信号（当前不实际透传安装流程；保留作为未来扩展字段）。 */
+    signal?: AbortSignal;
+}
+
+/**
+ * `McpRoute.ensureTool` 的返回类型（**结构兼容** tooldb.ToolMeta）。
+ *
+ * 之所以不直接引用 tooldb 的 ToolMeta 类型：
+ *   - 避免 mcp 静态依赖 tooldb，切断层间循环；
+ *   - 字段与 tooldb 的 MCP 工具约定对齐（`source === "mcp"` / `serverId` /
+ *     `tool`），由 local/ensure.ts 静态断言为 ToolMeta 使用。
+ *
+ * 契约稳定性：
+ *   - `tool` 是走连接池的稳定包装器，可跨 idle 超时使用；
+ *   - 该对象本身可缓存（不包含连接），但 `tool` 的第一次 `execute` 会触发
+ *     一次 lazy connect。
+ */
+export interface McpToolBinding {
+    /** `mcp::<serverId>::<toolName>`；与 tooldb 中 MCP 工具 id 一致。 */
+    id: string;
+    /** MCP server 暴露的原始工具名。 */
+    name: string;
+    /** LLM 侧使用的稳定名（用于 toolSet 注册 / 日志）。 */
+    llmName: string;
+    /** 工具描述；来自 server 上报，可能是空串。 */
+    description: string;
+    /** 固定为 "mcp"；用于 toolmeta.source 过滤。 */
+    source: "mcp";
+    /** 来源 serverId。 */
+    serverId: string;
+    /** 产生 descriptor 时的配置指纹（可透传给 tooldb 持久化）。 */
+    configFingerprint?: string;
+    /** 走连接池的稳定包装器。 */
+    tool: Tool;
 }

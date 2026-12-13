@@ -20,6 +20,7 @@ import {
 } from '$libs/loader/mcp/config-io.js';
 import { installSkill as installSkillFromSource } from "$libs/loader/skill/install.js";
 import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/uninstall.js";
+import { mcpRoute } from '$libs/mcp/route.js';
 import type { ProjectContainer } from '$libs/project/project.js';
 import type { IProjectContext } from '$libs/project/type.js';
 import {
@@ -85,6 +86,16 @@ import Logger from "electron-log/main.js";
 import { basename } from "node:path";
 import { z } from "zod";
 import type { RpcContext } from '../type.js';
+
+const mcpCatalogItemSchema = z.object({
+    id: z.string(),
+    name: z.string(),
+    description: z.string().optional(),
+});
+
+const mcpCatalogOutputSchema = z.object({
+    items: z.array(mcpCatalogItemSchema),
+});
 
 function parseMetadata(raw: unknown): Record<string, unknown> {
     if (typeof raw === "string" && raw) {
@@ -303,6 +314,27 @@ const loadBuildin = os
         );
 
         return { tools };
+    });
+
+/**
+ * 列出内建 MCP 目录。
+ *
+ * 仅暴露 UI 选择器需要的字段（id/name/description），不携带 transport、
+ * 安装信息或凭证需求；这些属于主进程内部职责，渲染进程无需感知。
+ */
+const listMcpCatalog = os
+    .input(z.void())
+    .output(mcpCatalogOutputSchema)
+    .handler(async () => {
+        const items = mcpRoute.listCatalog().map((entry) => ({
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+        }));
+
+        Logger.debug(`[Agent] MCP 目录加载完成: ${items.length} 个`);
+
+        return { items };
     });
 
 const searchSkills = os
@@ -908,6 +940,7 @@ const updateCmd = os
 export default {
     searchTools,
     loadBuildin,
+    listMcpCatalog,
     searchKnowledgeBases,
     listKnowledgeBases,
     upsertKnowledgeBase,

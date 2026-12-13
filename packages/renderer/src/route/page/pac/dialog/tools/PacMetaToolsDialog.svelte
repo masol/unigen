@@ -4,6 +4,7 @@
   import { configStore } from "$lib/store/config.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { pacStore } from "$lib/store/ui/pac.svelte";
+  import { mcpCatalog, type McpCatalogItem } from "$lib/utils/mcp-catalog";
   import type { PacFrontMatter, PacToolConfig } from "@app/main/types";
   import { onMount } from "svelte";
   import {
@@ -101,40 +102,77 @@
   };
 
   let activeTab = $state<TabId>("agents");
+  let catalogItems = $state<McpCatalogItem[]>([]);
+
+  function joinDescription(parts: Array<string | undefined>): string {
+    return parts
+      .filter((part): part is string => Boolean(part?.trim()))
+      .join(" · ");
+  }
 
   /**
    * MCP 服务器全量列表。
    *
-   * 数据来源：用户配置（`configStore.mcpServers`），非运行时在线状态。
-   * 仅展示启用项（`enabled !== false`）。选择后以 `mcp:<serverId>:*` 参与
-   * 状态管理，写入文件即 `{ type: "builtin", id: "mcp:<serverId>:*" }`。
+   * 这里是“库”的语义，不是“当前可用项”的语义：
+   *   - 已配置但禁用的 MCP 仍然展示，使用时由 ensureServer 自动启用；
+   *   - catalog 中存在但尚未配置的 MCP 也展示，使用时自动配置；
+   *   - 选中后以 `mcp:<serverId>:*` 参与状态管理，写入文件即
+   *     `{ type: "builtin", id: "mcp:<serverId>:*" }`。
    */
   let mcpServerItems = $derived.by<PickerItem[]>(() => {
-    const out: PickerItem[] = [];
     // eslint-disable-next-line svelte/prefer-svelte-reactivity
-    const seen = new Set<string>();
+    const byId = new Map<string, PickerItem>();
 
     for (const server of configStore.mcpServers) {
-      if (!server || server.enabled === false) continue;
-      const serverId = server.id.trim();
+      if (!server) continue;
+
+      const serverId = server.id?.trim();
       if (!serverId) continue;
 
       const id = `mcp:${serverId}:*`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-
-      const name = server.name?.trim() || serverId;
+      const enabled = server.enabled !== false;
       const transport = server.transport;
-      const description =
+      const transportText =
         transport.type === "stdio"
-          ? `stdio · ${transport.command}`
-          : `${transport.type.toUpperCase()} · ${transport.url}`;
+          ? transport.command
+            ? `stdio · ${transport.command}`
+            : "stdio"
+          : transport.url
+            ? `${transport.type.toUpperCase()} · ${transport.url}`
+            : transport.type.toUpperCase();
 
-      out.push({ id, name, description });
+      byId.set(id, {
+        id,
+        name: server.name?.trim() || serverId,
+        description: joinDescription([
+          "MCP 全量工具",
+          enabled ? undefined : "已禁用（使用时将自动启用）",
+          transportText,
+        ]),
+      });
     }
 
-    out.sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id));
-    return out;
+    for (const entry of catalogItems) {
+      const serverId = entry.id.trim();
+      if (!serverId) continue;
+
+      const id = `mcp:${serverId}:*`;
+      if (byId.has(id)) continue;
+
+      byId.set(id, {
+        id,
+        name: entry.name?.trim() || serverId,
+        description: joinDescription([
+          "MCP 全量工具",
+          entry.description,
+          "预置服务（使用时自动配置）",
+        ]),
+      });
+    }
+
+    return Array.from(byId.values()).sort((a, b) =>
+      (a.name ?? a.id).localeCompare(b.name ?? b.id),
+    );
   });
 
   let builtinTools = $derived.by<PickerItem[]>(() => {
@@ -303,9 +341,24 @@
   }
 
   onMount(() => {
+    let disposed = false;
+
     ensureLoaded(activeTab);
+
+    void mcpCatalog
+      .load()
+      .then((catalog) => {
+        if (disposed) return;
+        catalogItems = [...catalog];
+      })
+      .catch((err) => {
+        if (disposed) return;
+        console.warn("[PacMetaToolsDialog] 加载 MCP 目录失败", err);
+      });
+
     window.addEventListener("keydown", handleKeydown);
     return () => {
+      disposed = true;
       for (const source of Object.values(sourceByTab)) source.dispose();
       window.removeEventListener("keydown", handleKeydown);
     };

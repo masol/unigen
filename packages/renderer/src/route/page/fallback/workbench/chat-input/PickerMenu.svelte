@@ -6,6 +6,7 @@
   import { configStore } from "$lib/store/config.svelte";
   import type { SelectedItem } from "$lib/store/local/msg.svelte";
   import { safeApi } from "$lib/utils/api";
+  import { mcpCatalog, type McpCatalogItem } from "$lib/utils/mcp-catalog";
   import autoAnimate from "@formkit/auto-animate";
   import { IconChevronRight } from "@tabler/icons-svelte";
   import { onMount } from "svelte";
@@ -77,12 +78,14 @@
 
   let container = $state<HTMLDivElement>();
   let listEl = $state<HTMLDivElement>();
+  let catalogItems = $state<McpCatalogItem[]>([]);
 
   // 非响应式控制器：避免无谓的 $state 依赖
   let searchTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   let searchSeq = 0;
 
   let selectedSet = $derived(new Set(selectedItems.map((it) => it.id)));
+  let selectedDisplayItems = $derived(selectedItems.map(displaySelectedItem));
   let totalCount = $derived(selectedItems.length);
 
   let builtinIdSet = $derived(new Set(builtinItems.map((it) => it.id)));
@@ -91,6 +94,28 @@
   let placeholder = $derived(
     searchPlaceholder ?? (kind === "tools" ? "筛选工具…" : "筛选技能…"),
   );
+
+  function isMcpAllId(id: string): boolean {
+    return id.startsWith("mcp:") && id.endsWith(":*") && id.length > 6;
+  }
+
+  function joinDescription(parts: Array<string | undefined>): string {
+    return parts
+      .filter((part): part is string => Boolean(part?.trim()))
+      .join(" · ");
+  }
+
+  function displaySelectedItem(item: SelectedItem): SelectedItem {
+    if (!isMcpAllId(item.id)) return item;
+
+    const name = item.name?.trim() || item.id;
+    if (name.startsWith("MCP:")) return item;
+
+    return {
+      ...item,
+      name: `MCP: ${name}`,
+    };
+  }
 
   function itemMatchesQuery(item: PickerItem, q: string): boolean {
     if (!q) return true;
@@ -115,18 +140,67 @@
   });
 
   /**
-   * 全部已配置 MCP 服务。
-   * 选中后写入 `mcp:<serverId>:*`，表示注入该 MCP 服务提供的全部工具。
+   * 全部 MCP 服务。
+   *
+   * 这里是“库”的语义，不是“当前可用项”的语义：
+   *   - 已配置但禁用的 MCP 仍然展示，使用时由 ensureServer 自动启用；
+   *   - catalog 中存在但尚未配置的 MCP 也展示，使用时自动配置；
+   *   - 选中后写入 `mcp:<serverId>:*`，表示注入该 MCP 服务提供的全部工具。
    */
   let mcpItems = $derived.by<PickerItem[]>(() => {
     if (kind !== "tools") return [];
-    return configStore.mcpServers
-      .filter((server) => server.enabled !== false)
-      .map((server) => ({
-        id: `mcp:${server.id}:*`,
-        name: server.name?.trim() || server.id,
-        description: "MCP 服务 · 注入该服务的全部工具",
-      }));
+
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const byId = new Map<string, PickerItem>();
+
+    for (const server of configStore.mcpServers) {
+      const serverId = server.id?.trim();
+      if (!serverId) continue;
+
+      const enabled = server.enabled !== false;
+      const transport = server.transport;
+      const transportText =
+        transport.type === "stdio"
+          ? transport.command
+            ? `stdio · ${transport.command}`
+            : "stdio"
+          : transport.url
+            ? `${transport.type.toUpperCase()} · ${transport.url}`
+            : transport.type.toUpperCase();
+
+      const id = `mcp:${serverId}:*`;
+      byId.set(id, {
+        id,
+        name: server.name?.trim() || serverId,
+        description: joinDescription([
+          "MCP 全量工具",
+          enabled ? undefined : "已禁用（使用时将自动启用）",
+          transportText,
+        ]),
+      });
+    }
+
+    for (const entry of catalogItems) {
+      const serverId = entry.id.trim();
+      if (!serverId) continue;
+
+      const id = `mcp:${serverId}:*`;
+      if (byId.has(id)) continue;
+
+      byId.set(id, {
+        id,
+        name: entry.name?.trim() || serverId,
+        description: joinDescription([
+          "MCP 全量工具",
+          entry.description,
+          "预置服务（使用时自动配置）",
+        ]),
+      });
+    }
+
+    return Array.from(byId.values()).sort((a, b) =>
+      (a.name ?? a.id).localeCompare(b.name ?? b.id),
+    );
   });
 
   let mcpIdSet = $derived(new Set(mcpItems.map((it) => it.id)));
@@ -281,8 +355,23 @@
   }
 
   onMount(() => {
+    let disposed = false;
+
     void runSearch("", 0);
+
+    void mcpCatalog
+      .load()
+      .then((catalog) => {
+        if (disposed) return;
+        catalogItems = [...catalog];
+      })
+      .catch((err) => {
+        if (disposed) return;
+        console.warn("[PickerMenu] 加载 MCP 目录失败", err);
+      });
+
     return () => {
+      disposed = true;
       if (searchTimer) clearTimeout(searchTimer);
     };
   });
@@ -436,7 +525,7 @@
         {#if selectedOpen}
           <div transition:slide={{ duration: 200 }} class="overflow-hidden">
             <div class="mb-1 flex flex-col gap-0.5" use:autoAnimate>
-              {#each selectedItems as it (it.id)}
+              {#each selectedDisplayItems as it (it.id)}
                 <PickerItemRow item={it} selected onToggle={() => toggle(it)} />
               {/each}
             </div>

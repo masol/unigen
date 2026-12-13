@@ -15,11 +15,13 @@
 //
 //   本模块提供一层 ensure-first 的兜底：
 //     1. 先查既有检索路径（tooldb / GlobalSearchDB）；
-//     2. 未命中且 identifier 明确是 MCP 形态（`mcp::<sid>::<name>` 或
-//        `mcp:<name>` 单工具简写）时，才尝试 MCP ensure；
+//     2. 未命中且 identifier 明确是 MCP 形态时，才尝试 MCP ensure：
+//          - 单工具：`mcpRoute.ensureTool(identifier)` 直接走安装/启用闭环；
+//          - 批量：`ensureServer(serverId)` 先通过 `ensureTool("mcp:<sid>:*")`
+//                  触发安装/启用，再 `discoverTools` + `replaceMcpServerTools`。
 //     3. `ensure` 由 mcp 侧负责：
-//        - 定位 / 安装 / 启用 server；
-//        - 申请权限（如有）；
+//        - 定位 / 安装 / 启用 server（走 catalog）；
+//        - 申请权限（config / code 依场景）；
 //        - 建立连接、discover tools；
 //        - 返回**可直接消费的 ToolMeta**（meta.tool 必须是可重连包装器）。
 //        local 侧直接使用返回值，**不回查 searchsrv**（刚安装/启用的工具
@@ -28,7 +30,26 @@
 // 只有 MCP 形态才 ensure：
 //   - 纯 builtin（`builtin::xxx`）、纯 llmName、纯 name 不触发 ensure；
 //   - 批量语法（`mcp:<sid>:*`、`mcpq:<sid>:<re>`、`mcp:*:*`、`mcpq:*:<re>`）
-//     由 `parseMcpBulkPattern` 在 loader 侧先行拦截，走 `resolveMcpServerToolRows`。
+//     由 `parseMcpBulkPattern` 在 loader 侧先行拦截，走
+//     `resolveMcpServerToolRows` → `ensureServer`。
+//
+// ── identifier 格式对照（重要）─────────────────────────────────
+//
+//   **标准格式（推荐）**：`mcp:<serverId>:<name>`
+//     - 三个冒号分段；与批量语法 `mcp:<serverId>:*` 同构，作者心智负担最低；
+//     - 日常书写首选。
+//
+//   **全量/完整格式**：`mcp::<serverId>::<name>`
+//     - 用 `::` 明确分隔 serverId 与 name（兼容旧格式）；
+//     - 仅当 serverId 或 name 可能含 `:` 时使用（`:` 的单冒号分隔在此
+//       场景下会有歧义）；其余场景不必使用。
+//
+//   **简洁形态**：`mcp:<name>`
+//     - 仅当 name 全局唯一时可用；本层不做歧义消解，交给 mcp 侧；
+//     - 反推 serverId 不可靠，因此 `ensureServer` 不会被它触发。
+//
+//   代码对以上三种形态**均支持**；选择哪种由作者按“日常=标准 / 边界=全量”
+//   的直觉决定即可。
 //
 // 未来接入保持稳定：
 //   - 本文件对外只暴露三个解析入口（`resolveToolMetas` / `resolveToolMeta` /
@@ -78,60 +99,88 @@ export interface ResolveOptions {
 /**
  * 判断 identifier 是否为 **单工具 MCP 形态**。
  *
- *   `mcp::<sid>::<name>` → true（全名，推荐）
- *   `mcp:<name>`         → true（简写；<name> 即 MCP 原始函数名）
+ * 全路径标准 / 完整两种写法均支持：
  *
- * 以下返回 false：
- *   `builtin::xxx`       （纯 builtin）
- *   `web_search`         （未前缀的 llmName / 原始 name —— 形态不明，不 ensure）
- *   `mcp:<sid>:*`        （批量语法，已被 parseMcpBulkPattern 拦截）
- *   `mcpq:<sid>:<re>`    （批量语法，被拦截）
- *   `mcp::<sid>`         （缺工具名，畸形）
- *   `mcp:<sid>:<name>`   （段数 3 但不是 `*` —— 畸形，不 ensure）
+ *   **标准（推荐）**  `mcp:<sid>:<name>`
+ *     - 三冒号分段，与 `mcp:<sid>:*` 批量语法同构；日常首选。
+ *   **全量（兼容）**  `mcp::<sid>::<name>`
+ *     - 用 `::` 明确分隔 serverId 与 name；仅当 sid / name 可能含 `:`
+ *       时使用（罕见）；
+ *   **简洁形态**      `mcp:<name>`
+ *     - name 全局唯一时可用；无法反推 sid。
+ *
+ * 返回 false 的常见情形：
+ *   - `builtin::xxx`        （纯 builtin）
+ *   - `web_search`          （未前缀 llmName / 原始 name —— 形态不明，不 ensure）
+ *   - `mcp:<sid>:*`         （批量语法，已被 parseMcpBulkPattern 拦截）
+ *   - `mcpq:<sid>:<re>`     （批量语法）
+ *   - `mcp::<sid>` / `mcp:<sid>:` （缺工具名，畸形）
  */
 function isMcpIdentifier(identifier: string): boolean {
     const trimmed = identifier.trim();
     if (!trimmed) return false;
 
-    // 全名：mcp::<sid>::<name>
+    // 全量：mcp::<sid>::<name>
     if (/^mcp::[^:]+::.+$/.test(trimmed)) return true;
 
-    // 简写：mcp:<name>（<name> 不允许包含冒号，避免与批量语法混淆）
+    // 标准：mcp:<sid>:<name>（name 不含冒号且不是 * —— 后者是批量语法）
+    if (/^mcp:[^:]+:[^:*]+$/.test(trimmed)) return true;
+
+    // 简洁：mcp:<name>（name 不允许包含冒号，避免与批量语法混淆）
     if (/^mcp:[^:]+$/.test(trimmed)) return true;
 
     return false;
 }
 
 /**
- * 从全名 `mcp::<sid>::<name>` 提取 serverId；其它形态返回 null。
+ * 从 identifier 提取 serverId；无法提取返回 null。
+ *
+ * 支持：
+ *   `mcp::<sid>::<name>` → sid（全量格式）
+ *   `mcp:<sid>:<name>`   → sid（标准格式）
+ *
+ * 无法提取：
+ *   `mcp:<name>`         → null（简洁形态，无法反推 sid；由 mcp.ensureTool
+ *                          自身解析，或返回 null）
  *
  * 用途：mcp 尚未提供 `ensureTool` 时，作为 server 级兜底的反推依据。
- * 简写 `mcp:<name>` 无法反推 serverId，此函数返回 null（由 mcp 未来的
- * ensureTool 解析；当前阶段无兜底）。
  */
 function extractServerId(identifier: string): string | null {
-    const m = /^mcp::([^:]+)::.+$/.exec(identifier.trim());
-    if (!m) return null;
-    const sid = m[1]?.trim();
-    return sid && sid.length > 0 ? sid : null;
+    const trimmed = identifier.trim();
+
+    // 全量：mcp::<sid>::<name>
+    const full = /^mcp::([^:]+)::.+$/.exec(trimmed);
+    if (full) {
+        const sid = full[1]?.trim();
+        return sid && sid.length > 0 ? sid : null;
+    }
+
+    // 标准：mcp:<sid>:<name>（name 不是 *）
+    const threePart = /^mcp:([^:]+):[^:*]+$/.exec(trimmed);
+    if (threePart) {
+        const sid = threePart[1]?.trim();
+        return sid && sid.length > 0 ? sid : null;
+    }
+
+    return null;
 }
 
 /* ============================================================================
  * 内部：MCP ensure
  *
- * 路径 1（未来）：`mcpRoute.ensureTool`，直接使用返回值。
- * 路径 2（现在）：`mcpRoute.discoverTools` + `replaceMcpServerTools` 组合，
- *                 仅当 identifier 能反推 serverId 时可用。
+ * 路径 1：`mcpRoute.ensureTool`，直接使用返回值（现在与未来都可用）。
+ * 路径 2：`mcpRoute.discoverTools` + `replaceMcpServerTools` 组合，
+ *         仅当 identifier 能反推 serverId 时可用（`ensureTool` 不可用时的兜底）。
  * ========================================================================== */
 
 /**
- * `McpRoute.ensureTool` 的未来签名（本文件内自洽）。
+ * `McpRoute.ensureTool` 的稳定签名（本文件内自洽）。
  *
  * 契约：
  *   - 成功：返回可直接消费的 `ToolMeta`（`meta.tool` 必须是可重连包装器）；
  *   - 失败：返回 null（推荐）或抛错（local 会 catch 并视为失败）。
  *   - 输入 identifier 与现有 tooldb 查询兼容（`mcp::<sid>::<name>` /
- *     `mcp:<name>` / unique llmName / unique name 均可）。
+ *     `mcp:<sid>:<name>` / unique llmName / unique name 均可）。
  *   - mcp 内部可自由实现 auto-install / auto-enable / 权限申请等动作，
  *     local 完全不感知。
  */
@@ -175,7 +224,7 @@ async function ensureToolViaMcp(
     const id = identifier.trim();
     if (!id) return null;
 
-    // ── 路径 1：未来 mcp 的 ensureTool ─────────────────────────────
+    // ── 路径 1：mcp.ensureTool ────────────────────────────────
     const ensure = resolveEnsureFn();
     if (ensure) {
         try {
@@ -200,7 +249,7 @@ async function ensureToolViaMcp(
         }
     }
 
-    // ── 路径 2：server 级兜底（仅当能反推 serverId） ──────────────
+    // ── 路径 2：server 级兜底（仅当能反推 serverId） ──────────
     const serverId = extractServerId(id);
     if (!serverId) return null;
 
@@ -223,12 +272,31 @@ async function ensureToolViaMcp(
 /**
  * MCP server 级 ensure（内部实现）。
  *
- * 语义与 `$libs/mcp-sync` 的启动期 / 配置变更期编排完全一致：
- *   - `discoverTools` 成功 → `replaceMcpServerTools` 做**全量替换**；
- *   - `discoverTools` 抛错 → await 顺序保证**不会**触发替换。
+ * 流程分两阶段：
  *
- * 未来 mcp 只要在 `discoverTools` 内部完成 auto-install / auto-enable，
- * 本函数零改动即可受益（接口不变，行为增强）。
+ *   **阶段 1：通过 `mcpRoute.ensureTool` 触发 mcp 侧的"安装/启用/授权"闭环。**
+ *
+ *     使用标准批量 identifier `mcp:<sid>:*` 表达"整个 server"，交给 mcp
+ *     侧解析。为什么必须走这一步：
+ *       - `discoverTools` 语义是"发现**已启用** server 的工具"；未安装 /
+ *         未启用的 server 会直接失败；
+ *       - `ensureTool` 才是 catalog 安装 / 启用 / 权限申请的**唯一正式通道**；
+ *       - bulk 场景若绕过 ensureTool，就会出现"首次引用 server 即报警"的
+ *         用户可见症状（正是本次修复的根因）。
+ *
+ *     返回值的处理：
+ *       - `ensureTool("mcp:<sid>:*")` 作为副作用调用：mcp 侧安装/启用完成
+ *         后可能返回 null（因为确实无法返回一个具体 ToolMeta），**这属于
+ *         正常成功**；真实工具列表由阶段 2 的 `discoverTools` 获取。
+ *       - mcp 侧若对 `*` 形态不支持而抛错，则 debug 记录后继续阶段 2，
+ *         绝不阻断 discover —— 保证本次修复在“mcp 侧尚未支持 server 级
+ *         ensure”的环境下也不比旧行为更差。
+ *
+ *   **阶段 2：`discoverTools` + `replaceMcpServerTools`（与旧实现一致）。**
+ *
+ *     - `discoverTools` 成功 → `replaceMcpServerTools` 做**全量替换**；
+ *     - `discoverTools` 抛错 → 返回 false，由上层 `loadMcpServerToolsBulk`
+ *       归入 failed，上报 toast。
  */
 async function ensureServer(
     serverId: string,
@@ -237,6 +305,42 @@ async function ensureServer(
     const sid = serverId.trim();
     if (!sid) return false;
 
+    // ── 阶段 1：预检 —— 触发 mcp 侧的安装/启用 ───────────────────────────
+    //
+    // 传入 `mcp:<sid>:*`（标准批量 identifier）。
+    // mcp 侧应把它理解为"确保整个 server 可用"：
+    //   - 已安装 → 确保已启用；
+    //   - 未安装 → 走 catalog 安装后启用；
+    //   - 权限不足 → 依 config/code 场景申请。
+    // 该调用**不关心返回值**：返回 null 不代表失败。
+    const ensure = resolveEnsureFn();
+    if (ensure) {
+        try {
+            await ensure(`mcp:${sid}:*`, options);
+            Logger.debug(
+                `[PAC][ensure] server 预检完成: serverId="${sid}", ` +
+                `reason="${options.reason ?? "unknown"}"`,
+            );
+        } catch (e) {
+            // 预检失败仅记录，不 return —— 原因：
+            //   - mcp 侧可能暂不支持 `*` 形态的 identifier；
+            //   - 该 server 也可能已经由其它路径（历史配置、手动启用）就绪。
+            // 若 server 确实不可用，阶段 2 的 discoverTools 会再次失败，
+            // 由上层按失败处理，不会漏报。
+            Logger.debug(
+                `[PAC][ensure] server 预检未完成（继续 discover）: ` +
+                `serverId="${sid}", reason="${options.reason ?? "unknown"}": ` +
+                `${getErrorMessage(e)}`,
+            );
+        }
+    } else {
+        Logger.debug(
+            `[PAC][ensure] mcpRoute.ensureTool 不可用，server 预检被跳过: ` +
+            `serverId="${sid}"`,
+        );
+    }
+
+    // ── 阶段 2：discover + replace（与旧实现一致）───────────────────────
     try {
         const descriptors: McpToolDescriptor[] =
             await mcpRoute.discoverTools(sid);
@@ -289,7 +393,7 @@ async function readToolRowsSafe(serverId: string): Promise<ToolRow[] | null> {
 /**
  * 单工具解析：**先检索，未命中 + MCP 形态才 ensure**。
  *
- * 语义契约（未来 mcp 接口变化时的稳定面）：
+ * 语义契约：
  *   - `getToolMeta` 命中 → 直接返回（不 ensure）；
  *   - 未命中且 `isMcpIdentifier(id)` → 尝试 MCP ensure；
  *     - 成功 → 返回 `ToolMeta`（不回查 searchsrv）；
@@ -351,13 +455,11 @@ export async function resolveToolMetas(
  *   - 直接读 searchdb 的 MCP 工具表（按 serverId 或 `*` 过滤），
  *     与 `loadMcpServerToolsBulk` 原本的查询路径完全一致；
  *   - 首次为空 + `serverId !== "*"`（明确 server）时，才 ensure 一次；
+ *     ensure 内部会先触发 `mcpRoute.ensureTool("mcp:<sid>:*")` 走安装/启用
+ *     闭环，再 discover —— 因此“首次引用未安装 server”也能自动恢复；
  *   - `serverId === "*"` 无法反推 target，不 ensure；
  *   - 返回 `ToolRow[]`（未做 name 过滤，让 loader 侧做业务过滤）；
  *   - 读取失败返回 null（与原 `readToolRows` 一致）。
- *
- * 未来 mcp 的 auto-install / auto-enable 内嵌在 `discoverTools` 里时，
- * 本函数零改动生效——只要 `ensureServer` 内部对 `discoverTools` 的调用
- * 语义不变。
  *
  * 供 `loadMcpServerToolsBulk` 使用。
  */
