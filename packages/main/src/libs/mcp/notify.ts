@@ -8,7 +8,18 @@
 //   - 广播使用全量快照（与既有 `mcp-service` 约定一致），
 //     丢失或乱序都能由客户端「覆盖刷新」自愈；
 //   - 前置进程 / 连接分别使用独立 channel（`mcp-process` / `mcp-service`），
-//     payload 不同、订阅方式一致。
+//     payload 不同、订阅方式一致；
+//   - **模块求值期只允许出现轻量依赖**：project / UI / store 层一律在
+//     `notifyMcpWarning` 内部动态 import。
+//
+// 为什么最后一条是硬约束：
+//   `connection.ts` 静态依赖本文件；若本文件在模块求值期静态依赖
+//   `$libs/project/*` / `$libs/utils/ui/toast.js`（其下游会触达
+//   `$libs/store` → `$libs/mcp-sync` → `$libs/mcp/index` → `route.ts`），
+//   就会形成 `connection → notify → ... → mcp/index → route → connection`
+//   的跨层循环。在 ESM 单文件 bundle 中，`route.ts` 的构造函数会在
+//   `McpConnectionPool` 类绑定仍为 `undefined` 时执行，表现为
+//   `TypeError: McpConnectionPool is not a constructor`。
 //
 // 与业务层（`McpConnectionPool` / `PrerequisitePool`）的边界：
 //   - 池子只负责「什么时候发」；
@@ -16,9 +27,7 @@
 //   - 不需要 callback / EventEmitter：池子直接 `await notifyMcpWarning(...)`
 //     或 `broadcastMcpService(...)`，同步 / 异步语义由调用点决定。
 
-import { getRunnerContextWithNull } from "$libs/project/controllers/runner.js";
 import { broadcast } from "$libs/utils/rpcevt.js";
-import { toast } from "$libs/utils/ui/toast.js";
 import type {
     McpProcessBroadcastPayload,
     McpServiceBroadcastPayload,
@@ -27,10 +36,13 @@ import Logger from "electron-log/main.js";
 
 /**
  * `toast` 的第一个参数类型（`IProjectContext`）。
- * 用 `Parameters<typeof toast>[0]` 而非具体 import，避免 mcp 层
- * 硬编码 project 物理路径 —— 与既有 `route.ts` 的写法一致。
+ *
+ * 通过 `typeof import(...)` 的**类型位置**推导：编译期会被完全擦除，
+ * 不产生运行时 import —— 这正是本文件「求值期不拖入 project / UI 层」
+ * 约束的实现方式。
  */
-type ToastProject = Parameters<typeof toast>[0];
+type ToastModule = typeof import("$libs/utils/ui/toast.js");
+type ToastProject = Parameters<ToastModule["toast"]>[0];
 
 const TOAST_FROM = "MCP中心";
 
@@ -64,6 +76,9 @@ export async function notifyMcpWarning(
     // 被拖入 project 层（与 mcp 层"不静态依赖 project"的约定一致）。
     let prj: ToastProject | undefined;
     try {
+        const { getRunnerContextWithNull } = await import(
+            "$libs/project/controllers/runner.js"
+        );
         prj = getRunnerContextWithNull()?.prj;
     } catch (e) {
         Logger.warn(`[MCP] 获取项目上下文失败，跳过 toast:`, e);
@@ -74,6 +89,7 @@ export async function notifyMcpWarning(
     if (!prj) return;
 
     try {
+        const { toast } = await import("$libs/utils/ui/toast.js");
         toast(prj, "warning", message, TOAST_FROM);
     } catch (e) {
         Logger.warn(`[MCP] 触发 toast 失败:`, e);

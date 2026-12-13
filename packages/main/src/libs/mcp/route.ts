@@ -61,6 +61,15 @@ export type {
  *   - 构造时注册 `appLife.beforeQuit`：应用退出时先关连接池、
  *     再关前置进程池，保证清理顺序。
  *
+ * 为什么要「惰性创建运行池」：
+ *   模块求值期不实例化 `PrerequisitePool` / `McpConnectionPool`，
+ *   首次使用（init / acquire / getStats ...）时才创建。这样即使
+ *   未来再次引入跨层循环、导致本模块在 `connection.js` 尚未求值完成
+ *   时被执行，构造函数也不会触碰可能仍为 `undefined` 的类绑定
+ *   （历史上曾因此报 `McpConnectionPool is not a constructor`）。
+ *   真正的循环由 `notify.ts` 的动态 import 消除，这里只是防御性
+ *   兜底，不改变任何对外行为。
+ *
  * 为什么不做单例/全局状态：
  *   - `mcpRoute = globalThis` 已有；本类不持有额外模块级单例，
  *     便于测试时自建实例。
@@ -71,15 +80,10 @@ const LIFECYCLE_HOOKED = Symbol.for(
 );
 
 export class McpRoute {
-    readonly #prerequisitePool: PrerequisitePool;
-    readonly #pool: McpConnectionPool;
+    #prerequisitePool?: PrerequisitePool;
+    #pool?: McpConnectionPool;
 
     constructor() {
-        this.#prerequisitePool = new PrerequisitePool();
-        this.#pool = new McpConnectionPool({
-            prerequisitePool: this.#prerequisitePool,
-        });
-
         const self = this as unknown as Record<symbol, boolean>;
         if (!self[LIFECYCLE_HOOKED]) {
             self[LIFECYCLE_HOOKED] = true;
@@ -87,30 +91,42 @@ export class McpRoute {
         }
     }
 
+    /** 惰性创建共享的前置进程池（连接池与统计接口共用）。 */
+    get #processPool(): PrerequisitePool {
+        return (this.#prerequisitePool ??= new PrerequisitePool());
+    }
+
+    /** 惰性创建连接池，并注入共享前置进程池。 */
+    get #connectionPool(): McpConnectionPool {
+        return (this.#pool ??= new McpConnectionPool({
+            prerequisitePool: this.#processPool,
+        }));
+    }
+
     // ── 配置 / 生命周期 ──────────────────────────────────────
 
     init(servers: McpServerConfig[] = []): Promise<SetServersResult> {
-        return this.#pool.init(servers);
+        return this.#connectionPool.init(servers);
     }
 
     setServers(servers: McpServerConfig[]): Promise<SetServersResult> {
-        return this.#pool.setServers(servers);
+        return this.#connectionPool.setServers(servers);
     }
 
     upsertServer(cfg: McpServerConfig): Promise<{ changed: boolean }> {
-        return this.#pool.upsertServer(cfg);
+        return this.#connectionPool.upsertServer(cfg);
     }
 
     removeServer(serverId: string): Promise<void> {
-        return this.#pool.removeServer(serverId);
+        return this.#connectionPool.removeServer(serverId);
     }
 
     discoverTools(serverId: string): Promise<McpToolDescriptor[]> {
-        return this.#pool.discoverTools(serverId);
+        return this.#connectionPool.discoverTools(serverId);
     }
 
     acquire(serverId: string): Promise<McpConnectionLease> {
-        return this.#pool.acquire(serverId);
+        return this.#connectionPool.acquire(serverId);
     }
 
     callTool(
@@ -119,11 +135,16 @@ export class McpRoute {
         args: unknown,
         options?: McpToolCallOptions,
     ): Promise<unknown> {
-        return this.#pool.callTool(serverId, toolName, args, options);
+        return this.#connectionPool.callTool(
+            serverId,
+            toolName,
+            args,
+            options,
+        );
     }
 
     listServerTools(): Promise<McpServerToolSnapshot[]> {
-        return this.#pool.listServerTools();
+        return this.#connectionPool.listServerTools();
     }
 
     /**
@@ -133,7 +154,7 @@ export class McpRoute {
      * 广播 `mcp-service` 覆盖「增量变化」；本方法覆盖「全量基线」。
      */
     getServiceStats(): McpServiceStats {
-        return this.#pool.getStats();
+        return this.#connectionPool.getStats();
     }
 
     /**
@@ -145,7 +166,7 @@ export class McpRoute {
      * 用途：renderer 状态条 / 详情面板；与 `mcp-process` 广播配合。
      */
     getProcessStats(): McpProcessPoolStats {
-        return this.#prerequisitePool.getStats();
+        return this.#processPool.getStats();
     }
 
     /**
@@ -156,17 +177,28 @@ export class McpRoute {
      *
      * 先关连接池后关进程池的顺序是**有意的**：避免先停前置进程
      * 导致 MCP 客户端被动超时。
+     *
+     * 惰性创建语义：从未使用过的池不会在 `close()` 时被凭空创建；
+     * 已创建的池保持「已关闭」状态（与旧行为一致，后续调用仍会抛
+     * `McpRouteClosedError`），不会被重置为 undefined。
      */
     async close(): Promise<void> {
-        try {
-            await this.#pool.close();
-        } catch (e) {
-            Logger.warn(`[MCP] 关闭连接池异常:`, e);
+        const pool = this.#pool;
+        if (pool) {
+            try {
+                await pool.close();
+            } catch (e) {
+                Logger.warn(`[MCP] 关闭连接池异常:`, e);
+            }
         }
-        try {
-            await this.#prerequisitePool.close();
-        } catch (e) {
-            Logger.warn(`[MCP] 关闭前置进程池异常:`, e);
+
+        const processPool = this.#prerequisitePool;
+        if (processPool) {
+            try {
+                await processPool.close();
+            } catch (e) {
+                Logger.warn(`[MCP] 关闭前置进程池异常:`, e);
+            }
         }
     }
 
