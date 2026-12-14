@@ -9,6 +9,7 @@ import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import type {
+    PackageActiveInstallRow,
     PackageInstallResult,
     PackageService,
     PackageSnapshotRow,
@@ -148,6 +149,11 @@ export class PackageManagerService implements PackageService {
     ): Promise<PackageStatusRow[]> {
         await this.init();
         return this.#manager.listStatus(options);
+    }
+
+    async listActiveInstalls(): Promise<PackageActiveInstallRow[]> {
+        await this.init();
+        return this.#manager.listActiveInstalls();
     }
 
     async snapshot(): Promise<PackageSnapshotRow[]> {

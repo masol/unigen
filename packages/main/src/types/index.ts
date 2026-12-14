@@ -20,7 +20,7 @@ export type { IndexActivity, IndexActivityPhase, IndexStatusSnapshot } from "./s
 export type { SkillSearchItem } from './shared/api/skill.js'
 export type { FileFilterPreset } from './shared/api/sys.js'
 export type * from './shared/chat.js'
-export type { McpConnectionTestResult, McpPromptInfo, McpResourceInfo, McpServerConfig, McpToolInfo, McpTransport } from './shared/mcp.js'
+export type { McpConnectionTestResult, McpProcessBroadcastPayload, McpPromptInfo, McpResourceInfo, McpServerConfig, McpServiceBroadcastPayload, McpToolInfo, McpTransport } from './shared/mcp.js'
 export type { Model, ModelOption, ModelTags, Provider, ProviderProtocol } from './shared/model.js'
 export type { Facets, GDagJSON, GuardKind, NodeKindT, NodeStatus, PNode, RegArtifact, RiskLevel, SizeEstimateT, TriState } from './shared/plan/nodes.js'
 export type { ModuleSource, PluginInfo, PluginScope, PluginStatus } from './shared/plugin.js'

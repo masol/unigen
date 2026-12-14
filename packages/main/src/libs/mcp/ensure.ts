@@ -21,6 +21,10 @@
 //     会返回 `not_ready` 并给出可操作提示，而非越权修改 enabled。
 //   - **不**直接操作 tooldb：tooldb 的持久化是下游的、非阻塞的（best-effort），
 //     失败不影响本次 ensure 的成功性。
+//   - **不发**任何 UI 通知：`packages` 自身的 task-progress 通道（id =
+//     `packages:<spec.id>`）会推送进度；MCP 的状态广播由连接池通过
+//     `mcp-service` / `mcp-process` 负责。本文件只做"配置 → 安装 → 就绪"
+//     的编排。
 //
 // identifier 格式（**三种形态**，与 `$libs/blueprint/capability/local/ensure.ts`
 // 的 `isMcpIdentifier` / `extractServerId` 完全一致）：
@@ -442,6 +446,14 @@ async function resolveApiKey(
 
 // ── local 配置 ──────────────────────────────────────────────
 
+/**
+ * 构建 local server 配置。
+ *
+ * 注意：本函数**不**主动发 UI 通知——`appLife.packages.ensure*` 内部的
+ * task-progress（id = `packages:<spec.id>`）会自动推进度到渲染侧；MCP
+ * 的连接状态由 `McpConnectionPool` 通过 `mcp-service` 广播。职责单一，
+ * 避免同一事件被两套机制重复推送。
+ */
 async function buildLocalConfig(
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
@@ -570,6 +582,9 @@ async function ensurePackageInstalled(packageId: string): Promise<string> {
  *   - `argvTemplate` 不在这里设置：启动参数由 `entry.argvTemplate` 通过
  *     `transport.args` 传入（`PackageManager.exec` 的 argvTemplate 是
  *     「包自身怎么被 exec 执行」的模板，与本场景语义无关）。
+ *
+ * 进度通知：由 `appLife.packages` 内部的 task-progress（id =
+ * `packages:<spec.id>`）自动推送——本函数**不**需要额外转发。
  */
 async function ensureInlineManagedPackage(
     entry: CatalogLocalServer,

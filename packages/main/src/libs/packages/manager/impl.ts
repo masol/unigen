@@ -11,69 +11,34 @@
 //
 // 所有命令都走 `runCommand`（统一 timeout / stdin:ignore / 输出截断）。
 //
-// ── 核心架构决策：packages 完全隔离于系统 PATH ──────────────────
+// ── 本次改动：PATH 前置到 runtime bin ───────────────────────
 //
-// 本模块对 coderuntime 的依赖通过 `appLife.coderuntime`（`CodeRuntimeService`
-// 接口）访问 —— 不直接 import `coderuntime/manager`，以避免
-// `packages → coderuntime/manager → tooldb/... → packages` 的循环依赖。
-// 具体运行时由 coderuntime 提供：
-//   - uv  → coderuntime 引擎 `python`（`install.primaryExecutable === "uv"`）；
-//   - npm → coderuntime 引擎 `nodejs`（`node` 二进制同目录下的 `npm`）。
+// 历史 `uvEnv()` / `npmEnv()` 是以 `process.env` 为基底的**拷贝**，
+// 只覆盖内部管理变量（`UV_INSTALL_DIR` / `npm_config_*`），没有把
+// **本地 runtime 的 bin 目录**前置到 PATH。
 //
-// **绝不** 调用 `findSystemExecutable`，**绝不** 扫描 PATH，**绝不** 使用
-// 用户系统里现有的 uv / npm。
+// 这会导致两个具体问题：
+//   1. `uv tool install` / `npm install` 期间，目标包可能通过 shell
+//      脚本调用 `node` / `python` / `uv`；如果系统里恰好装了旧版
+//      node / python，会被误用，破坏“isolated runtime”意图；
+//   2. `npm install -g --prefix` 虽能指定安装目录，但**包自身的
+//      lifecycle script**（`preinstall` / `postinstall`）依然会读 PATH
+//      里的 `node`，无法绕过。
 //
-// ── 核心：read / install 两条路径分离 ────────────────────────────
+// 修复方式：给 `uvEnv(binDir?)` / `npmEnv(binDir?)` 增加可选 `binDir`；
+// 调用点从 `resolveManagerPath*` 已解析出的 uv / npm 绝对路径取
+// `dirname(...)` 作为 `binDir`，前置到 PATH 最前（**用户前置**）：
 //
-// 历史实现里 `resolveManagerPath` 无条件走 `ensureEngineReadyOrThrow`，
-// 结果是 **probe（只读探测）也会弹授权窗** —— 用户在「设置 → 软件 → 包」
-// 页面上只是**想看看装了哪些包**，却被弹「启用 python 运行时」的权限窗，
-// 无项目上下文时直接抛错，日志里出现：
+//   `PATH = <binDir> + delimiter + <原 PATH>`
 //
-//   [packages] uv probeAll 失败：内建工具「python」尚未启用。
-//              当前未打开项目，无法请求「配置权限」。...
+// 前置理由：包管理器的目标 runtime 必须优先于系统 PATH 中的旧版本；
+// 与 nvm / asdf / volta 的 "shim 前置" 策略一致。
 //
-// 这是**错的**：probe 只是读状态，跟授权毫无关系。
-//
-// 本次修复把 `resolveManagerPath` 拆成**两条显式路径**：
-//
-//   1) `resolveManagerPathForRead(dep, spec)`
-//      - **不授权**、**不弹窗**；
-//      - 只读 `appLife.coderuntime.getState(dep.runtimeId)`；
-//      - runtime 状态不是 `ready`（未启用 / 未装 / 已卸载）→ 返回 `null`
-//        （对外语义：尚未安装，等同 `PackageStatus.failed` 的"未安装"分支）；
-//      - 只做**一次** `fs.access` 校验磁盘文件存在性，避免"状态 ready 但
-//        磁盘被外部删除"的假阳性；
-//      - 供 `probe` / `probeAll` / `uninstall` 使用。
-//
-//   2) `resolveManagerPathForInstall(dep, spec, operation)`
-//      - 走 `appLife.coderuntime.ensureEngineReadyOrThrow` —— 完整授权链
-//        （enabled → 授权 → 写入 enabled=true → 触发安装 → 等就绪）；
-//      - runtime 未就绪（授权后会自动安装）；
-//      - 供 `install` 使用（用户**明确**调用 ensure 时）；
-//      - **不缓存**：`ensureEngineReadyOrThrow` 内部有 `isEngineEnabled &&
-//        tryFastPath` 快路径 + `#pending` Map 去重，重复调用开销极小。
-//
-// ── 为什么移除 `resolveManagerPathCache` ────────────────────────
-//
-// 上一版为 `resolveManagerPath` 加过进程内 promise 缓存，用来让 `listStatus`
-// 里 N 个 spec 并发 probe 时只解析一次。本次拆分后：
-//   - `forRead` 是**纯内存读 status**（`getState` + `fs.access`），成本极小，
-//     无需缓存；
-//   - `forInstall` 的内部快路径（coderuntime）足够廉价，无需缓存；
-//   - `listStatus` 层有 `#statusCache`（manager.ts），整份 rows 缓存——这是
-//     **唯一**需要的缓存。
-//
-// 省掉两层缓存叠加 = 逻辑单一，没有"哪一层先失效"的复杂度。
-//
-// ── 为什么移除 `uvProbeAllCache`（原 2000ms TTL）────────────────
-//
-// 上一版 `uvImpl.probeAll` 内部有 `UV_PROBE_CACHE_TTL_MS = 2000` 的缓存。
-// 本次把"缓存"职责**单点收口到 `PackageManager.#statusCache`**（manager.ts）：
-//   - `listStatus` 有缓存后，`probeAll` 只在 `force` 或 invalidate 后才跑；
-//   - 双层缓存 = 两个 TTL 需要协调；单层缓存 = 规则清晰；
-//   - `force: true` 语义就是"跳过所有缓存"，单层缓存与之一致；双层缓存
-//     会导致"force 却读到了 uvProbeAllCache"这种不一致。
+// 为什么 `dirname(uv)` / `dirname(npm)` 就是 runtime bin：
+//   - uv 交给包管理器安装到 `codeRuntimeDir("python", "bin")`，`uv` 自身
+//     即在 `<python bin>/uv`（`UV_INSTALL_DIR` 已指向该目录）；
+//   - npm 在官方 node 归档里位于 `<node-root>/bin/npm`（Unix）/ `<node-root>/npm.cmd`
+//     （Windows），`dirname` 就是 node 所在目录。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { stableConfig } from "$libs/store/stable.js";
@@ -91,7 +56,7 @@ import { appLife } from "$libs/utils/tapable/applife.js";
 import type { CodeRuntimeEngineStatus } from "$types/appconfig.js";
 import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type {
     PackageManagerId,
     PackageProgressReporter,
@@ -359,14 +324,32 @@ async function resolveManagerPathForInstall(
 }
 
 /**
+ * 把 `binDir` 前置到 PATH（幂等：不处理重复，用户可能确实需要）。
+ *
+ * 为什么不用 `path.delimiter` 之外的字符串：Windows 上是 `;`，POSIX
+ * 是 `:`；跨平台正确性依赖 `path.delimiter`。
+ */
+function prependPath(env: NodeJS.ProcessEnv, binDir: string): void {
+    if (!binDir) return;
+    const prev = env.PATH ?? "";
+    env.PATH = prev ? `${binDir}${delimiter}${prev}` : binDir;
+}
+
+/**
  * uv 环境变量。
  *
  * 用**工具级**目录，避免污染 `python` 引擎共享的 interpreter 目录。
  * 用户可能同时拥有 `python` 引擎（uv pip / uv venv）和“用 uv 装的 CLI
  * 工具”，混在一起以后升级 / 清理都更难。
+ *
+ * 本次改动：可选 `binDir` 前置到 PATH（来自 `dirname(uv)`），保证
+ * `uv tool install` 期间的 shell / 脚本 / 依赖探测能看见**本地** uv
+ * 所在的 runtime 目录，优先于系统 PATH 中的同名工具。
  */
-function uvEnv(): NodeJS.ProcessEnv {
+function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
+    if (binDir) prependPath(env, binDir);
+
     env.UV_INSTALL_DIR = codeRuntimeDir("python", "bin");
     env.UV_PYTHON_INSTALL_DIR = codeRuntimePythonInterpretersDir();
     env.UV_CACHE_DIR = codeRuntimeUvCacheDir();
@@ -383,9 +366,18 @@ function uvEnv(): NodeJS.ProcessEnv {
     return env;
 }
 
-/** npm 环境变量（npm 的全局前缀走 `-g --prefix`，不依赖 env）。 */
-function npmEnv(): NodeJS.ProcessEnv {
+/**
+ * npm 环境变量（npm 的全局前缀走 `-g --prefix`，不依赖 env）。
+ *
+ * 本次改动：可选 `binDir` 前置到 PATH（来自 `dirname(npm)`），保证：
+ *   - `npm install` / `npm ls` 子进程能看见**本地 node**；
+ *   - 包自身 `preinstall / postinstall` 的 shebang 脚本能解析 `node`；
+ *   - 系统 PATH 里的旧版 node 被优先级压制。
+ */
+function npmEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
+    if (binDir) prependPath(env, binDir);
+
     env.npm_config_audit = "false";
     env.npm_config_fund = "false";
     env.npm_config_progress = "false";
@@ -482,7 +474,9 @@ const uvImpl: PackageImpl = {
             executable: uv,
             args: ["tool", "list"],
             cwd: process.cwd(),
-            env: uvEnv(),
+            // 用 dirname(uv) 而不是固定 codeRuntimeDir：让"用户自定义
+            // managerPath" 的场景也能把 uv 所在的 bin 前置到 PATH。
+            env: uvEnv(dirname(uv)),
             timeoutMs: 30_000,
             stdin: "ignore",
         });
@@ -532,7 +526,7 @@ const uvImpl: PackageImpl = {
                     executable: uv,
                     args: ["tool", "list"],
                     cwd: process.cwd(),
-                    env: uvEnv(),
+                    env: uvEnv(dirname(uv)),
                     timeoutMs: 30_000,
                     stdin: "ignore",
                 });
@@ -568,7 +562,7 @@ const uvImpl: PackageImpl = {
             executable: uv,
             args: ["tool", "install", spec.package],
             cwd: process.cwd(),
-            env: uvEnv(),
+            env: uvEnv(dirname(uv)),
             timeoutMs: DEFAULT_TIMEOUT_MS,
             stdin: "ignore",
         });
@@ -595,7 +589,7 @@ const uvImpl: PackageImpl = {
             executable: uv,
             args: ["tool", "uninstall", spec.package],
             cwd: process.cwd(),
-            env: uvEnv(),
+            env: uvEnv(dirname(uv)),
             timeoutMs: 5 * 60 * 1000,
             stdin: "ignore",
         });
@@ -637,7 +631,7 @@ const npmImpl: PackageImpl = {
                 spec.package,
             ],
             cwd: process.cwd(),
-            env: npmEnv(),
+            env: npmEnv(dirname(npm)),
             timeoutMs: 30_000,
             stdin: "ignore",
         });
@@ -697,7 +691,7 @@ const npmImpl: PackageImpl = {
                 spec.package,
             ],
             cwd: process.cwd(),
-            env: npmEnv(),
+            env: npmEnv(dirname(npm)),
             timeoutMs: DEFAULT_TIMEOUT_MS,
             stdin: "ignore",
         });
@@ -729,7 +723,7 @@ const npmImpl: PackageImpl = {
                 spec.package,
             ],
             cwd: process.cwd(),
-            env: npmEnv(),
+            env: npmEnv(dirname(npm)),
             timeoutMs: 5 * 60 * 1000,
             stdin: "ignore",
         });

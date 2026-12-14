@@ -1,10 +1,12 @@
 // packages/main/src/libs/mcp/prerequisite-pool.ts
 //
-// 前置进程池：以「前置命令字符串」为 key 复用进程。
+// 前置进程池：以「前置命令 + env 指纹」为 key 复用进程。
 //
 // 解决的问题：
 //   - 同一前置命令被多个 MCP server 共享（例如两个本地服务共用一个
 //     `npm start` 代理）——原实现会重复 spawn 多个进程；
+//   - 不同 server 使用**同一命令但不同 env**（如 api key / port 不同）
+//     时，必须视为**两个独立进程**；不能误共享。
 //   - 前置进程与 MCP 连接一一绑定后，idle 超时 / 配置变更时无法统一回收
 //     与统计；
 //   - UI 拿不到"当前有几个前置进程 / 谁在占用"。
@@ -16,8 +18,7 @@
 //     超时 `terminate()` 进程；再次 acquire 会取消计时器并复用；
 //   - **状态查询**：`getStats()` 返回全量快照（命令 / PID / 运行 /
 //     refCount / 聚合计数），不走 SerializedQueue（与连接池一致）；
-//   - **事件**：通过 `notify.ts` 广播 `mcp-process`，payload 与
-//     `mcp-service` 不同但结构对称。
+//   - **事件**：通过 `notify.ts` 广播 `mcp-process`。
 //
 // 生命周期：
 //   - 进程 **退出**（自然退出 / 崩溃）：从索引剔除；
@@ -42,6 +43,7 @@ import {
     launchPrerequisite,
     type PrerequisiteProcess,
 } from "./prerequisite.js";
+import { stableStringify } from "./stable.js";
 
 /** 引用归零后的默认 idle 超时。 */
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -58,10 +60,13 @@ const CLOSE_CONCURRENCY = 4;
  * - 调用方必须在 `finally` 中 `release()`；
  * - `process` 在租约有效期内是同一对象；`exited` 可能因外部原因变为 true，
  *   调用方需通过 `process.exitPromise` / `process.exited` 自行感知；
- * - 多次 `release()` 调用是幂等的。
+ * - 多次 `release()` 调用是幂等的；
+ * - `key` 是 `command + env` 复合指纹，用于同 command 不同 env 场景下
+ *   的稳定区分；上层若只关心命令，可用 `command`。
  */
 export interface PrerequisiteLease {
     readonly command: string;
+    readonly key: string;
     readonly process: PrerequisiteProcess;
     release(): void;
 }
@@ -71,6 +76,8 @@ export type PrerequisitePoolEventKind = "started" | "exited";
 export interface PrerequisitePoolEvent {
     kind: PrerequisitePoolEventKind;
     command: string;
+    /** 复合 key（`command + env 指纹`）。 */
+    key: string;
     pid?: number;
 }
 
@@ -99,7 +106,12 @@ export interface PrerequisitePoolOptions {
 // ─────────────────────────────────────────────────────────────
 
 interface Entry {
+    /** 复合 key（command + env 指纹）；用于区分同 command 不同 env。 */
+    key: string;
+    /** 原始命令字符串；人类可读、供 UI 展示。 */
     command: string;
+    /** 该命令声明的自定义 env；仅在首次 spawn 时使用。 */
+    env?: Readonly<Record<string, string>>;
     process: PrerequisiteProcess;
     refCount: number;
     state: "ready" | "closed";
@@ -107,12 +119,29 @@ interface Entry {
     idleTimer?: ReturnType<typeof setTimeout>;
 }
 
+/**
+ * 组合出池内 key。
+ *
+ * - `env` 为空 / 未声明 → 直接返回 `command`（与旧版行为完全等价）；
+ * - 否则 `command + "\0" + stableStringify(env)`。
+ *   `\0` 是任务分隔符，正常命令行中不可能出现；用来防止
+ *   "command 末尾 + env 内容" 边界歧义（例如 command="a" + env 空 vs
+ *   command="" + env={a: ...} 的歧义）。
+ */
+function makeEntryKey(
+    command: string,
+    env?: Readonly<Record<string, string>>,
+): string {
+    if (!env || Object.keys(env).length === 0) return command;
+    return `${command}\u0000${stableStringify(env)}`;
+}
+
 // ─────────────────────────────────────────────────────────────
 // Pool
 // ─────────────────────────────────────────────────────────────
 
 /**
- * 以命令字符串为 key 的前置进程池。
+ * 以「命令 + env 指纹」为 key 的前置进程池。
  *
  * 并发：所有状态变更（acquire / release / ensure / close）经
  * `SerializedQueue` 串行化，避免同一命令被并发 spawn 两次；
@@ -152,6 +181,7 @@ export class PrerequisitePool {
         broadcastMcpProcess({
             kind: event.kind,
             command: event.command,
+            key: event.key,
             ...(event.pid ? { pid: event.pid } : {}),
             stats: this.getStats(),
             timestamp: Date.now(),
@@ -163,21 +193,26 @@ export class PrerequisitePool {
     /**
      * 取一个前置进程的租约。
      *
-     * - 若同一命令已有运行中的进程 → 复用，refCount++；
+     * - 若同一 `command + env` 已有运行中的进程 → 复用，refCount++；
      * - 否则 → spawn 新进程，启动成功后 refCount = 1；
+     * - 同 `command` 但 `env` 不同 → **视为不同进程**（各自独立）；
      * - **不等待进程"就绪"**：就绪由连接层在 `connectMcpServer` 中判定；
      *   如果进程在连接层判定前退出，连接层会自行检测并报错；
      * - 调用方必须在 `finally` 中 `release()`。
      */
-    async acquire(command: string): Promise<PrerequisiteLease> {
+    async acquire(
+        command: string,
+        env?: Readonly<Record<string, string>>,
+    ): Promise<PrerequisiteLease> {
         const trimmed = command.trim();
         if (!trimmed) {
             throw new Error("[MCP] 前置命令不能为空。");
         }
+        const key = makeEntryKey(trimmed, env);
 
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpPrerequisitePoolClosedError();
-            const entry = await this.#ensureEntry(trimmed);
+            const entry = await this.#ensureEntry(key, trimmed, env);
             // 即将被引用，取消 idle 计时。
             this.#clearIdleTimer(entry);
             entry.refCount++;
@@ -185,6 +220,7 @@ export class PrerequisitePool {
             let released = false;
             return {
                 command: trimmed,
+                key,
                 process: entry.process,
                 release: () => {
                     if (released) return;
@@ -207,6 +243,9 @@ export class PrerequisitePool {
      *
      * 不走 SerializedQueue：状态只读，允许瞬时不一致
      * （"正 spawn 中"的条目最多晚一拍进入快照，下一次广播即可纠正）。
+     *
+     * 每个条目都带 `key`（`command + env 指纹`）—— 同 command 不同 env 的
+     * 场景下客户端用 `key` 才能唯一定位；纯展示用 `command` 即可。
      */
     getStats(): McpProcessPoolStats {
         const commands: McpProcessPoolStats["commands"] = [];
@@ -219,6 +258,7 @@ export class PrerequisitePool {
             if (entry.refCount > 0) referenced++;
             commands.push({
                 command: entry.command,
+                key: entry.key,
                 running: isRunning,
                 ...(entry.process.pid > 0 ? { pid: entry.process.pid } : {}),
                 refCount: entry.refCount,
@@ -268,8 +308,12 @@ export class PrerequisitePool {
 
     // ---------- 内部：ensure / release ----------
 
-    async #ensureEntry(command: string): Promise<Entry> {
-        const existing = this.#entries.get(command);
+    async #ensureEntry(
+        key: string,
+        command: string,
+        env?: Readonly<Record<string, string>>,
+    ): Promise<Entry> {
+        const existing = this.#entries.get(key);
         if (
             existing &&
             existing.state === "ready" &&
@@ -280,14 +324,16 @@ export class PrerequisitePool {
 
         if (existing) {
             // 进程已退出 / 已被替换：让旧的租约自然终止，不再复用。
-            this.#entries.delete(command);
+            this.#entries.delete(key);
             this.#clearIdleTimer(existing);
             existing.state = "closed";
         }
 
-        const process = this.#launch(command);
+        const process = this.#launch(command, env);
         const entry: Entry = {
+            key,
             command,
+            ...(env ? { env } : {}),
             process,
             refCount: 0,
             state: "ready",
@@ -305,10 +351,11 @@ export class PrerequisitePool {
                 });
         });
 
-        this.#entries.set(command, entry);
+        this.#entries.set(key, entry);
         this.#emit({
             kind: "started",
             command,
+            key,
             ...(process.pid > 0 ? { pid: process.pid } : {}),
         });
         return entry;
@@ -317,9 +364,9 @@ export class PrerequisitePool {
     async #handleProcessExit(entry: Entry): Promise<void> {
         this.#clearIdleTimer(entry);
 
-        const isCurrent = this.#entries.get(entry.command) === entry;
+        const isCurrent = this.#entries.get(entry.key) === entry;
         if (isCurrent) {
-            this.#entries.delete(entry.command);
+            this.#entries.delete(entry.key);
         }
 
         // 若仍有引用：用户正在使用这个进程，必须明确告知"已坏"。
@@ -340,6 +387,7 @@ export class PrerequisitePool {
         this.#emit({
             kind: "exited",
             command: entry.command,
+            key: entry.key,
             ...(entry.process.pid > 0 ? { pid: entry.process.pid } : {}),
         });
     }
@@ -350,10 +398,10 @@ export class PrerequisitePool {
         if (entry.refCount > 0) return;
 
         // 已被替换 / 已从索引移除：无需再管。
-        if (this.#entries.get(entry.command) !== entry) return;
+        if (this.#entries.get(entry.key) !== entry) return;
 
         if (entry.process.exited) {
-            this.#entries.delete(entry.command);
+            this.#entries.delete(entry.key);
             return;
         }
 
@@ -394,10 +442,10 @@ export class PrerequisitePool {
         // 期间可能被 acquire / 替换 / 已关闭，重新校验。
         if (entry.state !== "ready") return;
         if (entry.refCount !== 0) return;
-        if (this.#entries.get(entry.command) !== entry) return;
+        if (this.#entries.get(entry.key) !== entry) return;
 
         if (entry.process.exited) {
-            this.#entries.delete(entry.command);
+            this.#entries.delete(entry.key);
             return;
         }
 
@@ -406,7 +454,7 @@ export class PrerequisitePool {
         );
 
         entry.state = "closed";
-        this.#entries.delete(entry.command);
+        this.#entries.delete(entry.key);
         try {
             await entry.process.terminate();
         } catch (e) {

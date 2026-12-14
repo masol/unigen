@@ -22,10 +22,7 @@ import {
     McpToolNotExecutableError,
     McpToolNotFoundError,
 } from "./errors.js";
-import {
-    broadcastMcpService,
-    notifyMcpWarning,
-} from "./notify.js";
+import { broadcastMcpService, notifyMcpWarning } from "./notify.js";
 import {
     PrerequisitePool,
     type PrerequisiteLease,
@@ -132,8 +129,9 @@ export interface McpConnectionPoolOptions {
  *   - 引用归零后启动 idle 计时器，超时关闭；再次 acquire 取消计时器并复用。
  *
  * 前置进程：
- *   - 在 `#connectEntry` 中按 `transport.prerequisiteCommand` 向
- *     `PrerequisitePool` acquire，并把租约挂在 Entry 上；
+ *   - 在 `#connectEntry` 中按 `transport.prerequisiteCommand`
+ *     + `transport.env` 向 `PrerequisitePool` acquire，并把租约挂在
+ *     Entry 上；
  *   - `#closeEntry` 中先关 MCP 客户端、再释放租约；
  *   - 池的 idle 关闭与连接池的 idle 关闭各自独立：
  *     连接池 idle → 释放前置租约 → 进程池 idle 后再 close 进程；
@@ -341,12 +339,16 @@ export class McpConnectionPool {
         // 前置进程：仅 http/sse 且声明 prerequisiteCommand 时启用。
         // 由 `PrerequisitePool` 池化；本层只持有租约，不负责 spawn / terminate。
         const prereqCmd = extractPrerequisiteCommand(cfg);
+        const prereqEnv = extractPrerequisiteEnv(cfg);
         let prerequisiteLease: PrerequisiteLease | undefined;
 
         try {
             if (prereqCmd) {
                 prerequisiteLease =
-                    await this.#prerequisitePool.acquire(prereqCmd);
+                    await this.#prerequisitePool.acquire(
+                        prereqCmd,
+                        prereqEnv,
+                    );
             }
 
             const { client, tools } = await this.#connect(
@@ -693,4 +695,26 @@ function extractPrerequisiteCommand(
     if (t.type !== "http" && t.type !== "sse") return undefined;
     const cmd = t.prerequisiteCommand?.trim();
     return cmd && cmd.length > 0 ? cmd : undefined;
+}
+
+/**
+ * 从 server 配置中提取前置进程使用的 env（仅 http/sse 运输支持）。
+ *
+ * 与 `extractPrerequisiteCommand` 一一对应：
+ *   - http/sse 的 `transport.env` **只**给前置进程消费；
+ *   - stdio 的 `transport.env` 由 `StdioMCPTransport` 直接消费，本函数
+ *     不参与（避免双重语义）。
+ *
+ * `env` 为空 / 未声明 → 返回 undefined（与"未声明"等价，让 Pool 走老
+ * 单 command key 分支）。
+ */
+function extractPrerequisiteEnv(
+    cfg: McpServerConfig,
+): Record<string, string> | undefined {
+    const t = cfg.transport;
+    if (t.type !== "http" && t.type !== "sse") return undefined;
+    const env = t.env;
+    if (!env) return undefined;
+    if (Object.keys(env).length === 0) return undefined;
+    return env;
 }

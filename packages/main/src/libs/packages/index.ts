@@ -6,6 +6,7 @@
 // 运行期操作统一通过 `appLife.packages`（PackageService）完成。
 
 export type {
+    PackageActiveInstallRow,
     PackageInstallResult,
     PackageService,
     PackageSnapshotRow,

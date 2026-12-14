@@ -16,7 +16,7 @@
 //   - `uninstall` 成功 → 删除该 id 的缓存；
 //   - `replaceSpecs`（外部 spec 热更）→ `#statusCache = null`。
 //
-// ── ensure / resolve 的缓存短路（本次新增） ─────────────────────
+// ── ensure / resolve 的缓存短路 ─────────────────────────────
 //
 // 历史实现里 `ensure` / `resolve` **每次**都 `impl.probe`（子进程调用）。
 // 对 MCP catalog 场景（`ensureMcpServer` 高频调用），这会带来明显延迟。
@@ -29,7 +29,7 @@
 // `ensureWithSpec` / `resolveWithSpec` 走**同一条** `#statusCache`
 // （key 用 `spec.id`），保证 catalog 内联 spec 与 id 引用 spec 共享缓存。
 //
-// ── 内联 spec 入口（本次新增） ──────────────────────────────────
+// ── 内联 spec 入口 ──────────────────────────────────────────
 //
 // `ensureWithSpec(spec, signal)` / `resolveWithSpec(spec)`：
 //   - **不查** `specs` 表（不做 `#requireSpec`），直接用传入的 `spec`；
@@ -37,12 +37,26 @@
 //     catalog entry 是**唯一真源**，不再需要独立的 `<userData>/packages/*.json`；
 //   - `spec.id` 由调用方提供（用 catalogId 最自然），仅用于锁 + 缓存 key。
 //
-// ── 探测路径：单 spec vs 批量 ────────────────────────────────────
+// ── 进度通知 ────────────────────────────────────────────────
 //
-// `resolve(id)` / `ensure(id)` / `resolveWithSpec` / `ensureWithSpec` 走
-// **单 spec probe**（缓存未命中时）。
-// `listStatus()` 走**批量优先**：若 `impl.probeAll` 存在（uv），一次
-// `probeAll(specs)` 拿全清单；结果也写回 `#statusCache`。
+// 所有进度点通过 `report(taskId, phase, message, progress)` 上报
+// task-progress（**历史机制**，客户端回退 / 全局面板都以此为基线）。
+// taskId 由 `taskIdFor(spec.id)` 生成，固定为 `packages:<spec.id>`；
+// 完成 / 失败分别通过 `complete` / `fail` 收尾。
+//
+// ── activeInstalls（本次新增） ──────────────────────────────
+//
+// 为客户端"初次挂载 / 重新挂载"提供基线：`listActiveInstalls()` 返回
+// 当前正在安装的 { spec, phase, message, progress, startedAt } 快照。
+// 生命周期：
+//   - `#ensureInternal` 内**首次** `emit` 时注册 entry；
+//   - 成功 / 失败 → `finally` 删除 entry；
+//   - `#uninstallInternal` 不注册（语义上不是"安装"）。
+//
+// 客户端接入方式：
+//   1. `appLife.packages.listActiveInstalls()` → 基线；
+//   2. 订阅 task-progress（id = `packages:<spec.id>`）→ 增量；
+//   3. `complete` / `fail` 时移除对应 id。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { expandArgvTemplate } from "$libs/toolspec/variables.js";
@@ -57,6 +71,7 @@ import type {
     PackageSpec,
     PackageStatus,
 } from "../types.js";
+
 import { PACKAGE_IMPLS, type ProbeResult } from "./impl.js";
 
 function errorMessage(error: unknown): string {
@@ -65,6 +80,14 @@ function errorMessage(error: unknown): string {
 
 function taskIdFor(id: string): string {
     return `packages:${id}`;
+}
+
+interface ActiveInstallRecord {
+    spec: PackageSpec;
+    phase: string;
+    message: string;
+    progress: number;
+    startedAt: number;
 }
 
 /**
@@ -98,6 +121,16 @@ export class PackageManager {
      */
     #statusCache: Map<string, ProbeResult | null> | null = null;
 
+    /**
+     * 当前正在进行的安装（供 `listActiveInstalls()` 查询）。
+     *
+     * 关键不变量：
+     *   - 仅在 `#ensureInternal` 首次 `emit` 时写入；
+     *   - 无论成功 / 失败 / 取消都会在 `finally` 里清除；
+     *   - `#uninstallInternal` **不**注册（避免混淆"安装"与"卸载"）。
+     */
+    #activeInstalls = new Map<string, ActiveInstallRecord>();
+
     constructor(
         private specs: Map<string, PackageSpec>,
         private readonly state: PackageStateStore,
@@ -127,6 +160,31 @@ export class PackageManager {
 
     getSpec(id: string): PackageSpec | undefined {
         return this.specs.get(id) ?? BUILTIN_PACKAGE_SPECS[id];
+    }
+
+    /**
+     * 当前**正在安装**的软件包快照。
+     *
+     * 返回值是浅拷贝（每行独立对象），调用方对行的修改不会波及内部
+     * `#activeInstalls`；但 `spec` 字段是共享引用（与 `snapshot()` 一致）。
+     * 调用方**不应**修改 `spec`。
+     */
+    listActiveInstalls(): Array<{
+        id: string;
+        spec: PackageSpec;
+        phase: string;
+        message: string;
+        progress: number;
+        startedAt: number;
+    }> {
+        return [...this.#activeInstalls.values()].map((v) => ({
+            id: v.spec.id,
+            spec: v.spec,
+            phase: v.phase,
+            message: v.message,
+            progress: v.progress,
+            startedAt: v.startedAt,
+        }));
     }
 
     // ── 公共入口：id 引用 ──────────────────────────────────────
@@ -291,6 +349,32 @@ export class PackageManager {
         signal?: AbortSignal,
     ): Promise<PackageStatus> {
         const taskId = taskIdFor(spec.id);
+        /**
+         * 统一 emit：写 task-progress + 更新 activeInstalls。
+         *
+         * 两件事必须同频：
+         *   - `report`：全局 task-progress（历史机制，客户端订阅即可）；
+         *   - `#activeInstalls`：本次新增的"当前正在安装"基线。
+         *
+         * `startedAt` 用"首次 emit 时的 now"，多次 emit 不重置 —— 这样
+         * 客户端展示"已用多久"时不会跳动。
+         */
+        const emit = (
+            phase: string,
+            message: string,
+            progress: number,
+        ): void => {
+            report(taskId, phase, message, progress);
+            const prev = this.#activeInstalls.get(spec.id);
+            this.#activeInstalls.set(spec.id, {
+                spec,
+                phase,
+                message,
+                progress,
+                startedAt: prev?.startedAt ?? Date.now(),
+            });
+        };
+
         return this.#withLock(spec.id, async () => {
             const impl = PACKAGE_IMPLS[spec.manager];
 
@@ -311,7 +395,7 @@ export class PackageManager {
             }
 
             try {
-                report(taskId, "probing", `正在检查 ${spec.name}…`, 5);
+                emit("probing", `正在检查 ${spec.name}…`, 5);
                 // probe 是只读路径：runtime 未就绪 → null（视为未装）。
                 // 不授权，不弹窗，慢路径留到 install。
                 const found = await impl.probe(spec, signal);
@@ -327,10 +411,9 @@ export class PackageManager {
                 }
 
                 // 未装 → 进入 install 阶段（会走授权链）。
-                report(taskId, "installing", `正在安装 ${spec.name}…`, 15);
+                emit("installing", `正在安装 ${spec.name}…`, 15);
                 await impl.install(spec, signal, (progress) => {
-                    report(
-                        taskId,
+                    emit(
                         progress.phase,
                         progress.message,
                         progress.progress,
@@ -340,7 +423,7 @@ export class PackageManager {
                     throw new Error("安装已取消。");
                 }
 
-                report(taskId, "verifying", `正在校验 ${spec.name}…`, 85);
+                emit("verifying", `正在校验 ${spec.name}…`, 85);
                 const after = await impl.probe(spec, signal);
                 if (!after) {
                     throw new Error(
@@ -369,6 +452,10 @@ export class PackageManager {
                     `[packages] ${spec.id} ensure 失败：${message}`,
                 );
                 return { status: "failed" as const, error: message };
+            } finally {
+                // 安装结束（无论成功 / 失败 / 取消）→ 从 activeInstalls 移除。
+                // 客户端通过任务进度事件感知完成；本处仅清理基线。
+                this.#activeInstalls.delete(spec.id);
             }
         });
     }

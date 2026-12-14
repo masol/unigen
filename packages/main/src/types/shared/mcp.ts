@@ -18,6 +18,31 @@ const mcpRemoteTransportBaseFields = {
     url: z.string().min(1),
     headers: z.record(z.string(), z.string()).optional(),
     /**
+     * 前置应用（`prerequisiteCommand`）启动时使用的环境变量。
+     *
+     * 语义（明确边界以避免误用）：
+     *   - http / sse 本身是**网络**传输，不会读 env；该字段**只**作用于
+     *     `prerequisiteCommand` 启动的本机进程 —— 也就是"让前置工具看见
+     *     API key / PATH / 自定义变量"的唯一途径；
+     *   - 对 **stdio**：请使用 `mcpStdioTransportSchema.env`（那是 MCP server
+     *     进程自身的 env），与本字段无关；
+     *   - 合并语义：**覆盖**父进程同名变量；未声明的变量沿用 `buildPrerequisiteEnv`
+     *     的"最小透传"清单（PATH / HOME / TMP 等）。
+     *
+     * 例子：
+     *   ```jsonc
+     *   {
+     *     "transport": {
+     *       "type": "http",
+     *       "url": "http://127.0.0.1:3000/mcp",
+     *       "prerequisiteCommand": "bash -lc 'cd ~/proxy && npm start'",
+     *       "env": { "PORT": "3000", "API_BASE": "https://api.example.com" }
+     *     }
+     *   }
+     *   ```
+     */
+    env: z.record(z.string(), z.string()).optional(),
+    /**
      * 前置应用：连接前必须启动的本机进程命令（通过 shell 执行）。
      * 连接建立前进程退出即视为失败；进程存活但 15 秒内仍无法连接
      * 也视为失败。仅在 sse / http 传输下生效。
@@ -240,6 +265,17 @@ export interface McpServiceBroadcastPayload {
 export interface McpProcessCommandInfo {
     /** 完整的前置命令字符串（shell）。用作进程池的 key。 */
     command: string;
+    /**
+     * 进程池的复合 key（`command + env 指纹`）。
+     *
+     * 设计动机：两个不同 MCP server 可能**共享**同一 `command`（比如都跑
+     * `npx proxy`），但 env 不同（不同 API key、不同端口）。此时**不能**
+     * 共享进程；池层用 `command + stableStringify(env)` 作为真实索引。
+     *
+     * 对客户端：`command` 仍用作人类可读展示；`key` 用作稳定 id（同
+     * `command` 不同 `key` 视为两个独立进程）。
+     */
+    key: string;
     /** 进程是否仍在运行（`!exited`）。 */
     running: boolean;
     /** 进程 PID；进程尚未成功启动 / 已退出时为 undefined。 */
@@ -281,13 +317,15 @@ export type McpProcessEventKind = "started" | "exited";
  *
  * 字段语义与 `McpServiceBroadcastPayload` 对齐：
  *   - 全量 stats：客户端收到后直接覆盖渲染；
- *   - command / pid：用于「本次事件的主角」定位（可选精细提示）；
+ *   - command / key / pid：用于「本次事件的主角」定位（可选精细提示）；
  *   - timestamp：供去重 / 排序。
  */
 export interface McpProcessBroadcastPayload {
     kind: McpProcessEventKind;
     /** 与本次 kind 相关的完整前置命令字符串。 */
     command: string;
+    /** 与本次 kind 相关的复合 key（`command + env 指纹`）。 */
+    key: string;
     /** 与本次 kind 相关的进程 PID（started 时通常有）。 */
     pid?: number;
     stats: McpProcessPoolStats;

@@ -16,6 +16,12 @@
 //   - 可观测性：保留 stderr/stdout 末尾 32 行；连接失败时拼进错误信息；
 //     对 PATH / 权限 / ENOENT 常见坑做启发式诊断。
 //
+// 【本次改动】
+//   `launchPrerequisite` 新增可选 `extraEnv` 参数（第三个位置来自
+//   `cfg.transport.env`）—— 支持把用户声明的自定义环境变量传入前置
+//   进程；`buildPrerequisiteEnv` 合并语义为"覆盖"（用户声明的变量
+//   覆盖父进程 / 最小透传清单中的同名变量），不改变原有行为。
+//
 // 不做的三件事（避免越界）：
 //   1. 不重试、不判断"就绪"——那是连接层的职责（`connectMcpServer`）；
 //   2. 不广播、不 toast——那是 `notify.ts` 的职责；
@@ -116,8 +122,23 @@ function makeTailBuffer(
  * 注意：PATH 必须保留 —— Node 文档明确说明，若设置了 env 但不包含 PATH，
  * Unix 下会回退到极简默认路径（/usr/bin:/bin），大概率导致 node / npx
  * 找不到。
+ *
+ * ── 本次改动：合并 `extraEnv` ───────────────────────────────
+ *
+ * 来自 `cfg.transport.env`（http / sse 传输的 env 字段）。合并语义为
+ * **覆盖**：
+ *   - 顺序在"最小透传清单"之后，因此用户声明的同名变量（例如 PATH）
+ *     会覆盖默认值；
+ *   - 用户未声明的变量（例如 LANG），沿用默认值（最小透传）。
+ *
+ * 为什么用覆盖而不是前置拼接：前置进程往往和 user 系统上的 PATH 不
+ * 完全一致；`packages` 层用前置（典型场景是 npm install 时 node 必须
+ * 就位），但前置进程通常**不希望**把某个目录前置到 PATH。因此"覆盖"
+ * 语义更贴合直觉 —— 用户如果真想前置，就在 env.PATH 里自己拼出来。
  */
-function buildPrerequisiteEnv(): NodeJS.ProcessEnv {
+export function buildPrerequisiteEnv(
+    extraEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
     const isWin = process.platform === "win32";
 
     const env: NodeJS.ProcessEnv = {
@@ -142,9 +163,15 @@ function buildPrerequisiteEnv(): NodeJS.ProcessEnv {
         env.SHELL = process.env.SHELL;
     }
 
-    // 如需透传特定变量（例如 API Key），在此显式补充：
-    // env.MY_WEBSEARCH_API_KEY = process.env.MY_WEBSEARCH_API_KEY;
+    // 用户声明覆盖默认值（例如自定义 PATH / API_KEY / PORT）。
+    if (extraEnv) {
+        for (const [key, value] of Object.entries(extraEnv)) {
+            if (value === undefined) continue;
+            env[key] = value;
+        }
+    }
 
+    // 清理 undefined（覆盖上面合并进来的可选字段）。
     for (const key of Object.keys(env)) {
         if (env[key] === undefined) delete env[key];
     }
@@ -162,9 +189,13 @@ function buildPrerequisiteEnv(): NodeJS.ProcessEnv {
  *   - `stdio: ["ignore", "pipe", "pipe"]`：stdin 关闭防止交互卡死；
  *     stdout/stderr 必须消费，否则 64KB 管道满会阻塞子进程。
  *   - `shell: true`：保留 shell 解析（用户可写 `cd x && npm start`）。
- *   - `env: buildPrerequisiteEnv()`：不继承父进程全部环境变量。
+ *   - `env: buildPrerequisiteEnv(extraEnv)`：不继承父进程全部环境变量；
+ *     用户声明的自定义 env（`cfg.transport.env`）以**覆盖**语义并入。
  */
-export function launchPrerequisite(command: string): PrerequisiteProcess {
+export function launchPrerequisite(
+    command: string,
+    extraEnv?: Readonly<Record<string, string>>,
+): PrerequisiteProcess {
     const isWin = process.platform === "win32";
     const stderrTail = makeTailBuffer(PREREQ_TAIL_MAX_LINES);
     const stdoutTail = makeTailBuffer(PREREQ_TAIL_MAX_LINES);
@@ -174,7 +205,7 @@ export function launchPrerequisite(command: string): PrerequisiteProcess {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
         detached: !isWin,
-        env: buildPrerequisiteEnv(),
+        env: buildPrerequisiteEnv(extraEnv),
     });
 
     proc.stdout?.setEncoding("utf8");

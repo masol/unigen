@@ -14,6 +14,17 @@
 //        生产流中连接池会显式传 `process`。
 //   3. `prerequisitesByClient` 的语义收窄：仅记录**兼容路径**下的进程；
 //      池化路径下前置进程的生命周期归 `PrerequisitePool` 所有。
+//
+// ── 本次改动 ───────────────────────────────────────────────
+//
+//   兼容路径下 `launchPrerequisite` 现在**也**把 `cfg.transport.env`
+//   透传给内联进程。原因：`testMcpServerConnection` 走的就是兼容路径；
+//   用户在 UI 里"新增前测试"时填写的 env（端口 / API base / token 等）
+//   必须生效，否则测出的结果与生产连接不一致。
+//
+//   注意：类型收窄用显式块（`if (t.type === "http" || t.type === "sse")`）
+//   而不是复用 `needsInlinePrereq` 布尔变量——后者是 `boolean`，不会
+//   让 TS 把 `t` 收窄到 http/sse，从而无法访问 `t.env`。
 
 import type {
     McpConnectionTestResult,
@@ -197,14 +208,17 @@ export async function connectMcpServer(
         );
     }
 
-    const needsInlinePrereq =
+    let inlinePrereq: PrerequisiteProcess | undefined;
+    if (
         !prerequisiteProcess &&
         (t.type === "http" || t.type === "sse") &&
-        !!t.prerequisiteCommand?.trim();
-
-    const inlinePrereq = needsInlinePrereq
-        ? launchPrerequisite(t.prerequisiteCommand!.trim())
-        : undefined;
+        t.prerequisiteCommand?.trim()
+    ) {
+        inlinePrereq = launchPrerequisite(
+            t.prerequisiteCommand.trim(),
+            t.env,
+        );
+    }
     if (inlinePrereq) {
         Logger.debug(
             `[MCP] [${cfg.id}] 启动临时前置应用（兼容路径）: ${inlinePrereq.command}`,
