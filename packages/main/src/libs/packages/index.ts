@@ -7,7 +7,6 @@
 
 export type {
     PackageActiveInstallRow,
-    PackageInstallResult,
     PackageService,
     PackageSnapshotRow,
     PackageStatusRow

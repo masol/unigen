@@ -25,11 +25,17 @@
     codeRuntimeStore.loadingSoftware || codeRuntimeStore.loadingPackages,
   );
 
+  /**
+   * 去重表：`task.id → 已处理过的版本串`。
+   *
+   * - 终态（completed / failed / cancelled）按 `status:finishTs` 归并，避免
+   *   同一终态被重复处理；
+   * - 进行中（running / pending）只记一条 `"running"`，保证同一个任务从
+   *   “开始”到“结束”之间只触发一次刷新，不被高频 progress 事件打爆。
+   *   —— 任务若在同一 id 上重启（例如同一包被重装），状态会从“终态”回到
+   *   “running”，stamp 不同，因此会被重新触发，逻辑闭合。
+   */
   const settledTasks: Record<string, string> = {};
-
-  function taskIdOf(id: string): string {
-    return `code-runtime:${id}`;
-  }
 
   async function showSafetyNotice(): Promise<void> {
     await confirmStore.request({
@@ -86,7 +92,7 @@
   async function handleRemovePackage(pkg: PackageRow): Promise<void> {
     const confirmed = await confirmStore.request({
       title: "卸载包",
-      message: `确定卸载「${pkg.spec.name}」吗？依赖该包的工具可能无法继续运行。`,
+      message: `确定卸载「${pkg.spec.name}」吗？卸载后，依赖此包（或它所提供的可执行命令）的 AI 工具与 MCP 服务可能无法正常工作。`,
       variant: "warning",
       destructive: true,
       confirmLabel: "卸载",
@@ -108,33 +114,47 @@
 
   onDestroy(() => {
     codeRuntimeStore.cancelScheduledRefresh();
+    codeRuntimeStore.cancelScheduledPackageRefresh();
   });
 
   /**
    * 服务器状态收敛：
    *
-   * 只监听 `code-runtime:*` 任务结束事件（completed / failed / cancelled），
-   * 触发一次 software 范围的轻量 reload；packages 的状态由 install /
-   * uninstall 返回值直接合并，不走事件驱动。
+   * - `code-runtime:*` 任务结束 → 刷新 software（启用后立即返回“准备中”，
+   *   真正的 ready / failed 由任务结束事件兜底收敛）；
+   * - `packages:*` 任务（进行中 / 结束）→ 刷新 packages（包安装期间的
+   *   “进行中”和完成后的“就绪 / 失败”都以主进程 `listPackages` 为准，
+   *   客户端不推断、不猜测，只重新拉取）。
+   *
+   * 去重规则见 `settledTasks` 注释。
    */
   $effect(() => {
     for (const task of taskProgressStore.all) {
-      if (!task.id.startsWith("code-runtime:")) continue;
+      const isSoftwareTask = task.id.startsWith("code-runtime:");
+      const isPackageTask = task.id.startsWith("packages:");
+      if (!isSoftwareTask && !isPackageTask) continue;
 
       const status = task.status;
-      if (
-        status !== "completed" &&
-        status !== "failed" &&
-        status !== "cancelled"
-      ) {
-        continue;
-      }
+      const isTerminal =
+        status === "completed" || status === "failed" || status === "cancelled";
+      const isActive = status === "running" || status === "pending";
 
-      const stamp = `${status}:${task.finishedAt ?? task.updatedAt}`;
+      // software 只在终态收敛；packages 进行中也要刷新——这样新 id 的
+      // 包卡片在安装一开始就会以 “installing” 出现，避免出现「点了安装
+      // 但什么都没有」的空窗期。
+      if (!isTerminal && !(isPackageTask && isActive)) continue;
+
+      const stamp = isTerminal
+        ? `${status}:${task.finishedAt ?? task.updatedAt}`
+        : "running";
       if (settledTasks[task.id] === stamp) continue;
       settledTasks[task.id] = stamp;
 
-      codeRuntimeStore.scheduleSoftwareRefresh();
+      if (isSoftwareTask) {
+        codeRuntimeStore.scheduleSoftwareRefresh();
+      } else {
+        codeRuntimeStore.schedulePackageRefresh();
+      }
     }
   });
 </script>
@@ -270,7 +290,7 @@
                 <RuntimeCard
                   info={entry.info}
                   runtimeState={entry.state}
-                  task={taskProgressStore.get(taskIdOf(entry.info.id))}
+                  task={taskProgressStore.get(`code-runtime:${entry.info.id}`)}
                   busy={codeRuntimeStore.isSoftwarePending(entry.info.id)}
                   removable={entry.removable === true}
                   removing={codeRuntimeStore.isSoftwareRemoving(entry.info.id)}

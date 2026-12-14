@@ -268,11 +268,11 @@ class MessageStore {
         }
 
         this.messages = []
-        log.debug('[MessageStore] reload() called', {
-            sid,
-            running,
-            liveSnapshot: liveSnapshot.length,
-        })
+        // log.debug('[MessageStore] reload() called', {
+        //     sid,
+        //     running,
+        //     liveSnapshot: liveSnapshot.length,
+        // })
         this.isReloading = true
 
         try {

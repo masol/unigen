@@ -1,13 +1,14 @@
 // packages/main/src/libs/packages/types.ts
 //
-// 二级软件管理的纯类型 + 常量，不依赖 fs / electron / execa。
+// 二级软件管理的纯类型 + 常量 + 轻量校验，不依赖 fs / electron / execa。
 //
 // 与 `libs/toolspec/types.ts` 的关系：
 //   - 不复用 `ToolSpec`，因为它强绑“安装引擎 → 解压 → verify”的路径，
-//     而这里的管理对象是“由 uv / npm / podman 安装的软件”，其生命周期
-//     由目标包管理器自己决定（install / uninstall / upgrade），我们只做编排；
-//   - 只复用 `toolspec/variables.ts` 的 argv 展开与 `coderuntime/tools/utils/exec.ts`
-//     的 `runCommand`（执行层），因为“执行一次 argv 加 cwd + 超时”是两边的共同点。
+//     而这里的管理对象是“由 uv / npm 安装的软件”，其生命周期由目标包
+//     管理器自己决定（install / uninstall / upgrade），我们只做编排；
+//   - 只复用 `toolspec/variables.ts` 的 argv 展开与
+//     `coderuntime/tools/utils/exec.ts` 的 `runCommand`（执行层），因为
+//     “执行一次 argv 加 cwd + 超时”是两边的共同点。
 
 /** 已支持的包管理器。新增一个需同时补 implementation（见 manager/*.impl.ts）。 */
 export const PACKAGE_MANAGER_IDS = ["uv", "npm"] as const;
@@ -22,41 +23,32 @@ export type PackageManagerId = (typeof PACKAGE_MANAGER_IDS)[number];
 export type FuturePackageManagerId = never;
 
 /**
- * 运行时状态记录。
+ * 单个软件包的安装定义。
  *
- * 放到 types.ts 是为了让公开接口文件 `api.ts` 只依赖纯类型；
- * 存储实现（store.ts）仍负责读写，不改变状态语义。
- */
-export interface PackageStateRecord {
-    manager: PackageManagerId;
-    package: string;
-    /** 最近一次 ensure 成功的时间（毫秒）；0 表示未成功。 */
-    lastEnsuredAt: number;
-    /** 最近一次已知的版本字符串。 */
-    version?: string;
-    /** 最近一次失败的错误摘要；成功后清空。 */
-    lastError?: string;
-}
-
-/**
- * 单个软件包的 JSON 定义（极小化）。
+ * 新机制下，这份定义由依赖方在调用 `ensureWithSpec(spec)` 时直接提供；
+ * 安装成功后会随状态一起持久化到 `_state.json`。
  *
- * **只**包含“管理器 + 包名 + 入口 + 调用约定”四类信息；其它都靠约定：
- *   - 安装位置：由 `codeRuntimePackageRoot(manager, id)` 统一拼；
- *   - 状态：由 `PackageStateStore` 统一维护，不进 JSON；
- *   - 版本：由管理器自己的 `list` 命令提供，不写死在 JSON。
+ * 字段策略：
+ *   - `id / manager / package / executable` 是安装、探测、启动的必需信息；
+ *   - `name / description / argvTemplate / timeoutMs / managerPath` 是可选信息；
+ *   - `name` 缺省时允许为空字符串，展示层可用 `packageDisplayName()` 回退到 id。
  *
- * 升级 JSON 时行为：
+ * 升级 spec 时行为：
  *   - `executable` / `argvTemplate` 改动立即生效（用于启动时构造 argv）；
  *   - `package` 字段改动**不会**触发自动迁移，需要显式 `uninstall` 后 `ensure`；
  *     这一点在设计上是刻意的 —— 避免“改了包名就把旧版本留在磁盘上”的隐性泄漏。
  */
 export interface PackageSpec {
-    /** 稳定 id；必须与文件名一致，且匹配 `/^[a-z0-9][a-z0-9._-]*$/`。 */
+    /** 稳定 id；必须匹配 `/^[a-z0-9][a-z0-9._-]*$/`。 */
     id: string;
 
-    /** 人类可读名，仅用于 UI / 日志。 */
-    name: string;
+    /**
+     * 人类可读名，仅用于 UI / 日志。
+     *
+     * 允许缺省。缺省时持久化为空字符串；展示时建议使用
+     * `packageDisplayName(spec)` 回退到 `id`。
+     */
+    name?: string;
 
     /** 包管理器；决定 install / uninstall / list 的具体命令。 */
     manager: PackageManagerId;
@@ -67,7 +59,8 @@ export interface PackageSpec {
      * - uv：`jq` / `ruff==0.5.0` 等；
      * - npm：`@scope/name` / `tsx@4` 等。
      *
-     * 语义上限定为 **CLI 工具**（非 library）；`ensure` 完成后应能 `command -v <executable>`。
+     * 语义上限定为 **CLI 工具**（非 library）；`ensure` 完成后应能
+     * 探测到 `executable`。
      */
     package: string;
 
@@ -104,6 +97,28 @@ export interface PackageSpec {
      * 用于“项目私有 uv”这类场景；不允许指向非可执行文件（运行前会 stat）。
      */
     managerPath?: string;
+}
+
+/**
+ * 运行时状态记录。
+ *
+ * `spec` 是完整安装定义，随 `ensureWithSpec(spec)` 成功落盘；启动时
+ * 以这份记录恢复“已安装软件清单”，并用 `isInstalled()` 校验安装产物
+ * 是否仍然存在。
+ *
+ * `manager` / `package` 保留为冗余字段，方便 UI / 排障直接读取，也兼容
+ * 既有调用方。它们始终与 `spec.manager` / `spec.package` 保持一致。
+ */
+export interface PackageStateRecord {
+    spec: PackageSpec;
+    manager: PackageManagerId;
+    package: string;
+    /** 最近一次 ensure 成功的时间（毫秒）；0 表示未成功。 */
+    lastEnsuredAt: number;
+    /** 最近一次已知的版本字符串。 */
+    version?: string;
+    /** 最近一次失败的错误摘要；成功后清空。 */
+    lastError?: string;
 }
 
 /**
@@ -152,3 +167,104 @@ export interface PackageInstallProgress {
 
 /** 安装器可选的进度回调；由 manager 层桥接到 task-progress。 */
 export type PackageProgressReporter = (progress: PackageInstallProgress) => void;
+
+/**
+ * 展示名：优先使用 spec.name；缺省时回退到 spec.id。
+ *
+ * `name` 现在允许为空字符串（兼容 MCP 直接安装时未提供展示信息），
+ * 但 UI / 日志不应出现空白名称，因此统一通过本函数取展示名。
+ */
+export function packageDisplayName(spec: PackageSpec): string {
+    const name = spec.name?.trim();
+    return name || spec.id;
+}
+
+/**
+ * 规范化 spec：
+ *   - `name` 缺省 → `""`；
+ *   - `description` 缺省 → `""`。
+ *
+ * 这样持久化到 `_state.json` 的 spec 字段形态稳定，code.js / UI 读取时
+ * 不需要处理 `undefined`。展示层仍应使用 `packageDisplayName()`，以便
+ * 在 name 为空时回退 id。
+ */
+export function normalizePackageSpec(spec: PackageSpec): PackageSpec {
+    return {
+        ...spec,
+        name: spec.name?.trim() ?? "",
+        description: spec.description ?? "",
+    };
+}
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+
+/**
+ * 运行时校验 spec。
+ *
+ * 主要用于：
+ *   - `ensureWithSpec()` / `resolveWithSpec()` / `uninstallWithSpec()`
+ *     的入口防御（调用方可能是 JS / MCP，不一定经过 TS 编译期检查）；
+ *   - `_state.json` 加载时校验持久化记录。
+ */
+export function assertPackageSpec(
+    raw: unknown,
+    origin: string,
+): asserts raw is PackageSpec {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(`${origin}: 顶层必须是 object`);
+    }
+    const spec = raw as Record<string, unknown>;
+    if (typeof spec.id !== "string" || !ID_PATTERN.test(spec.id)) {
+        throw new Error(
+            `${origin}: "id" 必须匹配 /^[a-z0-9][a-z0-9._-]*$/`,
+        );
+    }
+    if (spec.name !== undefined && typeof spec.name !== "string") {
+        throw new Error(`${origin}: "name" 必须是字符串（可为空）`);
+    }
+    if (
+        typeof spec.manager !== "string" ||
+        !(PACKAGE_MANAGER_IDS as readonly string[]).includes(spec.manager)
+    ) {
+        throw new Error(
+            `${origin}: "manager" 必须是 ${PACKAGE_MANAGER_IDS.join(" | ")} 之一`,
+        );
+    }
+    if (typeof spec.package !== "string" || !spec.package.trim()) {
+        throw new Error(`${origin}: "package" 必须是非空字符串`);
+    }
+    if (
+        typeof spec.executable !== "string" ||
+        !/^[A-Za-z0-9._-]+$/.test(spec.executable)
+    ) {
+        throw new Error(
+            `${origin}: "executable" 必须是非空、只含安全字符的文件名`,
+        );
+    }
+    if (spec.argvTemplate !== undefined) {
+        if (
+            !Array.isArray(spec.argvTemplate) ||
+            !spec.argvTemplate.every((s) => typeof s === "string")
+        ) {
+            throw new Error(`${origin}: "argvTemplate" 必须是 string[]`);
+        }
+    }
+    if (
+        spec.timeoutMs !== undefined &&
+        (typeof spec.timeoutMs !== "number" || spec.timeoutMs < 0)
+    ) {
+        throw new Error(`${origin}: "timeoutMs" 必须是非负数（0=不超时）`);
+    }
+    if (
+        spec.description !== undefined &&
+        typeof spec.description !== "string"
+    ) {
+        throw new Error(`${origin}: "description" 必须是字符串`);
+    }
+    if (
+        spec.managerPath !== undefined &&
+        (typeof spec.managerPath !== "string" || !spec.managerPath.trim())
+    ) {
+        throw new Error(`${origin}: "managerPath" 必须是非空字符串`);
+    }
+}

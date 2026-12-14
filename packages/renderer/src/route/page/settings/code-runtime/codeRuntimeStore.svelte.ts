@@ -43,7 +43,8 @@ class CodeRuntimeStore {
     #initialized = false;
     #softwareSeq = 0;
     #packageSeq = 0;
-    #refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    #softwareRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    #packageRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
     #pendingEnabled = $state<Record<string, boolean>>({});
     #removingSoftwareIds = $state<string[]>([]);
@@ -99,9 +100,9 @@ class CodeRuntimeStore {
                 return;
             }
 
-            const base = (runtimes ?? []) as CodeRuntimeEntry[];
+            const base = (runtimes ?? ([] as CodeRuntimeEntry[]));
             const seen = new Set(base.map((entry) => entry.info.id));
-            const extra = ((toolspecs ?? []) as ToolspecRow[])
+            const extra = (toolspecs ?? ([] as ToolspecRow[]))
                 .filter((row) => !seen.has(row.id))
                 .map(toolspecRowToEntry);
 
@@ -300,17 +301,42 @@ class CodeRuntimeStore {
      * 到列表，不依赖事件驱动（且包状态不与 coderuntime 任务耦合）。
      */
     scheduleSoftwareRefresh(): void {
-        if (this.#refreshTimer) return;
-        this.#refreshTimer = setTimeout(() => {
-            this.#refreshTimer = null;
+        if (this.#softwareRefreshTimer) return;
+        this.#softwareRefreshTimer = setTimeout(() => {
+            this.#softwareRefreshTimer = null;
             void this.loadSoftware();
         }, 120);
     }
 
     cancelScheduledRefresh(): void {
-        if (!this.#refreshTimer) return;
-        clearTimeout(this.#refreshTimer);
-        this.#refreshTimer = null;
+        if (!this.#softwareRefreshTimer) return;
+        clearTimeout(this.#softwareRefreshTimer);
+        this.#softwareRefreshTimer = null;
+    }
+
+    /**
+     * 由 `packages:*` 任务（安装 / 卸载）事件触发的 packages 范围轻量刷新。
+     *
+     * 事件 payload（`TaskSnapshot`）只携带进度信息，不含完整 `PackageRow`
+     * （spec / version / status）。客户端要渲染“安装中”或“已安装”的包
+     * 卡片，就必须回到主进程重新拉一次 `listPackages`。
+     *
+     * **不加 force**：主进程 `PackageManager.#statusCache` 会随安装进度
+     * 同步刷新（安装结束后也会刷新），因此这一次缓存拉取已经能拿到
+     * 实时状态；真正需要全量 probe 的只有用户手动点「刷新」按钮。
+     */
+    schedulePackageRefresh(): void {
+        if (this.#packageRefreshTimer) return;
+        this.#packageRefreshTimer = setTimeout(() => {
+            this.#packageRefreshTimer = null;
+            void this.loadPackages();
+        }, 120);
+    }
+
+    cancelScheduledPackageRefresh(): void {
+        if (!this.#packageRefreshTimer) return;
+        clearTimeout(this.#packageRefreshTimer);
+        this.#packageRefreshTimer = null;
     }
 }
 

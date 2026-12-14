@@ -79,6 +79,7 @@ export function codeRuntimePythonInterpretersDir(...parts: string[]): string {
     return codeRuntimeDir("python", "interpreters", ...parts);
 }
 
+// 二进制下载的定义文件，而不是packages的定义--packages的定义已被移除。
 export function codeRuntimeUsertoolspecDir() {
     return join(app.getPath("userData"), "runtime", "code", "toolspecs")
 }

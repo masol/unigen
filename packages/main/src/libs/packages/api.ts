@@ -5,6 +5,9 @@
 // 真实实现由启动编排实例化，并通过 `appLife.setPackages(...)` 注入；
 // 其它模块只依赖 `appLife.packages`，不再直接 import 包管理实现或
 // 模块级单例函数。
+//
+// 新机制下，安装入口是 `ensureWithSpec(spec)`；成功后完整 spec 会被
+// 持久化。`listStatus` / `snapshot` / `listSpecs` 均基于持久化记录。
 
 import type {
     PackageExecOptions,
@@ -23,11 +26,6 @@ export interface PackageStatusRow {
 export interface PackageSnapshotRow {
     spec: PackageSpec;
     state?: PackageStateRecord;
-}
-
-export interface PackageInstallResult {
-    id: string;
-    status: PackageStatus;
 }
 
 /**
@@ -65,28 +63,38 @@ export interface PackageActiveInstallRow {
  * 调用方通常不需要手动初始化。
  */
 export interface PackageService {
-    /** 加载状态与外部 spec；幂等。 */
+    /** 加载持久化状态；幂等。 */
     init(): Promise<void>;
 
-    /** 强制重扫外部定义（UI「刷新定义」/ 上传 JSON 后）。 */
+    /** 重新从持久化状态加载，并清理失效安装记录。 */
     reload(): Promise<void>;
 
     /** 进程退出 / 测试清理：刷状态缓存。 */
     dispose(): Promise<void>;
 
+    /**
+     * 确保一个**已持久化**的 id 就绪。
+     *
+     * 未在 state 中的 id 会抛错；新包请用 `ensureWithSpec(spec)`。
+     */
     ensure(id: string, signal?: AbortSignal): Promise<PackageStatus>;
+
+    /** 探测一个已持久化的 id。 */
     resolve(id: string): Promise<PackageStatus>;
+
     exec(
         id: string,
         options?: PackageExecOptions,
     ): Promise<PackageExecResult>;
+
     uninstall(id: string): Promise<{ removed: boolean }>;
 
     /**
-     * 内联 spec 安装（**不落盘**，不走外部 `specs` 表查询）。
+     * 内联 spec 安装（**不查外部 spec 表**）。
      *
-     * 与 `ensure(id)` 的差异：
+     * 这是新机制下的唯一安装入口：
      *   - `spec` 由调用方提供，`id` 用于锁 + 缓存 key；
+     *   - 成功后完整 spec 持久化到 `_state.json`；
      *   - 供 `$libs/mcp/ensure.ts` 的 `via: "manager"` 分支使用——
      *     catalog entry 是唯一真源。
      *
@@ -102,6 +110,11 @@ export interface PackageService {
     resolveWithSpec(spec: PackageSpec): Promise<PackageStatus>;
     uninstallWithSpec(spec: PackageSpec): Promise<{ removed: boolean }>;
 
+    /**
+     * 列出已持久化的软件状态。
+     *
+     * `installedOnly: true` 时只返回当前 probe 为 ready 的行。
+     */
     listStatus(options?: {
         installedOnly?: boolean;
         force?: boolean;
@@ -121,9 +134,8 @@ export interface PackageService {
     listActiveInstalls(): Promise<PackageActiveInstallRow[]>;
 
     snapshot(): Promise<PackageSnapshotRow[]>;
+
+    /** 已持久化的安装定义。 */
     listSpecs(): Promise<PackageSpec[]>;
     getSpec(id: string): Promise<PackageSpec | undefined>;
-
-    /** 校验用户上传的 JSON，落盘为外部 spec，然后立即 ensure 安装。 */
-    installFromJson(json: string): Promise<PackageInstallResult>;
 }

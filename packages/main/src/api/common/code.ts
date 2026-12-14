@@ -2,10 +2,26 @@
 //
 // 代码运行时 / 本机工具对 renderer 暴露的 oRPC 接口。
 //
-// 本次改动只有一处：`listPackages` 的 input schema 增加 `force` 字段，与
+// 与 packages 子系统的契约变化（见 `libs/packages/*`）：
+//   - 内建 spec / 外部 `<userData>/packages/*.json` spec 已废弃；
+//   - `PackageService.ensureWithSpec(spec)` 成为唯一安装入口；
+//   - 安装成功后完整 spec 持久化，`listStatus` 从持久化记录获取候选清单。
+//
+// 因此本文件的 package 相关部分做了如下调整：
+//   - `packageSpecSchema.name` 放宽为可选（MCP 直接安装时可能不提供展示名）；
+//   - `installPackageFromPickedJson` 改为“本地解析 → `ensureWithSpec`”，
+//     不再依赖已移除的 `installFromJson`；
+//   - `listPackages` 显式展开 `state`（避免把持久化的 `state.spec` 冗余
+//     塞进 wire），并移除临时调试日志。
+//
+// `listPackages` 的 input schema 保留 `force` 字段，与
 // `PackageManager.listStatus({ force })` 对齐。语义：
 //   - 未传 / false：用 manager 的 `#statusCache`（无 probe IO）；
 //   - true：跳过缓存，全量 probe（前端「刷新」按钮用）。
+import {
+    assertPackageSpec,
+    type PackageSpec,
+} from "$libs/packages/types.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import type { LoadedToolSpec } from "$libs/toolspec/types.js";
@@ -148,7 +164,12 @@ const toolspecRowSchema = z.object({
 
 const packageSpecSchema = z.object({
     id: z.string().min(1),
-    name: z.string().min(1),
+    /**
+     * 展示名。允许缺省：MCP 直接 `ensureWithSpec(spec)` 时可能不提供。
+     * 缺省时 state 中持久化为空串；展示层应以 `packageDisplayName()`
+     * 回退到 `id`（本文件只负责 wire schema，不做展示逻辑）。
+     */
+    name: z.string().optional(),
     manager: z.enum(["uv", "npm"]),
     package: z.string().min(1),
     executable: z.string().min(1),
@@ -298,8 +319,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * 仅做“像不像 package spec”的轻量判断，真正的 package 校验交给
- * `appLife.packages.installFromJson`。
+ * 仅做“像不像 package spec”的轻量判断；严格校验交给
+ * `assertPackageSpec`（同模块下一层）。
  */
 function looksLikePackageSpec(value: unknown): boolean {
     if (!isRecord(value)) return false;
@@ -369,8 +390,13 @@ async function findToolspec(id: string): Promise<LoadedToolSpec> {
     return loaded;
 }
 
+/**
+ * 从持久化状态中查回单行。
+ *
+ * `force: true` 是刻意的：`ensureWithSpec` 刚完成，我们希望返回的 row
+ * 反映“刚刚装好”的 real-time 状态（而不是历史缓存）。
+ */
 async function findPackageRow(id: string): Promise<PackageRow> {
-    // 导入后立即查询：带 force 保证反映"刚刚装好"的状态。
     const rows = await appLife.packages.listStatus({
         installedOnly: false,
         force: true,
@@ -379,35 +405,49 @@ async function findPackageRow(id: string): Promise<PackageRow> {
     if (!row) {
         throw new Error(`软件包 "${id}" 安装后未出现在列表中。`);
     }
-    return row;
+    // 显式展开 state，避免把持久化 `state.spec` 冗余塞进 wire 响应。
+    return {
+        spec: row.spec,
+        state: row.state
+            ? {
+                manager: row.state.manager,
+                package: row.state.package,
+                lastEnsuredAt: row.state.lastEnsuredAt,
+                version: row.state.version,
+                lastError: row.state.lastError,
+            }
+            : undefined,
+        status: row.status,
+    };
 }
 
+/**
+ * 通过文件导入安装软件包。
+ *
+ * 与旧版的差异：
+ *   - 旧版走 `appLife.packages.installFromJson(raw)`（把 spec 落盘为外部 JSON）；
+ *   - 新版直接本地解析 + `assertPackageSpec` → `appLife.packages.ensureWithSpec(spec)`
+ *     —— 应用内不再维护任何“spec 文件”，唯一真源由依赖方（MCP 等）提供。
+ *
+ * 存储副作用：成功路径会把完整 spec 持久化到 `_state.json`（由
+ * `ensureWithSpec` 内部完成），之后 `listPackages` 即可查到。
+ */
 async function installPackageFromPickedJson(
     picked: PickedJsonFile,
 ): Promise<InstallFromFileResult> {
-    const result = await appLife.packages.installFromJson(picked.raw);
-    if (result.status.status !== "ready") {
-        const reason =
-            result.status.status === "failed"
-                ? result.status.error
-                : "安装未完成";
-        throw new Error(
-            `软件包 "${result.id ?? "未知"}" 安装失败：${reason}`,
-        );
-    }
+    assertPackageSpec(picked.json, picked.filePath);
+    const spec: PackageSpec = picked.json;
 
-    const fallbackId =
-        isRecord(picked.json) && typeof picked.json.id === "string"
-            ? picked.json.id
-            : undefined;
-    const packageId = result.id ?? fallbackId;
-    if (!packageId) {
-        throw new Error("软件包安装完成，但无法确定其 id。");
+    const status = await appLife.packages.ensureWithSpec(spec);
+    if (status.status !== "ready") {
+        const reason =
+            status.status === "failed" ? status.error : "安装未完成";
+        throw new Error(`软件包 "${spec.id}" 安装失败：${reason}`);
     }
 
     return {
         type: "package",
-        value: await findPackageRow(packageId),
+        value: await findPackageRow(spec.id),
     };
 }
 
@@ -681,6 +721,9 @@ const listToolspecs = os
 // 统一导入入口：选择一个 JSON 文件后，根据内容分派到 toolspec / package。
 // 为兼容现有 renderer 调用，导出名仍保留 addToolspecFromFile；
 // 建议后续把对外的 procedure 名改为 installFromFile。
+//
+// package 分支不再走 `installFromJson`（已随外部 spec 机制一并移除）；
+// 现在本地解析 → `assertPackageSpec` → `appLife.packages.ensureWithSpec`。
 const installFromFile = os
     .input(z.void())
     .output(installFromFileResultSchema.nullable())
@@ -788,12 +831,20 @@ const removeToolspec = os
 /**
  * 列出已安装的软件包。
  *
+ * **候选清单来源**：`appLife.packages.listStatus` 从持久化的 `_state.json`
+ * 读取；`ensureWithSpec(spec)` 成功安装过的包会自动进入该清单。因此，通过
+ * MCP 直接安装、绕过 `packages/*.json` 的包，本接口也能查到。
+ *
  * **force 语义**：
  *   - 未传 / false → 使用 `PackageManager.#statusCache`（0 次 probe）；
  *   - true → 跳过缓存，全量 probe（前端「刷新」按钮用）。
  *
+ * **installedOnly 语义**：
+ *   - 未传 / true（默认）→ 只返回 probe 为 `ready` 的行（UI 展示已安装）；
+ *   - false → 也返回 probe 非 ready 的行（排障用）。
+ *
  * 只读操作，**不触发授权**：
- *   - runtime 未启用 / 未就绪 → 该包返回 `failed`（"尚未安装"），不弹窗；
+ *   - runtime 未启用 / 未就绪 → 该包返回 `failed`（“尚未安装”），不弹窗；
  *   - 授权只在 `appLife.packages.ensure` / `exec` 内部触发（用户明确意图）。
  */
 const listPackages = os
@@ -811,9 +862,19 @@ const listPackages = os
             installedOnly: input?.installedOnly ?? true,
             force: input?.force ?? false,
         });
+        // 显式展开 state：持久化记录里带 `spec` 字段（与 row.spec 冗余），
+        // wire 不需要重复传输。
         return rows.map((row) => ({
             spec: row.spec,
-            state: row.state,
+            state: row.state
+                ? {
+                    manager: row.state.manager,
+                    package: row.state.package,
+                    lastEnsuredAt: row.state.lastEnsuredAt,
+                    version: row.state.version,
+                    lastError: row.state.lastError,
+                }
+                : undefined,
             status: row.status,
         }));
     });
