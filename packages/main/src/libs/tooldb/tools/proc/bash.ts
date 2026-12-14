@@ -11,10 +11,12 @@
 //       * 再懒安装（未就绪时按需下载 / 解压）；
 //       * 最后执行原始 `execute`；
 //   - 保留 `builtin-hooks.ts` 里的 MSYS2 rewrite hook（Windows 特化）。
+//
+// 【依赖倒置】
+//   通过 `appLife.coderuntime` 访问运行时能力，不再直接 import
+//   `coderuntime/manager` —— 打断 `tools/proc` 与 `coderuntime` 之间的
+//   循环依赖。
 
-import {
-    codeRuntimeManager,
-} from "$libs/coderuntime/manager/index.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { assembleBuiltinHooks } from "$libs/toolspec/builtin-hooks.js";
 import { bashSpec } from "$libs/toolspec/programmatic/bash.js";
@@ -22,6 +24,9 @@ import {
     createToolsFromSpec,
     type ToolFactoryHooks,
 } from "$libs/toolspec/tool-factory.js";
+import {
+    appLife,
+} from "$libs/utils/tapable/applife.js";
 import { wrapWithLazyEnsure } from "./shared.js";
 
 /**
@@ -37,7 +42,7 @@ export function createBashTools(): Array<
 
     const raw = createToolsFromSpec({
         spec: bashSpec,
-        resolveRuntime: () => codeRuntimeManager.assertReady("bash"),
+        resolveRuntime: () => appLife.coderuntime.assertReady("bash"),
         // bash 本身不需要 uv 环境；envProvider 在 spec 里是 "none"。
         buildEnv: () => ({}),
         hooks,

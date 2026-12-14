@@ -1,8 +1,6 @@
 // packages/main/src/libs/tooldb/index.ts
 export { initGlobalToolDB } from "./bootstrap.js";
 export {
-    GlobalToolDB,
-    globalToolDB,
     type InitOptions
 } from "./globaltooldb.js";
 export {
@@ -19,8 +17,6 @@ export {
 export { syncToolsToSearchDB } from "./search-sync.js";
 export { toAiTool } from "./to-ai-tool.js";
 export {
-    invokeTool,
-    invokeToolDef,
     invokeToolName,
     loadSkillTool,
     loadSkillToolDef,
@@ -37,8 +33,6 @@ export {
     searchSkillsTool,
     searchSkillsToolDef,
     searchSkillsToolName,
-    searchTool,
-    searchToolDef,
     searchToolsToolName
 } from "./tools/meta-tools/index.js";
 export type {

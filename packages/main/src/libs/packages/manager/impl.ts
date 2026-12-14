@@ -13,7 +13,10 @@
 //
 // ── 核心架构决策：packages 完全隔离于系统 PATH ──────────────────
 //
-// 本模块的 **唯一依赖** 是 coderuntime 提供的运行时：
+// 本模块对 coderuntime 的依赖通过 `appLife.coderuntime`（`CodeRuntimeService`
+// 接口）访问 —— 不直接 import `coderuntime/manager`，以避免
+// `packages → coderuntime/manager → tooldb/... → packages` 的循环依赖。
+// 具体运行时由 coderuntime 提供：
 //   - uv  → coderuntime 引擎 `python`（`install.primaryExecutable === "uv"`）；
 //   - npm → coderuntime 引擎 `nodejs`（`node` 二进制同目录下的 `npm`）。
 //
@@ -36,7 +39,7 @@
 //
 //   1) `resolveManagerPathForRead(dep, spec)`
 //      - **不授权**、**不弹窗**；
-//      - 只读 `codeRuntimeManager.getState(dep.runtimeId)`；
+//      - 只读 `appLife.coderuntime.getState(dep.runtimeId)`；
 //      - runtime 状态不是 `ready`（未启用 / 未装 / 已卸载）→ 返回 `null`
 //        （对外语义：尚未安装，等同 `PackageStatus.failed` 的"未安装"分支）；
 //      - 只做**一次** `fs.access` 校验磁盘文件存在性，避免"状态 ready 但
@@ -44,12 +47,12 @@
 //      - 供 `probe` / `probeAll` / `uninstall` 使用。
 //
 //   2) `resolveManagerPathForInstall(dep, spec, operation)`
-//      - 走 `ensureEngineReadyOrThrow` —— 完整授权链（enabled → 授权 → 写入
-//        enabled=true → 触发安装 → 等就绪）；
+//      - 走 `appLife.coderuntime.ensureEngineReadyOrThrow` —— 完整授权链
+//        （enabled → 授权 → 写入 enabled=true → 触发安装 → 等就绪）；
 //      - runtime 未就绪（授权后会自动安装）；
 //      - 供 `install` 使用（用户**明确**调用 ensure 时）；
 //      - **不缓存**：`ensureEngineReadyOrThrow` 内部有 `isEngineEnabled &&
-//        tryFastPath` 快路径 + `pending` Map 去重，重复调用开销极小。
+//        tryFastPath` 快路径 + `#pending` Map 去重，重复调用开销极小。
 //
 // ── 为什么移除 `resolveManagerPathCache` ────────────────────────
 //
@@ -72,9 +75,7 @@
 //   - `force: true` 语义就是"跳过所有缓存"，单层缓存与之一致；双层缓存
 //     会导致"force 却读到了 uvProbeAllCache"这种不一致。
 
-import { codeRuntimeManager } from "$libs/coderuntime/index.js";
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
-import { ensureEngineReadyOrThrow } from "$libs/coderuntime/tools/utils/lazy-ensure.js";
 import { stableConfig } from "$libs/store/stable.js";
 import {
     PYPI_INDEX,
@@ -86,6 +87,8 @@ import {
     codeRuntimePythonInterpretersDir,
     codeRuntimeUvCacheDir,
 } from "$libs/utils/sys/dir.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
+import type { CodeRuntimeEngineStatus } from "$types/appconfig.js";
 import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import { dirname, join } from "node:path";
@@ -110,8 +113,8 @@ export interface PackageImpl {
     /**
      * 定位管理器二进制（**仅供 install 使用**）。
      *
-     * 语义：**会触发授权**（runtime 未启用时走 coderuntime 的权限链）。
-     * 只能在用户**明确表达安装意图**时调用（`install`）。
+     * 语义：**会触发授权**（runtime 未启用时走 `appLife.coderuntime` 的
+     * 权限链）。只能在用户**明确表达安装意图**时调用（`install`）。
      *
      * **不要**在 `probe` / `probeAll` / `uninstall` 里调用本方法——那些场景
      * 是只读 / 幂等操作，不应弹权限窗。请使用模块级 `resolveManagerPathForRead`。
@@ -230,20 +233,32 @@ const MANAGER_PATH_FROM_PRIMARY: Record<
  *
  * 语义：
  *   1. 用户显式配置 `spec.managerPath` → 直接用（用户自己负责）；
- *   2. 否则读 `codeRuntimeManager.getState(runtimeId)`：
+ *   2. 否则读 `appLife.coderuntime.getState(runtimeId)`：
  *      - 状态不是 `ready` → **返回 null**（= 未安装）；
  *      - 状态是 `ready` 但 `executablePath` 缺失 → 返回 null；
  *   3. 磁盘校验 `executablePath` 存在（防止"状态 ready 但文件被外部删除"）；
  *   4. 通过 `MANAGER_PATH_FROM_PRIMARY` 变换成管理器路径（uv 直通，npm 反推）；
  *      - 变换失败（npm 找不到）→ 返回 null。
  *
- * **不**调用 `codeRuntimeManager.assertReady` —— 因为 `assertReady` 语义是
- * "尽力自愈"（磁盘自愈 + 系统运行时兜底），会在"文件被删"时探测系统已装
- * 的 uv/node，**违背 packages 完全隔离于系统 PATH 的架构目标**。
- * 只读 status 是当前用户意图下**唯一正确**的方式。
+ * **不**调用 `assertReady` —— 因为 `assertReady` 语义是"尽力自愈"（磁盘
+ * 自愈 + 系统运行时兜底），会在"文件被删"时探测系统已装的 uv/node，
+ * **违背 packages 完全隔离于系统 PATH 的架构目标**。只读 status 是当前
+ * 用户意图下**唯一正确**的方式。
+ *
+ * ── 关于 `appLife.coderuntime` getter 的局部 catch ─────────────
+ *
+ * `appLife.coderuntime` getter 在 service 未注入时**会抛错**（这是防
+ * 静默拿到 `undefined` 的正确设计）。但 `probe` / `probeAll` / `uninstall`
+ * 的契约是"**不允许抛错**，未就绪返回 null" —— 因此这里对 `getState`
+ * 做一次**局部** catch：
+ *   - 整个 catch 只包住 `getter + getState`（纯内存读）；
+ *   - 不掩盖 `forInstall` 路径的真错误（那边**不** catch，让 service
+ *     未注入 / 安装失败正常抛给调用方）；
+ *   - 启动早期 / 单测环境 service 未注入是合理状态，视为「运行时未就绪」。
  *
  * toast / 日志策略：
  *   - 这里**不**打 warn（这是正常状态：用户没启用 python = 没装 uv = 没装 jq）；
+ *   - service 未注入时打一条 `debug` 日志，便于启动时序排查；
  *   - 上层 `PackageManager.listStatus` 对 `probeAll` / `probe` 的 catch 才 warn。
  */
 async function resolveManagerPathForRead(
@@ -252,7 +267,17 @@ async function resolveManagerPathForRead(
 ): Promise<string | null> {
     if (spec.managerPath?.trim()) return spec.managerPath.trim();
 
-    const status = codeRuntimeManager.getState(dep.runtimeId);
+    let status: CodeRuntimeEngineStatus | undefined;
+    try {
+        status = appLife.coderuntime.getState(dep.runtimeId);
+    } catch (error) {
+        Logger.debug(
+            `[packages] appLife.coderuntime 尚未注入，视为 ${dep.runtimeId} 未就绪：` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+        return null;
+    }
+
     if (status?.state !== "ready" || !status.executablePath) {
         return null;
     }
@@ -292,7 +317,7 @@ function buildPurpose(
  *
  * 语义：
  *   1. 用户显式配置 `spec.managerPath` → 直接用；
- *   2. 否则 `ensureEngineReadyOrThrow(runtimeId, { purpose })`：
+ *   2. 否则 `appLife.coderuntime.ensureEngineReadyOrThrow(runtimeId, { purpose })`：
  *      - 已启用 + 已就绪 → 快路径立即返回；
  *      - 未启用 + 有项目 → 弹 config 权限窗（展示 purpose）→
  *                            写入 enabled=true → 触发安装 → 等就绪；
@@ -304,9 +329,12 @@ function buildPurpose(
  *
  * **不缓存**：
  *   - `ensureEngineReadyOrThrow` 内部已有 `isEngineEnabled && tryFastPath`
- *     快路径 + `pending` Map 去重；
+ *     快路径 + `#pending` Map 去重；
  *   - `assertReady` 内部读内存状态，成本极小；
  *   - 每次 `install` 都走完整链，重复调用不会重复下载（`#inflight` 去重）。
+ *
+ * **不 catch `appLife.coderuntime` 未注入错误**：这是用户明确安装意图的
+ * 路径，service 缺失应当直接暴露，而不是静默降级为"未就绪"。
  */
 async function resolveManagerPathForInstall(
     dep: RuntimeDependency,
@@ -315,11 +343,11 @@ async function resolveManagerPathForInstall(
 ): Promise<string> {
     if (spec.managerPath?.trim()) return spec.managerPath.trim();
 
-    await ensureEngineReadyOrThrow(dep.runtimeId, {
+    await appLife.coderuntime.ensureEngineReadyOrThrow(dep.runtimeId, {
         purpose: buildPurpose(dep, operation, spec),
     });
 
-    const runtime = await codeRuntimeManager.assertReady(dep.runtimeId);
+    const runtime = await appLife.coderuntime.assertReady(dep.runtimeId);
     const primary = runtime.executables[dep.mainKey];
     if (!primary) {
         throw new Error(

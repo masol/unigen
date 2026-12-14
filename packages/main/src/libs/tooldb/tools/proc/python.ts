@@ -1,10 +1,11 @@
 // packages/main/src/libs/tooldb/tools/proc/python.ts
 //
 // 内建 Python（uv）工具的永久注册入口。
+//
+// 【依赖倒置】
+//   通过 `appLife.coderuntime` 访问运行时能力，不再直接 import
+//   `coderuntime/manager`。
 
-import {
-    codeRuntimeManager,
-} from "$libs/coderuntime/manager/index.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { assembleBuiltinHooks } from "$libs/toolspec/builtin-hooks.js";
 import { pythonSpec } from "$libs/toolspec/programmatic/python.js";
@@ -13,6 +14,9 @@ import {
     createToolsFromSpec,
     type ToolFactoryHooks,
 } from "$libs/toolspec/tool-factory.js";
+import {
+    appLife,
+} from "$libs/utils/tapable/applife.js";
 import { wrapWithLazyEnsure } from "./shared.js";
 
 export function createPythonTools(): Array<
@@ -22,7 +26,7 @@ export function createPythonTools(): Array<
 
     const raw = createToolsFromSpec({
         spec: pythonSpec,
-        resolveRuntime: () => codeRuntimeManager.assertReady("python"),
+        resolveRuntime: () => appLife.coderuntime.assertReady("python"),
         // uv 环境（PYPI / PYTHON_BUILD_STANDALONE 镜像、缓存目录）
         // 都集中在 `buildUvEnv`；spec 里 envProvider === "uv"，
         // `createToolsFromSpec` 会把它原样交给这里。

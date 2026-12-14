@@ -6,8 +6,6 @@
 // `PackageManager.listStatus({ force })` 对齐。语义：
 //   - 未传 / false：用 manager 的 `#statusCache`（无 probe IO）；
 //   - true：跳过缓存，全量 probe（前端「刷新」按钮用）。
-
-import { codeRuntimeManager } from "$libs/coderuntime/index.js";
 import {
     getPackageManager,
     installPackageFromJson as installPackageSpecFromJson,
@@ -18,6 +16,7 @@ import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import type { LoadedToolSpec } from "$libs/toolspec/types.js";
 import { toolSpecSchema } from "$libs/toolspec/types.schema.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import { WindowService } from "$libs/utils/window.js";
 import type {
     CodeRuntimeConfig,
@@ -220,7 +219,7 @@ function toRuntimeState(
 ): RuntimeState {
     if (!enabled) return { id, status: "disabled" };
 
-    const raw = codeRuntimeManager.getState(id);
+    const raw = appLife.coderuntime.getState(id);
     const status: CodeRuntimeEngineStatus = raw ?? { state: "not_ready" };
 
     switch (status.state) {
@@ -367,7 +366,7 @@ async function pickJsonFile(
 }
 
 async function findToolspec(id: string): Promise<LoadedToolSpec> {
-    const specs = await codeRuntimeManager.listToolspecs();
+    const specs = await appLife.coderuntime.listToolspecs();
     const loaded = specs.find((item) => item.spec.id === id);
     if (!loaded) {
         throw new Error(`工具规范 "${id}" 导入后未出现在列表中。`);
@@ -422,7 +421,7 @@ async function installToolspecFromPickedJson(
     picked: PickedJsonFile,
 ): Promise<InstallFromFileResult> {
     const spec = toolSpecSchema.parse(picked.json);
-    await codeRuntimeManager.addToolspec(spec);
+    await appLife.coderuntime.addToolspec(spec);
 
     const loaded = await findToolspec(spec.id);
     return {
@@ -447,7 +446,7 @@ const listRuntimes = os
     .output(z.array(runtimeEntrySchema))
     .handler(async () => {
         const cfg = readCodeRuntimeConfig();
-        const specs = await codeRuntimeManager.listToolspecs();
+        const specs = await appLife.coderuntime.listToolspecs();
         return specs.map((spec) => specToEntry(spec, cfg));
     });
 
@@ -460,14 +459,14 @@ const setRuntimeEnabled = os
     )
     .output(runtimeEntrySchema)
     .handler(async ({ input }) => {
-        const specs = await codeRuntimeManager.listToolspecs();
+        const specs = await appLife.coderuntime.listToolspecs();
         const spec = specs.find((item) => item.spec.id === input.id);
         if (!spec) {
             throw new Error(`未知的工具：${input.id}`);
         }
 
         if (input.enabled) {
-            await codeRuntimeManager.assertInstallable(input.id);
+            await appLife.coderuntime.assertInstallable(input.id);
         }
 
         const current = readCodeRuntimeConfig();
@@ -482,7 +481,7 @@ const setRuntimeEnabled = os
         stableConfig().set("codeRuntime", next);
 
         if (input.enabled) {
-            void codeRuntimeManager
+            void appLife.coderuntime
                 .ensureEngine(input.id)
                 .catch((error: unknown) => {
                     Logger.error(
@@ -493,7 +492,7 @@ const setRuntimeEnabled = os
                     );
                 });
         } else {
-            void codeRuntimeManager
+            void appLife.coderuntime
                 .disableEngine(input.id)
                 .catch((error: unknown) => {
                     Logger.warn(
@@ -517,7 +516,7 @@ const testRuntime = os
     )
     .output(runtimeTestResultSchema)
     .handler(async ({ input }): Promise<RuntimeTestResult> => {
-        const specs = await codeRuntimeManager.listToolspecs();
+        const specs = await appLife.coderuntime.listToolspecs();
         const loaded = specs.find((item) => item.spec.id === input.id);
         if (!loaded) {
             return {
@@ -541,7 +540,7 @@ const testRuntime = os
         }
 
         try {
-            await codeRuntimeManager.assertReady(input.id);
+            await appLife.coderuntime.assertReady(input.id);
         } catch (err) {
             return {
                 ok: false,
@@ -599,16 +598,13 @@ async function executeTestBySpec(
         const { assembleBuiltinHooks } = await import(
             "$libs/toolspec/builtin-hooks.js"
         );
-        const { codeRuntimeManager: mgr } = await import(
-            "$libs/coderuntime/index.js"
-        );
         const { buildUvEnv: uvEnv } = await import(
             "$libs/toolspec/programmatic/python.runtime.js"
         );
 
         const tools = createToolsFromSpec({
             spec,
-            resolveRuntime: () => mgr.assertReady(spec.id),
+            resolveRuntime: () => appLife.coderuntime.assertReady(spec.id),
             buildEnv: (provider) =>
                 provider === "uv" || provider === "python" ? uvEnv() : {},
             hooks: assembleBuiltinHooks(),
@@ -634,7 +630,7 @@ async function executeTestBySpec(
 
     const { spec: loadedSpec } = loaded;
     const handler = createEngineFromSpec(loadedSpec);
-    const runtime = await codeRuntimeManager.assertReady(spec.id);
+    const runtime = await appLife.coderuntime.assertReady(spec.id);
 
     const timeoutMs = loadedSpec.verify.timeoutMs ?? 15_000;
     const { executable, argv } = handler.buildVerifyCommand
@@ -664,7 +660,7 @@ const listToolspecs = os
     .output(z.array(toolspecRowSchema))
     .handler(async (): Promise<ToolspecRow[]> => {
         const cfg = readCodeRuntimeConfig();
-        const specs = await codeRuntimeManager.listToolspecs();
+        const specs = await appLife.coderuntime.listToolspecs();
         return specs.map((loaded) => {
             const id = loaded.spec.id;
             const engineCfg: CodeRuntimeEngineConfig | undefined =
@@ -716,7 +712,7 @@ const removeToolspec = os
     )
     .handler(async ({ input }) => {
         try {
-            const specs = await codeRuntimeManager.listToolspecs();
+            const specs = await appLife.coderuntime.listToolspecs();
             const spec = specs.find(
                 (item) => item.spec.id === input.id,
             );
@@ -744,7 +740,7 @@ const removeToolspec = os
 
             if (engineConfig?.enabled) {
                 try {
-                    await codeRuntimeManager.disableEngine(input.id);
+                    await appLife.coderuntime.disableEngine(input.id);
                 } catch (error) {
                     Logger.warn(
                         `[CodeRuntime] 删除前停用 ${input.id} 失败：${error instanceof Error
@@ -764,7 +760,7 @@ const removeToolspec = os
                 stableConfig().set("codeRuntime", { engines });
             }
 
-            const result = await codeRuntimeManager.removeToolspec(
+            const result = await appLife.coderuntime.removeToolspec(
                 input.id,
             );
 

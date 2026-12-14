@@ -5,6 +5,7 @@ import type {
     McpServiceStats
 } from "$types/shared/mcp.js";
 import Logger from "electron-log/main.js";
+import type { McpRouteService } from "./api.js";
 import type { CatalogEntry } from "./catalog/index.js";
 import { getCatalogEntry, listCatalogEntries } from "./catalog/store.js";
 import { McpConnectionPool } from "./connection.js";
@@ -42,6 +43,11 @@ export type {
 /**
  * MCP 路由门面。
  *
+ * 能力契约见 `./api.ts` 的 `McpRouteService`：
+ * 上层建议依赖接口 + `appLife.mcpRoute` 注入位，避免为了拿到 MCP
+ * 能力而直接 import 本模块（从而把 `connection / prerequisite-pool /
+ * notify` 等重量级依赖一并拉入依赖图）。
+ *
  * - 配置管理（不连接）：init / setServers / upsertServer / removeServer
  * - 显式发现（连接）：discoverTools
  * - 真实调用（惰性连接）：acquire / callTool
@@ -75,20 +81,12 @@ export type {
  *     便于测试时自建实例。
  */
 
-const LIFECYCLE_HOOKED = Symbol.for(
-    "unigen.mcpRoute.lifecycleHooked",
-);
-
-export class McpRoute {
+export class McpRoute implements McpRouteService {
     #prerequisitePool?: PrerequisitePool;
     #pool?: McpConnectionPool;
 
     constructor() {
-        const self = this as unknown as Record<symbol, boolean>;
-        if (!self[LIFECYCLE_HOOKED]) {
-            self[LIFECYCLE_HOOKED] = true;
-            appLife.beforeQuit.tapPromise("McpRoute", () => this.close());
-        }
+        appLife.beforeQuit.tapPromise("McpRoute", () => this.close());
     }
 
     /** 惰性创建共享的前置进程池（连接池与统计接口共用）。 */
@@ -255,8 +253,8 @@ export class McpRoute {
     }
 }
 
-const KEY = Symbol.for("unigen.singleton.mcpRoute");
+// const KEY = Symbol.for("unigen.singleton.mcpRoute");
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const mcpRoute: McpRoute = ((globalThis as any)[KEY] ??=
-    new McpRoute());
+// // eslint-disable-next-line @typescript-eslint/no-explicit-any
+// export const mcpRoute: McpRoute = ((globalThis as any)[KEY] ??=
+//     new McpRoute());

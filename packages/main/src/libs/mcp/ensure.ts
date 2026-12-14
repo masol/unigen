@@ -51,6 +51,7 @@
 //   - 用户"拒绝"仅本次放弃（不写任何东西），下次 ensure 仍会重新询问。
 
 import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import { FORBIDDEN_SECRET, askSecret } from "$libs/utils/ui/ask-secret.js";
 import type { McpServerConfig } from "$types/shared/mcp.js";
 import Logger from "electron-log/main.js";
@@ -62,7 +63,6 @@ import {
     type CatalogWebServer,
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
-import { mcpRoute } from "./route.js";
 import type {
     McpEnsureOptions,
     McpToolBinding,
@@ -188,7 +188,7 @@ export async function ensureMcpToolByIdentifier(
     const { serverId, toolName } = parsed;
     await ensureMcpServer(serverId, options);
 
-    const descriptors = await mcpRoute.discoverTools(serverId);
+    const descriptors = await appLife.mcpRoute.discoverTools(serverId);
     const found = descriptors.find((d) => d.name === toolName);
     if (!found) {
         Logger.warn(
@@ -259,7 +259,7 @@ export async function ensureMcpServer(
         if (existing.enabled !== false) {
             // 已启用（或未明确禁用）；幂等 upsert，保证 pool 中有配置。
             // 不加任何权限提示：不改变任何用户可见状态，仅同步到运行时。
-            await mcpRoute.upsertServer({ ...existing, enabled: true });
+            await appLife.mcpRoute.upsertServer({ ...existing, enabled: true });
             return;
         }
         // 已禁用 → config 权限 → 启用
@@ -277,7 +277,7 @@ export async function ensureMcpServer(
         configService().setMcpServer(enabled);
         // 显式 upsert：`setMcpServer` 内部的 `bootMcpTools` 是 fire-and-forget，
         // 而 `discoverTools` 依赖 pool 中已存在配置；此处同步保证。
-        await mcpRoute.upsertServer(enabled);
+        await appLife.mcpRoute.upsertServer(enabled);
         return;
     }
 
@@ -298,7 +298,7 @@ export async function ensureMcpServer(
 
     configService().setMcpServer(cfg);
     // 同上：保证 pool 中立即有配置，discoverTools 才能成功。
-    await mcpRoute.upsertServer(cfg);
+    await appLife.mcpRoute.upsertServer(cfg);
 
     // best-effort 同步到 tooldb：本次会话的 search / 推荐即可立即命中；
     // 失败不影响 ensure 的最终效果（下次 ensure 或应用启动期会再同步）。
@@ -464,7 +464,7 @@ async function ensurePackageInstalled(packageId: string): Promise<string> {
 }
 
 /**
- * 通过 `codeRuntimeManager.ensureEngine` 安装并获得主可执行文件绝对路径。
+ * 通过 `appLife.coderuntime.ensureEngine` 安装并获得主可执行文件绝对路径。
  *
  * **边界说明**：
  *   - 本函数**不**修改 `codeRuntime.engines[id].enabled`；那是代码运行时 UI 的
@@ -475,11 +475,7 @@ async function ensurePackageInstalled(packageId: string): Promise<string> {
  *     系统运行时兜底自愈；在 MCP 场景里我们不需要这两层语义。
  */
 async function ensureToolspecInstalled(toolspecId: string): Promise<string> {
-    const { codeRuntimeManager } = await import(
-        "$libs/coderuntime/manager/index.js"
-    );
-
-    const status = await codeRuntimeManager.ensureEngine(toolspecId);
+    const status = await appLife.coderuntime.ensureEngine(toolspecId);
     if (status.state !== "ready" || !status.executablePath) {
         throw new Error(
             `[MCP-Ensure] toolspec "${toolspecId}" 未能就绪 ` +
@@ -528,7 +524,6 @@ async function requirePermission(
  * 同步一次——两次调用都是幂等的，不会重复连接。
  */
 async function syncToToolDB(serverId: string): Promise<void> {
-    const { globalToolDB } = await import("$libs/tooldb/globaltooldb.js");
-    const descriptors = await mcpRoute.discoverTools(serverId);
-    await globalToolDB.replaceMcpServerTools(serverId, descriptors);
+    const descriptors = await appLife.mcpRoute.discoverTools(serverId);
+    await appLife.globalToolDB.replaceMcpServerTools(serverId, descriptors);
 }

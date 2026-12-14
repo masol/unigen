@@ -1,9 +1,7 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/search.ts
 import { ensureSearch } from "$libs/utils/requirement/helper.js";
 import { z } from "zod";
-import { buildAiTool } from "../../builder.js";
-import { globalToolDB } from "../../globaltooldb.js";
-import type { ToolDefinition, ToolMeta } from "../../type.js";
+import type { ToolDBFacade, ToolDefinition, ToolMeta } from "../../type.js";
 import { invokeToolName, searchToolsToolName } from "./names.js";
 import type { SchemaNode } from "./schema.js";
 import {
@@ -105,55 +103,56 @@ const NO_RESULT_HINT =
     "再据此发起一次搜索；也可以判断该任务是否需要新的工具/外部能力。" +
     "只有在确实怀疑是关键词覆盖不足时，才用**明显不同**的能力描述再搜一次。";
 
-export const searchToolDef: ToolDefinition<SearchInput, SearchOutput> = {
-    name: searchToolsToolName,
-    description:
-        "用自然语言检索当前可用的工具。描述你想完成的动作（而非工具名）。" +
-        "建议一次并行发起多个 search_tools 调用，每个调用聚焦一个能力/意图，" +
-        "再合并返回的工具集并据此调整策略；不要只搜一个宽泛词就停止。" +
-        "返回按相关度排序的工具列表，每项含 id/name/description/invocation；" +
-        "id 是全局唯一调用标识（形如 builtin::xxx 或 mcp::serverId::name），" +
-        "调用具体工具时必须把返回的 id 原样传给 invoke_tool，不要用 name 或 llmName 代替。" +
-        "启用 Rerank 时还会带 score（仅作参考，不具备跨查询可比性）。",
-    inputSchema: searchInputSchema,
-    execute: async ({ query, limit }) => {
+export function createSearchToolDef(
+    toolDB: ToolDBFacade,
+): ToolDefinition<SearchInput, SearchOutput> {
+    return {
+        name: searchToolsToolName,
+        description:
+            "用自然语言检索当前可用的工具。描述你想完成的动作（而非工具名）。" +
+            "建议一次并行发起多个 search_tools 调用，每个调用聚焦一个能力/意图，" +
+            "再合并返回的工具集并据此调整策略；不要只搜一个宽泛词就停止。" +
+            "返回按相关度排序的工具列表，每项含 id/name/description/invocation；" +
+            "id 是全局唯一调用标识（形如 builtin::xxx 或 mcp::serverId::name），" +
+            "调用具体工具时必须把返回的 id 原样传给 invoke_tool，不要用 name 或 llmName 代替。" +
+            "启用 Rerank 时还会带 score（仅作参考，不具备跨查询可比性）。",
+        inputSchema: searchInputSchema,
+        execute: async ({ query, limit }) => {
+            await ensureSearch();
 
-        await ensureSearch();
+            const hits = await toolDB.searchTools(query, {
+                limit: limit ?? 8,
+            });
 
-        const hits = await globalToolDB.searchTools(query, {
-            limit: limit ?? 8,
-        });
+            if (hits.length === 0) {
+                return {
+                    tools: [],
+                    hint: NO_RESULT_HINT,
+                };
+            }
 
-        if (hits.length === 0) {
+            const tools = await Promise.all(
+                hits.map(async (meta) => ({
+                    id: meta.id,
+                    name: meta.name,
+                    description: meta.description,
+                    source: meta.source,
+                    ...(typeof meta.rerankScore === "number"
+                        ? { score: meta.rerankScore }
+                        : {}),
+                    invocation: await buildInvocationSpec(meta),
+                })),
+            );
+
             return {
-                tools: [],
-                hint: NO_RESULT_HINT,
+                tools,
+                guidance:
+                    "可一次并行发起多个 search_tools 调用，每个调用聚焦一个能力/意图，" +
+                    "再合并工具集调整策略。实际调用工具时必须使用 invoke_tool，" +
+                    "并把本工具返回的 id 原样传入（形如 builtin::xxx / mcp::serverId::name）；" +
+                    "以 invocation.inputSchema 为准组织 args；不要凭 name/description 猜测参数。" +
+                    "score 仅作相关度参考，不具备跨查询可比性，不要作为判断是否相关的绝对依据。",
             };
-        }
-
-        const tools = await Promise.all(
-            hits.map(async (meta) => ({
-                id: meta.id,
-                name: meta.name,
-                description: meta.description,
-                source: meta.source,
-                ...(typeof meta.rerankScore === "number"
-                    ? { score: meta.rerankScore }
-                    : {}),
-                invocation: await buildInvocationSpec(meta),
-            })),
-        );
-
-        return {
-            tools,
-            guidance:
-                "可一次并行发起多个 search_tools 调用，每个调用聚焦一个能力/意图，" +
-                "再合并工具集调整策略。实际调用工具时必须使用 invoke_tool，" +
-                "并把本工具返回的 id 原样传入（形如 builtin::xxx / mcp::serverId::name）；" +
-                "以 invocation.inputSchema 为准组织 args；不要凭 name/description 猜测参数。" +
-                "score 仅作相关度参考，不具备跨查询可比性，不要作为判断是否相关的绝对依据。",
-        };
-    },
-};
-
-export const searchTool = buildAiTool(searchToolDef);
+        },
+    };
+}

@@ -11,14 +11,24 @@
 
 import type { PNode } from "$types/index.js";
 import Logger from "electron-log/main.js";
-import { GeneratedArtifact, PlanContext } from "../../context.js";
+import type { GeneratedArtifact, PlanContext } from "../../context.js";
 import { genCodeForNode } from "./codeGen.js";
 import { compileCode } from "./compile.js";
-import { CodeGenFailure } from "./index.js";
 import { planNode } from "./plan.js";
 import { genPromptsForNode } from "./promptGen.js";
 
 const MAX_ROUNDS = 4;
+
+export class CodeGenFailure extends Error {
+    constructor(
+        readonly nodeId: string,
+        readonly reason: string,
+        readonly suggestion: string,
+    ) {
+        super(`[codegen]「${nodeId}」失败：${reason}`);
+        this.name = 'CodeGenFailure';
+    }
+}
 
 export async function generateForNode(
     node: PNode, pctx: PlanContext,
@@ -35,8 +45,9 @@ export async function generateForNode(
     for (let round = 1; round <= MAX_ROUNDS; round++) {
         const code = await genCodeForNode(node, plan, prompts, pctx, priorError)
             .catch((e) => {
+                const message = e instanceof Error ? e.message : String(e);
                 throw new CodeGenFailure(
-                    node.id, `codeGen LLM 调用失败：${(e as Error).message}`,
+                    node.id, `codeGen LLM 调用失败：${message}`,
                     "检查模型可用性 / 减小任务意图长度",
                 );
             });

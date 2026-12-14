@@ -4,9 +4,9 @@
  * ============================================================================
  */
 import { PrjDB } from '$libs/project/controllers/drizzle/index.js';
-import { globalToolDB } from '$libs/tooldb/index.js';
 import { ProjectDbKeys } from '$libs/utils/db/dbkeys.js';
 import { throwUnprocessable } from '$libs/utils/err.js';
+import { appLife } from '$libs/utils/tapable/applife.js';
 import type { IRunnerContext } from '$types/blueprint/context.js';
 import type { GDagJSON } from '$types/index.js';
 import Logger from 'electron-log/main.js';
@@ -143,7 +143,7 @@ export class PlanContext {
     async resolveTools(query: string): Promise<ResolvedTool[]> {
         const cached = this.toolCache.get(query);
         if (cached) return cached;
-        const hits = await globalToolDB.searchTools(query, { limit: TOOL_SEARCH_LIMIT });
+        const hits = await appLife.globalToolDB.searchTools(query, { limit: TOOL_SEARCH_LIMIT });
         const tools = hits.map((h) => ({
             id: h.id, name: h.name, description: h.description, source: h.source,
             assumed: false,

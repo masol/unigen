@@ -1,7 +1,6 @@
 import { appLife } from "$libs/utils/tapable/applife.js";
 import Logger from "electron-log/main.js";
 import { getBuiltinTools } from "./builtins.js";
-import { globalToolDB } from "./globaltooldb.js";
 
 let initialized = false;
 
@@ -19,13 +18,13 @@ export async function initGlobalToolDB(): Promise<void> {
     if (initialized) return;
     initialized = true;
 
-    await globalToolDB.init({
+    await appLife.globalToolDB.init({
         builtins: getBuiltinTools(),
     });
 
     appLife.beforeQuit.tapPromise("GlobalToolDB", async () => {
         Logger.debug("[ToolDB] 正在清理资源...");
-        await globalToolDB.close();
+        await appLife.globalToolDB.close();
         Logger.debug("[ToolDB] 清理资源完成。");
     });
 }

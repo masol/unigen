@@ -1,6 +1,19 @@
-// packages/main/src/libs/coderuntime/tools/utils/lazy-ensure.ts
+// packages/main/src/libs/coderuntime/manager/lazy-ensure.ts
 //
-// 「工具调用时的懒安装 + 等待就绪」逻辑。
+// 「工具调用时的懒安装 + 等待就绪」逻辑（CodeRuntimeManager 内部实现）。
+//
+// 【位置说明】
+//   本文件放在 `coderuntime/manager/` 下，属于 `CodeRuntimeManager` 的
+//   内部实现细节，**不对外暴露**（不导出兼容入口、不导出任何会读
+//   `appLife.coderuntime` 的函数）。唯一调用方是
+//   `appLife.coderuntime.ensureEngineReadyOrThrow()`。
+//
+// 【pending 归属】
+//   同引擎并发去重的 `pending` Map 由 `CodeRuntimeManager` 私有字段
+//   `#pending` 持有，通过 `runEnsureEngineReadyOrThrow` 的参数传入。
+//   这样：
+//     - 状态归属到实例（测试 / 多实例不会串）；
+//     - 本文件保持纯粹（无模块级可变状态）。
 //
 // 工作顺序（与 proc/shared.ts 的约定）：
 //   1. 首行检查 enabled：
@@ -66,7 +79,7 @@
 //   摘要只挑与“动作”相关的核心字段，**不展示** headers / env /
 //   dependencies，避免在权限窗泄露 token 或引入无关信息。
 //
-// 为什么新增 `purpose` 参数（本次改进）
+// 为什么新增 `purpose` 参数
 // ----------------------------------
 //   工具调用场景（AI 请求）：`input` 是 AI 请求的工具入参（command /
 //   code / url 等），`summarizeInputForPermission` 可以直接从里面筛
@@ -110,16 +123,15 @@
 //
 // 并发语义
 // ------
-//   `CodeRuntimeManager.ensureEngine` 内部已用 `#inflight` 去重；本模块
+//   `CodeRuntimeService.ensureEngine` 内部已用 `#inflight` 去重；本文件
 //   只需要保证“多个工具调用并发等待同一事件”时不重复触发 ensure：
 //   - 用 `pending` Map 存 `engineId → Promise<void>`；同一引擎并发调用
 //     共享同一个等待 promise；
 //   - 拿到就绪后立即从 Map 清除（下次调用会重新走 `assertReady` 快路径，
 //     命中磁盘就不会再触发安装）。
+//   - `pending` 由 `CodeRuntimeManager` 的私有字段持有，由
+//     `runEnsureEngineReadyOrThrow` 参数注入，避免模块级全局状态。
 
-import {
-    codeRuntimeManager,
-} from "$libs/coderuntime/manager/index.js";
 import {
     getRunnerContextWithNull,
 } from "$libs/project/controllers/tls.js";
@@ -129,6 +141,10 @@ import { throwUnprocessable } from "$libs/utils/err.js";
 import { evtbus } from "$libs/utils/evtbus.js";
 import Logger from "electron-log/main.js";
 import pTimeout from "p-timeout";
+import type {
+    CodeRuntimeService,
+    EnsureEngineReadyOptions,
+} from "../types.js";
 
 /**
  * p-timeout 兜底检查间隔（毫秒）。
@@ -145,47 +161,6 @@ const READY_CHECK_INTERVAL_MS = 90_000;
  * “命令开头”和“响应/输出前的最后一步”这两段信息量最高的部分。
  */
 const SUMMARY_MAX_CHARS = 800;
-
-/**
- * 引擎 ID → 等待中的 promise（并发去重）。
- *
- * 语义：**同引擎**的多个工具调用共享同一个等待 promise；
- * 拿到结果后（无论成功失败）立即 delete。
- */
-const pending = new Map<string, Promise<void>>();
-
-/**
- * `ensureEngineReadyOrThrow` 的可选项。
- */
-export interface EnsureEngineReadyOptions {
-    /**
-     * 本次工具调用要执行的 input（Zod 校验后的结构）。
-     *
-     * 仅用于权限确认窗口里展示“本次要执行什么”。**不参与**就绪 / 安装
-     * 判断，也不写入任何状态；仅在 `requirePermission` 的 reason 里被
-     * 引用一次。
-     *
-     * 若同时提供了 `purpose`，本字段被忽略（见 `purpose` 注释）。
-     */
-    input?: unknown;
-
-    /**
-     * 本次请求的「用户可读意图描述」（可选）。
-     *
-     * 用于非工具调用场景（例如 packages 包管理）向用户展示「为什么要
-     * 弹这个权限窗」。**优先于 `input.summary`**。
-     *
-     * 语义：
-     *   - 纯展示用，不影响任何安装 / 就绪判断；
-     *   - 拼进 reason 后**不会**再追加 `input.summary`（避免重复展示）；
-     *   - 应由调用方提供一句简短、用户可读的话（例如
-     *     `"安装软件包 jq（通过 uv）"`）。
-     *
-     * 未提供时：退回到 `summarizeInputForPermission(input)` 的摘要展示
-     * （与历史行为一致，供工具调用场景使用）。
-     */
-    purpose?: string;
-}
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -206,8 +181,11 @@ function isEngineEnabled(engineId: string): boolean {
 }
 
 /** 只读状态查询：返回 `undefined` 表示状态未初始化。 */
-function readState(engineId: string): string | undefined {
-    return codeRuntimeManager.getState(engineId)?.state;
+function readState(
+    service: CodeRuntimeService,
+    engineId: string,
+): string | undefined {
+    return service.getState(engineId)?.state;
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -221,9 +199,12 @@ function isTimeoutError(error: unknown): boolean {
  * 职责）。`assertReady` 内部的磁盘自愈 / 系统兜底自愈都是 enabled 场景
  * 下才合理的语义。
  */
-async function tryFastPath(engineId: string): Promise<boolean> {
+async function tryFastPath(
+    service: CodeRuntimeService,
+    engineId: string,
+): Promise<boolean> {
     try {
-        await codeRuntimeManager.assertReady(engineId);
+        await service.assertReady(engineId);
         return true;
     } catch {
         return false;
@@ -418,12 +399,15 @@ function createEventWaiter(engineId: string): EventWaiter {
  *   3. p-timeout 每 90 秒只做一次“状态兜底检查”，不是安装超时；
  *   4. 超时后若状态仍是 installing / interrupted / undefined，继续等待。
  */
-async function triggerAndWaitInstall(engineId: string): Promise<void> {
+async function triggerAndWaitInstall(
+    service: CodeRuntimeService,
+    engineId: string,
+): Promise<void> {
     const waiter = createEventWaiter(engineId);
 
     // 不 await：走事件流等待。失败会同时进入事件流；这里 `void` 一个
     // promise，仅用于避免 ESLint 未使用变量。
-    void codeRuntimeManager
+    void service
         .ensureEngine(engineId)
         .catch((error) => {
             // ensureEngine 同步异常（例如 spec 缺失）会在这里出现；
@@ -450,7 +434,7 @@ async function triggerAndWaitInstall(engineId: string): Promise<void> {
                     throw error;
                 }
 
-                const state = readState(engineId);
+                const state = readState(service, engineId);
 
                 if (state === "ready") {
                     Logger.log(
@@ -461,7 +445,7 @@ async function triggerAndWaitInstall(engineId: string): Promise<void> {
 
                 if (state === "failed" || state === "not_ready") {
                     const detail =
-                        codeRuntimeManager.getState(engineId)?.lastError ?? "";
+                        service.getState(engineId)?.lastError ?? "";
                     throwUnprocessable(
                         `[${engineId}] 运行时安装未成功（状态：${state}）。` +
                         (detail ? ` 详情：${detail}` : ""),
@@ -519,6 +503,7 @@ async function triggerAndWaitInstall(engineId: string): Promise<void> {
  *   两种情况由调用方通过 `purpose` 区分，本函数只负责「二选一」。
  */
 async function requestPermissionAndEnable(
+    service: CodeRuntimeService,
     engineId: string,
     input: unknown,
     purpose: string | undefined,
@@ -541,7 +526,7 @@ async function requestPermissionAndEnable(
     // 与 UI 启用路径**必须**保持同一语义——任何新增的"可装性"判定
     // 维度都会自动被这里继承，因为 `assertInstallable` 是单一入口。
     try {
-        await codeRuntimeManager.assertInstallable(engineId);
+        await service.assertInstallable(engineId);
     } catch (error) {
         throwUnprocessable(
             `内建工具「${engineId}」无法在当前环境启用：` +
@@ -631,20 +616,17 @@ async function requestPermissionAndEnable(
 }
 
 /**
- * 懒检查入口。
+ * 懒检查入口（显式注入版本）。
  *
- * 调用方（每个内建 tool 的 `execute` 顶部）：
- * ```ts
- * await ensureEngineReadyOrThrow("python", { input });
- * const runtime = await ctx.resolveRuntime();  // 此刻必成功
- * ```
+ * **只由 `appLife.coderuntime.ensureEngineReadyOrThrow()` 调用**；
+ * 不导出任何 `appLife.coderuntime` 便捷入口，避免循环依赖回潮。
  *
- * packages 调用方（安装 jq 等包时）：
- * ```ts
- * await ensureEngineReadyOrThrow("python", {
- *     purpose: `安装软件包 ${spec.package}（通过 ${spec.manager}）`,
- * });
- * ```
+ * 参数：
+ *   - `service`：运行时服务（即 `CodeRuntimeManager` 实例自身）；
+ *   - `pending`：同引擎并发去重 Map，由 manager 的 `#pending` 私有字段
+ *     传入。**不**在本文件以模块级形式存在，避免多实例 / 测试串状态；
+ *   - `engineId`：目标引擎；
+ *   - `opts`：权限窗展示与 reason 内容。
  *
  * 语义：
  *   - 已启用 + 已就绪：`assertReady` 直接成功 → 立即返回（0 额外开销、
@@ -653,8 +635,9 @@ async function requestPermissionAndEnable(
  *     → 申请权限 → **永久写入** enabled = true → 安装 → 等待；
  *     权限窗口里会展示 `purpose`（若提供）或本 input 派生的内容；
  *     无项目时无法申请权限 → 抛错；
- *   - 已启用 + 未就绪：直接走慢路径安装（内部 `requestPermissionAndEnable`
- *     因 `enabled === true` 走快速 return，不弹窗也不预检）；
+ *   - 已启用 + 未就绪：直接走慢路径安装（内部
+ *     `requestPermissionAndEnable` 因 `enabled === true` 走快速 return，
+ *     不弹窗也不预检）；
  *   - 同引擎并发调用：共享同一个等待 promise（`pending` Map 去重）。
  *
  * 异常：
@@ -664,7 +647,9 @@ async function requestPermissionAndEnable(
  *   - 安装失败 / 取消 / 超时后状态仍为失败 → `throwUnprocessable`；
  *   - 成功 → 正常返回。
  */
-export async function ensureEngineReadyOrThrow(
+export async function runEnsureEngineReadyOrThrow(
+    service: CodeRuntimeService,
+    pending: Map<string, Promise<void>>,
     engineId: string,
     opts: EnsureEngineReadyOptions = {},
 ): Promise<void> {
@@ -672,7 +657,7 @@ export async function ensureEngineReadyOrThrow(
     //    未启用时**绝不**调用 tryFastPath —— `assertReady` 的系统兜底
     //    会在“未启用”时依然探测到系统已安装的 bash/node/... 并写 ready，
     //    这会把用户“未启用就是未启用”的显式意图静默绕过。
-    if (isEngineEnabled(engineId) && (await tryFastPath(engineId))) {
+    if (isEngineEnabled(engineId) && (await tryFastPath(service, engineId))) {
         return;
     }
 
@@ -688,14 +673,19 @@ export async function ensureEngineReadyOrThrow(
         //    （无项目时拒绝），权限窗里展示 `purpose`（若提供）或
         //    input 派生内容，批准后**永久写入** enabled = true。
         //    一旦进入 await，其它并发调用已通过 pending 复用。
-        await requestPermissionAndEnable(engineId, opts.input, opts.purpose);
+        await requestPermissionAndEnable(
+            service,
+            engineId,
+            opts.input,
+            opts.purpose,
+        );
 
         // ③ 触发安装并等待就绪事件 / 状态。
-        await triggerAndWaitInstall(engineId);
+        await triggerAndWaitInstall(service, engineId);
 
         // ④ 安装完成后再 assertReady 一次，把状态回读到位；
         //    若这里仍失败（例如磁盘被外部清理），错误会自然抛出。
-        await codeRuntimeManager.assertReady(engineId);
+        await service.assertReady(engineId);
     })();
 
     pending.set(engineId, promise);

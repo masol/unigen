@@ -57,7 +57,7 @@ import type {
 import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import { basename, join } from "node:path";
-import type { EngineRuntimeHandler } from "../types.js";
+import type { EngineRuntimeHandler, RegisterToolFn } from "../types.js";
 import type { ToolRegistrar } from "./registrar.js";
 import type { RuntimeResolver } from "./runtime.js";
 import type { SpecCache } from "./spec.js";
@@ -76,7 +76,6 @@ import {
     POST_EXTRACT_PROGRESS_CAP,
     WINDOWS_MAX_SAFE_PATH,
     type PipelineContext,
-    type RegisterToolFn,
 } from "./types.js";
 
 // ── 工具函数 ─────────────────────────────────────────────────────

@@ -55,16 +55,15 @@
 //   随引擎停用而注销。
 
 import { stableConfig } from "$libs/store/stable.js";
-import { globalToolDB } from "$libs/tooldb/globaltooldb.js";
 import { builtinId } from "$libs/tooldb/naming.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { assembleBuiltinHooks } from "$libs/toolspec/builtin-hooks.js";
 import { buildUvEnv } from "$libs/toolspec/programmatic/python.runtime.js";
 import { createToolsFromSpec } from "$libs/toolspec/tool-factory.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import Logger from "electron-log/main.js";
-import type { ReadyRuntime } from "../types.js";
+import type { ReadyRuntime, RegisterToolFn } from "../types.js";
 import type { SpecCache } from "./spec.js";
-import type { RegisterToolFn } from "./types.js";
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -126,13 +125,13 @@ export class ToolRegistrar {
         // 包含**本 registrar 自己注册的 tool。因此本快照只用于"跳过内建
         // 同名 tool"，不承担"本 registrar 历史注册去重"的职责。
         const alreadyRegistered = new Set(
-            globalToolDB.listBuiltinTools().map((m) => m.name),
+            appLife.globalToolDB.listBuiltinTools().map((m) => m.name),
         );
 
         const register =
             registerTool ??
             ((def: ToolDefinition<unknown, unknown>) =>
-                globalToolDB.register(def));
+                appLife.globalToolDB.register(def));
 
         for (const tool of tools) {
             // 已由 proc 层注册过：跳过。
@@ -190,7 +189,7 @@ export class ToolRegistrar {
         //     周期解耦，"停用"不封工具）；
         //   - 未命中 → 本 registrar 注册的（或从未注册），执行注销。
         const alreadyRegistered = new Set(
-            globalToolDB.listBuiltinTools().map((m) => m.name),
+            appLife.globalToolDB.listBuiltinTools().map((m) => m.name),
         );
 
         for (const tool of tools) {
@@ -203,9 +202,9 @@ export class ToolRegistrar {
             }
 
             try {
-                const removed = await globalToolDB.unregister(tool.name);
+                const removed = await appLife.globalToolDB.unregister(tool.name);
                 if (!removed) {
-                    await globalToolDB.unregister(builtinId(tool.name));
+                    await appLife.globalToolDB.unregister(builtinId(tool.name));
                 }
                 Logger.log(
                     `[CodeRuntime] 工具 ${tool.name} 已注销（engine=${engineId}）。`,

@@ -5,7 +5,6 @@
 // 本文件仅依赖共享类型（类型层面无根依赖），可被任意子模块 import，
 // **不**持有任何运行时状态。
 
-import type { ToolDefinition } from "$libs/tooldb/type.js";
 import type { ToolSpec } from "$libs/toolspec/types.js";
 import type {
     CodeRuntimeEngineConfig,
@@ -59,10 +58,6 @@ export interface PipelineContext {
     /** 版本描述（stepVerify 填充）。 */
     version?: string;
 }
-
-export type RegisterToolFn = (
-    def: ToolDefinition<unknown, unknown>,
-) => Promise<unknown>;
 
 /** Windows MAX_PATH 260；预留 buffer，超过则预警。 */
 export const WINDOWS_MAX_SAFE_PATH = 200;

@@ -46,9 +46,17 @@
 //   安装"，应显式提供 `reinit()`，而不是复用 `init`。
 //   这样 `init()` 内部的 `ensureEngine` 循环对每个 id 只跑一次，
 //   `detectSystemExecutable` 每个 id 只探测一次。
+//
+// 【懒安装入口聚合】
+//   `ensureEngineReadyOrThrow`（原 `tools/utils/lazy-ensure.ts` 的实现）
+//   已经聚合到本目录的 `./lazy-ensure.ts`，实际逻辑在
+//   `runEnsureEngineReadyOrThrow(service, pending, engineId, opts)`；
+//   本类只持有 `#pending` 私有字段并转调。工具层通过
+//   `appLife.coderuntime.ensureEngineReadyOrThrow(...)` 使用，
+//   不再直接 import `tools/utils/lazy-ensure.ts`，也不再 import
+//   manager —— 由此打断 `tooldb/tools/proc` ↔ `coderuntime` 的循环。
 
 import { stableConfig } from "$libs/store/stable.js";
-import { globalToolDB } from "$libs/tooldb/globaltooldb.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import {
@@ -65,6 +73,7 @@ import {
     codeRuntimeDir,
     codeRuntimeDownloadDir,
 } from "$libs/utils/sys/dir.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import { complete, fail, report } from "$libs/utils/task-progress.js";
 import type {
     CodeRuntimeEngineId,
@@ -73,15 +82,18 @@ import type {
 import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import type {
+    CodeRuntimeService,
     EngineRuntimeHandler,
+    EnsureEngineReadyOptions,
     ReadyRuntime,
+    RegisterToolFn,
 } from "../types.js";
+import { runEnsureEngineReadyOrThrow } from "./lazy-ensure.js";
 import { Pipeline } from "./pipeline.js";
 import { ToolRegistrar } from "./registrar.js";
 import { RuntimeResolver } from "./runtime.js";
 import { SpecCache } from "./spec.js";
 import { StatusManager } from "./status.js";
-import type { RegisterToolFn } from "./types.js";
 
 // ── 工具函数 ─────────────────────────────────────────────────────
 
@@ -131,7 +143,7 @@ export interface UninstallEngineResult {
 
 // ── CodeRuntimeManager ──────────────────────────────────────────
 
-export class CodeRuntimeManager {
+export class CodeRuntimeManager implements CodeRuntimeService {
     #status = new StatusManager();
     #specs = new SpecCache();
     #engineCache = new Map<string, EngineRuntimeHandler>();
@@ -150,6 +162,25 @@ export class CodeRuntimeManager {
     #chains = new Map<string, Promise<unknown>>();
     #inflight = new Map<string, Promise<CodeRuntimeEngineStatus>>();
     #controllers = new Map<string, AbortController>();
+
+    /**
+     * 懒安装的「同引擎并发去重」表。
+     *
+     * 语义：
+     *   - key = `engineId`，value = 正在等待的 promise；
+     *   - 并发工具调用命中同一个 key 时复用（避免重复 `ensureEngine`）；
+     *   - 无论成功失败，结束时 `delete`（下次调用会重新走 `assertReady`
+     *     快路径，命中磁盘就不会再触发安装）。
+     *
+     * **为何是私有字段而非模块级全局**：
+     *   - 归属到实例：多实例 / 单元测试之间不会串状态；
+     *   - `runEnsureEngineReadyOrThrow` 通过参数注入使用，本文件不引入
+     *     模块级可变状态；
+     *   - 与 `#inflight`（manager 内部 `ensureEngine` 去重）职责分离：
+     *     `#inflight` 去重「安装管线」，`#pending` 去重「等待就绪的外层
+     *     promise」。
+     */
+    #pending = new Map<string, Promise<void>>();
 
     /**
      * `init()` 的进行中 / 已完成 promise。
@@ -355,6 +386,37 @@ export class CodeRuntimeManager {
             `没有内置下载源，也没有检测到系统已安装的运行时。` +
             `请自行安装后重新启用，或在 codeRuntime.engines.${engineId}.archiveUrl ` +
             `配置自定义下载源。`,
+        );
+    }
+
+    /**
+     * 工具调用入口：懒安装 + 等待就绪（`CodeRuntimeService` 接口的一部分）。
+     *
+     * 委托给 `./lazy-ensure.ts` 的 `runEnsureEngineReadyOrThrow`；把
+     * `this`（作为 `CodeRuntimeService`）和本类的 `#pending`（同引擎
+     * 并发去重表）显式传入，避免懒安装逻辑再使用模块级全局状态。
+     *
+     * 【为什么不直接内联】
+     *   `manager/index.ts` 已经承载了状态 / spec / 生命周期编排；把
+     *   400 行懒安装逻辑直接塞进来会让单文件超过 1000 行。把这块放在
+     *   同目录的 `lazy-ensure.ts` 中，既保持「属于 coderuntime」的
+     *   归属感，又保持单文件可读性。
+     *
+     * 【对外契约】
+     *   本方法是 `CodeRuntimeService` 接口的一部分；工具层通过
+     *   `appLife.coderuntime.ensureEngineReadyOrThrow(...)` 调用，
+     *   不再直接 import `coderuntime/manager` —— 这就是打断循环依赖
+     *   的关键。
+     */
+    async ensureEngineReadyOrThrow(
+        engineId: string,
+        opts: EnsureEngineReadyOptions = {},
+    ): Promise<void> {
+        return runEnsureEngineReadyOrThrow(
+            this,
+            this.#pending,
+            engineId,
+            opts,
         );
     }
 
@@ -675,7 +737,7 @@ export class CodeRuntimeManager {
                 const registerTool: RegisterToolFn =
                     opts.registerTool ??
                     ((def: ToolDefinition<unknown, unknown>) =>
-                        globalToolDB.register(def));
+                        appLife.globalToolDB.register(def));
 
                 let failureCount = 0;
                 for (const id of enabledIds) {
@@ -704,9 +766,3 @@ export class CodeRuntimeManager {
         return this.#initPromise;
     }
 }
-
-const KEY = Symbol.for("unigen.singleton.codeRuntimeManager");
-
-export const codeRuntimeManager: CodeRuntimeManager = ((
-    globalThis as unknown as Record<symbol, CodeRuntimeManager | undefined>
-)[KEY] ??= new CodeRuntimeManager());

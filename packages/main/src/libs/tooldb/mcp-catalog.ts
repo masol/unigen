@@ -1,6 +1,7 @@
 // packages/main/src/libs/tooldb/mcp-catalog.ts
-import { mcpRoute, wrapMcpTool } from "$libs/mcp/index.js";
+import { wrapMcpTool } from "$libs/mcp/index.js";
 import type { ToolRow, ToolTable } from "$libs/searchsrv/index.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import { jsonSchema, type Tool } from "ai";
 import Logger from "electron-log/main.js";
 import { sanitizeToolName } from "./naming.js";
@@ -95,7 +96,7 @@ export function buildMcpToolMetaFromRow(
         name,
         raw: rawTool,
         call: (sid, n, args, opts) =>
-            mcpRoute.callTool(sid, n, args, opts),
+            appLife.mcpRoute.callTool(sid, n, args, opts),
     });
 
     return {

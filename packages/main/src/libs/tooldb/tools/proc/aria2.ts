@@ -2,9 +2,6 @@
 //
 // 内建 aria2 工具的永久注册入口。
 
-import {
-    codeRuntimeManager,
-} from "$libs/coderuntime/manager/index.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { assembleBuiltinHooks } from "$libs/toolspec/builtin-hooks.js";
 import { aria2Spec } from "$libs/toolspec/programmatic/aria2.js";
@@ -12,6 +9,9 @@ import {
     createToolsFromSpec,
     type ToolFactoryHooks,
 } from "$libs/toolspec/tool-factory.js";
+import {
+    appLife,
+} from "$libs/utils/tapable/applife.js";
 import { wrapWithLazyEnsure } from "./shared.js";
 
 export function createAria2Tools(): Array<
@@ -21,7 +21,7 @@ export function createAria2Tools(): Array<
 
     const raw = createToolsFromSpec({
         spec: aria2Spec,
-        resolveRuntime: () => codeRuntimeManager.assertReady("aria2"),
+        resolveRuntime: () => appLife.coderuntime.assertReady("aria2"),
         buildEnv: () => ({}),
         hooks,
     });

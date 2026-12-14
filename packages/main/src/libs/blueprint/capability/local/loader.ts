@@ -1,6 +1,7 @@
 // packages/main/src/libs/blueprint/capability/local/loader.ts
-import { globalToolDB, type ToolMeta } from "$libs/tooldb/index.js";
+import { type ToolMeta } from "$libs/tooldb/index.js";
 import { throwNotfound } from "$libs/utils/err.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import Logger from "electron-log/main.js";
 import {
     resolveMcpServerToolRows,
@@ -126,7 +127,7 @@ async function loadMcpServerToolsBulk(
     }
 
     const metas = await Promise.all(
-        filtered.map((row) => globalToolDB.getToolMeta(String(row.id))),
+        filtered.map((row) => appLife.globalToolDB.getToolMeta(String(row.id))),
     );
     const validMetas = metas.filter((m): m is ToolMeta => !!m);
 
@@ -188,7 +189,7 @@ export async function loadExternalTools(
     switch (cfg.type) {
         case "search": {
             await waitToolDB();
-            const hits = await globalToolDB.searchTools(cfg.query, { limit: cfg.limit ?? 5 });
+            const hits = await appLife.globalToolDB.searchTools(cfg.query, { limit: cfg.limit ?? 5 });
             if (hits.length === 0) {
                 Logger.warn(`[PAC] search 未命中任何工具: "${cfg.query}"`);
                 return { kind: "meta", tools: {} };
@@ -256,7 +257,7 @@ export async function loadExternalTools(
 
 /** 任务加载期编译可能早于工具库 init / 全局 MCP 连接完成 */
 async function waitToolDB(): Promise<void> {
-    if (!(await globalToolDB.whenReady())) {
+    if (!(await appLife.globalToolDB.whenReady())) {
         Logger.warn("[PAC] 工具库未在超时内就绪,按当前已注册的工具继续编译");
     }
 }

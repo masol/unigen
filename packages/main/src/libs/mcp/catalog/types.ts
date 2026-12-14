@@ -68,7 +68,7 @@ export type CatalogLocalInstall =
     | {
         /** 通过 `CodeRuntimeManager` 安装（下载归档的 toolspec）。 */
         via: "toolspec";
-        /** 传 `CodeRuntimeManager.ensureEngine(<id>)`。 */
+        /** 传 `appLife.coderuntime.ensureEngine(<id>)`。 */
         toolspecId: string;
     };
 

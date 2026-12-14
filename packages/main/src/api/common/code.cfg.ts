@@ -21,7 +21,7 @@ export const RUNTIME_IDS = CODE_RUNTIME_ENGINE_IDS;
 /**
  * 兼容常量：内置工具 id。
  *
- * 真实可用 id 由 `codeRuntimeManager.listToolspecs()` 提供；这份是
+ * 真实可用 id 由 `applife.codeRuntime.listToolspecs()` 提供；这份是
  * 静态列表，用于 UI 排序与旧版兼容。
  */
 export const CODE_RUNTIME_IDS = [

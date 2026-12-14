@@ -5,7 +5,7 @@ import { throwPrecondition } from "$libs/utils/err.js";
 import type { Tool } from "ai";
 import Logger from "electron-log/main.js";
 import { buildAiTool } from "./builder.js";
-import { getMetaTools } from "./builtins.js";
+import { ensureMetaTools } from "./builtins.js";
 import {
     McpToolCatalog,
     type McpServerSummary,
@@ -13,32 +13,29 @@ import {
 import { builtinId, mcpId, sanitizeToolName } from "./naming.js";
 import { ToolRegistry } from "./registry.js";
 import { diffToolRows, isToolRowUnchanged } from "./tool-row-diff.js";
+import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
 import {
-    invokeTool,
     invokeToolName,
-} from "./tools/meta-tools/invoke.js";
+    searchToolsToolName,
+} from "./tools/meta-tools/names.js";
 import { isMetaToolId } from "./tools/meta-tools/registry.js";
 import { normalizeToJsonSchema } from "./tools/meta-tools/schema.js";
-import {
-    searchTool,
-    searchToolsToolName,
-} from "./tools/meta-tools/search.js";
+import { createSearchToolDef } from "./tools/meta-tools/search.js";
 import type {
+    InitOptions,
+    ToolDBService,
     ToolDefinition,
     ToolMeta,
     ToolSource,
 } from "./type.js";
+
+export type { InitOptions, ToolDBService };
 
 const searchToolMetaId = builtinId(searchToolsToolName);
 const invokeToolMetaId = builtinId(invokeToolName);
 
 /** 单次分页拉取数量；builtin 工具通常几十个，500 足够一轮读完。 */
 const BUILTIN_PAGE_SIZE = 500;
-
-export interface InitOptions {
-    /** 启动期一次性注入的代码工具，source = "builtin" */
-    builtins?: ToolDefinition<unknown, unknown>[];
-}
 
 interface ToolSyncRow {
     id: string;
@@ -101,7 +98,7 @@ function builtinMetaToRow(meta: BuiltinMetaScalars): BuiltinSyncRow {
 }
 
 /**
- * 全局工具库（应用级单例）。
+ * 全局工具库（应用级单例），实现 `ToolDBService` 契约。
  *
  * 职责边界：
  *   - builtin / meta 工具：常驻内存（ToolRegistry），由本模块全权管理；
@@ -126,7 +123,7 @@ function builtinMetaToRow(meta: BuiltinMetaScalars): BuiltinSyncRow {
  *   - mcpCatalog：MCP 元数据的只读目录（listServers / listTools /
  *     findByReference），由本类聚合。这条路径不连接任何 MCP server。
  */
-export class GlobalToolDB {
+export class GlobalToolDB implements ToolDBService {
     #registry = new ToolRegistry();
     #opened = false;
     #readyResolve!: () => void;
@@ -193,7 +190,7 @@ export class GlobalToolDB {
             for (const def of options.builtins ?? []) {
                 this.#registerCodeTool(def);
             }
-            this.#ensureMetaTools();
+            ensureMetaTools(this);
 
             this.#opened = true;
             Logger.debug(
@@ -274,6 +271,26 @@ export class GlobalToolDB {
             }
             return removed;
         });
+    }
+
+    /**
+     * 按 id / name / llmName 检查工具是否已注册。
+     * 仅供 builtins.ensureMetaTools 初始化时做幂等判断。
+     */
+    hasTool(idOrName: string): boolean {
+        return this.#registry.get(idOrName) !== undefined;
+    }
+
+    /**
+     * 同步注册内置/元工具，且不触发检索表同步。
+     *
+     * 注意：这是 init 内部专用入口，不能改造成 enqueue/async：
+     * init 本身已持有串行队列，若这里再次入队会自锁。
+     */
+    registerMetaTool<TInput, TOutput>(
+        def: ToolDefinition<TInput, TOutput>,
+    ): ToolMeta<TInput, TOutput> {
+        return this.#registerCodeTool(def);
     }
 
     // ---------- MCP 元数据维护（被动响应 mcp-sync） ----------
@@ -435,19 +452,6 @@ export class GlobalToolDB {
 
     // ---------- 内部：注册代码类工具 ----------
 
-    #ensureMetaTools(): void {
-        // 必须调用函数（而非模块级常量数组）：
-        // globaltooldb ↔ meta-tools/invoke|search 存在循环依赖，
-        // 模块级数组会在 invoke.ts / search.ts 模块体执行前求值，
-        // 导致 def 为 undefined。此处运行在 init 异步任务内，所有模块体已完成。
-        for (const def of getMetaTools()) {
-            const id = builtinId(def.name);
-            if (!this.#registry.get(id)) {
-                this.#registerCodeTool(def);
-            }
-        }
-    }
-
     #registerCodeTool<TInput, TOutput>(
         def: ToolDefinition<TInput, TOutput>,
     ): ToolMeta<TInput, TOutput> {
@@ -602,12 +606,18 @@ export class GlobalToolDB {
 
     /** 元工具，挂到 LLM 可让其自行发现其它工具 */
     get searchToolsTool(): Tool {
-        return this.#registry.get(searchToolMetaId)?.tool ?? searchTool;
+        return (
+            this.#registry.get(searchToolMetaId)?.tool ??
+            buildAiTool(createSearchToolDef(this))
+        );
     }
 
     /** 元工具：执行 search_tools 返回的具体工具 */
     get invokeToolTool(): Tool {
-        return this.#registry.get(invokeToolMetaId)?.tool ?? invokeTool;
+        return (
+            this.#registry.get(invokeToolMetaId)?.tool ??
+            buildAiTool(createInvokeToolDef(this))
+        );
     }
 
     /**
@@ -796,11 +806,14 @@ export class GlobalToolDB {
     }
 }
 
-const KEY = Symbol.for("unigen.singleton.globalToolDB");
+// const KEY = Symbol.for("unigen.singleton.globalToolDB");
 
-/**
- * 应用级单例。Electron 主进程模块图唯一，模块级实例即天然单例。
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const globalToolDB: GlobalToolDB = ((globalThis as any)[KEY] ??=
-    new GlobalToolDB());
+// /**
+//  * 应用级单例。Electron 主进程模块图唯一，模块级实例即天然单例。
+//  *
+//  * 对外以 `ToolDBService` 类型暴露，调用方应依赖接口而不是实现类；
+//  * 后续可通过 `appLife.setGlobalToolDB(...)` 平滑替换为其它实现。
+//  */
+// // eslint-disable-next-line @typescript-eslint/no-explicit-any
+// export const globalToolDB: ToolDBService = ((globalThis as any)[KEY] ??=
+//     new GlobalToolDB());

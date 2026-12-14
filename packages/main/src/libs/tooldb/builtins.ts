@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/builtins.ts
+import { builtinId } from "./naming.js";
 import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
 import { installAgentTool } from "./tools/context/index.js";
@@ -24,7 +25,7 @@ import { renderImageTool } from "./tools/media/renderimage.js";
 import { createCodeCapTool } from "./tools/memory/code_cap.js";
 import { dataStoreTool } from "./tools/memory/data.js";
 import { kvStoreTool } from "./tools/memory/kv.js";
-import { invokeToolDef } from "./tools/meta-tools/invoke.js";
+import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
 import {
     loadSkillToolDef,
     queryAllKnowledgeToolDef,
@@ -32,13 +33,13 @@ import {
     searchKnowledgeBasesToolDef,
     searchSkillsToolDef,
 } from "./tools/meta-tools/rag/index.js";
-import { searchToolDef } from "./tools/meta-tools/search.js";
+import { createSearchToolDef } from "./tools/meta-tools/search.js";
 import { fetchUrlTool } from "./tools/net/fetch_url.js";
 import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
 import { buildBuiltinProcTools } from "./tools/proc/index.js";
-import type { ToolDefinition } from "./type.js";
+import type { ToolDBFacade, ToolDefinition } from "./type.js";
 
 /**
  * 框架 meta 工具（search_tools / invoke_tool / skills / knowledge 系列）。
@@ -51,10 +52,12 @@ import type { ToolDefinition } from "./type.js";
  * 导致其中某些 def 为 undefined。函数在运行时（init 异步任务内）调用，
  * 此时所有模块体均已完成，live binding 已就绪。
  */
-export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
+export function getMetaTools(
+    toolDB: ToolDBFacade,
+): ToolDefinition<unknown, unknown>[] {
     return [
-        searchToolDef,
-        invokeToolDef,
+        createSearchToolDef(toolDB),
+        createInvokeToolDef(toolDB),
         searchSkillsToolDef,
         loadSkillToolDef,
         searchKnowledgeBasesToolDef,
@@ -67,8 +70,23 @@ export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
         contextInfoTool,
         runAgentTool,
         installAgentTool,
-        reloadAgentTool
+        reloadAgentTool,
     ] as ToolDefinition<unknown, unknown>[];
+}
+
+/**
+ * 注册框架 meta 工具。
+ *
+ * 由 GlobalToolDB.init() 在串行队列内部调用，并传入 this（ToolDBFacade）。
+ * 该函数保持同步：init 已持有串行队列，若这里再走异步 register() 会自锁。
+ */
+export function ensureMetaTools(toolDB: ToolDBFacade): void {
+    for (const def of getMetaTools(toolDB)) {
+        const id = builtinId(def.name);
+        if (!toolDB.hasTool(id)) {
+            toolDB.registerMetaTool(def);
+        }
+    }
 }
 
 /**
@@ -78,12 +96,17 @@ export function getMetaTools(): ToolDefinition<unknown, unknown>[] {
  * description 面向意图写清楚（“这个工具能做什么”），供检索自然语言命中；
  * 任何在此添加的工具无需改动其他代码。
  *
- * 返回值包含 meta 工具，便于 init 一次性注入；#ensureMetaTools 会再做一次
- * 幂等兜底（防止调用方只传业务工具时漏注册 meta）。
+ * `toolDB` 可选：
+ * - 传入时返回值包含 meta 工具，便于需要完整列表的调用方直接使用；
+ * - 不传时只返回业务内置工具，meta 工具仍会由 GlobalToolDB.init()
+ *   通过 ensureMetaTools(this) 幂等注册，因此现有
+ *   `globalToolDB.init({ builtins: getBuiltinTools() })` 调用方式不受影响。
  */
-export function getBuiltinTools(): ToolDefinition<unknown, unknown>[] {
+export function getBuiltinTools(
+    toolDB?: ToolDBFacade,
+): ToolDefinition<unknown, unknown>[] {
     return [
-        ...getMetaTools(),
+        ...(toolDB ? getMetaTools(toolDB) : []),
         // 文件系统
         fileMarkdownToolDef,
         readDirTool,

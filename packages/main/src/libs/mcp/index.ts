@@ -18,7 +18,7 @@ export {
     McpToolNotExecutableError,
     McpToolNotFoundError
 } from "./errors.js";
-export { McpRoute, mcpRoute } from "./route.js";
+export { McpRoute } from "./route.js";
 export { stableStringify } from "./stable.js";
 export type {
     McpConnectionLease,

@@ -1,8 +1,8 @@
 // packages/main/src/libs/tooldb/search-sync.ts
 import { getGlobalSearchDB, type ToolRow } from "$libs/searchsrv/index.js";
 import { throwPrecondition } from "$libs/utils/err.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import Logger from "electron-log/main.js";
-import { globalToolDB } from "./globaltooldb.js";
 import { diffToolRows } from "./tool-row-diff.js";
 import { isMetaToolId } from "./tools/meta-tools/registry.js";
 
@@ -16,7 +16,7 @@ export interface SyncToolsOptions {
      * **默认 false**。这是修复时序竞争的关键：
      *
      *   启动链上有部分 builtin 工具是**异步注册**的（典型是 coderuntime
-     *   通过 `void codeRuntimeManager.init()` 在 fire-and-forget 中 register
+     *   通过 `void appLife.coderuntime.init()` 在 fire-and-forget 中 register
      *   `run_node` / `run_python` / `run_ffmpeg` / `probe_media`）。
      *   `syncToolsToSearchDB()` 执行时它们可能尚未进入内存 registry，
      *   `listBuiltinTools()` 因此**不具备"全集"语义**。
@@ -86,7 +86,7 @@ export async function syncToolsToSearchDB(
         throwPrecondition("[ToolDB] 检索库未打开，无法同步工具。");
     }
 
-    const targetRows = globalToolDB
+    const targetRows = appLife.globalToolDB
         .listBuiltinTools()
         .filter((meta) => !isMetaToolId(meta.id))
         .map((meta) => ({

@@ -1,5 +1,4 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/index.ts
-export { invokeTool, invokeToolDef } from "./invoke.js";
 export type { InvokeInput } from "./invoke.js";
 export {
     invokeToolName,
@@ -35,7 +34,6 @@ export {
     normalizeToJsonSchema
 } from "./schema.js";
 export type { SchemaNode } from "./schema.js";
-export { searchTool, searchToolDef } from "./search.js";
 export type {
     InvocationSpec,
     SearchInput,

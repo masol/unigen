@@ -60,10 +60,11 @@
 //     内部改为 auto-install），只需修改本文件 + mcp 相关代码；
 //     `loader.ts` / `agent/tools.ts` 零改动。
 
-import { mcpRoute, type McpToolDescriptor } from "$libs/mcp/index.js";
+import { type McpToolDescriptor } from "$libs/mcp/index.js";
 import type { ToolRow } from "$libs/searchsrv/index.js";
 import { GlobalSearchDB } from "$libs/searchsrv/index.js";
-import { globalToolDB, type ToolMeta } from "$libs/tooldb/index.js";
+import { type ToolMeta } from "$libs/tooldb/index.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 
@@ -197,7 +198,7 @@ type McpEnsureToolFn = (
  *   - 探测成本 = 一次属性读取，可忽略。
  */
 function resolveEnsureFn(): McpEnsureToolFn | null {
-    const route = mcpRoute as unknown as { ensureTool?: unknown };
+    const route = appLife.mcpRoute as unknown as { ensureTool?: unknown };
     if (typeof route.ensureTool !== "function") return null;
     return (route.ensureTool as McpEnsureToolFn).bind(route);
 }
@@ -258,7 +259,7 @@ async function ensureToolViaMcp(
 
     try {
         // 刚 replace 完命中概率极高；未命中属异常，返回 null 由上层按失败处理。
-        return await globalToolDB.getToolMeta(id);
+        return await appLife.globalToolDB.getToolMeta(id);
     } catch (e) {
         Logger.warn(
             `[PAC][ensure] 已加载 server 但未能取回工具元数据: ` +
@@ -343,8 +344,8 @@ async function ensureServer(
     // ── 阶段 2：discover + replace（与旧实现一致）───────────────────────
     try {
         const descriptors: McpToolDescriptor[] =
-            await mcpRoute.discoverTools(sid);
-        await globalToolDB.replaceMcpServerTools(sid, descriptors);
+            await appLife.mcpRoute.discoverTools(sid);
+        await appLife.globalToolDB.replaceMcpServerTools(sid, descriptors);
         Logger.debug(
             `[PAC][ensure] server 已加载: serverId="${sid}", ` +
             `tools=${descriptors.length}, reason="${options.reason ?? "unknown"}"`,
@@ -411,7 +412,7 @@ export async function resolveToolMeta(
 
     // 先检索既有路径（tooldb，主注册表）。未初始化等异常由 tooldb / 上游
     // waitToolDB 处理；这里不做二次 catch，保持行为与既有 `getToolMeta` 一致。
-    const live = await globalToolDB.getToolMeta(id);
+    const live = await appLife.globalToolDB.getToolMeta(id);
     if (live) return live;
 
     // 仅 MCP 形态才 ensure —— 纯 builtin / 未前缀 llmName 一律不触发。
@@ -439,7 +440,7 @@ export async function resolveToolMetas(
     const id = identifier.trim();
     if (!id) return [];
 
-    const metas = await globalToolDB.getToolMetas(id);
+    const metas = await appLife.globalToolDB.getToolMetas(id);
     if (metas.length > 0) return metas;
 
     if (!isMcpIdentifier(id)) return [];

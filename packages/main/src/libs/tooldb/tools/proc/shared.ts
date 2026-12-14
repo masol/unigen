@@ -3,7 +3,8 @@
 // 内建 proc 工具的公共包装：懒安装 + 等待就绪。
 //
 // 【工作顺序】
-//   1. 工具 execute 入口先调用 `ensureEngineReadyOrThrow(engineId, { input })`；
+//   1. 工具 execute 入口先调用
+//      `appLife.coderuntime.ensureEngineReadyOrThrow(engineId, { input })`；
 //   2. 该函数内部先走 `assertReady()` 快路径：
 //        - 已就绪：直接返回，不申请任何权限；
 //        - 未就绪：才申请「配置权限」，批准后自动启用并按需安装；
@@ -30,11 +31,15 @@
 // 【与 `exec` 工具的关系】
 //   与 `exec` 等本地执行类工具复用同一 `config` scope，
 //   确保“一次授权、多工具复用”。
+//
+// 【依赖倒置】
+//   本文件不 import `coderuntime/manager`，也不 import
+//   `lazy-ensure`（避免重新引入循环）。它只依赖
+//   `appLife.coderuntime` 注册表：真实 service 在应用启动编排阶段由
+//   外部赋值 `appLife.coderuntime = codeRuntimeManager`。
 
-import {
-    ensureEngineReadyOrThrow,
-} from "$libs/coderuntime/tools/utils/lazy-ensure.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
+import { appLife } from "$libs/utils/tapable/applife.js";
 
 /**
  * 为 spec 生成的工具包上：
@@ -59,7 +64,7 @@ export function wrapWithLazyEnsure(
             //    `args[0]` 是本工具的 input；`makeExecute` 只使用第一个参数，
             //    这里按此约定透传，避免引入对 ToolDefinition 签名的额外假设。
             const input = args[0] as unknown;
-            await ensureEngineReadyOrThrow(engineId, { input });
+            await appLife.coderuntime.ensureEngineReadyOrThrow(engineId, { input });
 
             // ② 原样执行 spec 生成的 `execute`。
             return def.execute(...args);

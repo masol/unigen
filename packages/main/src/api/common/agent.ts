@@ -20,7 +20,6 @@ import {
 } from '$libs/loader/mcp/config-io.js';
 import { installSkill as installSkillFromSource } from "$libs/loader/skill/install.js";
 import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/uninstall.js";
-import { mcpRoute } from '$libs/mcp/route.js';
 import type { ProjectContainer } from '$libs/project/project.js';
 import type { IProjectContext } from '$libs/project/type.js';
 import {
@@ -31,7 +30,6 @@ import {
 import { getBuiltinTools } from "$libs/tooldb/builtins.js";
 import {
     builtinId,
-    globalToolDB,
     type ToolMeta,
 } from "$libs/tooldb/index.js";
 import {
@@ -41,6 +39,7 @@ import {
 import { isMetaToolId } from "$libs/tooldb/tools/meta-tools/registry.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { globalCmdsDir, globalSkillDir } from '$libs/utils/sys/dir.js';
+import { appLife } from '$libs/utils/tapable/applife.js';
 import { WindowService } from '$libs/utils/window.js';
 import {
     builtinToolsOutputSchema,
@@ -237,7 +236,7 @@ const searchTools = os
         // 多取 1 条判断是否还有下一页，避免额外 count 查询。
         const fetchLimit = input.limit + 1;
 
-        const metas = await globalToolDB.searchTools(input.query, {
+        const metas = await appLife.globalToolDB.searchTools(input.query, {
             limit: fetchLimit,
             offset: input.offset,
         });
@@ -284,7 +283,7 @@ const loadBuildin = os
         const tools: BuiltinTool[] = [];
 
         // 1) registry 快照（运行时真源，优先）
-        for (const meta of globalToolDB.listBuiltinTools()) {
+        for (const meta of appLife.globalToolDB.listBuiltinTools()) {
             if (meta.source !== "builtin") continue;
             if (isMetaToolId(meta.id)) continue;
             if (seen.has(meta.id)) continue;
@@ -325,7 +324,7 @@ const listMcpCatalog = os
     .input(z.void())
     .output(mcpCatalogOutputSchema)
     .handler(async () => {
-        const items = (await mcpRoute.listCatalog()).map((entry) => ({
+        const items = (await appLife.mcpRoute.listCatalog()).map((entry) => ({
             id: entry.id,
             name: entry.name,
             description: entry.description,

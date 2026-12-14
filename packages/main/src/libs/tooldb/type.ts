@@ -1,6 +1,8 @@
 // packages/main/src/libs/tooldb/type.ts
+import type { McpToolDescriptor } from "$libs/mcp/index.js";
 import type { Tool, ToolExecutionOptions } from "ai";
 import type { z } from "zod";
+import type { McpServerSummary, McpToolCatalog } from "./mcp-catalog.js";
 
 export type { McpServerConfig } from "$types/shared/mcp.js";
 
@@ -72,6 +74,117 @@ export interface ToolDefinition<TInput = unknown, TOutput = unknown> {
     execute: (input: TInput, opts?: ToolExecutionOptions<unknown>) => Promise<TOutput> | TOutput;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     toModelOutput?: Tool<any, any>['toModelOutput'];
+}
+
+/**
+ * 全局工具库初始化参数。
+ */
+export interface InitOptions {
+    /** 启动期一次性注入的代码工具，source = "builtin" */
+    builtins?: ToolDefinition<unknown, unknown>[];
+}
+
+/**
+ * ToolDBService 暴露给内置/元工具的最小接口。
+ *
+ * 目的：切断 meta-tools -> globaltooldb 的静态反向依赖。
+ * search_tools / invoke_tool 等工具通过工厂函数接收该接口实例，
+ * 不再静态 import 单例，从而避免循环依赖。
+ *
+ * hasTool / registerMetaTool 仅供 builtins.ensureMetaTools 在
+ * ToolDBService.init 内部使用；普通业务工具请勿依赖这两个方法。
+ */
+export interface ToolDBFacade {
+    searchTools(
+        query: string,
+        opts?: {
+            limit?: number;
+            offset?: number;
+            source?: ToolSource;
+        },
+    ): Promise<ToolMeta[]>;
+
+    getToolMeta(idOrName: string): Promise<ToolMeta | null>;
+
+    /** 按 id / name / llmName 检查工具是否已注册。 */
+    hasTool(idOrName: string): boolean;
+
+    /**
+     * 同步注册内置/元工具，且不触发检索表同步。
+     * 仅供 builtins.ensureMetaTools 在 init 内部调用。
+     */
+    registerMetaTool<TInput, TOutput>(
+        def: ToolDefinition<TInput, TOutput>,
+    ): ToolMeta<TInput, TOutput>;
+}
+
+/**
+ * 全局工具库的完整公开服务契约。
+ *
+ * 用于依赖注入场景（例如 `appLife.globalToolDB`），让调用方只依赖
+ * 稳定的服务接口，而不是具体实现类或模块级单例。
+ *
+ * 说明：
+ * - `searchTools` / `getToolMeta` / `hasTool` / `registerMetaTool`
+ *   由 `ToolDBFacade` 继承；
+ * - `mcpCatalog` 当前直接暴露 `McpToolCatalog`，属于只读元数据目录，
+ *   不会触发 MCP 连接。
+ */
+export interface ToolDBService extends ToolDBFacade {
+    /** 是否已完成初始化。 */
+    readonly opened: boolean;
+
+    /** MCP 工具只读目录；只读元数据，不触发连接。 */
+    readonly mcpCatalog: McpToolCatalog;
+
+    /** 元工具：search_tools。 */
+    readonly searchToolsTool: Tool;
+
+    /** 元工具：invoke_tool。 */
+    readonly invokeToolTool: Tool;
+
+    init(options?: InitOptions): Promise<void>;
+
+    close(): Promise<void>;
+
+    /**
+     * 等待 init 完成，且此刻已排队的变更（如 MCP 元数据替换）全部落定。
+     * 超时返回 false，不抛错。
+     */
+    whenReady(timeoutMs?: number): Promise<boolean>;
+
+    register<TInput, TOutput>(
+        def: ToolDefinition<TInput, TOutput>,
+    ): Promise<ToolMeta<TInput, TOutput>>;
+
+    unregister(nameOrId: string): Promise<boolean>;
+
+    replaceMcpServerTools(
+        serverId: string,
+        descriptors: readonly McpToolDescriptor[],
+    ): Promise<void>;
+
+    removeMcpServerTools(serverId: string): Promise<void>;
+
+    listMcpServerIds(): Promise<string[]>;
+
+    listMcpServerStates(): Promise<Map<string, string>>;
+
+    listMcpServers(): Promise<McpServerSummary[]>;
+
+    listMcpServerTools(serverId: string): Promise<ToolMeta[]>;
+
+    getToolMetas(
+        idOrName: string,
+        opts?: { source?: ToolSource },
+    ): Promise<ToolMeta[]>;
+
+    toToolSet(
+        items: Array<string | ToolMeta>,
+        opts?: { includeSearchTool?: boolean },
+    ): Record<string, Tool>;
+
+    listBuiltinTools(): ToolMeta[];
 }
 
 /** MCP 服务器配置 */

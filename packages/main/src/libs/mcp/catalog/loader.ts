@@ -26,7 +26,7 @@ const ApiKeyAuthSchema = z.object({
     kind: z.literal("apiKey"),
     headerName: z.string().trim().min(1),
     headerPrefix: z.string().optional(),
-    acquireUrl: z.string().url(),
+    acquireUrl: z.url(),
     description: z.string(),
     placeholder: z.string().optional(),
 });

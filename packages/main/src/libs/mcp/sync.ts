@@ -7,8 +7,9 @@ import type {
     SetServersResult,
 } from "$libs/mcp/index.js";
 import { stableStringify } from "$libs/mcp/index.js";
-import type { GlobalToolDB } from "$libs/tooldb/index.js";
+import { ToolDBService } from "$libs/tooldb/globaltooldb.js";
 import Logger from "electron-log/main.js";
+import { McpRouteService } from "./api.js";
 
 export interface SyncMcpToolsResult {
     failed: string[];
@@ -19,8 +20,8 @@ export interface SyncMcpToolsResult {
 // ─────────────────────────────────────────────────────────────
 
 async function discoverAndRegister(
-    mcp: McpRoute,
-    tooldb: GlobalToolDB,
+    mcp: McpRouteService,
+    tooldb: ToolDBService,
     serverId: string,
 ): Promise<void> {
     const descriptors: McpToolDescriptor[] =
@@ -30,8 +31,8 @@ async function discoverAndRegister(
 
 /** 遍历 serverIds，逐个 discover + 注册到 tooldb。失败隔离。 */
 export async function syncMcpToolsToToolDB(
-    mcp: McpRoute,
-    tooldb: GlobalToolDB,
+    mcp: McpRouteService,
+    tooldb: ToolDBService,
     serverIds: readonly string[],
 ): Promise<SyncMcpToolsResult> {
     const failed: string[] = [];
@@ -48,7 +49,7 @@ export async function syncMcpToolsToToolDB(
 
 /** 从 tooldb 移除若干 server 的全部工具（内存 + 持久化）。 */
 export async function removeMcpToolsFromToolDB(
-    tooldb: GlobalToolDB,
+    tooldb: ToolDBService,
     serverIds: readonly string[],
 ): Promise<void> {
     for (const id of serverIds) {
@@ -78,8 +79,8 @@ export async function removeMcpToolsFromToolDB(
  * 从而在每次启动时连接全部 MCP。
  */
 export async function bootMcpTools(
-    mcp: McpRoute,
-    tooldb: GlobalToolDB,
+    mcp: McpRouteService,
+    tooldb: ToolDBService,
     servers: readonly McpServerConfig[],
 ): Promise<SyncMcpToolsResult> {
     await mcp.init([...servers]);
@@ -122,7 +123,7 @@ export async function bootMcpTools(
  */
 export async function applyMcpChanges(
     mcp: McpRoute,
-    tooldb: GlobalToolDB,
+    tooldb: ToolDBService,
     changes: SetServersResult,
 ): Promise<SyncMcpToolsResult> {
     await removeMcpToolsFromToolDB(tooldb, changes.removed);

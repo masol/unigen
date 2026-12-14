@@ -1,10 +1,11 @@
 // packages/main/src/libs/tooldb/tools/proc/nodejs.ts
 //
 // 内建 Node.js 工具的永久注册入口。
+//
+// 【依赖倒置】
+//   通过 `appLife.coderuntime` 访问运行时能力，不再直接 import
+//   `coderuntime/manager`。
 
-import {
-    codeRuntimeManager,
-} from "$libs/coderuntime/manager/index.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { assembleBuiltinHooks } from "$libs/toolspec/builtin-hooks.js";
 import { nodejsSpec } from "$libs/toolspec/programmatic/nodejs.js";
@@ -12,6 +13,9 @@ import {
     createToolsFromSpec,
     type ToolFactoryHooks,
 } from "$libs/toolspec/tool-factory.js";
+import {
+    appLife,
+} from "$libs/utils/tapable/applife.js";
 import { wrapWithLazyEnsure } from "./shared.js";
 
 export function createNodejsTools(): Array<
@@ -21,7 +25,7 @@ export function createNodejsTools(): Array<
 
     const raw = createToolsFromSpec({
         spec: nodejsSpec,
-        resolveRuntime: () => codeRuntimeManager.assertReady("nodejs"),
+        resolveRuntime: () => appLife.coderuntime.assertReady("nodejs"),
         buildEnv: () => ({}),
         hooks,
     });

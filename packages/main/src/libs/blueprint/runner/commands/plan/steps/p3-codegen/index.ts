@@ -12,18 +12,9 @@ import Logger from "electron-log/main.js";
 import type { PlanContext } from "../../context.js";
 import { NodeStatusValue } from "../../graph/gdag.js";
 import { persistArtifact, persistDag } from "./persist.js";
-import { generateForNode } from "./pipeline.js";
+import { CodeGenFailure, generateForNode } from "./pipeline.js";
 
-export class CodeGenFailure extends Error {
-    constructor(
-        readonly nodeId: string,
-        readonly reason: string,
-        readonly suggestion: string,
-    ) {
-        super(`[codegen]「${nodeId}」失败：${reason}`);
-        this.name = 'CodeGenFailure';
-    }
-}
+export { CodeGenFailure };
 
 export async function codeGenForNode(node: PNode, pctx: PlanContext): Promise<void> {
     const artifact = await generateForNode(node, pctx);
@@ -48,8 +39,8 @@ export async function codeGen(pctx: PlanContext): Promise<void> {
     const settled = await Promise.allSettled(
         realTargets.map(async ({ node }) => {
             try {
-                Logger.debug("generate for node")
-                Logger.debug(JSON.stringify(node, null, 2))
+                Logger.debug("generate for node");
+                Logger.debug(JSON.stringify(node, null, 2));
                 await codeGenForNode(node, pctx);
                 if (!DEBUG) {
                     gdag.updateNode(node.id, { status: 'done' });

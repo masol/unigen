@@ -1,10 +1,10 @@
 // packages/main/src/modules/UnigenModule.ts
 import { intereg } from '$libs/blueprint/index.js';
 import { globalCmd } from '$libs/cmd/index.js';
-import { codeRuntimeManager } from '$libs/coderuntime/index.js';
+import { CodeRuntimeManager } from '$libs/coderuntime/manager/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
 import { syncMcpCatalogFromDataCenter } from '$libs/mcp/catalog/store.js';
-import { mcpRoute } from '$libs/mcp/index.js';
+import { McpRoute } from '$libs/mcp/index.js';
 import { bootMcpTools } from '$libs/mcp/sync.js';
 import {
     getGlobalEmbeddingService,
@@ -16,11 +16,12 @@ import { configService } from '$libs/store/index.js';
 import { checkAndUpdateIsChina } from '$libs/store/ip.js';
 import { tokenStore } from '$libs/store/tokenstore.js';
 import { initGlobalToolDB } from '$libs/tooldb/bootstrap.js';
-import { globalToolDB } from '$libs/tooldb/index.js';
+import { GlobalToolDB } from '$libs/tooldb/globaltooldb.js';
 import { syncToolsToSearchDB } from '$libs/tooldb/search-sync.js';
 import { setupEvthandle } from '$libs/utils/evthandle/index.js';
 import { broadcast } from '$libs/utils/rpcevt.js';
 import { themeFile } from '$libs/utils/sys/dir.js';
+import { appLife } from '$libs/utils/tapable/applife.js';
 import { report, type TaskWarning } from '$libs/utils/task-progress.js';
 import { telemetryService } from '$libs/utils/telemetry/telemetry.service.js';
 import { nativeTheme } from 'electron';
@@ -85,6 +86,9 @@ function collectSearchDegradationWarnings(): TaskWarning[] {
 
 class UnigenModule implements AppModule {
     async enable({ app }: ModuleContext): Promise<void> {
+        appLife.setMcpRoute(new McpRoute())
+        appLife.setCoderuntime(new CodeRuntimeManager())
+        appLife.setGlobalToolDB(new GlobalToolDB())
         setupEvthandle()
         const tooldbPromise = initGlobalToolDB();
         const initTokenStore = tokenStore().init();
@@ -163,8 +167,8 @@ class UnigenModule implements AppModule {
         // 退出清理由 McpRoute 构造时注册的 appLife.beforeQuit 负责。
         report(STARTUP_TASK_ID, "mcp", "正在初始化 MCP 服务器...", 60);
         await bootMcpTools(
-            mcpRoute,
-            globalToolDB,
+            appLife.mcpRoute,
+            appLife.globalToolDB,
             configService().get("mcpServers") ?? [],
         );
         report(STARTUP_TASK_ID, "mcp", "MCP 服务器已就绪", 85);
@@ -180,7 +184,7 @@ class UnigenModule implements AppModule {
         //     返回、不做任何下载；
         //   - 状态持久化：安装进度 / 失败原因写入 StableConfig（由 manager
         //     负责），进程崩溃后由 manager 内部收敛；客户端如需权威状态
-        //     请查 `codeRuntimeManager.getState(engineId)`；
+        //     请查 `appLife.coderuntime.getState(engineId)`；
         //   - 调用链安全：manager.init 内部已有完整 try/catch 兜底；此处
         //     再挂 `.catch(...)` 作为最后一层防线，防止任何异常逃逸为
         //     unhandled rejection 拖垮主进程。
@@ -192,7 +196,7 @@ class UnigenModule implements AppModule {
         );
         // @TODO：builtin工具未剪枝(syncToolsToSearchDB({prune:true}))。出现找到无效工具的情况，后续可考虑在此处加上prune逻辑。
         // 或者，上方syncToolsToSearchDB，将未找到的tool设置未disabled,而这里启用之--以做到绝对不会找到无效工具的承诺--等出现此现象时在考察，想不到会出现此情况的场合。
-        void codeRuntimeManager.init().catch((error) => {
+        void appLife.coderuntime.init().catch((error) => {
             Logger.error(
                 `[UnigenModule] code-runtime 初始化调度失败：${error instanceof Error ? error.message : String(error)}`,
             );
