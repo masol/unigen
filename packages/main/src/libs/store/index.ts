@@ -223,10 +223,10 @@ class ConfigService {
             this.oTel.reconfigure(value as string);
         }
 
-        const prj = getCurrentProject();
+        // const prj = getCurrentProject();
         broadcast({
             name: 'cfg:set',
-            srcId: prj?.wid || -1,
+            srcId: -1,// prj?.wid || -1,
             payload: {
                 name: key,
                 value,
