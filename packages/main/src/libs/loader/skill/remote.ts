@@ -1,4 +1,13 @@
 // packages/main/src/libs/loader/skill/remote.ts
+//
+// 远程 Skill 安装：下载归档 → 归档安装 → 清理临时目录。
+//
+// 安装实现位于 core.ts；本文件只负责下载与清理。依赖方向：
+//   remote.ts → core.ts（installSkillFromArchiveFile）
+// 无反向依赖。
+//
+// 导出接口保持不变：`InstallSkillFromUrlOptions` / `installSkillFromUrl`。
+
 import { throwUnprocessable } from "$libs/utils/err.js";
 import Logger from "electron-log/main.js";
 import { ensureDir, remove } from "fs-extra";
@@ -10,7 +19,7 @@ import {
     installSkillFromArchiveFile,
     type InstalledSkill,
     type InstallSkillOptions,
-} from "./install.js";
+} from "./core.js";
 
 export type InstallSkillFromUrlOptions = Pick<
     InstallSkillOptions,
@@ -50,8 +59,9 @@ function isGithubUrl(url: string): boolean {
  * - `headers` 会传给下载器（例如 DeepSkill Market 的 Bearer token /
  *   X-Client-Id）。当 `isGithub` 为 true 且存在 headers 时，下载器会
  *   自动禁用第三方 GitHub 代理，避免凭据泄露；
- * - 下载完成后交给 `installSkillFromArchiveFile()`，与本地归档安装
- *   共享同一套解压、校验、覆盖安装与检索库写入逻辑。
+ * - 下载完成后交给 `core.ts` 的 `installSkillFromArchiveFile()`，与本地归档
+ *   安装共享同一套解压、校验、覆盖安装与检索库写入逻辑；
+ * - 临时目录无论成功/失败都会清理。
  */
 export async function installSkillFromUrl(
     url: string,
