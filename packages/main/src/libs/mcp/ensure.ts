@@ -13,9 +13,12 @@
 // 关键边界：
 //   - **不**静态 import `configService` / `coderuntime` / `packages` / `tooldb`：
 //     一律走动态 import（冷路径、无性能问题、避免层间循环）。
-//   - **不**修改 `codeRuntime.engines[id].enabled`（那是代码运行时 UI 的
-//     用户意图）；toolspec 若因未启用而失败，我们**报错**并提示用户去启用，
-//     而**不**越权改动。
+//   - **不**直接修改 `codeRuntime.engines[id].enabled`；但请注意：
+//     **间接**路径（`appLife.packages.ensureWithSpec` → `coderuntime.ensureEngineReadyOrThrow`）
+//     会在用户授权后**永久**写入 `enabled = true`——这是**预期行为**，
+//     因为用户装了 MCP 的本地 server 就必然需要对应运行时。toolspec 路径
+//     （`ensureToolspecInstalled`）依赖用户**已启用**该运行时；未启用时
+//     会返回 `not_ready` 并给出可操作提示，而非越权修改 enabled。
 //   - **不**直接操作 tooldb：tooldb 的持久化是下游的、非阻塞的（best-effort），
 //     失败不影响本次 ensure 的成功性。
 //
@@ -58,6 +61,7 @@ import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 import {
     isCatalogWeb,
+    type CatalogLocalInstall,
     type CatalogLocalServer,
     type CatalogWebApiKeyAuth,
     type CatalogWebServer,
@@ -167,12 +171,7 @@ export async function ensureMcpToolByIdentifier(
     const trimmed = identifier.trim();
     if (!trimmed) return null;
 
-    // ── bulk：mcp:<sid>:* —— 确保 server 就绪 ────────────────
-    //
-    // 调用方期望："先把这个 server 配好 / 装好 / 启起来"。
-    // 走标准启用路径 `ensureMcpServer(serverId)`：catalog 构建 /
-    // 权限申请 / 安装 / 写入 ConfigService / 触发 pool+tooldb 的下游
-    // 同步，全部由标准接口统一处理 —— 本函数**不**在此走捷径。
+    // ── bulk：mcp:<sid>:* ──
     const bulk = /^mcp:([^:*]+):\*$/.exec(trimmed);
     if (bulk) {
         const serverId = bulk[1]!.trim();
@@ -239,6 +238,9 @@ function toBinding(
  * 覆盖场景：
  *   1. 配置存在且 enabled !== false：幂等 upsert（保证 pool 中有配置，
  *      便于 discoverTools 立即使用；不影响任何用户可见状态）。
+ *      **若 tooldb 中该 server 无元数据（此前连接失败 / 首次启动），
+ *      补充一次 best-effort sync**——避免"配置在、pool 在、tooldb 不在"
+ *      导致的检索 / 推荐命中缺失。
  *   2. 配置存在但 enabled === false：申请 config → 启用 → 写入配置。
  *   3. 配置不存在：从 catalog 构建：
  *      - web：申请 config → （如需）拿 token → 写配置；
@@ -260,6 +262,27 @@ export async function ensureMcpServer(
             // 已启用（或未明确禁用）；幂等 upsert，保证 pool 中有配置。
             // 不加任何权限提示：不改变任何用户可见状态，仅同步到运行时。
             await appLife.mcpRoute.upsertServer({ ...existing, enabled: true });
+
+            // ── 补 tooldb 元数据 ──
+            //
+            // 场景：`configService().setMcpServer` 只做内存写入 + fire-and-forget
+            // 的 `bootMcpTools`；它如果失败（连接超时 / tooldb 抖动），
+            // 该 server 就永久缺 tooldb 记录，检索 / 推荐从此不命中——
+            // 直到用户手动触发配置变更。ensure 是"用户明确要用这个 server"的
+            // 强信号，正好补一次。
+            //
+            // best-effort：失败只 warn，不影响 ensure 的成功语义
+            // （tooldb 只是下游缓存，配置本身已就绪）。
+            try {
+                const states = await appLife.globalToolDB.listMcpServerStates();
+                if (!states.has(serverId)) {
+                    await syncToToolDB(serverId);
+                }
+            } catch (e) {
+                Logger.warn(
+                    `[MCP-Ensure] 补 tooldb 元数据失败（忽略）: ${serverId}: ${getErrorMessage(e)}`,
+                );
+            }
             return;
         }
         // 已禁用 → config 权限 → 启用
@@ -283,12 +306,22 @@ export async function ensureMcpServer(
 
     // ── 场景 3：配置不存在 → 走 catalog ────────────────────
     // catalog 已迁移到 searchsrv：从 LanceDB 按 id 读取完整 CatalogEntry。
+    //
+    // 说明：`getCatalogEntry` 返回 undefined 有三种可能：
+    //   1. catalog 里没这个 id（拼错 / 未登记）；
+    //   2. catalog 里有，但 `platforms` 不包含当前平台（loader 已过滤）；
+    //   3. catalog 文件缺失 / JSON 损坏（loader 已 warn，但 searchsrv
+    //      里查不到）。
+    // 错误信息把三种可能都提一句，避免用户反复检查权限 / 网络。
     const entry = await getCatalogEntry(serverId);
     if (!entry) {
         throw new Error(
             `[MCP-Ensure] 未知的 MCP server: "${serverId}"。` +
-            `它不在当前配置中，也不在 catalog 内建池中；` +
-            `请先在配置里手动添加，或在数据的 mcp-catalog 目录中登记 JSON 条目。`,
+            `可能原因：` +
+            `① 该 id 未在 catalog 中登记（检查 JSON 文件 id 拼写）；` +
+            `② 当前平台（${process.platform}）不在该条目的 platforms 白名单内；` +
+            `③ catalog JSON 存在校验错误（启动日志有 warn 可查）。` +
+            `也可以先在配置里手动添加该 server。`,
         );
     }
 
@@ -412,9 +445,7 @@ async function resolveApiKey(
 async function buildLocalConfig(
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
-    const installTarget = entry.install.via === "package"
-        ? `package "${entry.install.packageId}"`
-        : `toolspec "${entry.install.toolspecId}"`;
+    const installTarget = describeInstallTarget(entry.install);
     // 按用户明确要求：安装/执行属于"MCP 配置层替用户配好"，不叠加 code 权限。
     // 真正执行的权限边界由 coderuntime / packages 自己的用户设置把关。
     const ok = await requirePermission(
@@ -429,9 +460,7 @@ async function buildLocalConfig(
         );
     }
 
-    const command = entry.install.via === "package"
-        ? await ensurePackageInstalled(entry.install.packageId)
-        : await ensureToolspecInstalled(entry.install.toolspecId);
+    const command = await resolveLocalCommand(entry);
 
     const args = entry.argvTemplate ?? [];
 
@@ -449,10 +478,62 @@ async function buildLocalConfig(
     };
 }
 
-/** 通过 `$libs/packages` 安装并获得主可执行文件绝对路径。 */
+/**
+ * 把 `CatalogLocalInstall` 描述成一段可读文本，用于权限窗 reason。
+ * 三种形态各有侧重：
+ *   - package   ：显示外部 PackageSpec id（用户可能手写过它的 JSON）；
+ *   - toolspec  ：显示归档工具 id（用户熟悉 codeRuntime 界面）；
+ *   - manager   ：直接显示 `<manager> install <package>`（用户最直观）。
+ */
+function describeInstallTarget(install: CatalogLocalInstall): string {
+    switch (install.via) {
+        case "package":
+            return `package "${install.packageId}"`;
+        case "toolspec":
+            return `toolspec "${install.toolspecId}"`;
+        case "manager":
+            return `${install.manager} 包 "${install.package}"` +
+                `（入口 ${install.executable}）`;
+    }
+}
+
+/**
+ * 按 install.via 分派到三个具体安装器，返回主可执行文件绝对路径。
+ *
+ * - `via: "package"`   → `appLife.packages.ensure(packageId)`；
+ * - `via: "toolspec"`  → `coderuntime.ensureEngine(toolspecId)`；
+ * - `via: "manager"`   → `appLife.packages.ensureWithSpec(inlineSpec)`
+ *                        （catalog 是唯一真源，不落盘 PackageSpec 文件）。
+ *
+ * **为什么传 `entry.install` 而不是 `entry`**：
+ *   `switch (entry.install.via)` 只把 `entry.install` 收窄为对应的联合
+ *   成员，`entry` 本身的类型仍是 `CatalogLocalServer`（它**不是**按
+ *   `install.via` 判别的联合，`argvTemplate / env / cwd` 等共同字段不
+ *   重复书写）。若把 `entry` 传给需要 `install: { via: "manager"; ... }`
+ *   的函数，TS 会报 2345（assignability 失败）。
+ *
+ *   因此：把**收窄后的** `entry.install` 传给 `ensureInlineManagedPackage`；
+ *   函数内部若需要 `id` / `name` / `description`，从参数 `entry` 取
+ *   ——但**不要**依赖 `entry.install`，因为它已经作为独立参数传入，
+ *   且其类型比 `entry.install` 更窄。
+ */
+async function resolveLocalCommand(
+    entry: CatalogLocalServer,
+): Promise<string> {
+    const { install } = entry;
+    switch (install.via) {
+        case "package":
+            return ensurePackageInstalled(install.packageId);
+        case "toolspec":
+            return ensureToolspecInstalled(install.toolspecId);
+        case "manager":
+            return ensureInlineManagedPackage(entry, install);
+    }
+}
+
+/** 通过 `appLife.packages` 安装（引用式 PackageSpec）并获得主可执行文件绝对路径。 */
 async function ensurePackageInstalled(packageId: string): Promise<string> {
-    const { packagesEnsure } = await import("$libs/packages/index.js");
-    const status = await packagesEnsure(packageId);
+    const status = await appLife.packages.ensure(packageId);
     if (status.status !== "ready" || !status.executablePath) {
         const detail =
             status.status === "failed" ? status.error : status.status;
@@ -464,15 +545,71 @@ async function ensurePackageInstalled(packageId: string): Promise<string> {
 }
 
 /**
+ * **内联 manager 安装**：catalog entry → PackageSpec → `appLife.packages.ensureWithSpec`。
+ *
+ * 参数拆分（**这是修复 2345 的关键**）：
+ *   - `entry`   ：`CatalogLocalServer`，仅用于 `id` / `name` / `description`
+ *                 等共同字段（**不**读 `entry.install`）；
+ *   - `install` ：`Extract<CatalogLocalInstall, { via: "manager" }>`，
+ *                 已由 `switch (install.via)` 收窄，TS 能正确识别
+ *                 `manager / package / executable` 三字段存在。
+ *
+ *   **为什么拆成两个参数而非在函数体里再 narrow**：
+ *     若签名是 `(entry: CatalogLocalServer)`，函数体内 `if (entry.install.via
+ *     !== "manager") return ...` 也能收窄——但那会引入"不可能发生的死分支"
+ *     （调用方已经 switch 过），逻辑上矛盾；把收窄结果作为参数传入更清晰，
+ *     且**类型安全由调用方保证**（switch 穷尽 + 每 case 传对应窄类型）。
+ *
+ * 关键点：
+ *   - **不落盘**任何 `<userData>/packages/*.json`；catalog entry 是唯一真源；
+ *   - `PackageSpec.id` 直接用 catalogId——这样"同一个 catalog entry"在
+ *     `PackageManager.#locks` / `#statusCache` 里天然共享同一 key，
+ *     与 `via: "package"` 引用式 spec 的缓存不冲突；
+ *   - `timeoutMs: 0`：MCP stdio server 是常驻进程，被 `StdioMCPTransport`
+ *     管理生命周期，不应被超时误杀；
+ *   - `argvTemplate` 不在这里设置：启动参数由 `entry.argvTemplate` 通过
+ *     `transport.args` 传入（`PackageManager.exec` 的 argvTemplate 是
+ *     「包自身怎么被 exec 执行」的模板，与本场景语义无关）。
+ */
+async function ensureInlineManagedPackage(
+    entry: CatalogLocalServer,
+    install: Extract<CatalogLocalInstall, { via: "manager" }>,
+): Promise<string> {
+    const status = await appLife.packages.ensureWithSpec({
+        id: entry.id,
+        name: entry.name,
+        manager: install.manager,
+        package: install.package,
+        executable: install.executable,
+        timeoutMs: 0,
+        description: entry.description,
+    });
+    if (status.status !== "ready" || !status.executablePath) {
+        const detail =
+            status.status === "failed" ? status.error : status.status;
+        throw new Error(
+            `[MCP-Ensure] 包安装失败（${install.manager} ${install.package}）: ${detail}`,
+        );
+    }
+    return status.executablePath;
+}
+
+/**
  * 通过 `appLife.coderuntime.ensureEngine` 安装并获得主可执行文件绝对路径。
  *
  * **边界说明**：
- *   - 本函数**不**修改 `codeRuntime.engines[id].enabled`；那是代码运行时 UI 的
- *     用户意图。若该工具在代码运行时里从未启用（因而 Pipeline 跳过安装），
- *     这里会收到非 ready 的 status，并给出为用户可操作的解释——
- *     用户手动启用后即可 ensure 成功。
- *   - 本函数**不**调用 `assertReady`：后者会再次校验 enabled，并且会触发
- *     系统运行时兜底自愈；在 MCP 场景里我们不需要这两层语义。
+ *   本函数**有意不**修改 `codeRuntime.engines[id].enabled`；`ensureEngine`
+ *   内部 `Pipeline.run` 首行会检查 `enabled`，因此：
+ *     - 用户已启用 → 走完整安装流水线 → 返回 ready；
+ *     - 用户未启用 → 立即返回 `not_ready` → 本函数抛可读错误，提示用户
+ *       手动到「代码运行时」界面启用。
+ *
+ *   这是**有意设计**：catalog 只负责"MCP 配置层"，是否允许该工具在
+ *   AI 侧被直接调用（enabled）属于用户对 codeRuntime 的显式意图，不应由
+ *   MCP ensure 静默改写。（对比：`via: "package"` / `via: "manager"` 场景
+ *   走 `coderuntime.ensureEngineReadyOrThrow`，那条路径**会**弹权限、**会**
+ *   写 enabled——但那是**用户明确表示"我要装包"MCP 才触发的**，且
+ *   权限窗字体清晰"永久启用"。这条差异是产品要求，不是不一致。）
  */
 async function ensureToolspecInstalled(toolspecId: string): Promise<string> {
     const status = await appLife.coderuntime.ensureEngine(toolspecId);
@@ -495,8 +632,7 @@ type RequiredPermission = "config" | "code" | "all";
  * 权限检查封装。
  *
  * 权限层不可用时按**拒绝**处理——宁可无法自动配置，也不静默放行。
- * 本文件仅用 `"config"`；保留其它枚举是为了未来扩展（如未来新增的
- * "自动写入项目目录外配置"路径需要 `all`）。
+ * 本文件仅用 `"config"`；保留其它枚举是为了未来扩展。
  */
 async function requirePermission(
     required: RequiredPermission,

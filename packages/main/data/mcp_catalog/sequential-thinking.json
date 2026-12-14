@@ -1,0 +1,13 @@
+{
+    "id": "sequential-thinking",
+    "name": "Sequential Thinking",
+    "description": "结构化思维链工具，帮助模型进行分步推理（官方参考服务器）。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "@modelcontextprotocol/server-sequential-thinking",
+        "executable": "mcp-server-sequential-thinking"
+    },
+    "argvTemplate": []
+}

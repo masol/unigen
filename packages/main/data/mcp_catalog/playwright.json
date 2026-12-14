@@ -1,0 +1,15 @@
+{
+    "id": "playwright",
+    "name": "Playwright",
+    "description": "微软官方浏览器自动化 MCP。首次使用前请确保已执行 `npx playwright install chromium`（或在交互中触发自动下载）。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "@playwright/mcp",
+        "executable": "mcp-server-playwright"
+    },
+    "argvTemplate": [
+        "--headless"
+    ]
+}

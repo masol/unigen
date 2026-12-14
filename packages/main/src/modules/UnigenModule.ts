@@ -1,4 +1,5 @@
 // packages/main/src/modules/UnigenModule.ts
+// packages/main/src/modules/UnigenModule.ts
 import { intereg } from '$libs/blueprint/index.js';
 import { globalCmd } from '$libs/cmd/index.js';
 import { CodeRuntimeManager } from '$libs/coderuntime/manager/index.js';
@@ -6,6 +7,7 @@ import { STARTUP_TASK_ID } from '$libs/const.js';
 import { syncMcpCatalogFromDataCenter } from '$libs/mcp/catalog/store.js';
 import { McpRoute } from '$libs/mcp/index.js';
 import { bootMcpTools } from '$libs/mcp/sync.js';
+import { PackageManagerService } from '$libs/packages/service.js';
 import {
     getGlobalEmbeddingService,
     getGlobalRerankService,
@@ -110,6 +112,7 @@ class UnigenModule implements AppModule {
 
         const initTokenStore = tokenStore().init();
         await app.whenReady();
+        appLife.setPackages(new PackageManagerService());
         report(STARTUP_TASK_ID, "app-ready", "应用就绪，正在加载基础组件...", 10);
 
         intereg.init();
@@ -137,9 +140,8 @@ class UnigenModule implements AppModule {
             telemetryService.initialize(configService().get("telemetry")),
             openGlobalSearch(),
             tooldbPromise,
-            // 网络区域探测（中国区决定镜像源）：内部超时 3s，
-            // 探测失败时保守视为中国（isChina = true）。
             checkAndUpdateIsChina(),
+            appLife.packages.init(),
         ]);
         configService().oTel = telemetryService;
 

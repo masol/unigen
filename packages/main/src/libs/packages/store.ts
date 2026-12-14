@@ -19,18 +19,9 @@
 import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import { dirname } from "node:path";
-import type { PackageManagerId } from "./types.js";
+import type { PackageStateRecord } from "./types.js";
 
-export interface PackageStateRecord {
-    manager: PackageManagerId;
-    package: string;
-    /** 最近一次 ensure 成功的时间（毫秒）；0 表示未成功。 */
-    lastEnsuredAt: number;
-    /** 最近一次已知的版本字符串。 */
-    version?: string;
-    /** 最近一次失败的错误摘要；成功后清空。 */
-    lastError?: string;
-}
+export type { PackageStateRecord } from "./types.js";
 
 const FLUSH_INTERVAL_MS = 1_500;
 
@@ -61,7 +52,7 @@ export class PackageStateStore {
                         typeof rec.package === "string"
                     ) {
                         this.#map.set(k, {
-                            manager: rec.manager as PackageManagerId,
+                            manager: rec.manager as PackageStateRecord["manager"],
                             package: rec.package,
                             lastEnsuredAt:
                                 typeof rec.lastEnsuredAt === "number"

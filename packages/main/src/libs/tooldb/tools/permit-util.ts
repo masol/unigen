@@ -18,9 +18,11 @@
 // 手动切换项目级默认权限。
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext } from "$libs/project/controllers/tls.js";
+import { getRunnerContext, getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import type { IProjectContext } from "$libs/project/type.js";
+import { getCurrentProject } from "$libs/utils/api/index.js";
 import { ProjectDbKeys } from "$libs/utils/db/dbkeys.js";
+import { throwUnprocessable } from "$libs/utils/err.js";
 import { user_confirm } from "$libs/utils/ui/confirm.js";
 import Logger from "electron-log/main.js";
 import { resolveReadPath, toProjectRelative } from "./path-utils.js";
@@ -121,8 +123,13 @@ export async function requirePermission(
 ): Promise<boolean> {
     if (required === "default") return true;
 
-    const ctx = getRunnerContext();
-    const current = getCurrentLevel(ctx.prj);
+    const prj = getCurrentProject();
+    const ctx = getRunnerContextWithNull();
+    const currentPrj = ctx?.prj || prj;
+    if (!currentPrj) {
+        throwUnprocessable("无法获取当前项目对象.")
+    }
+    const current = getCurrentLevel(currentPrj);
     if (RANK[current] >= RANK[required]) return true;
 
     const trimmedReason = reason.trim() || "(未提供说明)";
@@ -143,14 +150,14 @@ export async function requirePermission(
         "---",
         "",
         "仅本次操作有效，项目默认权限不变；取消则本次操作不会继续。",
-        `如需长期使用「${LABEL[required]}」，请在对话输入框右侧、发送按钮左侧手动切换项目默认权限。`,
+        `如需长期允许「${LABEL[required]}」，请在对话输入框右侧、发送按钮左侧手动切换项目默认权限。`,
     ].join("\n");
 
     Logger.info(
         `[permit] 请求临时权限: ${current} → ${required}；原因: ${trimmedReason}`,
     );
 
-    const approved = await user_confirm(ctx.prj, {
+    const approved = await user_confirm(currentPrj, {
         title: opts.title ?? `本次操作需要「${LABEL[required]}」`,
         message,
         markdown: true,

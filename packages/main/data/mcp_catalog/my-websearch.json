@@ -1,0 +1,13 @@
+{
+    "id": "my-websearch",
+    "name": "My WebSearch",
+    "description": "网页检索 MCP 服务器。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "my-websearch",
+        "executable": "my-websearch"
+    },
+    "argvTemplate": []
+}

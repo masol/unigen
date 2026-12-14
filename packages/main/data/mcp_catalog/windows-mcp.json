@@ -1,0 +1,18 @@
+{
+    "id": "windows-mcp",
+    "name": "Windows-MCP",
+    "description": "让 AI 直接操控 Windows 系统（打开应用、管理文件、模拟键鼠）。需要 Windows 环境。",
+    "kind": "local",
+    "platforms": [
+        "win32"
+    ],
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "windows-mcp",
+        "executable": "windows-mcp"
+    },
+    "argvTemplate": [
+        "serve"
+    ]
+}

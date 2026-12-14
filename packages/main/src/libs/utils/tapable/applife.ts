@@ -1,6 +1,8 @@
+// packages/main/src/libs/utils/tapable/applife.ts
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { CodeRuntimeService } from '$libs/coderuntime/types.js';
 import type { McpRouteService } from '$libs/mcp/api.js';
+import type { PackageService } from '$libs/packages/api.js';
 import type { EmbedSwitchPayload } from '$libs/searchsrv/embedding/embedding-manager.ts';
 import type { ToolDBService } from '$libs/tooldb/type.js';
 import type { App } from 'electron';
@@ -33,6 +35,9 @@ import { AsyncParallelHook } from './hookable.js';
  * - `globalToolDB`：全局工具库服务的注册表。与 `coderuntime` / `mcpRoute` 同构；
  *   调用方通过 `appLife.setGlobalToolDB(service)` / `appLife.globalToolDB`
  *   访问能力，避免直接 import `tooldb/globaltooldb.js` 单例。
+ * - `packages`：二级软件包服务的注册表。调用方通过
+ *   `appLife.setPackages(service)` / `appLife.packages` 访问能力，
+ *   避免直接 import `$libs/packages` 的实现或单例。
  */
 class AppLife {
     /**
@@ -170,6 +175,42 @@ class AppLife {
      */
     public setGlobalToolDB(service: ToolDBService) {
         this._globalToolDB = service;
+    }
+
+    /**
+     * 二级软件包服务注册位（依赖注入）。
+     *
+     * 对外契约：`PackageService`（见 `$libs/packages/api.ts`）。该接口是
+     * **纯类型**，运行时零依赖，因此在本文件里对它做 `import type`
+     * 不会引入新的循环边。
+     */
+    private _packages: PackageService | null = null;
+
+    /**
+     * 读取二级软件包服务。
+     *
+     * 未注入时抛错，与 `coderuntime` / `mcpRoute` / `globalToolDB`
+     * 的行为对齐。
+     */
+    public get packages(): PackageService {
+        const service = this._packages;
+        if (!service) {
+            throw new Error(
+                '[AppLife] packages 尚未注入；应在启动编排中调用 ' +
+                '`appLife.setPackages(...)` 传入一个 `PackageService` 实现。',
+            );
+        }
+        return service;
+    }
+
+    /**
+     * 注入二级软件包服务。由应用启动编排调用。
+     *
+     * 不提供清空方法：进程生命周期内应始终有可用的包管理服务；
+     * 若测试需要重置，直接操作 `_packages` 即可（测试专用）。
+     */
+    public setPackages(service: PackageService) {
+        this._packages = service;
     }
 
     public init(app: App, timeoutMs: number = 30000): void {

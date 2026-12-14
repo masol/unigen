@@ -60,7 +60,6 @@ export async function loadToolRefs(
     const failed: string[] = [];
 
     for (const cfg of configs) {
-        Logger.debug("cfg", cfg)
         try {
             if (cfg.type === "agent") {
                 const resolved = resolveProjectPath(

@@ -22,11 +22,28 @@ export type PackageManagerId = (typeof PACKAGE_MANAGER_IDS)[number];
 export type FuturePackageManagerId = never;
 
 /**
+ * 运行时状态记录。
+ *
+ * 放到 types.ts 是为了让公开接口文件 `api.ts` 只依赖纯类型；
+ * 存储实现（store.ts）仍负责读写，不改变状态语义。
+ */
+export interface PackageStateRecord {
+    manager: PackageManagerId;
+    package: string;
+    /** 最近一次 ensure 成功的时间（毫秒）；0 表示未成功。 */
+    lastEnsuredAt: number;
+    /** 最近一次已知的版本字符串。 */
+    version?: string;
+    /** 最近一次失败的错误摘要；成功后清空。 */
+    lastError?: string;
+}
+
+/**
  * 单个软件包的 JSON 定义（极小化）。
  *
  * **只**包含“管理器 + 包名 + 入口 + 调用约定”四类信息；其它都靠约定：
  *   - 安装位置：由 `codeRuntimePackageRoot(manager, id)` 统一拼；
- *   - 状态：由 `PackageStatusStore` 统一维护，不进 JSON；
+ *   - 状态：由 `PackageStateStore` 统一维护，不进 JSON；
  *   - 版本：由管理器自己的 `list` 命令提供，不写死在 JSON。
  *
  * 升级 JSON 时行为：

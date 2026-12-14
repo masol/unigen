@@ -1,46 +1,48 @@
 // packages/main/src/libs/packages/manager/manager.ts
 //
-// 生命周期：探测 → 安装 → 启动 → 卸载。所有“锁 / 节流 / 事件”都在这一层；
+// 生命周期：探测 → 安装 → 启动 → 卸载。所有"锁 / 节流 / 事件"都在这一层；
 // 适配层（impl.ts）保持纯执行。
 //
-// ── listStatus 的缓冲语义（本次核心） ───────────────────────────
-//
-// 用户明确的诉求：
+// ── listStatus 的缓冲语义 ───────────────────────────────────────
 //
 //   "列举安装哪些库的结果也应该缓冲，除非明确传入 force，否则一直使用
 //    缓冲值就可以。"
 //
 // 因此 `listStatus` 的行为：
-//
 //   - 首次调用（`#statusCache === null`）→ 全量 probe 一次，写入缓存；
 //   - 后续调用（缓存有效 + `force !== true`）→ 直接用缓存，**0 次 probe**；
 //   - `force: true` → 跳过缓存，全量 probe，覆盖缓存；
-//   - `ensure` 成功（刚装新包）→ 清缓存，下一次 listStatus 会重新 probe；
-//   - `uninstall` 成功（刚卸包）→ 清缓存，同上；
-//   - `replaceSpecs`（外部 spec 热更）→ 清缓存。
+//   - `ensure` / `ensureWithSpec` 成功 → **回填**该 id 的缓存；
+//   - `uninstall` 成功 → 删除该 id 的缓存；
+//   - `replaceSpecs`（外部 spec 热更）→ `#statusCache = null`。
 //
-// **为什么不用 TTL**：
-//   用户明确要"一直使用缓冲值"。TTL 会引入"什么时候刷新"的隐性行为
-//   （用户不知道 UI 上写的是最新还是 30s 前的）。显式 `force` + 事件驱动
-//   invalidate 是唯一的刷新入口，行为可预测：
-//     - UI 上点「刷新」按钮 → `force: true`；
-//     - 装完包 → invalidate → 下次自动准。
+// ── ensure / resolve 的缓存短路（本次新增） ─────────────────────
 //
-// **为什么缓存只存 probe 结果，不存完整 rows**：
-//   `state`（PackageStateStore）是内存 Map，读一次成本极小；每次调用从
-//   state 实时读，可以反映 ensure / uninstall 立即写入的 state。
-//   probe 结果（"到底装没装"）才是真正的 IO 成本，需要缓存的只有它。
+// 历史实现里 `ensure` / `resolve` **每次**都 `impl.probe`（子进程调用）。
+// 对 MCP catalog 场景（`ensureMcpServer` 高频调用），这会带来明显延迟。
+//
+// 本次让 `ensure` / `resolve` 也查 `#statusCache`：
+//   - 命中且非 `null` → 直接返回 `ready`（0 次 probe）；
+//   - **仅**缓存 `ready` 结果，`null` 不缓存（避免 runtime 未就绪时
+//     把「未装」固化到缓存，用户启用 runtime 后拿不到正确状态）。
+//
+// `ensureWithSpec` / `resolveWithSpec` 走**同一条** `#statusCache`
+// （key 用 `spec.id`），保证 catalog 内联 spec 与 id 引用 spec 共享缓存。
+//
+// ── 内联 spec 入口（本次新增） ──────────────────────────────────
+//
+// `ensureWithSpec(spec, signal)` / `resolveWithSpec(spec)`：
+//   - **不查** `specs` 表（不做 `#requireSpec`），直接用传入的 `spec`；
+//   - 供 `$libs/mcp/ensure.ts` 的 `via: "manager"` 分支使用——
+//     catalog entry 是**唯一真源**，不再需要独立的 `<userData>/packages/*.json`；
+//   - `spec.id` 由调用方提供（用 catalogId 最自然），仅用于锁 + 缓存 key。
 //
 // ── 探测路径：单 spec vs 批量 ────────────────────────────────────
 //
-// `resolve(id)` / `ensure(id)` 走**单 spec probe**：
-//   - `resolve` 只面向一个 id，`probe` 一次即可；
-//   - `ensure` 内部也用 `probe`（先查再装）。
-//
-// `listStatus()` 走**批量优先**：
-//   - 若 `impl.probeAll` 存在（当前仅 `uv`）→ 一次 `probeAll(specs)`
-//     拿全清单，N 个 spec 只 spawn 一次子进程；
-//   - 否则（当前 `npm`）逐个 `probe`。
+// `resolve(id)` / `ensure(id)` / `resolveWithSpec` / `ensureWithSpec` 走
+// **单 spec probe**（缓存未命中时）。
+// `listStatus()` 走**批量优先**：若 `impl.probeAll` 存在（uv），一次
+// `probeAll(specs)` 拿全清单；结果也写回 `#statusCache`。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { expandArgvTemplate } from "$libs/toolspec/variables.js";
@@ -72,23 +74,27 @@ function taskIdFor(id: string): string {
  *   - **同一 id 的 `ensure` / `uninstall` 串行**（`#locks`）；
  *   - **不同 id 之间不排队**（MCP 并发准备 10 个包不会串行）；
  *   - `resolve` / `exec` / `listStatus` 不加锁（只读或短暂读后启动进程）；
- *   - `listStatus` 有 `#statusCache`（probe 结果缓存）。
+ *   - `#statusCache` 是**唯一**缓存层：`listStatus` 全量缓存，
+ *     `ensure` / `resolve` 命中则短路。
  */
 export class PackageManager {
     #locks = new Map<string, Promise<unknown>>();
 
     /**
-     * `listStatus` 的 probe 结果缓存。
+     * probe 结果缓存。
      *
      * 语义：
-     *   - `null` → 无缓存，下次 listStatus 必须 probe；
+     *   - `null` → 无缓存，下次必须 probe；
      *   - `Map<specId, ProbeResult | null>` → 有效，直接用；
-     *   - `null` 值表示"该 spec 未装"（也有意义的缓存 —— 别将其视为 miss）。
+     *   - **`null` 值**：仅在 `listStatus` 全量 probe 后作为「未装」
+     *     的占位；`ensure` / `resolve` 遇到 `null` 会**重新 probe**
+     *     （因为 `null` 可能是 runtime 未就绪引起的瞬时状态）。
      *
      * 生命周期：
-     *   - 首次 listStatus 填充；
-     *   - ensure / uninstall / replaceSpecs 成功后置 null；
-     *   - `force: true` 的 listStatus 会跳过并覆盖。
+     *   - `listStatus` 首次填充；
+     *   - `ensure` / `ensureWithSpec` 成功 → 回填；
+     *   - `uninstall` 成功 → 删除；
+     *   - `replaceSpecs` → 清空（`= null`）。
      */
     #statusCache: Map<string, ProbeResult | null> | null = null;
 
@@ -100,9 +106,7 @@ export class PackageManager {
     /** 覆盖外部 spec（外部热更 / 测试友好）；不影响 state。 */
     replaceSpecs(specs: Map<string, PackageSpec>): void {
         this.specs = specs;
-        // spec 集合变了 → probe 结果可能失效（新 spec 无 probe 记录；
-        // 移除的 spec 在缓存里残留但 rows 从 specs 重建，不显示 —— 安全
-        // 起见还是清一下缓存，保持内存整洁）。
+        // spec 集合变了 → probe 结果可能失效。
         this.#statusCache = null;
     }
 
@@ -125,83 +129,16 @@ export class PackageManager {
         return this.specs.get(id) ?? BUILTIN_PACKAGE_SPECS[id];
     }
 
+    // ── 公共入口：id 引用 ──────────────────────────────────────
+
     async ensure(id: string, signal?: AbortSignal): Promise<PackageStatus> {
         const spec = this.#requireSpec(id);
-        const taskId = taskIdFor(id);
-        return this.#withLock(id, async () => {
-            const impl = PACKAGE_IMPLS[spec.manager];
-            try {
-                report(taskId, "probing", `正在检查 ${spec.name}…`, 5);
-                // probe 是只读路径：runtime 未就绪 → null（视为未装）。
-                // 不授权，不弹窗，慢路径留到 install。
-                const found = await impl.probe(spec, signal);
-                if (found) {
-                    this.#recordSuccess(spec, found.version);
-                    return {
-                        status: "ready" as const,
-                        executablePath: found.executablePath,
-                        version: found.version,
-                    };
-                }
-
-                // 未装 → 进入 install 阶段（会走授权链）。
-                report(taskId, "installing", `正在安装 ${spec.name}…`, 15);
-                await impl.install(spec, signal, (progress) => {
-                    report(
-                        taskId,
-                        progress.phase,
-                        progress.message,
-                        progress.progress,
-                    );
-                });
-                if (signal?.aborted) {
-                    throw new Error("安装已取消。");
-                }
-
-                report(taskId, "verifying", `正在校验 ${spec.name}…`, 85);
-                const after = await impl.probe(spec, signal);
-                if (!after) {
-                    throw new Error(
-                        `安装完成但探测不到入口 "${spec.executable}"。` +
-                        `请检查 spec.executable 是否与 ${spec.manager} 安装结果一致。`,
-                    );
-                }
-                this.#recordSuccess(spec, after.version);
-                // 装完 → 缓存的 probe 结果过期，清掉。
-                this.#statusCache = null;
-                complete(taskId, `${spec.name} 已就绪`);
-                return {
-                    status: "ready" as const,
-                    executablePath: after.executablePath,
-                    version: after.version,
-                };
-            } catch (error) {
-                const message = errorMessage(error);
-                this.#recordFailure(spec, message);
-                fail(taskId, `${spec.name} 安装失败`, message);
-                Logger.error(
-                    `[packages] ${id} ensure 失败：${message}`,
-                );
-                return { status: "failed" as const, error: message };
-            }
-        });
+        return this.#ensureInternal(spec, signal);
     }
 
     async resolve(id: string): Promise<PackageStatus> {
         const spec = this.#requireSpec(id);
-        const impl = PACKAGE_IMPLS[spec.manager];
-        try {
-            // 只读路径：未就绪 → null → failed（"尚未安装"）。
-            const found = await impl.probe(spec);
-            if (!found) return { status: "failed", error: "尚未安装。" };
-            return {
-                status: "ready",
-                executablePath: found.executablePath,
-                version: found.version,
-            };
-        } catch (error) {
-            return { status: "failed", error: errorMessage(error) };
-        }
+        return this.#resolveInternal(spec);
     }
 
     async exec(
@@ -249,35 +186,42 @@ export class PackageManager {
 
     async uninstall(id: string): Promise<{ removed: boolean }> {
         const spec = this.#requireSpec(id);
-        const taskId = taskIdFor(id);
-        return this.#withLock(id, async () => {
-            const impl = PACKAGE_IMPLS[spec.manager];
-            try {
-                report(taskId, "uninstalling", `正在卸载 ${spec.name}…`, 10);
-                // uninstall 内部用 forRead 路径：runtime 未就绪时幂等成功。
-                await impl.uninstall(spec);
-                this.state.delete(id);
-                // 卸完 → 缓存的 probe 结果过期，清掉。
-                this.#statusCache = null;
-                complete(taskId, `${spec.name} 已卸载`);
-                return { removed: true };
-            } catch (error) {
-                const message = errorMessage(error);
-                fail(taskId, `${spec.name} 卸载失败`, message);
-                throw error;
-            }
-        });
+        return this.#uninstallInternal(spec);
+    }
+
+    // ── 公共入口：内联 spec（MCP catalog 用） ──────────────────
+    //
+    // 与上面 `ensure(id)` / `resolve(id)` 语义**完全一致**；唯一差异：
+    //   - 不做 `#requireSpec(id)`（不查 specs 表）；
+    //   - `spec` 由调用方构造，仅供本方法使用，**不落盘**。
+    //
+    // 锁 + 缓存的 key 都用 `spec.id`：
+    //   - 保证「同一 catalog entry 多次 ensure」串行且共享缓存；
+    //   - 与 `via: "package"` 引用式 spec 形成统一语义（同一个 id
+    //     就是同一份包，无论从哪儿来）。
+
+    async ensureWithSpec(
+        spec: PackageSpec,
+        signal?: AbortSignal,
+    ): Promise<PackageStatus> {
+        return this.#ensureInternal(spec, signal);
+    }
+
+    async resolveWithSpec(spec: PackageSpec): Promise<PackageStatus> {
+        return this.#resolveInternal(spec);
+    }
+
+    async uninstallWithSpec(spec: PackageSpec): Promise<{ removed: boolean }> {
+        return this.#uninstallInternal(spec);
     }
 
     /**
      * 探测全部软件状态。
      *
-     * **缓存策略**（本次核心）：
+     * **缓存策略**：
      *   - 首次调用或 `force: true` → 全量 probe 并写缓存；
-     *   - 否则用缓存（0 次 probe）。
-     *
-     * **分组**：同一 manager 的 spec 共享一次 `probeAll`（uv）；无 `probeAll`
-     * 的 manager（npm）逐个 probe。
+     *   - 否则用缓存（0 次 probe）；
+     *   - 若缓存部分缺失（如 replaceSpecs 后集合变了），仅补 probe 缺失项。
      */
     async listStatus(
         options: { installedOnly?: boolean; force?: boolean } = {},
@@ -292,11 +236,9 @@ export class PackageManager {
             this.#statusCache = null;
         }
 
-        if (!this.#statusCache || this.#statusCache.size === 0) {
+        if (!this.#statusCache) {
             this.#statusCache = await this.#probeAllSpecs(specs);
         } else {
-            // 场景：`replaceSpecs` 未清缓存，但 spec 集合变了（安全防御）。
-            // 只补 probe 缺失的 spec，保留已有的缓存。
             const missing = specs.filter((s) => !this.#statusCache!.has(s.id));
             if (missing.length > 0) {
                 const delta = await this.#probeAllSpecs(missing);
@@ -317,7 +259,6 @@ export class PackageManager {
                 : { status: "failed" as const, error: "尚未安装。" };
             return {
                 spec,
-                // state 从内存实时读 —— 反映 ensure / uninstall 的最新写入。
                 state: this.state.get(spec.id),
                 status,
             };
@@ -339,13 +280,177 @@ export class PackageManager {
         }));
     }
 
-    // ── 内部 ──────────────────────────────────────────────
+    // ── 内部：ensure / resolve / uninstall 统一实现 ────────────
+    //
+    // 三个内部方法都接受**完整 PackageSpec**（不管来源是 id 引用还是
+    // 内联）。`ensure(id)` / `ensureWithSpec(spec)` 只是外壳差异，
+    // 内核逻辑完全相同。
+
+    async #ensureInternal(
+        spec: PackageSpec,
+        signal?: AbortSignal,
+    ): Promise<PackageStatus> {
+        const taskId = taskIdFor(spec.id);
+        return this.#withLock(spec.id, async () => {
+            const impl = PACKAGE_IMPLS[spec.manager];
+
+            // ── 缓存短路 ──
+            //
+            // 命中且非 null → 之前已 probe 成功 → 直接 ready（0 次 probe）。
+            // 命中但 null → 不短路（"null" 只表示"上次 probe 时未装"，
+            // 那次 probe 可能是 runtime 未就绪引起的瞬时误报，重新 probe
+            // 是唯一正确做法）。
+            const cached = this.#statusCache?.get(spec.id);
+            if (cached) {
+                this.#recordSuccess(spec, cached.version);
+                return {
+                    status: "ready" as const,
+                    executablePath: cached.executablePath,
+                    version: cached.version,
+                };
+            }
+
+            try {
+                report(taskId, "probing", `正在检查 ${spec.name}…`, 5);
+                // probe 是只读路径：runtime 未就绪 → null（视为未装）。
+                // 不授权，不弹窗，慢路径留到 install。
+                const found = await impl.probe(spec, signal);
+                if (found) {
+                    this.#recordSuccess(spec, found.version);
+                    // 回填缓存：下一次 ensure 直接短路。
+                    this.#cachePut(spec.id, found);
+                    return {
+                        status: "ready" as const,
+                        executablePath: found.executablePath,
+                        version: found.version,
+                    };
+                }
+
+                // 未装 → 进入 install 阶段（会走授权链）。
+                report(taskId, "installing", `正在安装 ${spec.name}…`, 15);
+                await impl.install(spec, signal, (progress) => {
+                    report(
+                        taskId,
+                        progress.phase,
+                        progress.message,
+                        progress.progress,
+                    );
+                });
+                if (signal?.aborted) {
+                    throw new Error("安装已取消。");
+                }
+
+                report(taskId, "verifying", `正在校验 ${spec.name}…`, 85);
+                const after = await impl.probe(spec, signal);
+                if (!after) {
+                    throw new Error(
+                        `安装完成但探测不到入口 "${spec.executable}"。` +
+                        `请检查 spec.executable 是否与 ${spec.manager} 安装结果一致。`,
+                    );
+                }
+                this.#recordSuccess(spec, after.version);
+                // 回填缓存：下一次 ensure 直接短路。
+                this.#cachePut(spec.id, after);
+                complete(taskId, `${spec.name} 已就绪`);
+                return {
+                    status: "ready" as const,
+                    executablePath: after.executablePath,
+                    version: after.version,
+                };
+            } catch (error) {
+                const message = errorMessage(error);
+                this.#recordFailure(spec, message);
+                // 失败 → 删缓存（"null" 里也有一份，不起作用了）。
+                // **不**写 null 到缓存：写 null 会让后续短路逻辑
+                // 误以为"已经确认未装"。
+                this.#cacheDelete(spec.id);
+                fail(taskId, `${spec.name} 安装失败`, message);
+                Logger.error(
+                    `[packages] ${spec.id} ensure 失败：${message}`,
+                );
+                return { status: "failed" as const, error: message };
+            }
+        });
+    }
+
+    async #resolveInternal(spec: PackageSpec): Promise<PackageStatus> {
+        const impl = PACKAGE_IMPLS[spec.manager];
+
+        // 与 #ensureInternal 一致：命中且非 null → 直接 ready。
+        const cached = this.#statusCache?.get(spec.id);
+        if (cached) {
+            return {
+                status: "ready",
+                executablePath: cached.executablePath,
+                version: cached.version,
+            };
+        }
+
+        try {
+            const found = await impl.probe(spec);
+            if (!found) return { status: "failed", error: "尚未安装。" };
+            // 回填缓存。
+            this.#cachePut(spec.id, found);
+            return {
+                status: "ready",
+                executablePath: found.executablePath,
+                version: found.version,
+            };
+        } catch (error) {
+            return { status: "failed", error: errorMessage(error) };
+        }
+    }
+
+    async #uninstallInternal(spec: PackageSpec): Promise<{ removed: boolean }> {
+        const taskId = taskIdFor(spec.id);
+        return this.#withLock(spec.id, async () => {
+            const impl = PACKAGE_IMPLS[spec.manager];
+            try {
+                report(taskId, "uninstalling", `正在卸载 ${spec.name}…`, 10);
+                // uninstall 内部用 forRead 路径：runtime 未就绪时幂等成功。
+                await impl.uninstall(spec);
+                this.state.delete(spec.id);
+                // 卸完 → 缓存失效（本次删除后，下次 ensure 会重新 probe）。
+                this.#cacheDelete(spec.id);
+                complete(taskId, `${spec.name} 已卸载`);
+                return { removed: true };
+            } catch (error) {
+                const message = errorMessage(error);
+                fail(taskId, `${spec.name} 卸载失败`, message);
+                throw error;
+            }
+        });
+    }
+
+    // ── 内部：缓存操作 ────────────────────────────────────────
+
+    #cachePut(id: string, found: ProbeResult): void {
+        if (!this.#statusCache) return;
+        this.#statusCache.set(id, found);
+    }
+
+    #cacheDelete(id: string): void {
+        if (!this.#statusCache) return;
+        // 用 delete 而不是 set(null)：
+        //   - `null` 在 `listStatus` 里表示"全量 probe 后确认未装"，
+        //     是**展示用**的占位；
+        //   - `ensure` 只看**非 null** 的缓存（`#statusCache?.get(id)`
+        //     为 truthy 才短路）；写 `null` 会让 `ensure` 每次重新
+        //     probe，与不缓存等价 —— 但 `uninstall` 后的"未装"是
+        //     **刚刚验证过**的状态，让 `listStatus` 立刻显示正确值
+        //     更准确。所以这里**不**写 `null`，只 `delete`：
+        //       · `uninstall` → 下次 `listStatus` 会重新 probe（正确）；
+        //       · 下次 `ensure` 会重新 probe（正确，因为 runtime
+        //         可能中途被换掉）。
+        this.#statusCache.delete(id);
+    }
+
+    // ── 内部：批量 probe ──────────────────────────────────────
 
     /**
      * 按 manager 分组执行 probe（批量优先，回退逐个）。
      *
-     * **不**做缓存维护——缓存由 `listStatus` 负责。本函数**总是**真的
-     * 执行 probe。
+     * **不**做缓存维护—`listStatus` 由 `#probeAllSpecs` 的调用方负责。
      */
     async #probeAllSpecs(
         specs: readonly PackageSpec[],
@@ -408,9 +513,9 @@ export class PackageManager {
     /**
      * 同一 id 串行；不同 id 并行。
      *
-     * 注意：`#locks` 永不清理（避免“先设后删”竞态），但这意味着长跑的
-     * key 会常驻。语义上我们允许“固定集合的 business id”，几百个 key
-     * 的 Map 内存开销可忽略。
+     * 注意：`#locks` 永不清理（避免"先设后删"竞态），但这意味着长跑的
+     * key 会常驻。语义上我们允许"固定集合的 business id"，几百个 key
+     * 的内存开销可忽略。
      */
     #withLock<T>(id: string, job: () => Promise<T>): Promise<T> {
         const prev = this.#locks.get(id) ?? Promise.resolve();

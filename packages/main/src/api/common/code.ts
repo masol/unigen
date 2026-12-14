@@ -6,11 +6,6 @@
 // `PackageManager.listStatus({ force })` 对齐。语义：
 //   - 未传 / false：用 manager 的 `#statusCache`（无 probe IO）；
 //   - true：跳过缓存，全量 probe（前端「刷新」按钮用）。
-import {
-    getPackageManager,
-    installPackageFromJson as installPackageSpecFromJson,
-    packagesUninstall,
-} from "$libs/packages/index.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { createEngineFromSpec } from "$libs/toolspec/engine-factory.js";
 import type { LoadedToolSpec } from "$libs/toolspec/types.js";
@@ -304,7 +299,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * 仅做“像不像 package spec”的轻量判断，真正的 package 校验交给
- * `installPackageSpecFromJson`。
+ * `appLife.packages.installFromJson`。
  */
 function looksLikePackageSpec(value: unknown): boolean {
     if (!isRecord(value)) return false;
@@ -375,9 +370,8 @@ async function findToolspec(id: string): Promise<LoadedToolSpec> {
 }
 
 async function findPackageRow(id: string): Promise<PackageRow> {
-    const manager = await getPackageManager();
     // 导入后立即查询：带 force 保证反映"刚刚装好"的状态。
-    const rows = await manager.listStatus({
+    const rows = await appLife.packages.listStatus({
         installedOnly: false,
         force: true,
     });
@@ -391,7 +385,7 @@ async function findPackageRow(id: string): Promise<PackageRow> {
 async function installPackageFromPickedJson(
     picked: PickedJsonFile,
 ): Promise<InstallFromFileResult> {
-    const result = await installPackageSpecFromJson(picked.raw);
+    const result = await appLife.packages.installFromJson(picked.raw);
     if (result.status.status !== "ready") {
         const reason =
             result.status.status === "failed"
@@ -800,7 +794,7 @@ const removeToolspec = os
  *
  * 只读操作，**不触发授权**：
  *   - runtime 未启用 / 未就绪 → 该包返回 `failed`（"尚未安装"），不弹窗；
- *   - 授权只在 `packagesEnsure` / `packagesExec` 内部触发（用户明确意图）。
+ *   - 授权只在 `appLife.packages.ensure` / `exec` 内部触发（用户明确意图）。
  */
 const listPackages = os
     .input(
@@ -813,8 +807,7 @@ const listPackages = os
     )
     .output(z.array(packageRowSchema))
     .handler(async ({ input }) => {
-        const manager = await getPackageManager();
-        const rows = await manager.listStatus({
+        const rows = await appLife.packages.listStatus({
             installedOnly: input?.installedOnly ?? true,
             force: input?.force ?? false,
         });
@@ -836,7 +829,7 @@ const uninstallPackage = os
     )
     .handler(async ({ input }) => {
         try {
-            const { removed } = await packagesUninstall(input.id);
+            const { removed } = await appLife.packages.uninstall(input.id);
             return { ok: removed, removed };
         } catch (error) {
             return {
