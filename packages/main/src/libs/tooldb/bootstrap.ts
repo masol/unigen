@@ -16,11 +16,19 @@ let initialized = false;
  */
 export async function initGlobalToolDB(): Promise<void> {
     if (initialized) return;
-    initialized = true;
 
-    await appLife.globalToolDB.init({
-        builtins: getBuiltinTools(),
-    });
+    try {
+        await appLife.globalToolDB.init({
+            builtins: getBuiltinTools(),
+        });
+        initialized = true;
+    } catch (error) {
+        Logger.error(
+            "[ToolDB] 初始化 globalToolDB 失败。",
+            error,
+        );
+        throw error;
+    }
 
     appLife.beforeQuit.tapPromise("GlobalToolDB", async () => {
         Logger.debug("[ToolDB] 正在清理资源...");

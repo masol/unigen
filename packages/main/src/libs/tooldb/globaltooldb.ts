@@ -276,9 +276,25 @@ export class GlobalToolDB implements ToolDBService {
     /**
      * 按 id / name / llmName 检查工具是否已注册。
      * 仅供 builtins.ensureMetaTools 初始化时做幂等判断。
+     *
+     * **必须用 `!= null`**：
+     *   - `ToolRegistry.get()` 找不到时返回 `null`，不是 `undefined`；
+     *   - 旧实现写成 `!== undefined`，导致 `null !== undefined === true`，
+     *     `hasTool` 恒为 true；
+     *   - `ensureMetaTools` 里 `if (!toolDB.hasTool(id)) registerMetaTool(...)`
+     *     因此永远不进入，13 个 meta 工具（search_tools / invoke_tool /
+     *     search_skills / load_skill / search_knowledge_bases /
+     *     query_knowledge / query_all_knowledge / data_store /
+     *     create_code_cap / context_info / run_agent / install_agent /
+     *     reload_agent）一个都注册不进去；
+     *   - 表现就是启动日志 "全局工具库已就绪，共 N 个常驻工具" 里的 N
+     *     永远只等于 builtin 数量，与旧版差异恒为 13。
+     *
+     * `!= null` 同时排除 `null` 与 `undefined`，对未来 `ToolRegistry.get()`
+     * 返回类型的变化免疫。
      */
     hasTool(idOrName: string): boolean {
-        return this.#registry.get(idOrName) !== undefined;
+        return this.#registry.get(idOrName) != null;
     }
 
     /**

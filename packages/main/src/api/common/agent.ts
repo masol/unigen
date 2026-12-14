@@ -36,7 +36,6 @@ import {
     queryAllKnowledge,
     type ChunkOutput
 } from "$libs/tooldb/tools/meta-tools/rag/index.js";
-import { isMetaToolId } from "$libs/tooldb/tools/meta-tools/registry.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { globalCmdsDir, globalSkillDir } from '$libs/utils/sys/dir.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
@@ -283,9 +282,10 @@ const loadBuildin = os
         const tools: BuiltinTool[] = [];
 
         // 1) registry 快照（运行时真源，优先）
+        //    **不再过滤 meta**：让 UI 能看到全部builtin。
+        //    是否允许用户勾选由 UI 层决定（按 id / name 过滤 meta）。
         for (const meta of appLife.globalToolDB.listBuiltinTools()) {
             if (meta.source !== "builtin") continue;
-            if (isMetaToolId(meta.id)) continue;
             if (seen.has(meta.id)) continue;
             seen.add(meta.id);
             tools.push({
@@ -295,7 +295,7 @@ const loadBuildin = os
             });
         }
 
-        // 2) 声明源补缺（覆盖 registry 缺失或注册逻辑异常的极端场景）
+        // 2) 声明源补缺
         for (const def of getBuiltinTools()) {
             const id = builtinId(def.name);
             if (seen.has(id)) continue;
@@ -307,9 +307,7 @@ const loadBuildin = os
             });
         }
 
-        Logger.debug(
-            `[Agent] 内建工具加载完成: ${tools.length} 个`,
-        );
+        Logger.debug(`[Agent] 内建工具加载完成: ${tools.length} 个`);
 
         return { tools };
     });

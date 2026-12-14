@@ -1,4 +1,4 @@
-<!-- 输入栏底部按钮组 · 附件 / 指定工具 / 指定技能 / 语音 / 命令 · 与 ChatInput 解耦 -->
+<!-- 输入栏底部按钮组 · 附件 / 指定工具 / 指定技能 / 模型 / 思考 / 语音 / 命令 · 与 ChatInput 解耦 -->
 <script lang="ts">
   import {
     IconMicrophone,
@@ -7,7 +7,9 @@
     IconSparkles,
     IconTool,
   } from "@tabler/icons-svelte";
+  import ChatModelSelect from "./ChatModelSelect.svelte";
   import ChatPickerButton from "./ChatPickerButton.svelte";
+  import ChatReasoningSelect from "./ChatReasoningSelect.svelte";
 
   let {
     filesCount = 0,
@@ -38,7 +40,7 @@
   } = $props();
 </script>
 
-<div class="flex items-center gap-0.5">
+<div class="flex min-w-0 items-center gap-0.5">
   <ChatPickerButton
     kind="attachments"
     count={filesCount}
@@ -92,7 +94,7 @@
     open={openMenu === "tools"}
     {disabled}
     onTrigger={onToolsClick}
-    label="指定工具"
+    label="附加工具"
   >
     {#snippet icon()}
       <IconTool
@@ -109,7 +111,7 @@
     open={openMenu === "skills"}
     {disabled}
     onTrigger={onSkillsClick}
-    label="指定技能"
+    label="附加技能"
   >
     {#snippet icon()}
       <IconSparkles
@@ -119,4 +121,9 @@
       />
     {/snippet}
   </ChatPickerButton>
+
+  <!-- 与工具/技能按钮的分隔竖线 · 模型与思考是独立的即时切换入口 -->
+  <div class="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true"></div>
+  <ChatReasoningSelect {disabled} />
+  <ChatModelSelect {disabled} />
 </div>

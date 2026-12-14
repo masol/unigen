@@ -90,7 +90,7 @@
 
   let builtinIdSet = $derived(new Set(builtinItems.map((it) => it.id)));
 
-  let title = $derived(kind === "tools" ? "指定工具" : "指定技能");
+  let title = $derived(kind === "tools" ? "附加工具" : "附加技能");
   let placeholder = $derived(
     searchPlaceholder ?? (kind === "tools" ? "筛选工具…" : "筛选技能…"),
   );

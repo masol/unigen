@@ -27,9 +27,6 @@ export interface SyncToolsOptions {
      *        返回 null → 判为"首次写入" → 触发一次无谓的 embedding；
      *     3. 下次启动重复 1~2，每次启动都重算 3~4 次 embedding。
      *
-     *   这是实际观测到的现象（日志中 `[Search] 追加写入 ... requestedEmbedding=true`
-     *   每次启动都会出现 3~4 次）。
-     *
      * 不删除的代价：
      *   - 若某个 builtin 工具真的被代码移除，其库行会残留；
      *   - 但 `searchTools` 命中它会因 `getToolMeta` 返回 null 而被跳过
@@ -54,27 +51,12 @@ export interface SyncToolsOptions {
  *      - 目标有、DB 有且**内容未变**（name + description） → 跳过（避免无谓 embedding）
  *      - 目标有、DB 有但内容已变 → upsert
  *      - 目标无、DB 有 → **默认保留**；仅当 `options.prune === true` 时删除
- *   3. MCP 行完全不受影响（不会再被 replaceAll 误清）。
- *
- * 为什么"内容未变则跳过"：
- *   - `upsertTools` 会重新计算 embedding，即使 name / description 完全一致；
- *   - 每次启动都会调用本函数；若不做内容 diff，每次启动都会对所有 builtin
- *     工具重算 embedding —— 既浪费 CPU，也浪费对 embedding 服务的调用配额。
- *
- * 为什么"默认不删除"：
- *   - 启动期存在异步注册的 builtin（coderuntime 是典型），
- *     `listBuiltinTools()` 不具备"全集"语义；
- *   - 详细论证见 `SyncToolsOptions.prune` 的文档。
+ *   3. MCP 行完全不受影响（不会被误清）。
  *
  * 调用时机：
  * - 系统初始化时，在 globalToolDB.init() 且 searchsrv open 之后调用一次；
  * - builtin 工具运行期 register/unregister 后，由外部按需再次调用。
  *
- * 注意：
- * - 不再使用 `syncTools`（全量 replaceAll），因为它会清空未提供的 MCP 行；
- * - 使用 `listBuiltinTools()` 而不是 `searchTools("")`：首次启动时 searchsrv 为空，
- *   必须能同步枚举内存 builtin；
- * - 所有 meta 工具都不入检索表，避免搜索结果自指。
  */
 export async function syncToolsToSearchDB(
     options: SyncToolsOptions = {},
@@ -83,6 +65,11 @@ export async function syncToolsToSearchDB(
 
     const db = getGlobalSearchDB();
     if (!db.opened) {
+        Logger.error(
+            "[ToolDB] 检索库未打开，跳过工具↔检索表同步。" +
+            "此时 builtin 工具不会被写入 searchsrv 的 tool 表；" +
+            "待检索库打开后，请重新调用 syncToolsToSearchDB()。",
+        );
         throwPrecondition("[ToolDB] 检索库未打开，无法同步工具。");
     }
 

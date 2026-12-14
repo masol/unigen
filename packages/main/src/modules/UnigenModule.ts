@@ -90,7 +90,24 @@ class UnigenModule implements AppModule {
         appLife.setCoderuntime(new CodeRuntimeManager())
         appLife.setGlobalToolDB(new GlobalToolDB())
         setupEvthandle()
-        const tooldbPromise = initGlobalToolDB();
+
+        // initGlobalToolDB 内部已做完整容错：
+        //   - 单个 builtin 定义无效只 warn 跳过；
+        //   - meta 工具注册失败只 warn 跳过；
+        //   - 只在 init 成功时才标记 initialized=true，允许上层重试。
+        // 这里再挂一层 .catch 作为最后防线：初始化失败不应该拖崩整个
+        // 应用的启动链（Promise.all），而是降级为"检索面无工具，但应用可用"，
+        // 并且 whenReady() 会走超时分支，不会永久 pending。
+        //
+        // 关键：为了让 openGlobalSearch() 与 tooldb 初始化能并行，
+        // 这里不再等待 tooldbPromise，只在后面用到 whenReady 时统一等。
+        const tooldbPromise = initGlobalToolDB().catch((error) => {
+            Logger.error(
+                `[UnigenModule] globalToolDB 初始化失败，将影响检索面工具可用性：${error instanceof Error ? error.message : String(error)
+                }`,
+            );
+        });
+
         const initTokenStore = tokenStore().init();
         await app.whenReady();
         report(STARTUP_TASK_ID, "app-ready", "应用就绪，正在加载基础组件...", 10);
@@ -106,7 +123,9 @@ class UnigenModule implements AppModule {
             })
         })
 
-        // 与initSearch不并行的原因，是都要写tool表，不确认lancedb对同一张表的并行写入是否安全。
+        // 与 initSearch 不并行的原因，是都要写 tool 表；不确认 LanceDB
+        // 对同一张表的并行写入是否安全，因此串行等待。
+        // 但 tooldb 的失败已经被上面的 .catch 吞掉，不会拖崩这里。
         report(
             STARTUP_TASK_ID,
             "search-db",
@@ -134,24 +153,54 @@ class UnigenModule implements AppModule {
             collectSearchDegradationWarnings(),
         );
 
-        // 阶段2初始化，依赖上面的初始化的，比如依赖GlobalSearch的tool注册。
+        // 阶段 2：依赖上面初始化的组件（尤其依赖 GlobalSearchDB 的 tool 表）。
+        // 注意：
+        //   - syncToolsToSearchDB / syncSystemKC / syncSystemSkills
+        //     / syncMcpCatalogFromDataCenter 都会写 searchsrv 的表，
+        //     必须 **串行** 执行，否则 LanceDB 对同一张表的并发写行为
+        //     未经验证（此前 syncToolsToSearchDB 与 bootMcpTools 被拆开，
+        //     已经是同样的考虑）；
+        //   - 若 globalToolDB 初始化失败（#opened=false），
+        //     syncToolsToSearchDB 会抛错；这里显式 try/catch 兜底，
+        //     保证其它同步步骤继续执行、启动链不断裂。
         report(
             STARTUP_TASK_ID,
             "search-sync",
-            "正在同步系统索引、工具注册表与命令索引...",
+            "正在同步系统索引与工具注册表...",
             40,
         );
         const searchDb = getGlobalSearchDB();
+        try {
+            await searchDb.syncSystemKC();
+            await searchDb.syncSystemSkills();
+            try {
+                await syncToolsToSearchDB();
+            } catch (error) {
+                Logger.error(
+                    `[UnigenModule] 同步工具到检索表失败：${error instanceof Error ? error.message : String(error)
+                    }`,
+                );
+            }
+            await syncMcpCatalogFromDataCenter();
+        } catch (error) {
+            Logger.error(
+                `[UnigenModule] 检索索引同步阶段出现异常：${error instanceof Error ? error.message : String(error)
+                }`,
+            );
+        }
+
+        // 全局命令池初始化：与检索同步并行（写入用户命令目录，与 searchsrv 的
+        // LanceDB 无写竞争）。Cmd 内部已对单目录/单文件错误做兜底。
         await Promise.all([
-            searchDb.syncSystemKC(),
-            searchDb.syncSystemSkills(),
-            syncToolsToSearchDB(),
-            syncMcpCatalogFromDataCenter(),
-            // 全局命令池初始化：扫描 <userData|resources>/data/cmds。
-            // 与检索同步并行；若扫描失败不影响整体启动（Cmd 内部已兜底单目录/单文件错误）。
             globalCmd.init(),
             initTokenStore,
-        ])
+        ]).catch((error) => {
+            Logger.error(
+                `[UnigenModule] 全局命令池 / token store 初始化失败：${error instanceof Error ? error.message : String(error)
+                }`,
+            );
+        });
+
         report(
             STARTUP_TASK_ID,
             "search-sync",
@@ -159,46 +208,50 @@ class UnigenModule implements AppModule {
             55,
         );
 
-        // 不与 syncToolsToSearchDB 并行的原因：两者都会写 tool 表，
-        // 不确认 LanceDB 对同一张表的并行写入是否安全。
         // MCP 配置初始化：每次启动都执行，保证 mcpRoute 持有当前配置；
         // 但 bootMcpTools 只对"持久化缺失 / 新增"的 server 做 discover，
         // 已持久化且未缺失的 server 不会建立连接，保持懒加载。
         // 退出清理由 McpRoute 构造时注册的 appLife.beforeQuit 负责。
         report(STARTUP_TASK_ID, "mcp", "正在初始化 MCP 服务器...", 60);
-        await bootMcpTools(
-            appLife.mcpRoute,
-            appLife.globalToolDB,
-            configService().get("mcpServers") ?? [],
-        );
+        try {
+            await bootMcpTools(
+                appLife.mcpRoute,
+                appLife.globalToolDB,
+                configService().get("mcpServers") ?? [],
+            );
+        } catch (error) {
+            Logger.error(
+                `[UnigenModule] 初始化 MCP 服务器失败：${error instanceof Error ? error.message : String(error)
+                }`,
+            );
+        }
         report(STARTUP_TASK_ID, "mcp", "MCP 服务器已就绪", 85);
 
         // 代码运行时初始化：
         //   - CodeRuntimeManager 内部通过 `report("code-runtime:<engine>", …)`
         //     直接广播自己的阶段快照；客户端订阅对应 taskId 即可获知进度；
-        //   - **不阻塞启动**：运行时安装可能触发大归档下载（几十 MB 到
-        //     上百 MB），下载时长不可控；code-runtime 的 tools 也不是启动
-        //     必须依赖。因此这里 fire-and-forget，只负责"给一个启动执行
-        //     时机"，不等待其完成；
-        //   - 默认未启用（codeRuntime.enabled = false），未启用时内部直接
-        //     返回、不做任何下载；
-        //   - 状态持久化：安装进度 / 失败原因写入 StableConfig（由 manager
-        //     负责），进程崩溃后由 manager 内部收敛；客户端如需权威状态
-        //     请查 `appLife.coderuntime.getState(engineId)`；
-        //   - 调用链安全：manager.init 内部已有完整 try/catch 兜底；此处
-        //     再挂 `.catch(...)` 作为最后一层防线，防止任何异常逃逸为
-        //     unhandled rejection 拖垮主进程。
+        //   - **不阻塞启动**：运行时安装可能触发大归档下载；
+        //   - 默认未启用（codeRuntime.enabled = false），未启用时内部直接返回；
+        //   - 状态持久化由 manager 负责；客户端如需权威状态请查
+        //     `appLife.coderuntime.getState(engineId)`；
+        //   - 调用链安全：manager.init 内部已有完整 try/catch，
+        //     此处再挂 `.catch(...)` 作为最后一层防线，
+        //     防止任何异常逃逸为 unhandled rejection。
         report(
             STARTUP_TASK_ID,
             "code-runtime",
             "正在调度代码运行时初始化（后台）...",
             88,
         );
-        // @TODO：builtin工具未剪枝(syncToolsToSearchDB({prune:true}))。出现找到无效工具的情况，后续可考虑在此处加上prune逻辑。
-        // 或者，上方syncToolsToSearchDB，将未找到的tool设置未disabled,而这里启用之--以做到绝对不会找到无效工具的承诺--等出现此现象时在考察，想不到会出现此情况的场合。
+        // @TODO：builtin 工具暂未剪枝（syncToolsToSearchDB({prune:true})）。
+        // 后续如需清理历史行，可在此处加上 prune 逻辑，或改为在
+        // syncToolsToSearchDB 中把未找到的 tool 置为 disabled——
+        // 当前出现的默认策略（保留未注册行 + searchTools 命中后按
+        // getToolMeta 返回 null 跳过）已经保证不会返回无效工具。
         void appLife.coderuntime.init().catch((error) => {
             Logger.error(
-                `[UnigenModule] code-runtime 初始化调度失败：${error instanceof Error ? error.message : String(error)}`,
+                `[UnigenModule] code-runtime 初始化调度失败：${error instanceof Error ? error.message : String(error)
+                }`,
             );
         });
         report(STARTUP_TASK_ID, "code-runtime", "代码运行时初始化已调度", 95);

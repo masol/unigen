@@ -2,9 +2,7 @@
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
   import { configStore } from "$lib/store/config.svelte";
-  import {
-    commandsStore,
-  } from "$lib/store/local/commands.store.svelte";
+  import { commandsStore } from "$lib/store/local/commands.store.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { safeApi } from "$lib/utils/api";
   import { eventToCombo, formatCombo } from "$lib/utils/commands/keycode";
@@ -21,7 +19,8 @@
   import PermissionPicker from "./PermissionPicker.svelte";
   import PickerMenu from "./PickerMenu.svelte";
 
-  type OpenMenu = null | "attachments" | "tools" | "skills";
+  // "model" 纳入同一互斥管理器：任意时刻最多展开一个浮层。
+  type OpenMenu = null | "attachments" | "tools" | "skills" | "model";
 
   const SLASH = "/".charCodeAt(0);
 
@@ -58,7 +57,7 @@
   /** 外援过滤词：始终是首行，不是整段文本 */
   let commandQuery = $state("");
 
-  // 三菜单互斥：同一时刻最多展开一个（附件 / 工具 / 技能）
+  // 菜单互斥：同一时刻最多展开一个（附件 / 工具 / 技能 / 模型）
   let openMenu = $state<OpenMenu>(null);
 
   // 用户在发送动作后、本次 sending 转换为 false 的瞬间是否应被动恢复焦点
@@ -479,7 +478,7 @@
     · rounded-2xl border border-input bg-card shadow-sm
     · focus-within 时 border-primary + ring
     · textarea 与 toolbar 之间的 border-t divider
-  `relative` 保留，作为 AttachmentMenu / PickerMenu / ChatCommandMenu 的定位锚点；
+  `relative` 保留，作为 AttachmentMenu / PickerMenu / ChatCommandMenu / ChatModelPicker 的定位锚点；
   `shrink-0` 保留，避免在 flex 纵向布局下被消息区域"压扁"。
 -->
 <div class="relative shrink-0 px-3 pb-3 pt-2">
