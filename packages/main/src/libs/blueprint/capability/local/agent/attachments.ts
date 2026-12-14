@@ -11,6 +11,7 @@ import Logger from "electron-log/main.js";
 import Fuse from "fuse.js";
 import fs from "node:fs";
 import path from "node:path";
+import { getErrorMessage } from "radashi";
 import { z } from "zod";
 
 /**
@@ -36,7 +37,7 @@ const attachmentInputSchema = z.object({
         .min(1)
         .optional()
         .describe(
-            "附件清单中的 path，优先使用。必须属于本次附件清单，不接受任意路径。",
+            "附件清单中的 path，优先使用。必须属于本次附件清单，不接受任意路径。注意：这个 path 是真实文件路径，也可以直接传给其他文件处理工具（如解压、渲染、格式转换等）。"
         ),
     index: z.coerce
         .number()
@@ -156,7 +157,27 @@ function buildAttachmentToolDescription(attachments: AttachmentInfo[]): string {
     return [
         "读取本次用户上传的附件。",
         "",
-        "文本/文档返回 Markdown；图片、音频、视频作为多模态素材注入。",
+        "**附件就是普通文件。** 本工具是 `read_file` 的受限别名：只读本次附件清单内的文件，",
+        "内容格式与普通文件一致。清单中的 `path` 是真实路径，",
+        "**可直接传给任何其他工具**（解压、渲染、OCR、格式转换等）。",
+        "",
+        "**本工具只负责读取，不判断你能否消费返回内容。** 文件或转换结果直接注入上下文；",
+        "能否消费取决于**你自身**是否支持该格式。若返回内容你无法理解，",
+        "这不是工具失败或文件为空，而是你的能力边界——应把 `path` 交给专业工具，",
+        "而不是对用户说“看不到内容”。",
+        "",
+        "**`convert`：仅当你（LLM）不支持该格式时，请求转换器转成 Markdown。**",
+        "- `off`：不转换，原样注入（文本原文 / 二进制素材 / 图片音视频多模态素材）。你能消费该格式时用。",
+        "- `smart`（默认）：二进制文档（pdf/word 等）转 Markdown；文本原文；图片音视频多模态素材。",
+        "  你不能消费该二进制文档时用。",
+        "- `on`：强制转一切，转不了退化为二进制。不确定 `smart` 是否覆盖时用（如 OCR、音频转写）。",
+        "- `convert` 帮不了解压/专门解析：zip、.bin 等应把 `path` 传给专业工具。",
+        "",
+        "**规则：**",
+        "1. 先判断自己能否消费该格式：能 → `off`；不能但转换器能转 Markdown → `smart`",
+        "   （需 OCR/转写用 `on`）；不能且转换器也转不了（zip 等）→ 不调本工具，传 `path` 给专业工具。",
+        "2. 调了但返回内容无法理解 → 换工具处理 `path`，别说“看不到内容”。",
+        "3. 一次只加载当前需要的附件。",
         "",
         `本次可读取附件（共 ${attachments.length} 个）：`,
         "",
@@ -165,19 +186,12 @@ function buildAttachmentToolDescription(attachments: AttachmentInfo[]): string {
         rows,
         "",
         "参数：",
-        "- path：优先使用上表 path，原样传入。",
-        "- index：附件序号（从 1 开始）。",
-        "- filename：附件文件名。精确匹配失败时会做模糊匹配，以容错文件名的小幅错误。",
-        "- convert：转换策略，默认 smart。",
+        "- `path`：清单中的 path，原样传入；**也可直接传给其他文件工具**。",
+        "- `index`：序号（从 1 开始）。",
+        "- `filename`：文件名，精确失败时模糊匹配。",
+        "- `convert`：见上；不确定可省略（默认 `smart`）。",
         "",
-        "定位规则：",
-        "- 若同时提供多个选择器，按 path 精确 -> filename 精确 -> index 精确 -> 模糊匹配 的顺序解析。",
-        "- 本工具只读取上表列出的本次附件，不接受任意路径。",
-        "",
-        "调用规则：",
-        "- 当用户明确要求读取、查看、分析、总结附件内容，或通过序号/文件名/path 提及附件时，调用本工具。",
-        "- 一次只加载当前需要的附件。",
-        "- 读取或转换失败会抛错；返回空 markdown 表示文件内容或转换结果为空。",
+        "定位：path 精确 → filename 精确 → index 精确 → 模糊匹配；只读清单内附件，不接受任意路径。",
     ].join("\n");
 }
 
@@ -319,10 +333,20 @@ export function createAttachmentMarkdownTool(
 
     const execute = async (input: AttachmentInput) => {
         const attachment = resolveAttachment(input);
-        return fileMarkdownToolDef.execute({
-            path: attachment.absPath,
-            convert: input.convert,
-        });
+        try {
+            return await fileMarkdownToolDef.execute({
+                path: attachment.absPath,
+                convert: input.convert,
+            });
+        } catch (e) {
+            throw new Error(
+                `read_attachment 读取失败：${getErrorMessage(e)}。` +
+                `如果原因是格式不受支持，请不要反复重试本工具；` +
+                `请将附件 path 传给其他专业工具处理（如解压、渲染、OCR、格式转换），` +
+                `或向用户说明该格式需要专门工具。`,
+                { cause: e }
+            );
+        }
     };
 
     const baseConfig = {
