@@ -12,7 +12,6 @@ import { getErrorMessage } from "radashi";
 import type { IProjectContext } from "../type.js";
 import { BaseProjectController } from "./base.js";
 import { runnerContextTLS } from "./tls.js";
-// export { getRunnerContext, getRunnerContextWithNull } from './tls.js';
 
 type ActiveCmd = {
     runner: CmdRunner;

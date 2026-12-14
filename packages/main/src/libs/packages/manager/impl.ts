@@ -432,6 +432,11 @@ function parseUvToolList(
  *   1. 包名匹配：`spec.package` 去 `@` / `==` 后与清单 key 命中；
  *   2. 入口存在：`UV_INSTALL_DIR/spec.executable(.exe)` 是文件；
  *   3. 版本：从清单里取（可能 undefined）。
+ *
+ * 关于入口目录：`uvEnv()` 无条件把 `UV_INSTALL_DIR` 设为
+ * `codeRuntimeDir("python", "bin")`，因此这里直接引用该目录来表达
+ * "入口落在 codeRuntimeDir 下"的意图，并避免为每个 spec 反复构造
+ * `env` 副本。
  */
 async function probeUvForSpec(
     spec: PackageSpec,
@@ -441,7 +446,7 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
-    const installDir = uvEnv().UV_INSTALL_DIR ?? codeRuntimeDir("python", "bin");
+    const installDir = codeRuntimeDir("python", "bin");
     const execName =
         process.platform === "win32"
             ? `${spec.executable}.exe`
@@ -497,37 +502,56 @@ const uvImpl: PackageImpl = {
     async probeAll(specs, signal) {
         if (specs.length === 0) return new Map();
 
-        const uv = await resolveManagerPathForRead(RUNTIME_DEPS.uv, specs[0]!);
-        if (!uv) {
-            // runtime 未就绪 = 全体未装；不刷警告（正常状态）。
-            const failed = new Map<string, ProbeResult | null>();
-            for (const spec of specs) failed.set(spec.id, null);
-            return failed;
+        // 按实际 uv 二进制分组：
+        //   - 全部 spec 都没有自定义 `managerPath` 时，等价于"一次 `uv tool list`
+        //     拿全清单"（`resolveManagerPathForRead` 对同一 runtime 返回同一路径）；
+        //   - 若某些 spec 配了 `managerPath`（例如用户私有 uv），不同 uv 的
+        //     `uv tool list` 输出可能不同，必须按路径分组、分别执行。
+        //
+        // 历史实现只用 `specs[0]` 的 managerPath 执行一次 `uv tool list`：
+        // 当 `specs` 里存在**不同** managerPath（或部分有、部分没有）时，
+        // 其余 spec 的探测结果会被错误地按 `specs[0]` 的路径解析 —— 是 bug。
+        const groups = new Map<string, PackageSpec[]>();
+        for (const spec of specs) {
+            const uv = await resolveManagerPathForRead(RUNTIME_DEPS.uv, spec);
+            if (!uv) continue; // runtime 未就绪 → 保留默认 null
+            const list = groups.get(uv) ?? [];
+            list.push(spec);
+            groups.set(uv, list);
         }
-        if (signal?.aborted) throw new Error("探测已取消。");
 
-        const result = await runCommand({
-            executable: uv,
-            args: ["tool", "list"],
-            cwd: process.cwd(),
-            env: uvEnv(),
-            timeoutMs: 30_000,
-            stdin: "ignore",
-        });
-        if (result.exit_code !== 0) {
-            Logger.warn(
-                `[packages:uv] uv tool list 失败（exit=${result.exit_code}）：` +
-                (result.stderr || result.stdout).trim(),
-            );
-            const failed = new Map<string, ProbeResult | null>();
-            for (const spec of specs) failed.set(spec.id, null);
-            return failed;
-        }
-        const entries = parseUvToolList(result.stdout);
         const out = new Map<string, ProbeResult | null>();
+        for (const spec of specs) out.set(spec.id, null);
+
+        if (groups.size === 0) return out;
+
         await Promise.all(
-            specs.map(async (spec) => {
-                out.set(spec.id, await probeUvForSpec(spec, entries));
+            [...groups.entries()].map(async ([uv, group]) => {
+                if (signal?.aborted) throw new Error("探测已取消。");
+                const result = await runCommand({
+                    executable: uv,
+                    args: ["tool", "list"],
+                    cwd: process.cwd(),
+                    env: uvEnv(),
+                    timeoutMs: 30_000,
+                    stdin: "ignore",
+                });
+                if (result.exit_code !== 0) {
+                    Logger.warn(
+                        `[packages:uv] uv tool list 失败（${uv}，exit=${result.exit_code}）：` +
+                        (result.stderr || result.stdout).trim(),
+                    );
+                    return;
+                }
+                const entries = parseUvToolList(result.stdout);
+                await Promise.all(
+                    group.map(async (spec) => {
+                        out.set(
+                            spec.id,
+                            await probeUvForSpec(spec, entries),
+                        );
+                    }),
+                );
             }),
         );
         return out;

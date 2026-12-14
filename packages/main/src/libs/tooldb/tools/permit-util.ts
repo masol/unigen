@@ -17,12 +17,10 @@
 // 若用户希望项目内长期使用某个级别，需要在对话输入框右侧、发送按钮左侧
 // 手动切换项目级默认权限。
 
+import { acquireProject } from "$libs/project/acquire.js";
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
-import { getRunnerContext, getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import type { IProjectContext } from "$libs/project/type.js";
-import { getCurrentProject } from "$libs/utils/api/index.js";
 import { ProjectDbKeys } from "$libs/utils/db/dbkeys.js";
-import { throwUnprocessable } from "$libs/utils/err.js";
 import { user_confirm } from "$libs/utils/ui/confirm.js";
 import Logger from "electron-log/main.js";
 import { resolveReadPath, toProjectRelative } from "./path-utils.js";
@@ -81,7 +79,7 @@ export function getCurrentLevel(prj: IProjectContext): PermissionLevel {
 /** 判定当前项目是否已经拥有至少 required 级别的权限。 */
 export function hasPermission(
     required: PermissionLevel,
-    prj: IProjectContext = getRunnerContext().prj,
+    prj: IProjectContext = acquireProject(),
 ): boolean {
     return RANK[getCurrentLevel(prj)] >= RANK[required];
 }
@@ -123,12 +121,7 @@ export async function requirePermission(
 ): Promise<boolean> {
     if (required === "default") return true;
 
-    const prj = getCurrentProject();
-    const ctx = getRunnerContextWithNull();
-    const currentPrj = ctx?.prj || prj;
-    if (!currentPrj) {
-        throwUnprocessable("无法获取当前项目对象.")
-    }
+    const currentPrj = acquireProject()
     const current = getCurrentLevel(currentPrj);
     if (RANK[current] >= RANK[required]) return true;
 

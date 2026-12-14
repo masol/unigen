@@ -27,7 +27,7 @@
 //   - 不需要 callback / EventEmitter：池子直接 `await notifyMcpWarning(...)`
 //     或 `broadcastMcpService(...)`，同步 / 异步语义由调用点决定。
 
-import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
+import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { broadcast } from "$libs/utils/rpcevt.js";
 import type {
     McpProcessBroadcastPayload,
@@ -75,16 +75,11 @@ export async function notifyMcpWarning(
 
     // warning 属于冷路径；动态 import，避免本模块的纯广播消费者
     // 被拖入 project 层（与 mcp 层"不静态依赖 project"的约定一致）。
-    let prj: ToastProject | undefined;
-    try {
-        prj = getRunnerContextWithNull()?.prj;
-    } catch (e) {
-        Logger.warn(`[MCP] 获取项目上下文失败，跳过 toast:`, e);
+    const prj: ToastProject | null = acquireProjectWithNull();
+    if (!prj) {
+        Logger.warn(`[MCP] 获取项目上下文失败，跳过 toast:`);
         return;
     }
-
-    // 无活动项目 → 不打扰用户（与产品策略一致）。
-    if (!prj) return;
 
     try {
         const { toast } = await import("$libs/utils/ui/toast.js");

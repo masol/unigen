@@ -2,13 +2,6 @@
 //
 // Tool Spec → ToolDefinition 工厂。
 //
-// 【项目上下文来源】
-//   统一使用 `getRunnerContextWithNull()?.prj`。**不要**使用
-//   `getCurrentProject()`：后者面向 UI 全局状态，在并发 Agent 执行
-//   上下文中可能返回 stale / null；而 runner 上下文由 AsyncLocalStorage
-//   绑定，能准确反映“本次工具调用绑定的是哪个项目”。
-//   是否会因为无项目而拒绝执行，由 spec 的 `exec.allowNoProject` 决定
-//   （见 `assertSandboxForProjectOnlyFields`）。
 //
 // 【关键约定】
 //   1. argv 兼容处理：只剥离开头一个 `${exe}`，避免误删参数；
@@ -21,7 +14,7 @@
 //          的 npm 安装到 project 目录（npm install --save）；
 //        - 其它：暂不支持（显式抛错，避免静默丢失依赖）。
 
-import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
+import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
@@ -173,18 +166,12 @@ function isAllowNoProject(exec: ToolSpecExec): boolean {
  *         项目**的字段仍拒绝；
  *       · 否则：拒绝，明确提示“当前未打开项目”。
  *
- * **重要**：使用 `getRunnerContextWithNull()?.prj` 判定而非
- * `getCurrentProject()`：
- *   - `getCurrentProject()` 面向 UI 全局状态，并行 Agent / 后台 runner
- *     调用时可能得到 null（误判为“无项目”）；
- *   - runner 上下文由 AsyncLocalStorage 绑定，能准确反映本次执行绑定的
- *     项目；无上下文时返回 null，与语义一致。
  */
 function assertSandboxForProjectOnlyFields(
     exec: ToolSpecExec,
     input: unknown,
 ): void {
-    const prj = getRunnerContextWithNull()?.prj;
+    const prj = acquireProjectWithNull();
     if (prj) return;
 
     if (isAllowNoProject(exec)) {
@@ -211,7 +198,7 @@ function assertSandboxForProjectOnlyFields(
 
 function cwdFromMode(exec: ToolSpecExec): string {
     if (exec.cwd === "process") return process.cwd();
-    const prj = getRunnerContextWithNull()?.prj;
+    const prj = acquireProjectWithNull();
     if (!prj) return process.cwd();
     return prj.getPath([]);
 }

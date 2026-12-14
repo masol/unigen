@@ -132,9 +132,7 @@
 //   - `pending` 由 `CodeRuntimeManager` 的私有字段持有，由
 //     `runEnsureEngineReadyOrThrow` 参数注入，避免模块级全局状态。
 
-import {
-    getRunnerContextWithNull,
-} from "$libs/project/controllers/tls.js";
+import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { requirePermission } from "$libs/tooldb/tools/permit-util.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
@@ -510,7 +508,7 @@ async function requestPermissionAndEnable(
 ): Promise<void> {
     if (isEngineEnabled(engineId)) return;
 
-    const prj = getRunnerContextWithNull()?.prj;
+    const prj = acquireProjectWithNull();
     if (!prj) {
         throwUnprocessable(
             `内建工具「${engineId}」尚未启用。` +
