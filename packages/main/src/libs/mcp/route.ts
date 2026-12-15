@@ -14,6 +14,7 @@ import {
 } from "./prerequisite-pool.js";
 import type {
     McpConnectionLease,
+    McpDiscoverToolsOptions,
     McpEnsureOptions,
     McpServerConfig,
     McpServerToolSnapshot,
@@ -53,12 +54,14 @@ export type {
  * - 真实调用（惰性连接）：acquire / callTool
  * - 自动配置（catalog / 凭证 / 安装）：ensureServer / ensureTool
  * - catalog 查询：listCatalog / getCatalog
+ * - 工具目录全量修复：syncAllTools（用户主动触发，**不**在启动期自动调用）
  * - 运行时统计：
  *     - `getServiceStats`（连接维度，`mcp-service`）；
  *     - `getProcessStats`（前置进程维度，`mcp-process`）。
  * - 生命周期：close / listServerTools
  *
- * 与 `tooldb` 的协作由 `$libs/mcp-sync` 编排，本层不依赖 tooldb。
+ * 与 `tooldb` 的协作由 `$libs/mcp-sync`（即 `./sync.ts`）编排，本层
+ * 不静态依赖 tooldb；`syncAllTools` 走动态 import，运行时零循环。
  *
  * 与通知（`notify.ts`）的边界：
  *   - 状态广播（`mcp-service` / `mcp-process`）与 warning toast 均由
@@ -119,8 +122,11 @@ export class McpRoute implements McpRouteService {
         return this.#connectionPool.removeServer(serverId);
     }
 
-    discoverTools(serverId: string): Promise<McpToolDescriptor[]> {
-        return this.#connectionPool.discoverTools(serverId);
+    discoverTools(
+        serverId: string,
+        options?: McpDiscoverToolsOptions,
+    ): Promise<McpToolDescriptor[]> {
+        return this.#connectionPool.discoverTools(serverId, options);
     }
 
     acquire(serverId: string): Promise<McpConnectionLease> {
@@ -165,6 +171,33 @@ export class McpRoute implements McpRouteService {
      */
     getProcessStats(): McpProcessPoolStats {
         return this.#processPool.getStats();
+    }
+
+    /**
+     * 全量同步：以当前配置为准，重新 discover 全部 enabled server
+     * 并写入 tooldb。
+     *
+     * 用途（**仅用户主动触发**）：
+     *   - 修复"同步到一半崩溃 / tooldb 被清空 / 长时间离线"等极端场景；
+     *   - 手动校验工具目录与当前 catalog 是否一致。
+     *
+     * **不**在启动期自动调用：启动期走 `bootMcpTools`，只做**缺失补齐**
+     * （详见 `./sync.ts`）。
+     *
+     * 实现放在 `./sync.js`（`syncAllMcpToolsFromConfig`）；此处使用动态
+     * import 的目的：
+     *   - `sync.ts` 会调用 `syncMcpToolsToToolDB(...)`，该函数需要 tooldb
+     *     （`appLife.globalToolDB`）与 `configService`，属于编排层；
+     *   - 静态 import 会形成 `route.ts → sync.ts`，而 `sync.ts` 若还静态
+     *     import `mcp/index.js`（历史形态）则形成反向循环；
+     *   - 我们同时把 `sync.ts` 的 import 全部改为直连
+     *     `./api.js` / `./type.js` / `./stable.js`，反向依赖因此彻底消失；
+     *   - 用动态 import 只是防御性一层，防止未来再加 import 时误引入
+     *     运行时循环。
+     */
+    async syncAllTools(): Promise<{ failed: string[] }> {
+        const { syncAllMcpToolsFromConfig } = await import("./sync.js");
+        return syncAllMcpToolsFromConfig(this);
     }
 
     /**

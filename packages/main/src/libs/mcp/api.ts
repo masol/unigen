@@ -20,6 +20,7 @@ import type { McpProcessPoolStats, McpServiceStats } from "$types/shared/mcp.js"
 import type { CatalogEntry } from "./catalog/types.js";
 import type {
     McpConnectionLease,
+    McpDiscoverToolsOptions,
     McpEnsureOptions,
     McpServerConfig,
     McpServerToolSnapshot,
@@ -53,8 +54,16 @@ export interface McpRouteService {
     upsertServer(cfg: McpServerConfig): Promise<{ changed: boolean }>;
     /** 移除单条配置（同时断开连接、清理下游工具）。 */
     removeServer(serverId: string): Promise<void>;
-    /** 显式发现工具：会建立连接，与惰性调用无关。 */
-    discoverTools(serverId: string): Promise<McpToolDescriptor[]>;
+    /**
+     * 显式发现工具：会建立连接，与惰性调用无关。
+     *
+     * `options.silent = true` 时，连接失败**不**触发 warning toast，
+     * 但异常仍会抛出（供 ensure 侧走"收集凭证 + 重试"流程）。
+     */
+    discoverTools(
+        serverId: string,
+        options?: McpDiscoverToolsOptions,
+    ): Promise<McpToolDescriptor[]>;
     /** 获取一个连接租约；调用方必须在 finally 中 release()。 */
     acquire(serverId: string): Promise<McpConnectionLease>;
     /** 便捷调用：内部 acquire / call / release，失败同样释放租约。 */
@@ -66,6 +75,27 @@ export interface McpRouteService {
     ): Promise<unknown>;
     /** 枚举当前已连接 server 的工具快照（供 tooldb 侧对账）。 */
     listServerTools(): Promise<McpServerToolSnapshot[]>;
+
+    // ── 工具目录全量修复 ────────────────────────────────────
+    /**
+     * 全量同步：以当前配置为准，重新 discover 所有 enabled server
+     * 并写入 tooldb。
+     *
+     * 用途：
+     *   - **修复**同步到一半崩溃、tooldb 被清空、长时间离线等极端场景；
+     *   - **排查**主动校验工具目录与当前 catalog 是否一致；
+     *   - **不**是启动期自动动作 —— 启动期走 `bootMcpTools`，
+     *     启动期只对"元数据缺失"的 server 做一次补齐（见 sync.ts）。
+     *
+     * 语义：
+     *   - 清理 tooldb 中配置已删除 / 禁用的 server 元数据；
+     *   - 对全部 enabled server 逐个 discover + `replaceMcpServerTools`；
+     *   - 失败隔离，返回 `{ failed: string[] }`（不抛错）。
+     *
+     * 幂等：可反复调用；未变化的 server 走 `replaceMcpServerTools` 的空
+     * diff 路径（不产生无用 IO）。
+     */
+    syncAllTools(): Promise<{ failed: string[] }>;
 
     // ── 运行时统计 ──────────────────────────────────────────
     /** 连接维度：谁在用 MCP（`mcp-service` 广播的基线）。 */

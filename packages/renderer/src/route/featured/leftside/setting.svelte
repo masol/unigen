@@ -1,4 +1,3 @@
-<!-- $lib/components/panels/SettingsPanel.svelte -->
 <script lang="ts">
   import * as Collapsible from "$lib/components/ui/collapsible";
   import { Separator } from "$lib/components/ui/separator";
@@ -23,7 +22,7 @@
     IconServer2,
     IconSettings,
     IconSettingsOff,
-    IconSparkles
+    IconSparkles,
   } from "@tabler/icons-svelte";
   import { debounce } from "radashi";
   import { settingsPanelStore } from "./settingStore.svelte";
@@ -311,7 +310,7 @@
         },
         {
           id: "secrets",
-          label: "鉴权信息",
+          label: "鉴权",
           description: "维护加密存储的鉴权信息",
           icon: IconKey,
           path: "secrets",
@@ -347,13 +346,6 @@
   /*  State                                                              */
   /* ------------------------------------------------------------------ */
 
-  let openGroups = $state<Record<string, boolean>>({
-    general: true,
-    models: true,
-    api: true,
-    runtime: true,
-  });
-
   let debouncedQuery = $state("");
 
   const applyDebouncedQuery = debounce({ delay: 200 }, (q: string) => {
@@ -384,6 +376,25 @@
     const keys = Array.isArray(key) ? key : [key];
     let total = 0;
     for (const k of keys) total += longTaskStore.countFor(k);
+    return total;
+  }
+
+  /**
+   * 汇总某个分组内所有子项的长时任务份数。
+   *
+   * 背景：分组折叠后子项 badge 被隐藏，用户会丢失"组内有长时任务
+   * 正在进行"的反馈。本函数把分组内所有子项的任务数求和，供组标题
+   * 在折叠态展示聚合 badge，让用户仍然能定位到"任务发生在哪个组"。
+   *
+   * 复用 `taskCountFor` 而不是复制计数逻辑：保证与子项 badge 走同一
+   * 条求和链路（多 key 求和、越界/NaN 兜底）——组级与子项级语义一致，
+   * 不会出现"子项显示 3、组标题显示 2"这类错位。
+   */
+  function groupTaskCount(group: SettingsGroup): number {
+    let total = 0;
+    for (const item of group.items) {
+      if (item.longTaskKey) total += taskCountFor(item.longTaskKey);
+    }
     return total;
   }
 
@@ -440,8 +451,15 @@
   <nav class="flex-1 overflow-y-auto px-3 py-3" use:autoAnimate>
     {#each filteredGroups as group, gi (group.id)}
       {@const GroupIcon = group.icon}
-      {@const isOpen = hasSearch || (openGroups[group.id] ?? true)}
+      {@const isOpen = hasSearch || settingsPanelStore.isGroupOpen(group.id)}
       {@const isGroupActive = activeGroupId === group.id}
+      <!--
+        聚合长时任务数（仅折叠态使用）。
+        放在 each 块级顶部而不是 `{#if !isOpen}` 内：Svelte 5 的
+        `{@const}` 是块级声明，嵌在 `#if` 里会失去作用域外可见性。
+        计算量可忽略（几十个 key 的求和），无需额外 memoize。
+      -->
+      {@const groupTasksBadge = formatBadge(groupTaskCount(group))}
 
       {#if gi > 0}
         <div class="px-2 py-2">
@@ -452,7 +470,7 @@
       <Collapsible.Root
         open={isOpen}
         onOpenChange={(v) => {
-          if (!hasSearch) openGroups[group.id] = v;
+          if (!hasSearch) settingsPanelStore.setGroupOpen(group.id, v);
         }}
       >
         <!--╭─────────────────────────────────────────────────────╮ -->
@@ -488,6 +506,24 @@
 
               <div class="flex items-center gap-2">
                 {#if !isOpen}
+                  <!--
+                    折叠态聚合 badge：只要组内任一子项有进行中的
+                    长时任务，就在标题行展示汇总数，避免用户因
+                    子项 badge 被折叠而错过反馈。
+                    视觉与子项 badge 保持一致（bg-primary + pill
+                    + tabular-nums），让"组内有任务"与"子项有任务"
+                    建立一致的感知。
+                  -->
+                  {#if groupTasksBadge}
+                    <span
+                      class="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-semibold leading-none text-primary-foreground tabular-nums"
+                      aria-label={`该分组内有 ${groupTasksBadge} 个长时任务进行中`}
+                      title={`该分组内有 ${groupTasksBadge} 个长时任务进行中`}
+                    >
+                      {groupTasksBadge}
+                    </span>
+                  {/if}
+
                   <span
                     class="inline-flex h-5 min-w-5 items-center justify-center rounded-lg bg-muted px-1.5 text-xs tabular-nums text-muted-foreground transition-all duration-200"
                   >

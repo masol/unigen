@@ -8,6 +8,7 @@ import type {
     AskSecretDialogResult,
     AskSecretDialogResultAccepted,
     AskSecretDialogResultForbidden,
+    AskSecretError,
     AskSecretOptions,
     AskSecretResult,
     OAuthTokenSet,
@@ -21,6 +22,7 @@ export type {
     AskSecretDialogResult,
     AskSecretDialogResultAccepted,
     AskSecretDialogResultForbidden,
+    AskSecretError,
     AskSecretOptions,
     AskSecretResult,
     OAuthTokenSet,
@@ -118,6 +120,38 @@ function normalizeField(value: unknown): SecretField | undefined {
     return field;
 }
 
+function normalizeInitialValues(
+    value: unknown,
+): Record<string, string> | undefined {
+    if (!isRecord(value)) return undefined;
+
+    const out: Record<string, string> = {};
+    for (const [key, raw] of Object.entries(value)) {
+        if (typeof raw === "string") {
+            out[key] = raw;
+        }
+    }
+
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeLastError(value: unknown): AskSecretError | undefined {
+    if (!isRecord(value)) return undefined;
+
+    const message = asString(value.message)?.trim();
+    if (!message) return undefined;
+
+    const error: AskSecretError = { message };
+
+    const detail = asString(value.detail);
+    if (detail) error.detail = detail;
+
+    const hint = asString(value.hint);
+    if (hint) error.hint = hint;
+
+    return error;
+}
+
 function normalizeOAuth(value: unknown): SecretOAuthRequest | undefined {
     if (!isRecord(value)) return undefined;
 
@@ -182,6 +216,12 @@ function normalizeAskSecretOptions(
 
     const id = asString(value.id);
     if (id) options.id = id;
+
+    const initialValues = normalizeInitialValues(value.initialValues);
+    if (initialValues) options.initialValues = initialValues;
+
+    const lastError = normalizeLastError(value.lastError);
+    if (lastError) options.lastError = lastError;
 
     const purpose = asString(value.purpose);
     if (purpose) options.purpose = purpose;

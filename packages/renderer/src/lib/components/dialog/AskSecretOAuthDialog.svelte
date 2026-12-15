@@ -9,6 +9,7 @@
     SecretOAuthRequest,
   } from "$lib/evthandle/askSecret";
   import type { DialogComponentProps } from "$lib/types/dialog";
+  import { safeApi } from "$lib/utils/api";
   import autoAnimate from "@formkit/auto-animate";
   import {
     IconAlertCircle,
@@ -41,9 +42,10 @@
     advanced: true,
   };
 
-  function openExternal(url: string) {
+  async function openExternal(url: string) {
     if (typeof window === "undefined" || !url) return;
-    window.open(url, "_blank", "noopener,noreferrer");
+    await safeApi().system.openExternal({ url });
+    // window.open(url, "_blank", "noopener,noreferrer");
   }
 
   async function defaultOAuthHandler(
@@ -66,13 +68,25 @@
   function createInitialValues(
     req: AskSecretOptions | null,
   ): Record<string, string> {
+    const initial = req?.initialValues ?? {};
     const entries = (req?.fields ?? []).map(
-      (field) => [field.key, field.defaultValue ?? ""] as const,
+      (field) =>
+        [field.key, initial[field.key] ?? field.defaultValue ?? ""] as const,
     );
+
     if (needsSyntheticManualToken(req)) {
-      entries.push(["token", ""] as const);
+      entries.push(["token", initial.token ?? ""] as const);
     }
+
     return Object.fromEntries(entries);
+  }
+
+  function hasProvidedInitialValues(req: AskSecretOptions | null): boolean {
+    if (!req) return false;
+    if (req.initialValues && Object.keys(req.initialValues).length > 0) {
+      return true;
+    }
+    return (req.fields ?? []).some((field) => field.defaultValue !== undefined);
   }
 
   let {
@@ -83,7 +97,10 @@
     onOAuth,
   }: Props = $props();
 
-  let values = $state<Record<string, string>>(createInitialValues(request));
+  const initialValues = createInitialValues(request);
+  const hasInitialValues = hasProvidedInitialValues(request);
+
+  let values = $state<Record<string, string>>({ ...initialValues });
   let revealedKeys = $state<Record<string, boolean>>({});
   let copiedKey = $state<string | null>(null);
   let advancedOpen = $state(false);
@@ -100,6 +117,7 @@
   let fields = $derived(request?.fields ?? []);
   let normalFields = $derived(fields.filter((field) => !field.advanced));
   let advancedFields = $derived(fields.filter((field) => field.advanced));
+  let lastError = $derived(request?.lastError ?? null);
   let hasTokenField = $derived(
     fields.some((field) => isManualTokenKey(field.key)),
   );
@@ -120,7 +138,16 @@
   let hasMissingRequired = $derived(
     requiredFields.some((field) => !(values[field.key] ?? "").trim()),
   );
-  let canSubmit = $derived(Boolean(request) && !hasMissingRequired);
+  let isDirty = $derived(
+    Object.keys(initialValues).some(
+      (key) => (values[key] ?? "") !== (initialValues[key] ?? ""),
+    ),
+  );
+  let canSubmit = $derived(
+    Boolean(request) &&
+      !hasMissingRequired &&
+      (!hasInitialValues || isDirty || Boolean(oauthToken)),
+  );
 
   async function copyValue(key: string) {
     const value = values[key] ?? "";
@@ -310,6 +337,36 @@
       缺少连接信息请求，请关闭后重试。
     </div>
   {:else}
+    {#if lastError}
+      <div
+        class="rounded-2xl border border-destructive/30 bg-destructive/5 p-4"
+        role="alert"
+      >
+        <div class="flex gap-3">
+          <IconAlertCircle
+            size={20}
+            stroke={1.5}
+            class="mt-0.5 shrink-0 text-destructive"
+          />
+          <div class="min-w-0 space-y-1">
+            <p class="text-sm font-medium text-destructive">
+              {lastError.message}
+            </p>
+            {#if lastError.detail}
+              <p
+                class="whitespace-pre-wrap wrap-break-word text-xs leading-relaxed text-destructive/80"
+              >
+                {lastError.detail}
+              </p>
+            {/if}
+            {#if lastError.hint}
+              <p class="text-xs text-muted-foreground">{lastError.hint}</p>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
     {#if description || purpose || links.length > 0}
       <div
         class="space-y-3 rounded-2xl border border-border/50 bg-muted/30 p-4"

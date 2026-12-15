@@ -4,40 +4,22 @@
 //
 // 懒加载 + idle 超时、前置进程池化、warning 去重 —— 语义与旧实现一致。
 //
-// ── 本次改动（诉求 3 连接层落地） ─────────────────────────────
+// ── 自愈语义（诉求 3 连接层落地，不变） ─────────────────────
 //
-//   原实现：`#connectEntry` 失败 → `notifyMcpWarning` → `throw`。
-//          用户无从得知"包丢了 / 入口不存在"，只能自己猜。
+//   连接失败时会按错误分类给出提示，并可选地触发 `ensureServer` 自愈。
+//   详见 `McpConnectionPoolOptions.autoHealOnConnectFailure` 与
+//   `#connectEntry` 的注释。
 //
-//   新实现：
-//     1. **分类错误**：`classifyConnectError` 把错误分成三类：
-//        - "entry-missing"：入口文件不存在 / ENOENT / not found /
-//          cannot execute / no such file —— **可自愈**；
-//        - "runtime-missing"：node / npm / uv 找不到 —— **可自愈**；
-//        - "other"：网络超时 / 握手失败 / 4xx —— **不可自愈**。
-//     2. **自愈触发条件**（**仅本地 stdio 或带 prerequisiteCommand**）：
-//        - 错误类别为 "entry-missing" 或 "runtime-missing"；
-//        - `autoHealOnConnectFailure === true`（**默认关闭**）；
-//        - 同一 serverId 无正在进行的自愈（`#autoHealInflight` 去重）；
-//        - 未关闭。
-//     3. **自愈动作**：fire-and-forget `appLife.mcpRoute.ensureServer(serverId)`。
-//        成功后，用户**下一次**调用 tool 时会走 `#ensureEntry`，能连上。
-//        本次调用**仍然**失败，抛原始错误（不阻塞用户）。
+// ── 本次改动 ───────────────────────────────────────────────
 //
-//   为什么"默认关闭"：
-//     - 生产环境，连接失败 99% 是网络 / 用户临时关服务 / 用户配置错误；
-//       静默 reinstall 会产生大量后台 IO、日志噪音、甚至覆盖用户当前
-//       正在编辑的包；
-//     - 更安全的路径是：用户主动 `ensureTool` 时由 `ensure.ts` 做自愈
-//       （那条路径**已经实现**且是**用户明确意图**触发的）；
-//     - 若产品需要"连接失败即自愈"，在 `McpRoute` 构造时注入
-//       `{ autoHealOnConnectFailure: true }` 即可。
-//
-//   为什么错误分类放这里而非 `ensure.ts`：
-//     - 只有连接池**知道**错误原因（抛什么异常 / 怎么失败）；
-//     - `ensure.ts` 只看"配置是否存在"，它不知道运行时到底碰到了什么；
-//     - 分类后用 `#emitWarning` 把人类可读提示给到用户，比自动动作更
-//       安全、更符合"用户可感知"的容错原则。
+//   - `discoverTools(serverId, options?)` 支持 `options.silent`：
+//       连接失败时**不**触发 warning toast（供 ensure 侧在
+//       "尝试 → 收集凭证 → 重试"链路中调用，避免"错误先弹、
+//       对话框后弹"的交互错位）；
+//   - silent 模式下失败仍会 throw（调用方需要感知结果），
+//     只是不向外 emit warning；
+//   - silent 只影响"失败 warning"，**不影响** `connected` 广播、
+//     不影响自愈（自愈本身无用户可见噪音）。
 
 import { SerializedQueue } from "$libs/utils/async-queue.js";
 import type {
@@ -70,6 +52,7 @@ import {
 import { stableStringify } from "./stable.js";
 import type {
     McpConnectionLease,
+    McpDiscoverToolsOptions,
     McpServerConfig,
     McpServerToolSnapshot,
     McpToolCallOptions,
@@ -390,10 +373,13 @@ export class McpConnectionPool {
 
     // ---------- 惰性连接 ----------
 
-    async discoverTools(serverId: string): Promise<McpToolDescriptor[]> {
+    async discoverTools(
+        serverId: string,
+        options?: McpDiscoverToolsOptions,
+    ): Promise<McpToolDescriptor[]> {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
-            const entry = await this.#ensureEntry(serverId);
+            const entry = await this.#ensureEntry(serverId, options);
             this.#armIdleTimerIfIdle(entry);
             return entry.descriptors;
         });
@@ -402,6 +388,7 @@ export class McpConnectionPool {
     async #connectEntry(
         cfg: McpServerConfig,
         key: string,
+        options?: McpDiscoverToolsOptions,
     ): Promise<Entry> {
         const prereqCmd = extractPrerequisiteCommand(cfg);
         const prereqEnv = extractPrerequisiteEnv(cfg);
@@ -492,9 +479,20 @@ export class McpConnectionPool {
                 };
             })();
 
-            this.#emitWarning(cfg.id, hint.message);
+            // silent：由 ensure 的"尝试 → 收集凭证 → 重试"链路触发，
+            // 失败时不应立即弹 warning toast，避免"错误 toast 先于
+            // 凭证对话框弹出"的交互错位。用户能看到凭证对话框（弹窗），
+            // 若最终放弃，由 ensure 显式 notifyMcpWarning 报警。
+            if (options?.silent === true) {
+                Logger.debug(
+                    `[MCP] [${cfg.id}] 连接失败（silent，抑制 warning toast）: ${hint.message}`,
+                );
+            } else {
+                this.#emitWarning(cfg.id, hint.message);
+            }
 
-            // 可选自愈（默认关闭）。
+            // 可选自愈（默认关闭）。silent 不抑制自愈——
+            // 自愈是后台异步、无用户可见噪音。
             if (
                 this.#autoHealOnConnectFailure &&
                 hint.canHeal
@@ -537,7 +535,10 @@ export class McpConnectionPool {
         }
     }
 
-    async #ensureEntry(serverId: string): Promise<Entry> {
+    async #ensureEntry(
+        serverId: string,
+        options?: McpDiscoverToolsOptions,
+    ): Promise<Entry> {
         const cfg = this.#configs.get(serverId);
         if (!cfg) throw new McpServerNotConfiguredError(serverId);
         if (cfg.cfg.enabled === false) {
@@ -553,7 +554,11 @@ export class McpConnectionPool {
         }
         if (existing) await this.#retireEntry(existing);
 
-        const entry = await this.#connectEntry(cfg.cfg, cfg.key);
+        const entry = await this.#connectEntry(
+            cfg.cfg,
+            cfg.key,
+            options,
+        );
         this.#entries.set(serverId, entry);
         Logger.debug(`[MCP] [${serverId}] 已连接（懒加载）。`);
         this.#emit({ kind: "connected", serverId });
@@ -725,21 +730,6 @@ export class McpConnectionPool {
             )(args, execOptions);
         } catch (e) {
             // ── 工具调用失败后的自愈（不阻塞本次调用） ────────────────
-            //
-            // 与 `#connectEntry` 里的自愈互补：
-            //   - `#connectEntry` 覆盖 "连接从未建立" 的场景（首次 / 重建）；
-            //   - `#invoke`       覆盖 "连接建立后进程被杀 / bin 被删 / 前置
-            //                     进程崩溃" 的场景——此时 `entry` 已是 ready
-            //                     快照，错误只会从 `execute` 抛出。
-            //
-            // 触发条件（与 `#connectEntry` 完全一致，保证行为对称）：
-            //   - `autoHealOnConnectFailure === true`（默认 false，语义不变）；
-            //   - 当前 server 是本地（stdio / 带前置命令）；
-            //   - 错误分类为 entry-missing / runtime-missing；
-            //   - `#maybeTriggerEnsureServer` 内部做 inflight 去重。
-            //
-            // 拿配置必须走 `#configs`——`Entry` 只持有 `cfgKey`（指纹字符串），
-            // 不持有原始 `cfg`。serverId 是 `Entry` 上唯一稳定的业务键。
             if (this.#autoHealOnConnectFailure) {
                 const kind = classifyConnectError(e);
                 const rec = this.#configs.get(entry.serverId);

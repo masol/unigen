@@ -34,12 +34,13 @@ import type {
     AskSecretClarifyVersion,
     AskSecretOptions,
     AskSecretResult,
-    OAuthTokenSet,
+    OAuthTokenSet
 } from "$types/shared/env/ask-secret.js";
 import Logger from "electron-log/main.js";
 import { UI_clarify } from "./clarify.js";
 
 export type {
+    AskSecretError,
     AskSecretOptions,
     AskSecretResult,
     OAuthTokenSet,

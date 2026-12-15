@@ -99,6 +99,23 @@ export interface SecretOAuthRequest {
     allowManualToken?: boolean;
 }
 
+/**
+ * 上一次连接 / 凭证校验失败的信息。
+ *
+ * 仅用于本次对话框展示，**不要求持久化**。
+ * 调用方不要把该信息拼进 description，也不要写入 tokenStore。
+ */
+export interface AskSecretError {
+    /** 面向用户的简短错误标题。 */
+    message: string;
+
+    /** 原始错误详情；客户端可折叠 / 弱化展示。 */
+    detail?: string;
+
+    /** 修复建议或下一步操作提示。 */
+    hint?: string;
+}
+
 export interface OAuthTokenSet {
     accessToken: string;
     tokenType?: string;
@@ -126,6 +143,25 @@ export interface AskSecretOptions {
 
     /** 需要收集的普通字段。可以为空（例如纯 OAuth 授权）。 */
     fields?: readonly SecretField[];
+
+    /**
+     * 上次收集的旧值，仅用于本次对话框预填。
+     *
+     * 约束：
+     *   - 调用方不得将其写入日志或持久化；
+     *   - 客户端会把它与当前输入比较，用于“只有改动才可提交”；
+     *   - 若与 `SecretField.defaultValue` 同时存在，本字段优先级更高。
+     */
+    initialValues?: Readonly<Record<string, string>>;
+
+    /**
+     * 上一次失败信息，仅用于本次对话框展示。
+     *
+     * 约束：
+     *   - 不要求持久化；
+     *   - 客户端会渲染为独立错误区，而不是混入 description。
+     */
+    lastError?: AskSecretError;
 
     /** OAuth 授权请求。存在时客户端渲染 OAuth 按钮。 */
     oauth?: SecretOAuthRequest;

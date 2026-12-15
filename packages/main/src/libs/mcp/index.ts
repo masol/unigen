@@ -22,6 +22,7 @@ export { McpRoute } from "./route.js";
 export { stableStringify } from "./stable.js";
 export type {
     McpConnectionLease,
+    McpDiscoverToolsOptions,
     McpEnsureOptions,
     McpProcessBroadcastPayload,
     McpProcessCommandInfo,

@@ -59,6 +59,28 @@
 //   若调用方未注入且最终需要弹窗，将在 `resolveRemoteTransport` 内
 //   明确抛错，而不是静默失败。
 //
+// ── 授权失败时的交互顺序（本次修订）──────────────────────────
+//
+//   旧实现：`discoverTools` 在**任何**连接失败时通过连接池先 emit
+//           warning toast；`discoverToolsWithAuthRetry` 随后才 askSecrets。
+//           用户看到"警告先弹、确认框后弹"，方向是反的。
+//
+//   新实现：
+//     1. **首次尝试**用 `silent: true`——失败时不弹 toast；
+//     2. 若为鉴权类错误 → reprompt（弹窗）；用户提交后 `silent: true`
+//        重试；仍鉴权失败则**继续弹窗**，直到用户取消 / 禁止 / 连接成功；
+//     3. 只有**真正放弃**（用户取消 / 禁止 / 非鉴权错误 / 到达上限）
+//        时才 `notifyMcpWarning` 报警（log + toast）。
+//
+//   也就是说：用户在凭证对话框里输对了，就一次通过、无 toast 干预；
+//   输错了继续重试；直到放弃才报警 —— 不再出现"错误 toast 抢先弹出"。
+//
+// ── 授权失败自动重收集（lazy-only）─────────────────────────────
+//
+//   `discoverToolsWithAuthRetry` 只在 lazy 加载路径（用户主动触发
+//   工具 / 连接池自愈）调用；boot 阶段（`syncMcpToolsToToolDB` /
+//   `applyMcpChanges`）不触发。
+//
 // ── forbidden 语义 ──────────────────────────────────────────
 //
 //   `##forbidden##` 是"用户永不再问"的**显式标记**，存放在 tokenStore。
@@ -79,12 +101,14 @@ import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
 import {
     isCatalogWeb,
+    type CatalogEntry,
     type CatalogLocalInstall,
     type CatalogLocalServer,
     type CatalogWebAuth,
     type CatalogWebServer,
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
+import { notifyMcpWarning } from "./notify.js";
 import type {
     McpEnsureOptions,
     McpToolBinding,
@@ -113,6 +137,38 @@ function requireProjectContext(
     prj: IProjectContext | undefined,
 ): IProjectContext {
     return prj || acquireProject();
+}
+
+// ── 鉴权错误分类 ────────────────────────────────────────────
+
+/**
+ * 连接失败中"疑似授权 / 凭证问题"的特征。
+ *
+ * 设计取舍：
+ *   - **不**包括网络类错误（timeout / ECONNREFUSED / ENOTFOUND）——
+ *     网络抖动时弹窗重收凭证是无意义的；
+ *   - **不**包括 404 / 5xx —— 这些通常是服务端 / 端点本身问题，
+ *     重收凭证也没用；
+ *   - `authenticat` 有意放宽（兼容 modelscope 的错拼 `authenticaton`）。
+ */
+const AUTH_ERROR_PATTERNS: readonly RegExp[] = [
+    /\b401\b/,
+    /\b403\b/,
+    /unauthori[sz]ed/i,
+    /forbidden/i,
+    /invalid.{0,20}(?:token|key|credential|bearer)/i,
+    /authenticat/i, // authentication / authenticaton（含常见错拼）
+    /access[\s_-]?denied/i,
+    /\bexpired\b/i,
+];
+
+export function isAuthLikeError(err: unknown): boolean {
+    const text = err instanceof Error ? err.message : String(err ?? "");
+    if (!text) return false;
+    for (const p of AUTH_ERROR_PATTERNS) {
+        if (p.test(text)) return true;
+    }
+    return false;
 }
 
 // ── 存储 key ─────────────────────────────────────────────────
@@ -213,6 +269,11 @@ export async function ensureMcpToolByIdentifier(
         const serverId = bulk[1]!.trim();
         if (!serverId) return null;
         await ensureMcpServer(serverId, options);
+        // 主动校验一次（顺带触发疑似 401/403 的凭证重收集）。
+        // 批量路径无法表达"server 全部工具"，因此调用方随后会自行
+        // discoverTools；此处**尽早**暴露鉴权失败，避免调用方拿到 null
+        // 后再打一次哑枪。
+        await discoverToolsWithAuthRetry(serverId, options, "bulk");
         return null;
     }
 
@@ -222,7 +283,11 @@ export async function ensureMcpToolByIdentifier(
     const { serverId, toolName } = parsed;
     await ensureMcpServer(serverId, options);
 
-    const descriptors = await appLife.mcpRoute.discoverTools(serverId);
+    const descriptors = await discoverToolsWithAuthRetry(
+        serverId,
+        options,
+        "single",
+    );
     const found = descriptors.find((d) => d.name === toolName);
     if (!found) {
         Logger.warn(
@@ -281,14 +346,25 @@ export async function ensureMcpServer(
             await selfHealLocalPackage(serverId, options);
             await appLife.mcpRoute.upsertServer({ ...existing, enabled: true });
 
-            try {
-                const states = await appLife.globalToolDB.listMcpServerStates();
-                if (!states.has(serverId)) {
-                    await syncToToolDB(serverId);
-                }
-            } catch (e) {
-                Logger.warn(
-                    `[MCP-Ensure] 补 tooldb 元数据失败（忽略）: ${serverId}: ${getErrorMessage(e)}`,
+            // 只有当 tooldb 缺失该 server 的元数据时才尝试 discover。
+            // 若已存在，说明上次同步成功（指纹一致），懒加载即可；
+            // 真正的"发现错误"（如 401）会由 ensureMcpToolByIdentifier
+            // 中的 discoverToolsWithAuthRetry 兜底并触发凭证重收集。
+            //
+            // 注意：不再 try/catch 吞错——若此处的 discover 失败，
+            // 说明"连首启同步都无法完成"，属于必须让调用方感知的事故，
+            // 应原样向上抛（`#connectEntry` 已通过 notifyMcpWarning
+            // 给出 warn + toast）。
+            const states = await appLife.globalToolDB.listMcpServerStates();
+            if (!states.has(serverId)) {
+                const descriptors = await discoverToolsWithAuthRetry(
+                    serverId,
+                    options,
+                    "ensure-sync",
+                );
+                await appLife.globalToolDB.replaceMcpServerTools(
+                    serverId,
+                    descriptors,
                 );
             }
             return;
@@ -421,6 +497,261 @@ async function resolveInstallFreshness(
     }
 }
 
+// ── 授权失败自动重收集（lazy-only，按"尝试→收集→重试"循环）────
+
+/**
+ * 以「先尝试 → 再收集凭证 → 再重试」的顺序发现工具。
+ *
+ * ── 交互顺序（本次修订的核心点）────────────────────────────
+ *
+ *   旧实现：`#connectEntry` 在"任何失败"时**先** emit warning toast；
+ *           `discoverToolsWithAuthRetry` 随后才走 `askSecrets`。
+ *           用户先看到"警告"再看到"确认弹窗"，方向反了。
+ *
+ *   新实现：
+ *     1. 首次尝试 silent（失败不弹 toast）；
+ *     2. auth-like 错误 → reprompt 弹窗；用户提交后 silent 重试；
+ *        仍 auth-like → **继续弹窗**……直到用户取消 / 禁止 / 成功；
+ *     3. 只有最终放弃时才 notifyMcpWarning 报警（log + toast）。
+ *
+ *   这样用户"输对了就一次成功"，在正常路径下**不会**先看到一个错误的
+ *   toast；只有在彻底失败时才报警。
+ *
+ * ★ `MAX_AUTH_RETRY` 只在"用户反复输入错误但从不取消"时触发，属于
+ *   安全阀，防止极端场景无限弹窗。正常路径远小于该上限。
+ *
+ * **只在 lazy 加载路径调用**：本函数可能触发 `askSecrets` 弹窗，
+ * boot / applyMcpChanges 路径禁止使用。
+ */
+async function discoverToolsWithAuthRetry(
+    serverId: string,
+    options: McpEnsureOptions,
+    reason: string,
+): Promise<McpToolDescriptor[]> {
+    // ── 1) 首次尝试（silent）：先尝试，暂不打扰用户 ──
+    let lastError: unknown;
+    try {
+        return await appLife.mcpRoute.discoverTools(serverId, {
+            silent: true,
+        });
+    } catch (e) {
+        lastError = e;
+    }
+
+    // ── 2) 非鉴权类错误 → 没有凭证可重收，直接报警并抛出 ──
+    if (!isAuthLikeError(lastError)) {
+        await notifyMcpWarning(
+            serverId,
+            `MCP 服务连接失败：${getErrorMessage(lastError)}。` +
+            `该服务的工具将暂时不可用。`,
+        );
+        throw lastError;
+    }
+
+    // ── 3) 校验 catalog + auth 声明：无法重收集 → 报警并抛出 ──
+    const entry = await getCatalogEntry(serverId);
+    if (!entry) {
+        await notifyMcpWarning(
+            serverId,
+            `MCP 服务连接失败（疑似凭证问题），` +
+            `但该服务不在 catalog 中，无法自动重新收集凭证。` +
+            `请在配置中手动更新凭证。` +
+            `原始错误: ${getErrorMessage(lastError)}`,
+        );
+        throw lastError;
+    }
+
+    const hasAuth = isCatalogWeb(entry)
+        ? !!entry.auth
+        : isCatalogLocalHttp(entry)
+            ? !!entry.transport.auth
+            : false;
+
+    if (!hasAuth) {
+        await notifyMcpWarning(
+            serverId,
+            `MCP 服务连接失败（疑似凭证问题），` +
+            `但 catalog 条目未声明 auth，无法自动重新收集凭证。` +
+            `原始错误: ${getErrorMessage(lastError)}`,
+        );
+        throw lastError;
+    }
+
+    // ── 4) reprompt ←→ retry 循环 ──
+    //
+    // 退出条件（都会先 notifyMcpWarning 再 throw）：
+    //   - 用户取消 / 禁止重收集（repromptAndUpdateConfig 抛错）；
+    //   - 更新后错误变成非鉴权类（凭证不是根因）；
+    //   - 达到 MAX_AUTH_RETRY（安全阀）。
+    // 唯一成功路径：重试一次就通过 → 直接 return。
+    const MAX_AUTH_RETRY = 5;
+    let attempt = 0;
+
+    while (true) {
+        attempt++;
+        if (attempt > MAX_AUTH_RETRY) {
+            await notifyMcpWarning(
+                serverId,
+                `MCP 服务凭证已重新收集 ${MAX_AUTH_RETRY} 次仍未成功，` +
+                `放弃重试。最后错误: ${getErrorMessage(lastError)}`,
+            );
+            throw lastError;
+        }
+
+        Logger.info(
+            `[MCP-Ensure] [${reason}] 连接失败（疑似授权错误），` +
+            `即将重新收集凭证（第 ${attempt}/${MAX_AUTH_RETRY} 次）: ${serverId}。` +
+            `原错误: ${getErrorMessage(lastError)}`,
+        );
+
+        try {
+            await repromptAndUpdateConfig(
+                entry,
+                options,
+                lastError as Error,
+            );
+        } catch (repromptErr) {
+            // 用户取消 / 禁止 / 无法重新收集 —— **最终失败点**。
+            // 只有到这里，才"报警"（toast + log）。
+            const finalMessage =
+                `[MCP-Ensure] [${reason}] 重新收集凭证失败: ` +
+                `${getErrorMessage(repromptErr)}。` +
+                `原连接错误: ${getErrorMessage(lastError)}`;
+            await notifyMcpWarning(serverId, finalMessage);
+            throw new Error(finalMessage, { cause: repromptErr });
+        }
+
+        try {
+            return await appLife.mcpRoute.discoverTools(serverId, {
+                silent: true,
+            });
+        } catch (retryErr) {
+            if (!isAuthLikeError(retryErr)) {
+                // 凭证更新后错误变了（不再是鉴权问题）——
+                // 继续弹窗也无意义，报警并抛出。
+                const finalMessage =
+                    `[MCP-Ensure] [${reason}] 更新凭证后连接仍失败: ` +
+                    `${getErrorMessage(retryErr)}。` +
+                    `第一次错误: ${getErrorMessage(lastError)}`;
+                await notifyMcpWarning(serverId, finalMessage);
+                throw new Error(finalMessage, { cause: retryErr });
+            }
+            // 仍是鉴权类错误 —— 用户可能填错，继续循环、再次弹窗。
+            Logger.warn(
+                `[MCP-Ensure] [${reason}] 更新凭证后仍鉴权失败 ` +
+                `（第 ${attempt}/${MAX_AUTH_RETRY} 次）: ${serverId}。` +
+                `错误: ${getErrorMessage(retryErr)}`,
+            );
+            lastError = retryErr;
+        }
+    }
+}
+
+/**
+ * 携带上次错误重新收集凭证，并更新 configService + tokenStore。
+ *
+ * - 仅支持 kind: web / kind: local 且 transport.type 为 http|sse 的条目
+ *   （其余形态没有 auth 概念，调用方已通过 hasAuth 预检排除）。
+ * - 保留 `existing.transport` 中除 url / headers 外的所有字段
+ *   （如 `prerequisiteCommand` / `env` / `cwd`）。
+ * - 写入 `tokenStore` 的 key 与 `resolveRemoteTransport` 的
+ *   force 分支保持一致（`<id>:url` / `<id>:token`）。
+ */
+async function repromptAndUpdateConfig(
+    entry: CatalogEntry,
+    options: McpEnsureOptions,
+    errorContext: Error,
+): Promise<void> {
+    const prj = pickProject(options);
+    const project = requireProjectContext(prj);
+    const { configService } = await import("$libs/store/index.js");
+    const existing = configService().getMcpServer(entry.id);
+    if (!existing) {
+        throw new Error(
+            `[MCP-Ensure] 无法重新收集凭证：配置不存在于 configService: ${entry.id}`,
+        );
+    }
+
+    let transportType: "http" | "sse";
+    let catalogUrl: string | undefined;
+    let catalogHeaders: Record<string, string> | undefined;
+    let auth: CatalogWebAuth | undefined;
+
+    if (isCatalogWeb(entry)) {
+        transportType = entry.transport.type;
+        catalogUrl = entry.transport.url;
+        catalogHeaders = entry.transport.headers;
+        auth = entry.auth;
+    } else if (isCatalogLocalHttp(entry)) {
+        transportType = entry.transport.type;
+        catalogUrl = entry.transport.url;
+        catalogHeaders = entry.transport.headers;
+        auth = entry.transport.auth;
+    } else {
+        throw new Error(
+            `[MCP-Ensure] 无法重新收集凭证：catalog 条目不支持 auth 重收集: ${entry.id}`,
+        );
+    }
+
+    const existingTransport = existing.transport;
+    const initialUrl =
+        existingTransport.type === "http" ||
+            existingTransport.type === "sse"
+            ? existingTransport.url
+            : undefined;
+    const existingHeaders =
+        existingTransport.type === "http" ||
+            existingTransport.type === "sse"
+            ? existingTransport.headers
+            : undefined;
+    const initialToken = extractAuthTokenFromHeaders(
+        existingHeaders,
+        auth,
+    );
+
+    const { url, headers } = await resolveRemoteTransport(
+        project,
+        entry.id,
+        entry.name,
+        transportType,
+        catalogUrl,
+        catalogHeaders,
+        auth,
+        {
+            forceReprompt: true,
+            errorContext,
+            initialUrl,
+            initialToken,
+        },
+    );
+
+    // 保留既有 transport 结构，只更新 url 和 headers；
+    // 移除 headers 时不写 `undefined` 字段，避免 stableStringify
+    // 把 undefined 序列化进指纹，导致配置"无谓变化"。
+    const newTransport = {
+        ...existing.transport,
+    } as Record<string, unknown>;
+    newTransport.url = url;
+    if (Object.keys(headers).length > 0) {
+        newTransport.headers = headers;
+    } else {
+        delete newTransport.headers;
+    }
+
+    const newCfg: McpServerConfig = {
+        ...existing,
+        enabled: true,
+        transport: newTransport as McpServerConfig["transport"],
+    };
+
+    configService().setMcpServer(newCfg);
+    await appLife.mcpRoute.upsertServer(newCfg);
+
+    Logger.info(
+        `[MCP-Ensure] 已更新 MCP server 凭证并写入 tokenStore: ${entry.id}`,
+    );
+}
+
 // ── web 配置 ────────────────────────────────────────────────
 
 async function buildWebConfig(
@@ -467,19 +798,24 @@ async function buildWebConfig(
  *   - `prj`：凭证弹窗所需的项目上下文（仅在需要弹窗时才强制要求）；
  *   - `catalogUrl`：catalog 声明的 url（可选）；
  *   - `staticHeaders`：catalog 声明的静态头（可选）；
- *   - `auth`：鉴权声明（可选）。
+ *   - `auth`：鉴权声明（可选）；
+ *   - `opts.forceReprompt`：true 时忽略 tokenStore 缓存、强制重新收集；
+ *     catalog 已声明的 url 仍沿用（canonical），token 一律重新收集。
+ *   - `opts.errorContext`：上次失败的错误对象；作为独立 lastError 展示。
+ *   - `opts.initialUrl` / `opts.initialToken`：上次配置中的旧值，
+ *     仅用于本次弹窗预填，不参与真实填充决策。
  *
  * 输出：
  *   - `url`：**保证有值**——来自 catalog 或 askSecrets 收集；
  *   - `headers`：合并 auth 结果后的 headers。
  *
  * 收集策略：
- *   1. url：catalog 有 → 直接用；否则读 tokenStore；
- *      再否则进入 askSecrets（与 token 收集同一次）；
+ *   1. url：catalog 有 → 直接用（即使 `forceReprompt`）；
+ *      否则读 tokenStore（非 force）；再否则进入 askSecrets。
  *   2. token：
- *        - 有 auth → 读 tokenStore（新 key → 旧 key 回退）；
+ *        - 有 auth → 读 tokenStore（新 key → 旧 key 回退；force 时跳过）；
  *        - 已有 → 直接用；
- *        - 无 → askSecrets（与 url 收集同一次）。
+ *        - 无 → askSecrets。
  *   3. **失败的组合**：
  *        - catalog 里 url 与 auth 都缺失 → 无法弹窗（无字段），**抛错**。
  *        - catalog 有 url 但 auth 缺失 → 无凭证可收集，直接返回。
@@ -494,6 +830,12 @@ async function resolveRemoteTransport(
     catalogUrl: string | undefined,
     staticHeaders: Record<string, string> | undefined,
     auth: CatalogWebAuth | undefined,
+    opts: {
+        forceReprompt?: boolean;
+        errorContext?: Error;
+        initialUrl?: string;
+        initialToken?: string;
+    } = {},
 ): Promise<{
     url: string;
     headers: Record<string, string>;
@@ -501,20 +843,29 @@ async function resolveRemoteTransport(
     // 早期 forbidden 检查：用户上次选"永不再问"时，本次直接失败。
     checkForbidden(id);
 
+    const force = opts.forceReprompt === true;
     const trimmedCatalogUrl = catalogUrl?.trim();
 
-    // ── 1) 尝试从 tokenStore 读回 ──
-    let url =
-        trimmedCatalogUrl ?? readToken(storageKeyForUrl(id)) ?? "";
+    const cachedUrl =
+        opts.initialUrl?.trim() ||
+        readToken(storageKeyForUrl(id)) ||
+        "";
+    const cachedToken =
+        opts.initialToken?.trim() ||
+        readToken(storageKeyForToken(id)) ||
+        // 兼容旧 key：历史 catalog 把 token 存在不带后缀的 key 上。
+        readToken(storageKeyFor(id)) ||
+        "";
+
+    // ── 1) 尝试从 tokenStore 读回（force 时跳过，强制重新收集）──
+    let url = trimmedCatalogUrl ?? "";
     let token = "";
 
-    if (auth) {
-        token =
-            readToken(storageKeyForToken(id)) ??
-            // 兼容旧 key：历史 catalog 把 token 存在不带后缀的 key 上。
-            readToken(storageKeyFor(id)) ??
-            "";
+    if (!force) {
+        url = url || cachedUrl;
+        if (auth) token = cachedToken;
     }
+    // force 模式：只保留 catalog 声明的 url；token 一律清空，强制收集。
 
     // ── 2) 若还缺值 → 走 askSecrets（一次弹窗）──
     const missingUrl = !url;
@@ -596,9 +947,29 @@ async function resolveRemoteTransport(
         };
     }
 
-    const description = auth?.description?.trim()
+    const initialValues: Record<string, string> = {};
+    if (missingUrl && cachedUrl) initialValues.url = cachedUrl;
+    if (missingToken && auth && cachedToken) {
+        initialValues.token = cachedToken;
+    }
+
+    const baseDescription = auth?.description?.trim()
         ? auth.description
         : `请填写「${name}」的连接信息。`;
+
+    const description = baseDescription;
+
+    const title = opts.errorContext
+        ? `更新 MCP 服务凭证：${name}`
+        : `配置 MCP 服务：${name}`;
+
+    const lastError = opts.errorContext
+        ? {
+            message: "上一次连接失败，请更新连接信息后重试。",
+            detail: opts.errorContext.message,
+            hint: "",
+        }
+        : undefined;
 
     let oauth: SecretOAuthRequest | undefined;
     if (missingToken && auth?.kind === "oauth") {
@@ -622,10 +993,14 @@ async function resolveRemoteTransport(
     // 真正需要弹窗时才要求 prj —— 命中缓存 / catalog 直连不弹窗，因此不阻塞。
     const result = await askSecrets(requireProjectContext(prj), {
         id: `mcp:${id}`,
-        title: `配置 MCP 服务：${name}`,
+        title,
         description,
         purpose: "连接信息仅保存在本机，用于建立 MCP 连接。",
         fields,
+        ...(Object.keys(initialValues).length > 0
+            ? { initialValues }
+            : {}),
+        ...(lastError ? { lastError } : {}),
         ...(oauth ? { oauth } : {}),
     });
 
@@ -673,6 +1048,36 @@ async function resolveRemoteTransport(
         url,
         headers: mergeAuthHeaders(staticHeaders, auth, token),
     };
+}
+
+/**
+ * 从已有 headers 中反解出认证 token，用于重新收集凭证时预填旧值。
+ *
+ * 仅作为 UI 预填，不参与真实鉴权判断。
+ */
+function extractAuthTokenFromHeaders(
+    headers: Record<string, string> | undefined,
+    auth: CatalogWebAuth | undefined,
+): string | undefined {
+    if (!headers || !auth) return undefined;
+
+    const headerName =
+        auth.kind === "apiKey"
+            ? auth.headerName
+            : auth.headerName ?? "Authorization";
+    const raw = headers[headerName];
+    if (!raw) return undefined;
+
+    const prefix =
+        auth.kind === "apiKey"
+            ? auth.headerPrefix ?? ""
+            : auth.headerPrefix ?? "Bearer ";
+    const value =
+        prefix && raw.startsWith(prefix)
+            ? raw.slice(prefix.length)
+            : raw;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
 }
 
 /**

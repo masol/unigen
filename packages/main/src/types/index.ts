@@ -35,12 +35,11 @@ export type {
     AskSecretClarifyVersion,
     AskSecretDialogResult,
     AskSecretDialogResultAccepted,
-    AskSecretDialogResultForbidden,
-    AskSecretOptions,
+    AskSecretDialogResultForbidden, AskSecretError, AskSecretOptions,
     AskSecretResult,
     OAuthTokenSet,
     SecretField,
     SecretFieldKind,
-    SecretLink,
-    SecretOAuthRequest
+    SecretLink, SecretOAuthRequest
 } from "./shared/env/ask-secret.js"
+

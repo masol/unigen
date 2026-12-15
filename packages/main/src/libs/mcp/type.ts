@@ -29,6 +29,31 @@ export interface McpToolCallOptions {
 }
 
 /**
+ * `McpRoute.discoverTools` / `McpConnectionPool.discoverTools` 的调用选项。
+ *
+ * 用途：
+ *   - `ensure.ts` 的"先尝试 → 再收集凭证 → 再重试"循环需要
+ *     "先尝试、后打扰"——首次尝试与重试都应在 silent 模式下进行；
+ *   - 失败时**不**直接弹 warning toast，由 ensure 在最终失败点显式调用
+ *     `notifyMcpWarning`，保证交互顺序是"先修复、填对了就成功；
+ *     否则才报警"。
+ */
+export interface McpDiscoverToolsOptions {
+    /**
+     * 抑制连接失败时的 warning 提示（toast / 广播）。
+     *
+     * 语义：
+     *   - `true`：首次尝试 / 重试失败时，**不**触发 warning toast；
+     *     但连接失败仍会 throw（调用方感知真实结果）；
+     *   - 成功时仍广播 `connected`（silent 不抑制成功广播）；
+     *   - `autoHealOnConnectFailure` 自愈逻辑**不受影响**
+     *     （自愈是后台异步，本身不产生用户可见干扰）；
+     *   - 默认 `false`，与旧行为完全一致。
+     */
+    silent?: boolean;
+}
+
+/**
  * MCP 连接租约。
  *
  * - acquire 后连接引用计数 +1；

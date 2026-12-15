@@ -7,8 +7,10 @@
     SecretField,
   } from "$lib/evthandle/askSecret";
   import type { DialogComponentProps } from "$lib/types/dialog";
+  import { safeApi } from "$lib/utils/api";
   import autoAnimate from "@formkit/auto-animate";
   import {
+    IconAlertCircle,
     IconCheck,
     IconChevronDown,
     IconCopy,
@@ -26,24 +28,38 @@
   // 暂未启用“永不再问”，但保留回写 forbidden 的能力，后续打开开关即可恢复。
   const SHOW_FORBIDDEN_ACTION = false;
 
-  function openExternal(url: string) {
+  async function openExternal(url: string) {
     if (typeof window === "undefined" || !url) return;
-    window.open(url, "_blank", "noopener,noreferrer");
+    await safeApi().system.openExternal({ url });
+    // window.open(url, "_blank", "noopener,noreferrer");
   }
 
   function createInitialValues(
     req: AskSecretOptions | null,
   ): Record<string, string> {
+    const initial = req?.initialValues ?? {};
     return Object.fromEntries(
       (req?.fields ?? []).map(
-        (field) => [field.key, field.defaultValue ?? ""] as const,
+        (field) =>
+          [field.key, initial[field.key] ?? field.defaultValue ?? ""] as const,
       ),
     );
   }
 
+  function hasProvidedInitialValues(req: AskSecretOptions | null): boolean {
+    if (!req) return false;
+    if (req.initialValues && Object.keys(req.initialValues).length > 0) {
+      return true;
+    }
+    return (req.fields ?? []).some((field) => field.defaultValue !== undefined);
+  }
+
   let { request = null, question = "", onClose, onCancel }: Props = $props();
 
-  let values = $state<Record<string, string>>(createInitialValues(request));
+  const initialValues = createInitialValues(request);
+  const hasInitialValues = hasProvidedInitialValues(request);
+
+  let values = $state<Record<string, string>>({ ...initialValues });
   let revealedKeys = $state<Record<string, boolean>>({});
   let copiedKey = $state<string | null>(null);
   let advancedOpen = $state(false);
@@ -57,6 +73,7 @@
   let fields = $derived(request?.fields ?? []);
   let normalFields = $derived(fields.filter((field) => !field.advanced));
   let advancedFields = $derived(fields.filter((field) => field.advanced));
+  let lastError = $derived(request?.lastError ?? null);
 
   let primaryLink = $derived(
     links[0] ?? fields.find((field) => field.help)?.help ?? null,
@@ -69,7 +86,14 @@
   let hasMissingRequired = $derived(
     requiredFields.some((field) => !(values[field.key] ?? "").trim()),
   );
-  let canSubmit = $derived(Boolean(request) && !hasMissingRequired);
+  let isDirty = $derived(
+    Object.keys(initialValues).some(
+      (key) => (values[key] ?? "") !== (initialValues[key] ?? ""),
+    ),
+  );
+  let canSubmit = $derived(
+    Boolean(request) && !hasMissingRequired && (!hasInitialValues || isDirty),
+  );
 
   async function copyValue(key: string) {
     const value = values[key] ?? "";
@@ -196,6 +220,36 @@
       缺少连接信息请求，请关闭后重试。
     </div>
   {:else}
+    {#if lastError}
+      <div
+        class="rounded-2xl border border-destructive/30 bg-destructive/5 p-4"
+        role="alert"
+      >
+        <div class="flex gap-3">
+          <IconAlertCircle
+            size={20}
+            stroke={1.5}
+            class="mt-0.5 shrink-0 text-destructive"
+          />
+          <div class="min-w-0 space-y-1">
+            <p class="text-sm font-medium text-destructive">
+              {lastError.message}
+            </p>
+            {#if lastError.detail}
+              <p
+                class="whitespace-pre-wrap wrap-break-word text-xs leading-relaxed text-destructive/80"
+              >
+                {lastError.detail}
+              </p>
+            {/if}
+            {#if lastError.hint}
+              <p class="text-xs text-muted-foreground">{lastError.hint}</p>
+            {/if}
+          </div>
+        </div>
+      </div>
+    {/if}
+
     {#if primaryLink}
       <div
         class="flex flex-col items-center gap-3 rounded-3xl border border-border/50 bg-muted/30 px-4 py-6 text-center"
