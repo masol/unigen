@@ -44,9 +44,9 @@ const LABEL: Record<PermissionLevel, string> = {
 
 const LEVEL_EFFECT: Record<PermissionLevel, string> = {
     default: "仅允许写入项目目录内；读取路径不受限。",
-    config: "在默认权限基础上，允许 AI 修改 unigen 配置。",
-    code: "在配置权限基础上，允许 AI 创建或执行代码。",
-    all: "在代码权限基础上，允许读写项目目录外的任意路径。",
+    config: " AI 修改 unigen 配置。",
+    code: " AI 创建或执行代码。",
+    all: "全部操作。",
 };
 
 const RISK_NOTICE: Partial<Record<PermissionLevel, string>> = {
@@ -142,8 +142,8 @@ export async function requirePermission(
         "",
         "---",
         "",
-        "仅本次操作有效，项目默认权限不变；取消则本次操作不会继续。",
-        `如需长期允许「${LABEL[required]}」，请在对话输入框右侧、发送按钮左侧手动切换项目默认权限。`,
+        "仅本次操作有效，项目默认权限不变。",
+        `如需长期允许「${LABEL[required]}」，请在对话输入框右侧手动切换项目默认权限。`,
     ].join("\n");
 
     Logger.info(

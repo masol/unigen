@@ -1,6 +1,8 @@
 <script lang="ts">
   import { configStore } from "$lib/store/config.svelte";
+  import { projectStore } from "$lib/store/project.svelte";
   import { IconSourceCode } from "@tabler/icons-svelte";
+  import ProjectOpening from "./ProjectOpening.svelte";
   import RecentProjects from "./RecentProjects.svelte";
   import SetupGuide from "./SetupGuide.svelte";
   import WelcomeActions from "./WelcomeActions.svelte";
@@ -18,6 +20,12 @@
   阻塞策略:
     文本模型缺失时整页替换为 SetupGuide（onboarding 语义），
     不使用遮罩灰化后台，避免展示不可用的 affordance。
+
+  打开 / 新建策略:
+    - 动作按钮仍保留在顶部，由 `projectStore.isBusy` 自行禁用，避免重复触发；
+    - 下方"最近项目"在打开 / 新建期间替换为 `ProjectOpening`，
+      状态来自全局 store，切路由再回来也不会"复活"可点击的 recent；
+    - 长任务来自 taskProgressStore，仅作简要告知，详细进度交给专门界面。
 -->
 <div class="flex w-full flex-col">
   {#if blocking}
@@ -44,7 +52,13 @@
           <WelcomeActions />
         </section>
 
-        <RecentProjects />
+        {#if projectStore.loading}
+          <ProjectOpening
+            mode={projectStore.loading === "new" ? "new" : "open"}
+          />
+        {:else}
+          <RecentProjects />
+        {/if}
       </div>
     </div>
   {/if}
