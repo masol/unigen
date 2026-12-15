@@ -18,14 +18,14 @@ const invokeInputSchema = z.object({
         .string()
         .min(1)
         .describe(
-            "search_tools 返回的工具 id（不是 name，不是 llmName）。" +
-            "id 形如 builtin::xxx / mcp::serverId::xxx，必须原样传入；" +
-            "不要自行拼接、简写或猜测 serverId。",
+            "工具 id，必须使用 search_tools / ensure_mcp 返回的**完整 id**，" +
+            "形如 builtin::xxx / mcp::serverId::xxx，不要用 name、llmName 代替，" +
+            "也不要自行拼接、简写或猜测 serverId；若 id 不存在，按失败提示最多重新发现一次。",
         ),
     args: z
         .unknown()
         .describe(
-            "真实工具的入参。必须是符合 search_tools 返回的 " +
+            "真实工具的入参。必须是符合工具发现结果中 " +
             "invocation.inputSchema 的单个 JSON 对象；不要传字符串化 JSON。",
         ),
 });
@@ -133,23 +133,34 @@ export function createInvokeToolDef(
     return {
         name: invokeToolName,
         description:
-            "调用由 search_tools 发现的具体工具。args 为 unknown，" +
-            "必须严格按照 search_tools 返回的 invocation.inputSchema 组织；" +
+            "调用由 search_tools / ensure_mcp 发现的具体工具。args 为 unknown，" +
+            "必须严格按照工具发现结果中的 invocation.inputSchema 组织；" +
             "不要凭工具名猜测参数，不要把 args 传成字符串化 JSON。" +
-            "id 必须使用 search_tools 返回的完整 id（形如 builtin::xxx / mcp::serverId::name），" +
-            "不要用 name 或 llmName 代替。" +
+            "id 必须使用 search_tools / ensure_mcp 返回的完整 id" +
+            "（形如 builtin::xxx / mcp::serverId::name），不要用 name 或 llmName 代替。" +
             "参数会先验证，失败时会尝试修复；仍失败会返回 issues，" +
-            "请据此重新组织 args 后再次调用 invoke_tool。",
+            "请据此重新组织 args 后再次调用 invoke_tool。" +
+            "若工具执行返回 ok:false 或 MCP 执行失败，请按返回的 error/hint 修正参数或调整策略，" +
+            "不要用相同参数重复提交。" +
+            "若 id 失效或找不到工具，最多重新发现一次：" +
+            "先 search_tools；若仍未命中且确实需要未安装的 MCP 能力，再 search_mcp → ensure_mcp 获取新的 id。" +
+            "拿到能覆盖目标的工具后立即 invoke_tool；不要在 invoke_tool/search_tools/search_mcp/ensure_mcp 之间循环。",
         inputSchema: invokeInputSchema,
         execute: async ({ id, args }) => {
             const meta = await toolDB.getToolMeta(id);
             if (!meta) {
                 return {
                     ok: false,
-                    error: `未找到工具或引用有歧义: ${id}`,
+                    error: `未找到工具: ${id}`,
                     hint:
-                        "请重新调用 search_tools 获取有效 id；" +
-                        "重名工具必须使用 search_tools 返回的完整 id（mcp::serverId::name）。",
+                        "id 不存在或已失效。请按**最多一次**的重新发现流程处理：" +
+                        "先调用 search_tools 用能力描述检索，" +
+                        "并把返回的完整 id 原样传入；" +
+                        "若 search_tools 未命中且确实需要未安装的 MCP 能力，" +
+                        "再调用 search_mcp 检索可安装的 MCP，并用 ensure_mcp 安装获得完整 id。" +
+                        "若新 id 仍不可用，停止并说明原因，" +
+                        "不要在 invoke_tool/search_tools/search_mcp/ensure_mcp 之间循环。" +
+                        "不要用 name / llmName 自行拼接 id。",
                 };
             }
 
@@ -188,8 +199,9 @@ export function createInvokeToolDef(
                     repairedArgs: currentArgs,
                     repaired,
                     hint:
-                        "请根据 search_tools 返回的 invocation.inputSchema 重新组织 args，" +
-                        "确保是单个 JSON 对象并包含必填字段；然后再次调用 invoke_tool。",
+                        "请根据工具发现结果中的 invocation.inputSchema 重新组织 args，" +
+                        "确保是单个 JSON 对象并包含必填字段；然后再次调用 invoke_tool。" +
+                        "不要用相同 args 重复提交。",
                 };
             }
 

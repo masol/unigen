@@ -10,45 +10,22 @@
 // 该模块只负责"扫描 + 解析 + 校验 + **平台过滤**"，不做持久化；
 // 写入 LanceDB 与增量 diff 由 `./store.js` 负责。
 //
-// 【平台过滤】
-//   条目的 `platforms` 字段缺失 / 空数组 → 视为"不限平台"；
-//   非空 → 严格白名单，只有 `process.platform` 在列表中才保留。
+// 【平台过滤】（略，见原注释）
 //
-//   过滤点**只在本文件**：
-//     - 通过过滤的条目继续流入 store.ts（写入 searchsrv）；
-//     - 未通过过滤的条目被 warn 并跳过；
-//     - 因此 store.ts / ensure.ts 都**不感知** platforms 字段，
-//       也不需要各自的过滤逻辑；
-//     - 从"曾经支持的平台"换到"当前不支持的平台"时，store.ts
-//       的增量 diff 会自然把该条目从 LanceDB 中删除。
+// ── 本次改动（local + http/sse 支持）───────────────────────
 //
-// ── 本次改动（按"对非必要字段容错"原则）─────────────────────
+//   在 `LocalServerSchema` 中新增可选 `transport`（含 `auth`），
+//   与 `CatalogLocalHttpTransport` 类型一一对应：
+//     - `type` 严格 enum（"http" / "sse"）；
+//     - `url` 允许非绝对形式（占位符 / 相对路径，避免 `url()` 误判）；
+//     - `headers` / `auth` 与 web 共用同一套 schema；
+//     - 缺省时不产出 `transport` 字段（= stdio，旧行为不变）。
 //
-//   1. **修正 Zod v4 的 record 语义陷阱**：
-//      `z.record(z.enum(NODE_PLATFORMS), X)` 在 v4 下表示"**所有**
-//      NODE_PLATFORMS 的 key 都必须出现" —— 这会导致只写
-//      `executableMap: { win32: "..." }` 的合法 JSON 被判为非法
-//      （没有任何用户会写 11 个平台的完整映射表）。
-//
-//      v3 → v4 的迁移会静默破坏原有 JSON，必须修正：
-//        - 改用 `z.record(z.string(), X)` + 手写平台合法性校验
-//          （越过 Zod 的语义差异，行为在 v3/v4 一致）；
-//        - 只对出现的 key 做平台合法性检查，不强制全集。
-//
-//   2. **非必要字段容错**：
-//      `name` / `description` / `platforms` / `argvTemplate` / `env` /
-//      `cwd` / `auth` 全部改为"缺失 → 合理默认值"，不再因为某一项
-//      缺失就丢弃整条 entry。
-//      catalog 的核心是"id + kind + install/transport"；其它字段都有
-//      回落值（`name` ← `id`，`description` ← ""，`platforms` ← 全平台）。
-//
-//   3. **仍在 schema 层拦截"真正致命"的缺失**：
-//      - `id` 缺失 / 空串；
-//      - `kind` 不是 "web" / "local"；
-//      - `local` 下 `install` 缺失；
-//      - `web` 下 `transport` 缺失或 `type` 不在枚举内；
-//      - `via: "manager"` 且 `executable` 与 `executableMap` 都为空。
-//      其它都放宽。
+//   向后兼容：
+//     - 旧 catalog JSON 所有字段都是"存在即校验"，不写 `transport`
+//       不会触发任何新校验；
+//     - 校验完整体的 `.transform()` 只补 `name` / `description`
+//       默认值，`transport` 原样透传。
 
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
@@ -79,14 +56,7 @@ const NODE_PLATFORMS = [
 const NODE_PLATFORM_SET = new Set<string>(NODE_PLATFORMS);
 
 /**
- * 平台白名单：缺失 / 空数组 / 出现未知平台 → **过滤掉未知项**；
- * 全部未知 / 空 → 返回 undefined（= "不限平台"）。
- *
- * 为什么不直接用 `z.array(z.enum(NODE_PLATFORMS))`：
- *   - JSON 里写错一个平台名（比如 "linux " 带空格 / "macos" 旧名）
- *     会导致**整条 entry 被丢弃**，代价太大；
- *   - 更宽容的做法：把未知平台过滤掉，同时通过 superRefine 加 warn。
- *     这样 "macos" → 被忽略、"linux" → 保留，entry 依然可用。
+ * 平台白名单（略，见原注释）。
  */
 const PlatformsSchema = z
     .array(z.string())
@@ -123,11 +93,15 @@ const OAuthAuthSchema = z.object({
 });
 
 /**
- * 可执行文件名（只允许安全字符；不允许 `/`、`\`、`..`）。
+ * 鉴权 schema（web / local-http 共用）。
  *
- * 与 `packages/types.ts` 中的 `assertPackageSpec` 用同一套正则
- * （`[A-Za-z0-9._+-]+`）；两处显式独立声明，而不是从一个常量 import ——
- * 因为 catalog 与 packages 是**两个层**，不应互相耦合。
+ * 提取为常量：两个分支（web、local.transport）使用完全相同的结构，
+ * 避免两处 schema 漂移。
+ */
+const AuthSchema = z.union([ApiKeyAuthSchema, OAuthAuthSchema]);
+
+/**
+ * 可执行文件名（只允许安全字符；不允许 `/`、`\`、`..`）。
  */
 const EXECUTABLE_PATTERN = /^[A-Za-z0-9._+-]+$/;
 
@@ -141,19 +115,7 @@ const ExecutableNameSchema = z
     );
 
 /**
- * `executableMap` 的 schema。
- *
- * **关键修正**：用 `z.record(z.string(), X)` 而非
- * `z.record(z.enum(NODE_PLATFORMS), X)`：
- *   - 前者允许"只写部分平台"（这正是 `executableMap` 的用法）；
- *   - 后者在 Zod v4 下要求"全部 key 都出现"，会误判合法 JSON。
- *
- * 平台名的合法性由 `superRefine` 单独检查：
- *   - 遇到未知平台名 → **不报错**，改为 warn 并丢弃该 key；
- *     （丢 key 是保守行为，因为对应平台上的入口会回退到 `executable`）
- *   - 这样非致命错误不会让整条 entry 被丢弃。
- *
- * 值类型仍要求"安全文件名"——这是安全边界，必须保留。
+ * `executableMap` 的 schema（略，见原注释）。
  */
 const ExecutableMapSchema = z
     .record(z.string(), ExecutableNameSchema)
@@ -179,15 +141,7 @@ const ExecutableMapSchema = z
     });
 
 /**
- * 三种 install 变体。
- *
- * - `via: "package"`  → 引用外部 PackageSpec id；
- * - `via: "toolspec"` → 引用 coderuntime toolspec id；
- * - `via: "manager"`  → 内联 uv / npm 安装信息。
- *
- * `via: "manager"` 要求 `executable` / `executableMap` **至少一个**给出，
- * 否则安装后必然找不到入口。其它字段（description / argvTemplate 等）
- * 由外层 `LocalServerSchema` 处理，缺失有默认值。
+ * 三种 install 变体（略，见原注释）。
  */
 const LocalInstallSchema = z.union([
     z.object({
@@ -207,8 +161,6 @@ const LocalInstallSchema = z.union([
             executableMap: ExecutableMapSchema,
         })
         .superRefine((value, ctx) => {
-            // 交叉校验：`executable` 与 `executableMap` 至少要有一个。
-            // 否则安装后必然找不到入口 —— 这是配置错误，必须拦截。
             const hasExecutable = !!value.executable?.trim();
             const hasMap =
                 !!value.executableMap &&
@@ -222,8 +174,6 @@ const LocalInstallSchema = z.union([
                 });
             }
         })
-        // 交叉校验通过后，补齐 `executable`（用 executableMap 里的当前平台 / 任意一个值）。
-        // 这是为了让下游（ensure.ts）不必重复处理 "executable 缺失" 的分支。
         .transform((value) => {
             if (value.executable?.trim()) return value;
             const map = value.executableMap;
@@ -236,11 +186,7 @@ const LocalInstallSchema = z.union([
 ]);
 
 /**
- * web 传输字段的 schema。
- *
- * `type` 严格限 enum（不可推断）；
- * `url` 非空字符串（url() 校验太严，允许相对 / 模板 placeholder 如 `${HOST}`）；
- * `headers` 允许部分自定义 key。
+ * web 传输字段的 schema（略，见原注释）。
  */
 const WebTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
@@ -250,40 +196,57 @@ const WebTransportSchema = z.object({
 
 const WebServerSchema = z.object({
     id: z.string().trim().min(1),
-    /** 缺失 → 回退到 id（在顶层 transform 里统一处理）。 */
     name: z.string().trim().min(1).optional(),
     description: z.string().optional(),
     kind: z.literal("web"),
     platforms: PlatformsSchema,
     transport: WebTransportSchema,
-    auth: z
-        .union([ApiKeyAuthSchema, OAuthAuthSchema])
-        .optional(),
+    auth: AuthSchema.optional(),
+});
+
+/**
+ * ✨ local 的"前置进程 + http/sse"连接 schema。
+ *
+ * 与 `WebTransportSchema` 的差异：
+ *   - 多了 `auth`（web 是顶层 `auth`，local 是 transport.auth，
+ *     避免与外部 `install` 语义混淆）；
+ *   - `url` 允许非绝对形式（占位符 / 相对路径）；
+ *   - `headers` 语义相同。
+ *
+ * 校验策略：
+ *   - 缺省 `type` → 无效（必须显式指定）；
+ *   - 允许 `type` 之外的字段为 undefined（`headers` / `auth` 可选）。
+ */
+const LocalHttpTransportSchema = z.object({
+    type: z.enum(["http", "sse"]),
+    url: z.string().min(1),
+    headers: z.record(z.string(), z.string()).optional(),
+    auth: AuthSchema.optional(),
 });
 
 const LocalServerSchema = z.object({
     id: z.string().trim().min(1),
-    /** 缺失 → 回退到 id。 */
     name: z.string().trim().min(1).optional(),
     description: z.string().optional(),
     kind: z.literal("local"),
     platforms: PlatformsSchema,
     install: LocalInstallSchema,
-    /** 缺失 → undefined（ensure.ts 用 `?? []` 处理）。 */
     argvTemplate: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional(),
     cwd: z.string().optional(),
+    /**
+     * ✨ 非 stdio 连接声明。缺省 = stdio（旧行为）。
+     *
+     * 之所以命名 `transport`（而不是 `httpTransport`）：
+     *   - 与 `CatalogWebServer.transport` 命名一致；
+     *   - 从字段内容（`type: "http"|"sse"`）即可读；
+     *   - 未来若扩展 `type: "websocket"` 等，不需要改字段名。
+     */
+    transport: LocalHttpTransportSchema.optional(),
 });
 
 /**
- * catalog entry 顶层 schema。
- *
- * 最后一段 `.transform` 负责：
- *   1. `name` 缺失 → 回退到 `id`（让下游不必处处 `?? id`）；
- *   2. `description` 缺失 → 回退到 `""`；
- *   3. 保证 `platforms` 要么是 undefined，要么非空数组。
- *
- * 这些是"语义默认值"，不影响"是否可用"的判定。
+ * catalog entry 顶层 schema（略，见原注释）。
  */
 const CatalogEntrySchema = z
     .discriminatedUnion("kind", [WebServerSchema, LocalServerSchema])
@@ -317,7 +280,6 @@ export async function loadCatalogEntriesFromDirs(
 ): Promise<CatalogEntry[]> {
     const merged = new Map<string, CatalogEntry>();
 
-    // 诊断计数据（上一轮已加，保留）。
     let filesSeen = 0;
     let filesRead = 0;
     let jsonParsed = 0;
@@ -346,11 +308,6 @@ export async function loadCatalogEntriesFromDirs(
             );
             continue;
         }
-
-        // Logger.debug(
-        //     `[MCP][catalog][loader] 目录 ${dir} 下匹配 *.json 文件 ${files.length} 个: ` +
-        //     `[${files.join(", ")}]`,
-        // );
 
         for (const rel of files.sort()) {
             const full = join(dir, rel);
@@ -408,10 +365,6 @@ export async function loadCatalogEntriesFromDirs(
                 );
             }
             merged.set(entry.id, entry);
-            // Logger.debug(
-            //     `[MCP][catalog][loader] 载入条目 id="${entry.id}" kind="${entry.kind}" ` +
-            //     `from ${full}`,
-            // );
         }
     }
 

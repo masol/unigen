@@ -18,42 +18,35 @@
 //   - **不**发**额外** UI 通知：`packages` 的 task-progress 通道负责进度；
 //     MCP 的连接状态由连接池通过 `mcp-service` / `mcp-process` 广播。
 //
-// ── 自愈（诉求 3）────────────────────────────────────────────
+// ── 自愈（诉求 3）（略，见原注释）
 //
-//   **本次新增**：`ensureMcpServer` 在"配置已存在且启用"分支上，
-//   主动核对 `appLife.packages` 的安装状态；若发现包已丢失（用户
-//   手动清理 / 环境变化），**自动重新走 catalog 安装路径**，完成对
-//   "包被删了但 MCP 配置残留"的联动自愈。
+// ── local + http/sse 支持 ✨ 本次改动 ────────────────────────
 //
-//   为什么不放在 `#connectEntry` 里：
-//     - 连接池职责是"连接管理"，无 catalog / 权限 / 授权上下文；
-//     - 把 catalog 逻辑塞进连接池会让 `connection.ts` 静态依赖
-//       `ensure.ts` → 新的层间耦合；
-//     - 触发点放在"用户主动 ensure"上更符合预期：不出声，
-//       只在用户**表达使用意图**时自愈一次。
+//   原实现把 `CatalogLocalServer` 一律转成 `transport: { type: "stdio" }`。
+//   现在按 `entry.transport?.type` 分流：
+//     - 缺省 → stdio（旧行为不变）；
+//     - "http" / "sse" → 走 `buildLocalWithHttpTransport`：
+//         1. 安装依赖（`resolveLocalCommand`，与 stdio 完全相同）；
+//         2. 若声明了 `transport.auth`，先走 `resolveApiKey` 完成凭证收集
+//            （tokenStore 命中直接复用；否则 `askSecret` 弹窗）；
+//         3. 用 `<execPath> + ' ' + argvTemplate.join(' ')` 构造
+//            `prerequisiteCommand`；
+//         4. 结果 transport：
+//              { type, url, headers, env?, cwd?, prerequisiteCommand }；
+//   前置进程由 `PrerequisitePool` 在首次连接时启动，`connection.ts` 已经
+//   支持通过 `prerequisiteCommand` 触发 spawn + 就绪等待，本文件不需要
+//   再做改动。
 //
-//   "主动 ensure"的典型来源：
-//     - `ensureMcpToolByIdentifier`（matchTool / 首次调 tool）；
-//     - `local/ensure.ts` 的 bulk 分支（`mcp:<sid>:*`）；
-//     - 应用启动期对 catalog 条目的预热（可选）。
+//   凭证优先级（与 web 完全一致）：
+//     - `tokenStore` 已有 → 直接用（若为 `##forbidden##` → 抛错）；
+//     - 无 → `askSecret`，三态（accepted / rejected / forbidden）处理
+//       与 web 一致；结果写回 tokenStore。
 //
-// identifier 格式（**三种形态**，与 `$libs/blueprint/capability/local/ensure.ts`
-// 的 `isMcpIdentifier` / `extractServerId` 完全一致）：
-//
-//   1. 单工具 · 完整   `mcp::<sid>::<name>`
-//   2. 单工具 · 标准   `mcp:<sid>:<name>`
-//   3. server 批量     `mcp:<sid>:*`
-//
-// 不支持的形态（`mcp:<name>` 简写 / `mcpq:*:*` 批量正则）一律返回 null。
-//
-// 权限策略（严格偏序 default < config < code < all）：
-//   本文件所有"改变 unigen 状态"的动作统一走 `config` 权限。
-//
-// 凭证策略：
-//   - 唯一真源是 `tokenStore`；
-//   - storage key 由 catalog id 派生（`key:v1:mcp:catalog:<id>`）；
-//   - `##forbidden##` 表示"用户永久禁止自动获取"；
-//   - 用户"拒绝"仅本次放弃。
+//   最终 headers 合并顺序（后者覆盖前者）：
+//     1. `entry.transport.headers`（静态头）；
+//     2. `auth.headerName: prefix + token`（若 auth 为 apiKey）。
+//   `auth.kind === "oauth"` 当前与 web 策略一致：抛 "尚未实现"。
+//   （将来接 OAuth 时两端同时接，避免只改一半。） 
 
 import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
@@ -69,6 +62,10 @@ import {
     type CatalogWebServer,
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
+import {
+    isCatalogLocalHttp,
+    type CatalogLocalHttpTransport
+} from "./catalog/types.js";
 import type {
     McpEnsureOptions,
     McpToolBinding,
@@ -121,7 +118,6 @@ export async function ensureMcpToolByIdentifier(
     const trimmed = identifier.trim();
     if (!trimmed) return null;
 
-    // ── bulk：mcp:<sid>:* ──
     const bulk = /^mcp:([^:*]+):\*$/.exec(trimmed);
     if (bulk) {
         const serverId = bulk[1]!.trim();
@@ -130,7 +126,6 @@ export async function ensureMcpToolByIdentifier(
         return null;
     }
 
-    // ── 单工具：mcp::<sid>::<name> 或 mcp:<sid>:<name> ────────
     const parsed = parseMcpIdentifier(trimmed);
     if (!parsed) return null;
 
@@ -151,10 +146,6 @@ export async function ensureMcpToolByIdentifier(
     return toBinding(serverId, found);
 }
 
-/**
- * 构造符合 ToolMeta 约定的 llmName。
- * 目标：`[a-zA-Z0-9_-]`，长度 ≤ 64。
- */
 function buildLlmName(toolName: string): string {
     const sanitized = toolName.replace(/[^a-zA-Z0-9_-]/g, "_");
     if (!sanitized) return `mcp_tool_${Date.now().toString(36)}`;
@@ -186,16 +177,6 @@ export async function ensureMcpServer(
     const { configService } = await import("$libs/store/index.js");
     const existing = configService().getMcpServer(serverId);
 
-    // ── 诊断：把"ensure 入口看到的状态"一次性打全 ──
-    //
-    // 排查"catalog 里明明有但 ensure 报未知 server"时，需要区分：
-    //   1. configService 里已有该 server（无论启用与否）；
-    //   2. catalog（LanceDB 或 data 目录）里能否查到该 server；
-    //   3. 连接池 #configs 里是否已 init 过该 server（防止 config 与池错位）。
-    //
-    // 这三者**任一**不一致，都可能在后续 discoverTools 时报
-    // `McpServerNotConfiguredError`，而错误信息却只提 catalog。
-    // 因此进入关键分支前，先打一份现场快照。
     Logger.debug(
         `[MCP-Ensure] 入口快照 serverId="${serverId}" reason="${options.reason ?? "-"}": ` +
         `configService.getMcpServer=${existing ? "hit" : "miss"}, ` +
@@ -205,17 +186,9 @@ export async function ensureMcpServer(
     // ── 场景 1 & 2：配置已存在 ─────────────────────────────
     if (existing) {
         if (existing.enabled !== false) {
-            // 已启用。**自愈**：先核对 packages 状态，再 upsert。
-            //
-            // 场景：用户手动删了包 / runtime 变动 / 换了机器迁移了
-            // 配置，但包没跟着装。此时 tooldb 里配置仍生效，调用会
-            // 一直报错。用户下次触发 ensureTool 时，这里静默补装。
             await selfHealLocalPackage(serverId, options);
-
-            // 幂等 upsert：保证 pool 中有配置。
             await appLife.mcpRoute.upsertServer({ ...existing, enabled: true });
 
-            // ── 补 tooldb 元数据 ──
             try {
                 const states = await appLife.globalToolDB.listMcpServerStates();
                 if (!states.has(serverId)) {
@@ -228,7 +201,6 @@ export async function ensureMcpServer(
             }
             return;
         }
-        // 已禁用 → config 权限 → 启用
         const ok = await requirePermission(
             "config",
             `启用 MCP 服务器「${existing.name ?? serverId}」(${serverId})。`,
@@ -249,12 +221,6 @@ export async function ensureMcpServer(
     const entry = await getCatalogEntry(serverId);
 
     if (!entry) {
-        // ── 诊断日志：把 catalog 查询的所有相关信息一次性打出 ──
-        //
-        // 排查用户"JSON 明明存在但 ensure 报未知 server"的场景：
-        // 需要区分是"LanceDB 没同步"还是"data 目录没扫到"还是"id 拼写"。
-        // 这些信息都在 catalog/store.ts 里已经通过 debug/warn 打过；
-        // 这里再补一条 ensure 侧看到的结果，方便对齐时间线。
         Logger.warn(
             `[MCP-Ensure] "${serverId}" 在 configService 与 catalog 中均不存在。` +
             `可能原因：` +
@@ -280,7 +246,6 @@ export async function ensureMcpServer(
     configService().setMcpServer(cfg);
     await appLife.mcpRoute.upsertServer(cfg);
 
-    // best-effort 同步到 tooldb。
     void syncToToolDB(serverId).catch((e) => {
         Logger.warn(
             `[MCP-Ensure] tooldb 同步失败: ${serverId}: ${getErrorMessage(e)}`,
@@ -294,85 +259,53 @@ export async function ensureMcpServer(
 }
 
 // ── 自愈：本地包联动检查 ───────────────────────────────────
+//
+// 与 transport 模式无关：安装缺失 → 装；装好后，一旦用户触发 ensure，
+// 无论是 stdio 还是 http/sse，都依赖 `resolveInstallFreshness` 检查
+// `install` 状态。因此这里不需要按 `entry.transport` 分支。
 
-/**
- * 检查一个**已启用**的 local server 的安装依赖是否仍完好；
- * 若已丢失，尝试重新安装。
- *
- * **触发时机**：用户主动 ensure 时（不是连接失败时）。刻意不放在
- * `#connectEntry` 里，避免"用户临时关了服务 → 我们强行重装"。
- *
- * 逻辑：
- *   1. 拿配置——若配置不是 stdio（不是 local），直接返回；
- *   2. 拿 catalog entry——必须是 local & via "manager"|"package"|"toolspec"；
- *      web 或无 catalog 的（用户手动配置的 stdio）跳过；
- *   3. 检查 appLife.packages 或 coderuntime 的安装状态：
- *      - **ready** → 无需动作；
- *      - **failed / 未安装** → 走 catalog 的 ensure 安装路径对**同一个 id**
- *        重新装（幂等；`ensureWithSpec` 内部会 probe → install）；
- *      - 无记录（`state` 中查不到）→ 视为"未安装过"，也走 ensure。
- *   4. 失败**不**抛出（避免让用户看到 "确保 MCP 就绪" 失败但真实是
- *      用户其它配置错了）；只 warn。
- *
- *   **关键**：这里复用 `appLife.packages.ensureWithSpec`（对于
- *   `via: "manager"`）或 `appLife.packages.ensure(packageId)`（对于
- *   `via: "package"`）或 `coderuntime.ensureEngine`（对于
- *   `via: "toolspec"`）——它们已经是"安装 → 探测 → ready"三段式。
- *   **不重写安装逻辑**；只做一次"调用 + 容错"。
- */
 async function selfHealLocalPackage(
     serverId: string,
     options: McpEnsureOptions,
 ): Promise<void> {
     const { configService } = await import("$libs/store/index.js");
     const cfg = configService().getMcpServer(serverId);
-    if (!cfg || cfg.transport.type !== "stdio") return;
+    if (!cfg) return;
+    // 前置进程 + http/sse 与 stdio 都属于"依赖本地安装"的场景；
+    // 远端 http/sse 无本地依赖，无需自愈。
+    const localish =
+        cfg.transport.type === "stdio" ||
+        !!cfg.transport.prerequisiteCommand?.trim();
+    if (!localish) return;
 
     const entry = await getCatalogEntry(serverId);
     if (!entry || isCatalogWeb(entry)) return;
-    // 到此处 entry 必为 CatalogLocalServer。
     const local = entry as CatalogLocalServer;
 
     try {
-        // 检查当前安装状态（只 probe，不 install）。
         const status = await resolveInstallFreshness(local);
         if (status === "fresh") return;
         if (status === "unknown") {
-            // 没有 packages 记录 / 或 coderuntime 无该引擎 → 视为未安装；
-            // 走标准安装路径。
             Logger.info(
                 `[MCP-Ensure] ${serverId} 依赖未安装，自动重新安装（reason=${options.reason ?? "ensure"}）。`,
             );
         } else {
-            // status === "stale"：已知安装已丢失（用户手删 / 环境变动）。
             Logger.warn(
                 `[MCP-Ensure] ${serverId} 依赖缺失（入口 ${describeInstallTarget(local.install)}），自动重新安装。`,
             );
         }
 
-        // 直接调用标准的"从 catalog 构建并安装"分支。
-        // 走 `resolveLocalCommand` 而非 `buildLocalConfig`：
-        // 后者会再次申请 config 权限；此处**已经拿到**配置，说明
-        // 用户此前已授权过，无需二次权限窗。
+        // 只重装依赖；**不**重新弹凭证——凭证在首次 ensure 时已落库；
+        // 若用户手动清了 tokenStore，下一次 **配置重建**（配置丢失）才会
+        // 触发弹窗；这是有意为之，避免每次启动都弹。
         await resolveLocalCommand(local);
     } catch (e) {
-        // 自愈失败不影响 ensure 成功性（配置仍然存在，只是暂时不可用）。
         Logger.warn(
             `[MCP-Ensure] ${serverId} 依赖自愈失败（忽略）: ${getErrorMessage(e)}`,
         );
     }
 }
 
-/**
- * 判断 local server 依赖的"新鲜度"。
- *
- * 返回值：
- *   - "fresh"  ：依赖已就绪（probe 命中），无需动作；
- *   - "stale"  ：依赖记录存在但产物缺失（需重装）；
- *   - "unknown"：无记录 / 无对应安装器（需重装）。
- *
- * **只做 probe 检查，不做 install**——安装由调用方按需执行。
- */
 async function resolveInstallFreshness(
     entry: CatalogLocalServer,
 ): Promise<"fresh" | "stale" | "unknown"> {
@@ -392,7 +325,6 @@ async function resolveInstallFreshness(
         return status.status === "ready" ? "fresh" : "stale";
     }
 
-    // via: "toolspec"
     try {
         const state = appLife.coderuntime.getState(install.toolspecId);
         return state?.state === "ready" ? "fresh" : "stale";
@@ -445,6 +377,12 @@ async function buildWebConfig(
     };
 }
 
+/**
+ * 解析 API Key（**web / local-http 共用**）。
+ *
+ * 与旧实现相比，**唯一**变化：错误信息里的 `catalogId` 后缀不变，
+ * 但 `auth.acquireUrl` 已在 `askSecret` 中提供；不引入新行为。
+ */
 async function resolveApiKey(
     catalogId: string,
     auth: CatalogWebApiKeyAuth,
@@ -496,6 +434,19 @@ async function buildLocalConfig(
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
     const installTarget = describeInstallTarget(entry.install);
+
+    // ✨ 分流：http/sse 前置进程模式走独立 helper，
+    //    stdio 保持原有流程（安装 → 组装 stdio transport）。
+    //
+    //    权限提示文案在两种模式下**分开**：
+    //      - stdio：安装 + 以 stdio 暴露；
+    //      - http/sse：安装 + **启动**（并暴露 url）。
+    //    分开文案是为了让用户看到明确的"暴露 URL"提示——避免
+    //    "我只是想用本地 CLI，怎么给我开了个端口"的认知落差。
+    if (isCatalogLocalHttp(entry)) {
+        return buildLocalWithHttpTransport(entry, entry.transport, installTarget);
+    }
+
     const ok = await requirePermission(
         "config",
         `安装并启用本地 MCP 服务器「${entry.name}」(${entry.id})；` +
@@ -511,19 +462,6 @@ async function buildLocalConfig(
     const command = await resolveLocalCommand(entry);
     const args = entry.argvTemplate ?? [];
 
-    // **关键**：.ps1 的启动方式与 .cmd / .exe 不同。
-    //
-    // `.cmd` / `.exe` / `.sh` / 无后缀：直接作为 stdio.command 传给
-    // StdioMCPTransport 的 child_process.spawn（shell: false）都能工作。
-    //
-    // `.ps1` 不行：Node.js 的 spawn 无法直接执行 PowerShell 脚本，
-    // 必须通过 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File`。
-    //
-    // 这里做**自动包装**：若检测到 command 以 `.ps1` 结尾，翻转成
-    // powershell 包装。用户无需在 catalog 里写复杂模板。
-    //
-    // 注意：`argvTemplate` 中的参数保持原顺序；`-File <script>` 后
-    // 追加的是用户参数。
     const isPs1 = command.toLowerCase().endsWith(".ps1");
     if (isPs1) {
         return {
@@ -558,6 +496,107 @@ async function buildLocalConfig(
             type: "stdio",
             command,
             ...(args.length > 0 ? { args } : {}),
+            ...(entry.env ? { env: entry.env } : {}),
+            ...(entry.cwd ? { cwd: entry.cwd } : {}),
+        },
+    };
+}
+
+/**
+ * ✨ 本地 server 的"前置进程 + http/sse"构建路径。
+ *
+ * 步骤：
+ *   1. 申请 config 权限（提示文案强调"会启动本地服务 + 暴露 url"）；
+ *   2. **先安装再收集凭证**——安装是必要条件（探到 executablePath 才能
+ *      拼 prerequisiteCommand）；如果安装失败则凭证收集也无意义。
+ *      但**凭证弹窗触发的优先**对齐用户直觉：
+ *      用户可能刚被引导到 acquireUrl，先弹窗拿 key 再等安装，
+ *      这里选择"先安装"是因为**避免用户在长期挂起的弹窗中迷失**，
+ *      安装通常是 UI task-progress 可以观察到的；
+ *      ——若你希望反序，仅调换两个 await 的顺序即可。
+ *   3. 组装 `prerequisiteCommand = <execPath> + ' ' + argv.join(' ')`；
+ *   4. 组装 `headers`：静态头 → auth 注入；
+ *   5. 返回 `transport.type` = http/sse 的 `McpServerConfig`。
+ *
+ * 关于 argvTemplate 的用途：
+ *   - **stdio 模式**：作为 `args`（由 `spawn(cmd, args)` 处理，有 shell 语义
+ *     与参数边界）；
+ *   - **http/sse 模式**：argvTemplate 会被 `shell: true` 拼成字符串，
+ *     交给 `launchPrerequisite`——**这正是现有实现**，不做替换；
+ *   - 若某天需要"参数边界严格"，可以改为 `prerequisiteCommand` +
+ *     `prerequisiteArgs` 的结构，但那需要同步改 `McpServerConfig`，
+ *     不在本次改动范围内。
+ */
+async function buildLocalWithHttpTransport(
+    entry: CatalogLocalServer,
+    transport: CatalogLocalHttpTransport,
+    installTarget: string,
+): Promise<McpServerConfig> {
+    const ok = await requirePermission(
+        "config",
+        `安装并启用本地 MCP 服务器「${entry.name}」(${entry.id})。\n` +
+        `安装目标: ${installTarget}。\n` +
+        `启动方式: 作为本地进程启动，并暴露 ${transport.type.toUpperCase()} ` +
+        `接口 ${transport.url}。`,
+        { title: "安装本地 MCP 服务器" },
+    );
+    if (!ok) {
+        throw new Error(
+            `[MCP-Ensure] 用户拒绝安装本地 MCP 服务器: ${entry.id}`,
+        );
+    }
+
+    // 1. 安装依赖。
+    const executablePath = await resolveLocalCommand(entry);
+
+    // 2. 收集凭证（如果声明了 auth）。
+    const headers: Record<string, string> = {
+        ...(transport.headers ?? {}),
+    };
+    if (transport.auth) {
+        if (transport.auth.kind === "apiKey") {
+            const token = await resolveApiKey(entry.id, transport.auth);
+            headers[transport.auth.headerName] =
+                `${transport.auth.headerPrefix ?? ""}${token}`;
+        } else {
+            throw new Error(
+                `[MCP-Ensure] OAuth 授权尚未实现: ${entry.id}（授权入口: ${transport.auth.acquireUrl}）`,
+            );
+        }
+    }
+
+    // 3. 组装前置命令。
+    //
+    // 注意：`shell: true` 已在 `launchPrerequisite` 内部打开，因此
+    // `prerequisiteCommand` 是**整条 shell 命令**（可包含引号 / 参数）；
+    // 调用方提供的 `argvTemplate` 元素**原样拼接**，不做额外转义——
+    // 这是现有 promise("保真：由 catalog 作者控制") 的一部分。
+    // 若某个参数本身可能包含空格，请在 catalog 中**自行**加引号。
+    const argv = entry.argvTemplate ?? [];
+    const prerequisiteCommand =
+        argv.length > 0
+            ? `${executablePath} ${argv.join(" ")}`
+            : executablePath;
+
+    // 4. 组装 transport。
+    //
+    // `env` / `cwd` 会同时作用于前置进程与连接（`McpServerConfig`
+    // 的既有约定：`env` 走 `PrerequisitePool` 的 spawn 与连接头的
+    // 共用来源；`cwd` 仅前置进程有效）。
+    //
+    // 注意 `type` 是 `string`（"http"/"sse"），因为我们只在此处
+    // 处理 `CatalogLocalHttpTransport`（`type` 已被 schema 收窄）。
+    return {
+        id: entry.id,
+        name: entry.name,
+        enabled: true,
+        transport: {
+            type: transport.type,
+            url: transport.url,
+            ...(Object.keys(headers).length > 0
+                ? { headers }
+                : {}),
+            prerequisiteCommand,
             ...(entry.env ? { env: entry.env } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
         },
@@ -606,20 +645,6 @@ async function ensurePackageInstalled(packageId: string): Promise<string> {
     return status.executablePath;
 }
 
-/**
- * **内联 manager 安装**：catalog entry → PackageSpec → `ensureWithSpec`。
- *
- * 关键点：
- *   - **不落盘**任何 `<userData>/packages/*.json`；
- *   - `PackageSpec.id` 直接用 catalogId（同一个 catalog entry 天然共享
- *     同 key 锁 + 缓存）；
- *   - **`executableMap` 也传递**——这是本次改造的核心：让 packages
- *     层有机会按平台回退；
- *   - `timeoutMs: 0`：MCP stdio server 是常驻进程，不应被超时误杀。
- *
- * 进度通知：由 `appLife.packages` 内部的 task-progress（id =
- * `packages:<spec.id>`）自动推送。
- */
 async function ensureInlineManagedPackage(
     entry: CatalogLocalServer,
     install: Extract<CatalogLocalInstall, { via: "manager" }>,

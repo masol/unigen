@@ -25,6 +25,7 @@ import { renderImageTool } from "./tools/media/renderimage.js";
 import { createCodeCapTool } from "./tools/memory/code_cap.js";
 import { dataStoreTool } from "./tools/memory/data.js";
 import { kvStoreTool } from "./tools/memory/kv.js";
+import { createEnsureMcpToolDef } from "./tools/meta-tools/ensure-mcp.js";
 import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
 import {
     loadSkillToolDef,
@@ -33,6 +34,7 @@ import {
     searchKnowledgeBasesToolDef,
     searchSkillsToolDef,
 } from "./tools/meta-tools/rag/index.js";
+import { SearchMcpToolDef } from "./tools/meta-tools/search-mcp.js";
 import { createSearchToolDef } from "./tools/meta-tools/search.js";
 import { fetchUrlTool } from "./tools/net/fetch_url.js";
 import { webFetchTool } from "./tools/net/web_fetch.js";
@@ -58,6 +60,8 @@ export function getMetaTools(
     return [
         createSearchToolDef(toolDB),
         createInvokeToolDef(toolDB),
+        createEnsureMcpToolDef(toolDB),
+        SearchMcpToolDef,
         searchSkillsToolDef,
         loadSkillToolDef,
         searchKnowledgeBasesToolDef,
