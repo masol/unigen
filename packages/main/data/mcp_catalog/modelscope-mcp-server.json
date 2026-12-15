@@ -11,6 +11,7 @@
         "headerName": "Authorization",
         "headerPrefix": "Bearer ",
         "acquireUrl": "https://www.modelscope.cn/mcp/servers/modelscope/modelscope-mcp-server",
-        "description": "登录后在右侧点击连接(可选长期或1天)，找到 url 与 Authorization。"
+        "description": "登录后在右侧点击连接(可选长期或1天)，找到 url 与 Authorization。",
+        "placeholder": "ms-"
     }
 }

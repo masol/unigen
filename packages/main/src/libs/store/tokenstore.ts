@@ -9,7 +9,9 @@
 //   3. `set(newToken, oldTokenKey?)`：异步加密并持久化，返回存储 key；不抛异常。
 //   4. `syncSet(newToken, oldTokenKey?)`：同步加密并持久化，返回存储 key；不抛异常。
 //   5. `setAtKey(rawKey, token)`：使用**确定性 key**覆盖式保存，返回存储 key。
-//   6. `deleteAtKey(rawKey)`：删除指定 key（内存 + 持久化），幂等。
+//   6. `listKeys()`：返回内存中全部存储 key。
+//   7. `deleteAtKey(rawKey)`：删除指定 key（内存 + 持久化），幂等。
+//   8. `deleteAtKeys(rawKeys)`：批量删除，返回实际删除数量。
 // - key/value 的业务规则由外部维护，本模块不关心 kind/entry/field 等语义。
 //
 // 存储 key 语义：
@@ -102,6 +104,11 @@ class EncTokenStore {
     /** 同步读取明文 value。key 为 set/syncSet/setAtKey 返回的存储 key。 */
     get(key: string): string | undefined {
         return this.memory.get(key);
+    }
+
+    /** 返回当前内存中全部存储 key（包含历史遗留的无前缀 key）。 */
+    listKeys(): string[] {
+        return Array.from(this.memory.keys());
     }
 
     /**
@@ -227,22 +234,81 @@ class EncTokenStore {
      * 幂等：key 不存在时静默成功。
      * 用于"撤销 / 重置凭证"的冷路径。
      *
-     * 参数：`rawKey` 语义与 `setAtKey` 一致（前缀可省略）。
+     * 参数：`rawKey` 可以是 `setAtKey` 返回的完整 key，也可以是省略
+     * `key:v1:` 前缀的业务 key；同时兼容 `listKeys()` 返回的历史无前缀 key。
      */
     deleteAtKey(rawKey: string): void {
-        if (!rawKey) return;
-        const key = rawKey.startsWith(TOKEN_KEY_PREFIX) ? rawKey : TOKEN_KEY_PREFIX + rawKey;
+        const key = this.resolveDeleteKey(rawKey);
+        if (!key) return;
+        this.deleteResolvedKey(key);
+    }
 
-        this.memory.delete(key);
+    /**
+     * 批量删除指定 key（内存 + 持久化），返回实际删除的数量。
+     *
+     * - 入参语义与 `deleteAtKey` 一致；
+     * - 重复 key 只计一次；
+     * - 空 key 忽略；
+     * - 返回值按"内存或持久化中原本存在并被移除"的 key 计数。
+     */
+    deleteAtKeys(rawKeys: readonly string[]): number {
+        const keys = new Set<string>();
+        for (const rawKey of rawKeys) {
+            const key = this.resolveDeleteKey(rawKey);
+            if (key) keys.add(key);
+        }
 
+        let removed = 0;
+        for (const key of keys) {
+            if (this.deleteResolvedKey(key)) removed++;
+        }
+        return removed;
+    }
+
+    /**
+     * 将删除入参解析为实际存储 key。
+     *
+     * 优先按原样匹配，以兼容 `listKeys()` 返回的历史无前缀 key；
+     * 原样不存在时，再按 `setAtKey` / `deleteAtKey` 的约定补全 `key:v1:` 前缀。
+     */
+    private resolveDeleteKey(rawKey: string): string | undefined {
+        if (!rawKey) return undefined;
+
+        if (this.memory.has(rawKey) || this.hasPersistentKey(rawKey)) {
+            return rawKey;
+        }
+
+        return rawKey.startsWith(TOKEN_KEY_PREFIX) ? rawKey : TOKEN_KEY_PREFIX + rawKey;
+    }
+
+    private hasPersistentKey(key: string): boolean {
         try {
+            return this.store.has(key);
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * 删除一个已解析的存储 key。
+     * 返回是否从内存或持久化中实际移除了该 key。
+     */
+    private deleteResolvedKey(key: string): boolean {
+        const existedInMemory = this.memory.delete(key);
+
+        let removedFromStore = false;
+        try {
+            const existedInStore = this.store.has(key);
             this.store.delete(key);
+            removedFromStore = existedInStore;
         } catch (err) {
             Logger.warn(
                 `[EncTokenStore] Failed to delete "${key}" from persistent store.`,
                 err
             );
         }
+
+        return existedInMemory || removedFromStore;
     }
 
     // ── 串行队列 ────────────────────────────────────────────

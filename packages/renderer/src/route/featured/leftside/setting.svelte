@@ -15,6 +15,7 @@
     IconCodePlus,
     IconDeviceDesktopCog,
     IconFolders,
+    IconKey,
     IconKeyboard,
     IconLifebuoy,
     IconPlayHandball,
@@ -22,7 +23,7 @@
     IconServer2,
     IconSettings,
     IconSettingsOff,
-    IconSparkles,
+    IconSparkles
   } from "@tabler/icons-svelte";
   import { debounce } from "radashi";
   import { settingsPanelStore } from "./settingStore.svelte";
@@ -307,6 +308,14 @@
             "知识库",
             "function calling",
           ],
+        },
+        {
+          id: "secrets",
+          label: "鉴权信息",
+          description: "维护加密存储的鉴权信息",
+          icon: IconKey,
+          path: "secrets",
+          keywords: ["secret", "password", "鉴权", "加密", "token"],
         },
       ],
     },

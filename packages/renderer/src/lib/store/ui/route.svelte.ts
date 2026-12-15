@@ -27,7 +27,9 @@ import MCPSetting from '../../../route/page/settings/mcp/mcp.svelte';
 import ProjectTypeManager from '../../../route/page/settings/project-type/ProjectTypeManager.svelte';
 import SandboxPanel from '../../../route/page/settings/sandbox/SandboxPanel.svelte';
 import MCPSearchSetting from '../../../route/page/settings/search/search.svelte';
+import SecretSetting from '../../../route/page/settings/secret/secret.svelte';
 import SkillSetting from '../../../route/page/settings/skill/skill.svelte';
+
 
 
 // ── 类型 ──
@@ -67,6 +69,7 @@ class RouterStore {
         "/settings/keybindings": Keybindings,
         "/settings/projectype": ProjectTypeManager,
         "/settings/commands": CommandSetting,
+        "/settings/secrets": SecretSetting,
         '/flow/view/:id': FlowPage,
         '/paceditor': PacEditor,
         // content 为可选查询/路径参数

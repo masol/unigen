@@ -210,7 +210,7 @@
         </Button>
 
         <p class="max-w-md text-xs leading-relaxed text-muted-foreground">
-          在新页面登录 / 授权后，复制 API Key 并粘贴到下方。
+          在浏览器中登录 / 授权后，复制 API Key 并粘贴到下方。
         </p>
 
         {#if secondaryLinks.length > 0}

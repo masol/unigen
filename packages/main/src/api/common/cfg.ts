@@ -7,6 +7,7 @@ import {
 import { configService } from '$libs/store/index.js'
 import { secondConfig } from '$libs/store/second.js'
 import { getTheme, resetTheme, setTheme } from '$libs/store/theme.js'
+import { tokenStore } from '$libs/store/tokenstore.js'
 import { dataCenter } from '$libs/utils/sys/data.js'
 import { recentProjectSchema } from '$types/shared/api/recents.js'
 import { GetThemeSchema } from '$types/shared/api/theme.js'
@@ -152,6 +153,27 @@ const readData = os
     })
 
 /**
+ * 列出 tokenStore 当前持有的全部存储 key。
+ * 仅返回 key，不返回明文 token。
+ */
+const listSecrets = os
+    .output(z.array(z.string()))
+    .handler(async () => {
+        return tokenStore().listKeys();
+    })
+
+/**
+ * 批量删除 tokenStore 中的 key。
+ * 返回实际删除的数量；重复 key 只计一次，空 key 忽略。
+ */
+const rmSecrets = os
+    .input(z.object({ keys: z.array(z.string()) }))
+    .output(z.number().int().nonnegative())
+    .handler(async ({ input }) => {
+        return tokenStore().deleteAtKeys(input.keys);
+    })
+
+/**
  * 显式刷新 Embedding 派生状态。
  *
  * 客户端契约：先调用 set/get 写入 embed_model，再调用本方法。
@@ -205,6 +227,8 @@ export default {
     resetTheme: resetheme,
     getTheme: getheme,
     readData,
+    listSecrets,
+    rmSecrets,
     refreshEmbedding,
     refreshRerank,
     refreshFtsIndexes
