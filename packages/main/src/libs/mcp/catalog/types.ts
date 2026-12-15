@@ -35,10 +35,11 @@
 //
 //   3. **`auth.kind: "oauth"`**：
 //        - 只需 `issuer`（RFC 8414 / OIDC Discovery 起点）；
-//        - `ensure.ts` 时代尚未实现**自动** OAuth 浏览器授权 +
-//          回调；当前仅**手工粘贴 access token**（通过 `askSecret`）；
-//        - 真实授权流将是**未来**的新模块，`transport.issuerUrl`
-//          会被带上（client 层当前仍会主动抛错，防止误接通）。
+//        - `ensure.ts` 会把 issuer / clientId / scopes / resource /
+//          authorizationParams / acquireUrl 传给 `askSecrets`；
+//        - UI 侧使用已接入的 OAuth 库完成授权，返回 access token；
+//        - ensure 只把 access token 注入 header，不再写
+//          `transport.issuerUrl`，避免旧 client 防护误判。
 
 export interface CatalogBase {
     id: string;
@@ -60,30 +61,21 @@ export interface CatalogWebApiKeyAuth {
  * ✨ OAuth 鉴权声明。
  *
  * 目标形态：**只提供 issuer**（如 `https://auth.example.com`），
- * 由运行时按 discovery 标准拿到 authorization / token endpoint。
+ * 由 UI 侧 OAuth 库按 discovery 标准拿到 authorization / token endpoint。
  *
- * ── 当前状态 ──
+ * ── 当前行为 ──
  *
- *   - **catalog 声明**：可以写；`ensure.ts` 会在首次使用时**请用户
- *     手工粘贴 access token**（`askSecret`），并存进 `tokenStore`；
- *   - **自动 OAuth 流**（浏览器授权 + localhost 回调 + token 交换）：
- *     **尚未实现**——需要新模块（例如 `$libs/utils/ui/oauth-flow.ts`）
- *     和一个 UI 侧回调 route。本次改动**没有**做这件事。
- *   - `McpServerConfig.transport.issuerUrl` 会由 `ensure.ts` 带上，
- *     这样 CLI 层的 `client.ts` 的"遇到 issuerUrl 就拒绝"防护仍然
- *     生效（防止误连通未就绪的服务）。
- *
- * ── 为什么不需要 `authorizationEndpoint` / `tokenEndpoint` ──
- *
- *   你的需求是"只支持能通过 issuer 目录到其它端点的服务商"——这就是
- *   RFC 8414 / OIDC Discovery 的典型形态。因此 catalog 里只写 `issuer`
- *   就够，未来实现完整 OAuth flow 时由 discovery 动态拉取。
+ *   - catalog 声明 issuer / clientId / scopes 等；
+ *   - `ensure.ts` 将这些信息传给 `askSecrets`；
+ *   - UI 使用已接入的 OAuth 库完成浏览器授权 + 回调 + token 交换；
+ *   - 成功后 ensure 把 access token 注入 header；
+ *   - 同时保留“手动粘贴 token”兜底入口。
  */
 export interface CatalogWebOAuthAuth {
     kind: "oauth";
     /** 服务商 issuer，例如 `https://auth.example.com`。 */
     issuer: string;
-    /** acquireUrl = issuer（用于 askSecret UI 的"去授权"按钮）。 */
+    /** acquireUrl = issuer（用于 askSecrets UI 的"去授权"按钮）。 */
     acquireUrl: string;
     /** 用户可见说明。 */
     description: string;
@@ -91,6 +83,18 @@ export interface CatalogWebOAuthAuth {
     headerName?: string;
     /** 注入 headers 的前缀；默认 `Bearer `。 */
     headerPrefix?: string;
+
+    /** OAuth client id；缺省由 UI / OAuth 库使用预注册客户端。 */
+    clientId?: string;
+
+    /** OAuth scopes。 */
+    scopes?: readonly string[];
+
+    /** RFC 8707 resource / audience。 */
+    resource?: string;
+
+    /** 额外 authorization query 参数。 */
+    authorizationParams?: Readonly<Record<string, string>>;
 }
 
 export type CatalogWebAuth = CatalogWebApiKeyAuth | CatalogWebOAuthAuth;
@@ -104,6 +108,9 @@ export type CatalogWebAuth = CatalogWebApiKeyAuth | CatalogWebOAuthAuth;
  *     同时收集 url 与 auth token）；
  *   - 缺失时 `auth` 至少包含一个 kind 才能知道"要收集什么"；
  *     若 `auth` 也缺失，`ensure.ts` 会报"配置不完整"。
+ *
+ * `headers` 用于额外静态请求头；与 auth 注入结果合并时，
+ * auth 的同名 header **覆盖**静态值。
  */
 export interface CatalogWebTransport {
     type: "http" | "sse";
@@ -125,9 +132,16 @@ export interface CatalogWebServer extends CatalogBase {
 /**
  * 本地型 server 的安装目标。
  *
- * ── `via: "manager"` 的可执行文件名解析顺序 ──（略）
+ * ── `via: "manager"` 的可执行文件名解析顺序 ──
  *
- * ── 与 `transport` 的关系 ──（略）
+ * 1. `executableMap[process.platform]`；
+ * 2. `executableMap` 中任意一个值（回退）；
+ * 3. `executable`。
+ *
+ * ── 与 `transport` 的关系 ──
+ *
+ * - 无 `transport`：stdio，仅在 `install` 存在时合法；
+ * - `transport.type = http|sse`：前置进程 + HTTP/SSE。
  */
 export type CatalogLocalExecutableMap = Partial<
     Record<NodeJS.Platform, string>
@@ -156,10 +170,11 @@ export type CatalogLocalInstall =
  * 语义与之前完全一致（见上版注释），唯一变化：
  *   - `url` 改为可选（含义同 `CatalogWebTransport.url`）；
  *   - 保留 `auth` 与 `headers`；
- *   - 新增 `issuerUrl` 字段（OAuth 场景下由 ensure 从 auth.issuer 复制，
- *     便于 connection 层识别"这是 OAuth"、从而走同一套防护）。
+ *   - OAuth 时 ensure 不再写 `transport.issuerUrl`，直接注入 header。
  *
- * 组合规则（与 `PrerequisitePool` 现有实现完全对齐）（略）。
+ * 组合规则（与 `PrerequisitePool` 现有实现完全对齐）：
+ *   - `type = http|sse` + `url` → 连接该 url；
+ *   - 同时存在 `install` → 先安装，再以 `argvTemplate` 启动前置进程。
  */
 export interface CatalogLocalHttpTransport {
     type: "http" | "sse";

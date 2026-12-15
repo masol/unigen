@@ -28,3 +28,19 @@ export type { WindowEventPayload, WindowEventType } from './shared/rpcevt.js'
 export type { TaskSnapshot, TaskStatus, TaskWarning } from "./shared/task-progress.js"
 export type * from './shared/template/index.js'
 
+export type {
+    AskSecretAcceptedResult,
+    AskSecretClarifyMode,
+    AskSecretClarifyPayload,
+    AskSecretClarifyVersion,
+    AskSecretDialogResult,
+    AskSecretDialogResultAccepted,
+    AskSecretDialogResultForbidden,
+    AskSecretOptions,
+    AskSecretResult,
+    OAuthTokenSet,
+    SecretField,
+    SecretFieldKind,
+    SecretLink,
+    SecretOAuthRequest
+} from "./shared/env/ask-secret.js"

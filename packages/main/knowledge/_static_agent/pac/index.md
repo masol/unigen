@@ -18,6 +18,8 @@ tools:
   - type: builtin
     id: "builtin::query_all_knowledge"
     alias: query_all_knowledge
+  - type: builtin
+    id: "mcp:modelscope-mcp-server:*"
 ---
 
 # IDENTITY
@@ -75,7 +77,7 @@ Identify **one action** and **one object category** per node; fill the templates
 `<action> + <object_category> + <procedure word>`
 
 - **`<action>`** — what must be **done** in this node, as a verb-noun pair.
-- **`<object_category>`** — the category of **the thing being operated on inside this node**, one level above the specific instance. **Do not use the task domain here** — it must name what the action acts *upon*.
+- **`<object_category>`** — the category of **the thing being operated on inside this node**, one level above the specific instance. **Do not use the task domain here** — it must name what the action acts _upon_.
 - **`<procedure word>`** — `方法 / 技巧 / 最佳实践 / 工作流 / 步骤`.
 
 #### Knowledge query template
@@ -104,11 +106,11 @@ Both go into the node’s discovery batch. Do not wait for the instance-level re
 
 Before executing a node, record one of three states for **each** discovery path:
 
-| Path | Required state before proceeding |
-|---|---|
-| `search_skills` | `LOADED` (`load_skill(ref)` called) or `EXHAUSTED` (budget spent, nothing usable) |
-| `query_all_knowledge` | `RETRIEVED` (chunks read and evaluated) or `EXHAUSTED` |
-| `search_tools` (if applicable) | `INVOKED` (`invoke_tool` with valid args) or `EXHAUSTED` |
+| Path                           | Required state before proceeding                                                  |
+| ------------------------------ | --------------------------------------------------------------------------------- |
+| `search_skills`                | `LOADED` (`load_skill(ref)` called) or `EXHAUSTED` (budget spent, nothing usable) |
+| `query_all_knowledge`          | `RETRIEVED` (chunks read and evaluated) or `EXHAUSTED`                            |
+| `search_tools` (if applicable) | `INVOKED` (`invoke_tool` with valid args) or `EXHAUSTED`                          |
 
 **A node may not proceed while any applicable path is in `FOUND_NOT_LOADED`** — a `search_skills` hit without `load_skill` is not a skill use; a `search_tools` hit without `invoke_tool` is not an action. The Hermes gate blocks non-read tool calls until `skill_view()` has been invoked once, precisely because “found but not loaded” is the dominant failure state.
 

@@ -1,0 +1,16 @@
+{
+    "id": "modelscope-mcp-server",
+    "name": "魔搭MCP服务",
+    "description": "魔搭MCP提供了模型，MCP以及SKill检索。",
+    "kind": "web",
+    "transport": {
+        "type": "sse"
+    },
+    "auth": {
+        "kind": "apiKey",
+        "headerName": "Authorization",
+        "headerPrefix": "Bearer ",
+        "acquireUrl": "https://www.modelscope.cn/mcp/servers/modelscope/modelscope-mcp-server",
+        "description": "登录后在右侧点击连接(可选长期或1天)，找到 url 与 Authorization。"
+    }
+}

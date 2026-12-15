@@ -18,9 +18,17 @@
 //   - **不**发**额外** UI 通知：`packages` 的 task-progress 通道负责进度；
 //     MCP 的连接状态由连接池通过 `mcp-service` / `mcp-process` 广播。
 //
-// ── 自愈（诉求 3）（略）
+// ── 自愈（诉求 3）────────────────────────────────────────────
 //
-// ── local + http/sse 支持（略）
+//   已配置且启用的 server，如果 catalog 中声明了本地 install，
+//   会检查依赖是否仍然就绪；缺失则自动重新安装。
+//
+// ── local + http/sse 支持 ────────────────────────────────────
+//
+//   catalog 的 local server 可以声明 `transport.type = http|sse`：
+//     - 先安装依赖拿到 executablePath；
+//     - 再收集 url / auth；
+//     - 最后组装 `prerequisiteCommand`，由 PrerequisitePool 管理。
 //
 // ── 跳过安装（纯 web 形态）支持 ─────────────────────────────
 //
@@ -29,15 +37,11 @@
 //
 // ── OAuth auth 支持 ─────────────────────────────────────────
 //
-//   `auth.kind === "oauth"` 不再抛"尚未实现"。当前策略为**手工粘贴
-//   access token**：
-//     - `tokenStore` 命中 → 直接用；
-//     - 未命中 → `askSecrets` 弹窗（`acquireUrl` 引导用户去授权页）；
-//     - 结果写入 tokenStore；
-//     - 同时把 `issuer` 放进 `McpServerConfig.transport.issuerUrl`。
-//
-//   真正的"自动 OAuth 浏览器授权 + 回调"需要新模块，未在本次实现。
-//   `client.ts` 的 `issuerUrl` 防护仍然生效，防止"看起来配好了但连不上"。
+//   `auth.kind === "oauth"` 时，catalog 的 issuer / clientId / scopes /
+//   resource / authorizationParams / acquireUrl 会传给 `askSecrets`。
+//   UI 侧使用已接入的 OAuth 库完成授权，并在 accepted 结果中返回
+//   `oauth.accessToken`。ensure 只把 access token 注入 header，
+//   **不再**写 `transport.issuerUrl`，避免旧 client 防护误判。
 //
 // ── 动态 URL 支持 ───────────────────────────────────────────
 //
@@ -47,11 +51,13 @@
 //     - `<key>:token`
 //   下次 ensure 时命中则不再弹窗。
 //
-// ── 凭证收集：**只**走 `askSecrets`（多值）─────────────────
+// ── 凭证收集：统一走 `askSecrets`（多值，带 prj）───────────────
 //
-//   本文件**不**使用单值的 `askSecret`——所有凭证收集统一走多值
-//   `askSecrets`，保证 UI 侧有一处实现口径。即使只需要收集一个字段，
-//   也用多值 API 传一个 field 数组；这样调用形态稳定，未来加字段不影响。
+//   本文件**不**使用单值旧接口——所有凭证收集统一走多值
+//   `askSecrets(prj, options)`，保证 UI 侧有一处实现口径。
+//   `prj` 是凭证弹窗所必需的上下文，通过 `McpEnsureOptions.prj` 透传；
+//   若调用方未注入且最终需要弹窗，将在 `resolveRemoteTransport` 内
+//   明确抛错，而不是静默失败。
 //
 // ── forbidden 语义 ──────────────────────────────────────────
 //
@@ -59,12 +65,14 @@
 //   读取凭证的**任何**入口必须先调用 `checkForbidden(id)`，避免把
 //   `##forbidden##` 当成真实值（历史 bug：当成合法 url 送进连接层）。
 
+import type { IProjectContext } from "$libs/project/type.js";
 import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import {
     FORBIDDEN_SECRET,
     askSecrets,
-    type AskSecretField,
+    type SecretField,
+    type SecretOAuthRequest,
 } from "$libs/utils/ui/ask-secret.js";
 import type { McpServerConfig } from "$types/shared/mcp.js";
 import Logger from "electron-log/main.js";
@@ -74,7 +82,6 @@ import {
     type CatalogLocalInstall,
     type CatalogLocalServer,
     type CatalogWebAuth,
-    type CatalogWebOAuthAuth,
     type CatalogWebServer,
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
@@ -84,10 +91,29 @@ import type {
     McpToolDescriptor,
 } from "./type.js";
 
+import { acquireProject } from "$libs/project/acquire.js";
 import {
     isCatalogLocalHttp,
     type CatalogLocalHttpTransport,
 } from "./catalog/types.js";
+
+/**
+ * 项目上下文（prj）需要注入到 MCP ensure 流程，以支持凭证弹窗。
+ * 若 `McpEnsureOptions` 已声明 `prj`，本类型别名可移除。
+ */
+type McpEnsureOptionsWithProject = McpEnsureOptions & {
+    prj?: IProjectContext;
+};
+
+function pickProject(options: McpEnsureOptions): IProjectContext | undefined {
+    return (options as McpEnsureOptionsWithProject).prj;
+}
+
+function requireProjectContext(
+    prj: IProjectContext | undefined,
+): IProjectContext {
+    return prj || acquireProject();
+}
 
 // ── 存储 key ─────────────────────────────────────────────────
 
@@ -240,11 +266,13 @@ export async function ensureMcpServer(
 ): Promise<void> {
     const { configService } = await import("$libs/store/index.js");
     const existing = configService().getMcpServer(serverId);
+    const prj = pickProject(options);
 
     Logger.debug(
         `[MCP-Ensure] 入口快照 serverId="${serverId}" reason="${options.reason ?? "-"}": ` +
         `configService.getMcpServer=${existing ? "hit" : "miss"}, ` +
-        `enabled=${existing ? existing.enabled !== false : "n/a"}`,
+        `enabled=${existing ? existing.enabled !== false : "n/a"}, ` +
+        `prj=${prj ? "present" : "absent"}`,
     );
 
     // ── 场景 1 & 2：配置已存在 ─────────────────────────────
@@ -304,8 +332,8 @@ export async function ensureMcpServer(
     }
 
     const cfg = isCatalogWeb(entry)
-        ? await buildWebConfig(entry)
-        : await buildLocalConfig(entry);
+        ? await buildWebConfig(prj, entry)
+        : await buildLocalConfig(prj, entry);
 
     configService().setMcpServer(cfg);
     await appLife.mcpRoute.upsertServer(cfg);
@@ -396,6 +424,7 @@ async function resolveInstallFreshness(
 // ── web 配置 ────────────────────────────────────────────────
 
 async function buildWebConfig(
+    prj: IProjectContext | undefined,
     entry: CatalogWebServer,
 ): Promise<McpServerConfig> {
     const ok = await requirePermission(
@@ -409,7 +438,8 @@ async function buildWebConfig(
         );
     }
 
-    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+    const { url, headers } = await resolveRemoteTransport(
+        prj,
         entry.id,
         entry.name,
         entry.transport.type,
@@ -426,7 +456,6 @@ async function buildWebConfig(
             type: entry.transport.type,
             url,
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
-            ...(issuerUrl ? { issuerUrl } : {}),
         },
     };
 }
@@ -435,14 +464,14 @@ async function buildWebConfig(
  * 收集/复用远程 transport 的 url 与 headers。
  *
  * 输入：
+ *   - `prj`：凭证弹窗所需的项目上下文（仅在需要弹窗时才强制要求）；
  *   - `catalogUrl`：catalog 声明的 url（可选）；
  *   - `staticHeaders`：catalog 声明的静态头（可选）；
  *   - `auth`：鉴权声明（可选）。
  *
  * 输出：
  *   - `url`：**保证有值**——来自 catalog 或 askSecrets 收集；
- *   - `headers`：合并 auth 结果后的 headers；
- *   - `issuerUrl`：仅 oauth 时返回（供 client 层识别）。
+ *   - `headers`：合并 auth 结果后的 headers。
  *
  * 收集策略：
  *   1. url：catalog 有 → 直接用；否则读 tokenStore；
@@ -455,9 +484,10 @@ async function buildWebConfig(
  *        - catalog 里 url 与 auth 都缺失 → 无法弹窗（无字段），**抛错**。
  *        - catalog 有 url 但 auth 缺失 → 无凭证可收集，直接返回。
  *
- * 【关键】始终调用多值 `askSecrets`，即使只需要一个字段。
+ * 【关键】始终调用多值 `askSecrets(prj, options)`，即使只需要一个字段。
  */
 async function resolveRemoteTransport(
+    prj: IProjectContext | undefined,
     id: string,
     name: string,
     type: "http" | "sse",
@@ -467,7 +497,6 @@ async function resolveRemoteTransport(
 ): Promise<{
     url: string;
     headers: Record<string, string>;
-    issuerUrl?: string;
 }> {
     // 早期 forbidden 检查：用户上次选"永不再问"时，本次直接失败。
     checkForbidden(id);
@@ -496,7 +525,6 @@ async function resolveRemoteTransport(
         return {
             url,
             headers: mergeAuthHeaders(staticHeaders, auth, token),
-            ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
         };
     }
 
@@ -509,30 +537,54 @@ async function resolveRemoteTransport(
     }
 
     // ── 3) 组装待收集字段 ──
-    const fields: AskSecretField[] = [];
+    const fields: SecretField[] = [];
 
     if (missingUrl) {
         fields.push({
             key: "url",
             label: "服务地址 URL",
+            description: "MCP 服务端提供的连接地址。",
             placeholder: `${type}://example.com/mcp`,
-            sensitive: false,
+            kind: "url",
+            required: true,
         });
     }
 
     if (missingToken && auth) {
-        const label =
-            auth.kind === "oauth" ? "Access Token（粘贴）" : "API Key";
-        const placeholder =
-            auth.kind === "apiKey"
-                ? auth.placeholder ?? "sk-..."
-                : "粘贴从授权页取得的 access token";
-        fields.push({
-            key: "token",
-            label,
-            placeholder,
-            sensitive: true,
-        });
+        if (auth.kind === "apiKey") {
+            fields.push({
+                key: "token",
+                label: "API Key",
+                placeholder: auth.placeholder ?? "sk-...",
+                kind: "password",
+                required: true,
+                help: {
+                    label: "打开获取 API Key 页面",
+                    url: auth.acquireUrl,
+                    icon: "external-link",
+                },
+                copyable: true,
+                autocomplete: "off",
+            });
+        } else {
+            fields.push({
+                key: "token",
+                label: "Access Token（手动粘贴，可选）",
+                description:
+                    "优先使用对话框中的 OAuth 授权；若授权不可用，可在此粘贴 access token。",
+                placeholder: "粘贴 access token",
+                kind: "password",
+                required: false,
+                advanced: true,
+                help: {
+                    label: "打开授权页",
+                    url: auth.acquireUrl,
+                    icon: "external-link",
+                },
+                copyable: true,
+                autocomplete: "off",
+            });
+        }
     }
 
     // 防御性：理论上 missingUrl || missingToken 已保证 fields 非空。
@@ -541,21 +593,40 @@ async function resolveRemoteTransport(
         return {
             url,
             headers: mergeAuthHeaders(staticHeaders, auth, token),
-            ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
         };
     }
 
-    const description =
-        auth && auth.description
-            ? auth.description
-            : `请填写「${name}」的连接信息。`;
-    const acquireUrl = auth ? auth.acquireUrl : undefined;
+    const description = auth?.description?.trim()
+        ? auth.description
+        : `请填写「${name}」的连接信息。`;
 
-    const result = await askSecrets({
+    let oauth: SecretOAuthRequest | undefined;
+    if (missingToken && auth?.kind === "oauth") {
+        oauth = {
+            issuer: auth.issuer,
+            acquireUrl: auth.acquireUrl,
+            label: `使用 ${name} 授权`,
+            description: auth.description || undefined,
+            allowManualToken: true,
+            ...(auth.clientId ? { clientId: auth.clientId } : {}),
+            ...(auth.scopes && auth.scopes.length > 0
+                ? { scopes: auth.scopes }
+                : {}),
+            ...(auth.resource ? { resource: auth.resource } : {}),
+            ...(auth.authorizationParams
+                ? { authorizationParams: auth.authorizationParams }
+                : {}),
+        };
+    }
+
+    // 真正需要弹窗时才要求 prj —— 命中缓存 / catalog 直连不弹窗，因此不阻塞。
+    const result = await askSecrets(requireProjectContext(prj), {
+        id: `mcp:${id}`,
         title: `配置 MCP 服务：${name}`,
         description,
-        ...(acquireUrl ? { acquireUrl } : {}),
+        purpose: "连接信息仅保存在本机，用于建立 MCP 连接。",
         fields,
+        ...(oauth ? { oauth } : {}),
     });
 
     if (result.status === "rejected") {
@@ -584,11 +655,14 @@ async function resolveRemoteTransport(
         url = v;
         writeToken(storageKeyForUrl(id), v);
     }
+
     if (missingToken && auth) {
-        const v = (result.values.token ?? "").trim();
+        const oauthToken = result.oauth?.accessToken?.trim();
+        const manualToken = (result.values.token ?? "").trim();
+        const v = oauthToken || manualToken;
         if (!v) {
             throw new Error(
-                `[MCP-Ensure] 用户提交的凭证为空: ${id}`,
+                `[MCP-Ensure] 用户未完成 OAuth 授权，也未提供手动凭证: ${id}`,
             );
         }
         token = v;
@@ -598,17 +672,7 @@ async function resolveRemoteTransport(
     return {
         url,
         headers: mergeAuthHeaders(staticHeaders, auth, token),
-        ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
     };
-}
-
-/**
- * Type guard：判断 auth 是否为 OAuth。
- */
-function isOAuthAuth(
-    auth: CatalogWebAuth | undefined,
-): auth is CatalogWebOAuthAuth {
-    return !!auth && auth.kind === "oauth";
 }
 
 /**
@@ -644,6 +708,7 @@ function mergeAuthHeaders(
 // ── local 配置 ──────────────────────────────────────────────
 
 async function buildLocalConfig(
+    prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
     // ── 分词 1：install 缺失 = 纯 web ──
@@ -653,7 +718,7 @@ async function buildLocalConfig(
                 `[MCP-Ensure] "${entry.id}" 既无 install 也无 transport，无法构建配置。`,
             );
         }
-        return buildPureWebLocalConfig(entry, entry.transport);
+        return buildPureWebLocalConfig(prj, entry, entry.transport);
     }
 
     const installTarget = describeInstallTarget(entry.install);
@@ -661,6 +726,7 @@ async function buildLocalConfig(
     // ── 分词 2：install 存在 + http/sse transport ──
     if (isCatalogLocalHttp(entry)) {
         return buildLocalWithHttpTransport(
+            prj,
             entry,
             entry.transport,
             installTarget,
@@ -732,6 +798,7 @@ async function buildLocalConfig(
  *   - 复用 `resolveRemoteTransport` 收集 url / token。
  */
 async function buildPureWebLocalConfig(
+    prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
     transport: CatalogLocalHttpTransport,
 ): Promise<McpServerConfig> {
@@ -746,7 +813,8 @@ async function buildPureWebLocalConfig(
         );
     }
 
-    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+    const { url, headers } = await resolveRemoteTransport(
+        prj,
         entry.id,
         entry.name,
         transport.type,
@@ -763,7 +831,6 @@ async function buildPureWebLocalConfig(
             type: transport.type,
             url,
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
-            ...(issuerUrl ? { issuerUrl } : {}),
         },
     };
 }
@@ -779,6 +846,7 @@ async function buildPureWebLocalConfig(
  * 这样"安装失败"不会走到凭证收集（避免让用户白填）。
  */
 async function buildLocalWithHttpTransport(
+    prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
     transport: CatalogLocalHttpTransport,
     installTarget: string,
@@ -801,7 +869,8 @@ async function buildLocalWithHttpTransport(
     const executablePath = await resolveLocalCommand(entry);
 
     // 2. 收集 url / headers。
-    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+    const { url, headers } = await resolveRemoteTransport(
+        prj,
         entry.id,
         entry.name,
         transport.type,
@@ -831,7 +900,6 @@ async function buildLocalWithHttpTransport(
             prerequisiteCommand,
             ...(entry.env ? { env: entry.env } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
-            ...(issuerUrl ? { issuerUrl } : {}),
         },
     };
 }

@@ -38,6 +38,27 @@
 
 `type`：`"http"` 或 `"sse"`（优先 http）。`url` 可省略 → 首次 ensure 弹窗问。
 
+#### 额外 headers
+
+web transport 支持静态 `headers`，用于附加客户端标识、租户信息等：
+
+```jsonc
+{
+  "id": "exa",
+  "kind": "web",
+  "transport": {
+    "type": "http",
+    "url": "https://mcp.exa.ai/mcp",
+    "headers": {
+      "X-Client": "unigen",
+      "X-Tenant": "default",
+    },
+  },
+}
+```
+
+**合并顺序**：先 `transport.headers`，后 auth 注入；同名 header 时 **auth 覆盖静态值**。
+
 ### 2. 远程 web + 凭证
 
 ```jsonc
@@ -47,6 +68,9 @@
   "transport": {
     "type": "http",
     "url": "https://api.example.com/mcp",
+    "headers": {
+      "X-Client": "unigen",
+    },
   },
   "auth": {
     "kind": "apiKey",
@@ -75,22 +99,33 @@
 {
   "kind": "oauth",
   "issuer": "https://auth.example.com",
-  "description": "打开授权页 → 复制 access token → 粘贴。",
+  "clientId": "mcp-client",
+  "scopes": ["mcp.read", "mcp.write"],
+  "resource": "https://api.example.com",
+  "authorizationParams": { "prompt": "consent" },
+  "description": "点击授权按钮完成登录，或手动粘贴 access token。",
 }
 ```
 
-| 字段           | 必填 | 说明                                          |
-| -------------- | ---- | --------------------------------------------- |
-| `issuer`       | ✅   | OAuth issuer URL（RFC 8414 / OIDC Discovery） |
-| `acquireUrl`   | ⬜   | 缺省回退 `issuer`；UI 上的"去授权"按钮        |
-| `headerName`   | ⬜   | 缺省 `Authorization`                          |
-| `headerPrefix` | ⬜   | 缺省 `Bearer `                                |
-| `description`  | ✅   | 说明怎么拿 token                              |
+| 字段                  | 必填 | 说明                                          |
+| --------------------- | ---- | --------------------------------------------- |
+| `issuer`              | ✅   | OAuth issuer URL（RFC 8414 / OIDC Discovery） |
+| `acquireUrl`          | ⬜   | 缺省回退 `issuer`；UI 上的"去授权"按钮        |
+| `headerName`          | ⬜   | 缺省 `Authorization`                          |
+| `headerPrefix`        | ⬜   | 缺省 `Bearer `                                |
+| `description`         | ✅   | 说明怎么拿 token                              |
+| `clientId`            | ⬜   | OAuth client id；缺省由 UI / OAuth 库决定     |
+| `scopes`              | ⬜   | OAuth scopes                                  |
+| `resource`            | ⬜   | RFC 8707 resource / audience                  |
+| `authorizationParams` | ⬜   | 额外 authorization query 参数                 |
 
-> **当前状态**：自动化 OAuth 授权流（浏览器授权 + 回调）**尚未实现**。
-> `ensure` 时会弹窗请用户**手工粘贴 access token**，之后 tokenStore 命中不再弹。
-> `transport.issuerUrl` 会被注入（client 层会因此拒绝实际连接——在 OAuth 流实现前，
-> 该目录条目属于"能配但连不上"状态；请暂时通过 apiKey 形态提供等价能力）。
+> **当前行为**：
+> catalog 只声明 OAuth 元信息；`ensure` 会把 `issuer / clientId / scopes /
+resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
+> UI 侧使用已接入的 OAuth 库完成浏览器授权 + 回调 + token 交换，
+> 并在结果中返回 `oauth.accessToken`。
+> `ensure` 只把 access token 注入 header，不再写 `transport.issuerUrl`。
+> 同时保留“手动粘贴 access token”作为高级兜底。
 
 ### 3. 本地二进制 + stdio（旧行为）
 
@@ -132,6 +167,9 @@
   "transport": {
     "type": "http",
     "url": "http://127.0.0.1:7788/mcp",
+    "headers": {
+      "X-Local-Client": "unigen",
+    },
   },
 }
 ```
@@ -179,7 +217,36 @@ SaaS 常给每个用户分配专属 endpoint。此时**不要**写 `url`：
 
 **失败组合**：`url` 与 `auth` **都**缺失 → ensure 直接报错（无处可收集）。
 
-## 四、常见问题
+## 四、凭证收集对话框（askSecrets）
+
+MCP 的凭证 / 连接信息收集统一走 `askSecrets`。客户端收到的是一个通用请求：
+
+```ts
+interface AskSecretsOptions {
+  title: string;
+  description: string;
+  purpose?: string;
+  links?: SecretLink[];
+  fields?: SecretField[];
+  oauth?: SecretOAuthRequest;
+}
+```
+
+设计约定：
+
+- **URL + API Key**：一个对话框内显示 1~2 个输入框；
+- **OAuth**：同一个对话框内显示“授权登录”按钮；
+- **手动 token**：OAuth 场景下作为高级折叠项，不强迫普通用户使用；
+- **打开浏览器图标**：字段级 `help` 或全局 `links` 渲染为外链图标；
+- **三态返回**：
+  - `accepted`：`values` + 可选的 `oauth.accessToken`
+  - `rejected`：本次取消
+  - `forbidden`：写入 `##forbidden##`，后续不再弹窗
+
+OAuth 成功时，ensure 优先使用 `result.oauth.accessToken`；
+手动粘贴时使用 `result.values.token`。
+
+## 五、常见问题
 
 **Q: `argvTemplate` 里的参数含空格怎么办？**
 
@@ -209,6 +276,7 @@ SaaS 常给每个用户分配专属 endpoint。此时**不要**写 `url`：
 
 **Q: OAuth 目录条目怎么用于生产？**
 
-当前自动化 OAuth 流**未实现**。`ensure` 能配好（含手工粘贴的 access token），
-但 `client.ts` 检测到 `transport.issuerUrl` 时会主动拒绝连接，防止"看起来配好但连不上"。
-在 OAuth 流实现前，**建议提供等价的 apiKey 形态**。
+catalog 中声明 `auth.kind = "oauth"` 与 `issuer` 即可；可选提供
+`clientId / scopes / resource / authorizationParams`。
+ensure 会把这些信息交给 `askSecrets`，由 UI 侧已接入的 OAuth 库完成授权。
+授权成功后 access token 会注入配置 header，连接流程与 API Key 形态一致。

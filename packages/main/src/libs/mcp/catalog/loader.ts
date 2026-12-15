@@ -1,6 +1,7 @@
 // packages/main/src/libs/mcp/catalog/loader.ts
 //
-// （头部注释同上一版；本次新增：install / url 可选，oauth issuer，交叉校验）
+// （头部注释同上一版；本次新增：install / url 可选，oauth issuer，
+//  OAuth clientId / scopes / resource / authorizationParams，交叉校验）
 //
 // ── 本次改动 ────────────────────────────────────────────────
 //
@@ -19,7 +20,10 @@
 //        ```
 //       `acquireUrl` 若显式给出则保留（部分服务商的授权页 ≠ issuer）。
 //
-//   4. 保持对旧 catalog JSON 的**完全向后兼容**——所有新字段都是"存在才生效"。
+//   4. OAuth 支持可选 `clientId` / `scopes` / `resource` /
+//      `authorizationParams`，由 ensure 透传给 askSecrets。
+//
+//   5. 保持对旧 catalog JSON 的**完全向后兼容**——所有新字段都是"存在才生效"。
 
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
@@ -76,11 +80,12 @@ const ApiKeyAuthSchema = z.object({
 });
 
 /**
- * ✨ OAuth auth schema（只接受 issuer）。
+ * ✨ OAuth auth schema。
  *
  * 兼容性：
  *   - `acquireUrl` 允许省略（缺省 = issuer）；
- *   - `headerName` / `headerPrefix` 允许省略（默认 Bearer）。
+ *   - `headerName` / `headerPrefix` 允许省略（默认 Bearer）；
+ *   - `clientId` / `scopes` / `resource` / `authorizationParams` 可选。
  */
 const OAuthAuthSchema = z
     .object({
@@ -90,6 +95,10 @@ const OAuthAuthSchema = z
         description: z.string().optional().default(""),
         headerName: z.string().trim().min(1).optional(),
         headerPrefix: z.string().optional(),
+        clientId: z.string().trim().min(1).optional(),
+        scopes: z.array(z.string().trim().min(1)).optional(),
+        resource: z.string().trim().min(1).optional(),
+        authorizationParams: z.record(z.string(), z.string()).optional(),
     })
     .transform((value) => ({
         ...value,
@@ -179,6 +188,7 @@ const LocalInstallSchema = z.union([
  * ✨ transport schema（web / local 共用）。
  *
  * `url` 可选——缺失时由 `ensure.ts` 走 `askSecrets` 收集。
+ * `headers` 为额外静态请求头，会与 auth 注入结果合并。
  */
 const WebTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
@@ -243,7 +253,7 @@ const LocalServerSchema = z
                         "必须声明 transport.type = http|sse（否则无连接入口）",
                 });
             }
-            // 提示（非错误）：argoTemplate 在无 install 场景下不生效。
+            // 提示（非错误）：argvTemplate 在无 install 场景下不生效。
             if (value.argvTemplate && value.argvTemplate.length > 0) {
                 Logger.warn(
                     `[MCP][catalog] ${value.id}: install 缺失，argvTemplate 将被忽略。`,
