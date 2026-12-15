@@ -87,7 +87,7 @@
           `外部链接的内容不受 UniGen 控制，请确认链接来源可信后再继续。`,
         markdown: false,
         variant: "warning",
-        size: "xl6",
+        size: "xl2",
         confirmLabel: "在浏览器中打开",
         cancelLabel: "取消",
       });
