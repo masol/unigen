@@ -120,7 +120,12 @@
 <script lang="ts">
   import { Input } from "$lib/components/ui/input";
   import { Label } from "$lib/components/ui/label";
-  import { IconAlertTriangle, IconKey } from "@tabler/icons-svelte";
+  import {
+    IconAlertTriangle,
+    IconEye,
+    IconEyeOff,
+    IconKey,
+  } from "@tabler/icons-svelte";
 
   let {
     authMode = $bindable<AuthMode>("none"),
@@ -131,6 +136,21 @@
   } = $props();
 
   const isOAuth = $derived(authMode === "oauth");
+
+  // 仅密码类鉴权需要显隐控制；OAuth 的 issuer URL 不敏感，无需按钮。
+  const isSecretMode = $derived(
+    authMode === "bearer" || authMode === "x-api-key",
+  );
+
+  // 明文可见性：默认隐藏，由用户显式开启。
+  let showSecret = $state(false);
+
+  // 鉴权方式切换时复位可见性，避免新模式沿用上一模式的明文状态。
+  // 通过读取 authMode 建立依赖，覆盖父组件 bind 写入与按钮点击两条路径。
+  $effect(() => {
+    void authMode;
+    showSecret = false;
+  });
 
   const hint = $derived(
     authMode === "bearer"
@@ -186,14 +206,31 @@
         </p>
       {/if}
 
-      <Input
-        type={isOAuth ? "url" : "password"}
-        bind:value={authValue}
-        {placeholder}
-        class="rounded-lg font-mono"
-        autocomplete="off"
-        aria-label={authHeaderName(authMode) ?? "OAuth issuer URL"}
-      />
+      <div class="relative min-w-0">
+        <Input
+          type={isOAuth ? "url" : showSecret ? "text" : "password"}
+          bind:value={authValue}
+          {placeholder}
+          class={["rounded-lg font-mono", isSecretMode && "pr-9"]}
+          autocomplete="off"
+          aria-label={authHeaderName(authMode) ?? "OAuth issuer URL"}
+        />
+
+        {#if isSecretMode}
+          <button
+            type="button"
+            aria-label={showSecret ? "隐藏鉴权值" : "显示鉴权值"}
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-all duration-200 hover:text-foreground"
+            onclick={() => (showSecret = !showSecret)}
+          >
+            {#if showSecret}
+              <IconEyeOff class="size-4" />
+            {:else}
+              <IconEye class="size-4" />
+            {/if}
+          </button>
+        {/if}
+      </div>
 
       {#if isOAuth}
         <p
