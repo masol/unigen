@@ -111,6 +111,7 @@ class ConfirmStore {
     this.markdown = opts.markdown ?? false;
     this.size = opts.size ?? "md";
     this.icon = opts.icon ?? "";
+    this.linefeed = opts.linefeed ?? false;
     this.variant = opts.variant ?? "question";
     this.confirmLabel = opts.confirmLabel ?? "确认";
     this.cancelLabel = opts.cancelLabel ?? "取消";
