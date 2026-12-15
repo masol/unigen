@@ -83,10 +83,11 @@
         title: "即将离开 UniGen",
         message:
           `你即将在系统浏览器中打开一个外部网站：\n\n` +
-          `**${host}**\n\n` +
+          `${host}\n\n` +
           `外部链接的内容不受 UniGen 控制，请确认链接来源可信后再继续。`,
-        markdown: true,
+        markdown: false,
         variant: "warning",
+        size: "xl6",
         confirmLabel: "在浏览器中打开",
         cancelLabel: "取消",
       });
