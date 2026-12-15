@@ -43,8 +43,13 @@
     /**
      * 长时任务角标 key —— 对应 LongTaskStore 注册的 key。
      * 存在时该条目右上角渲染角标；未注册 / 计数为 0 时不渲染。
+     *
+     * 允许传数组，语义为「对多个来源求和」。用于「一个入口页管理多个
+     * 主进程子系统任务」的场景（例如 code-runtime 页面同时承载
+     * `code-runtime:*` 与 `packages:*` 两类任务，分别由 CodeRuntimeManager
+     * 与 PackageManager 广播）。
      */
-    longTaskKey?: string;
+    longTaskKey?: string | string[];
   };
 
   type SettingsGroup = {
@@ -260,8 +265,12 @@
           description: "管理AI的可用软件",
           icon: IconApps,
           path: "code-runtime",
-          // 由 App.svelte 注册的 "code-runtime:" 前缀汇总
-          longTaskKey: "code-runtime",
+          // 页面同时承载「软件」与「包」两个 tab：前者来自
+          // CodeRuntimeManager 的 `code-runtime:*` 任务，后者来自
+          // PackageManager 的 `packages:*` 任务。二者在 LongTaskStore
+          // 是独立注册的 key，因此这里必须两个都汇总，否则包安装时
+          // 活动栏有角标、设置侧栏没角标的错位就会出现。
+          longTaskKey: ["code-runtime", "packages"],
           keywords: [
             "code",
             "runtime",
@@ -276,6 +285,12 @@
             "excel",
             "csv",
             "脚本沙箱",
+            "包",
+            "package",
+            "uv",
+            "pip",
+            "npm",
+            "pnpm",
           ],
         },
         {
@@ -348,6 +363,19 @@
   function formatBadge(n: number): string | null {
     if (!Number.isFinite(n) || n <= 0) return null;
     return n > 99 ? "99+" : String(n);
+  }
+
+  /**
+   * 读取某个条目需要展示的长时任务角标份数。
+   *
+   * `longTaskKey` 允许数组，语义为「多个来源求和」（见类型声明）。
+   * 求和结果通过 `formatBadge` 处理越界、NaN、0 与 99+ 上限。
+   */
+  function taskCountFor(key: string | string[]): number {
+    const keys = Array.isArray(key) ? key : [key];
+    let total = 0;
+    for (const k of keys) total += longTaskStore.countFor(k);
+    return total;
   }
 
   /* ------------------------------------------------------------------ */
@@ -484,7 +512,7 @@
               {@const isActive = activePath === item.path}
               {@const Icon = item.icon}
               {@const longTaskBadge = item.longTaskKey
-                ? formatBadge(longTaskStore.countFor(item.longTaskKey))
+                ? formatBadge(taskCountFor(item.longTaskKey))
                 : null}
 
               <button

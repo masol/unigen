@@ -194,7 +194,7 @@ export class GlobalToolDB implements ToolDBService {
 
             this.#opened = true;
             Logger.debug(
-                `[ToolDB] 全局工具库已就绪，共 ${this.#registry.size} 个常驻工具。`,
+                `[ToolDB] 全局工具库已就绪，共 ${this.#registry.size} 个内建工具。`,
             );
             this.#readyResolve();
 

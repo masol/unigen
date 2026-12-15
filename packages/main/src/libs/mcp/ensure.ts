@@ -186,6 +186,22 @@ export async function ensureMcpServer(
     const { configService } = await import("$libs/store/index.js");
     const existing = configService().getMcpServer(serverId);
 
+    // ── 诊断：把"ensure 入口看到的状态"一次性打全 ──
+    //
+    // 排查"catalog 里明明有但 ensure 报未知 server"时，需要区分：
+    //   1. configService 里已有该 server（无论启用与否）；
+    //   2. catalog（LanceDB 或 data 目录）里能否查到该 server；
+    //   3. 连接池 #configs 里是否已 init 过该 server（防止 config 与池错位）。
+    //
+    // 这三者**任一**不一致，都可能在后续 discoverTools 时报
+    // `McpServerNotConfiguredError`，而错误信息却只提 catalog。
+    // 因此进入关键分支前，先打一份现场快照。
+    Logger.debug(
+        `[MCP-Ensure] 入口快照 serverId="${serverId}" reason="${options.reason ?? "-"}": ` +
+        `configService.getMcpServer=${existing ? "hit" : "miss"}, ` +
+        `enabled=${existing ? existing.enabled !== false : "n/a"}`,
+    );
+
     // ── 场景 1 & 2：配置已存在 ─────────────────────────────
     if (existing) {
         if (existing.enabled !== false) {
@@ -231,13 +247,28 @@ export async function ensureMcpServer(
 
     // ── 场景 3：配置不存在 → 走 catalog ────────────────────
     const entry = await getCatalogEntry(serverId);
+
     if (!entry) {
+        // ── 诊断日志：把 catalog 查询的所有相关信息一次性打出 ──
+        //
+        // 排查用户"JSON 明明存在但 ensure 报未知 server"的场景：
+        // 需要区分是"LanceDB 没同步"还是"data 目录没扫到"还是"id 拼写"。
+        // 这些信息都在 catalog/store.ts 里已经通过 debug/warn 打过；
+        // 这里再补一条 ensure 侧看到的结果，方便对齐时间线。
+        Logger.warn(
+            `[MCP-Ensure] "${serverId}" 在 configService 与 catalog 中均不存在。` +
+            `可能原因：` +
+            `① catalog JSON 校验失败或未同步到 LanceDB（检查 store.ts / loader.ts 的 catalog 日志）；` +
+            `② 当前平台（${process.platform}）不在该条目的 platforms 白名单内；` +
+            `③ config 与 catalog 均无此 id（检查拼写 / 大小写）。`,
+        );
         throw new Error(
             `[MCP-Ensure] 未知的 MCP server: "${serverId}"。` +
             `可能原因：` +
             `① 该 id 未在 catalog 中登记（检查 JSON 文件 id 拼写）；` +
             `② 当前平台（${process.platform}）不在该条目的 platforms 白名单内；` +
-            `③ catalog JSON 存在校验错误（启动日志有 warn 可查）。` +
+            `③ catalog JSON 存在校验错误（启动日志有 warn 可查）；` +
+            `④ catalog 尚未同步到 LanceDB（检查 catalog 同步日志）。` +
             `也可以先在配置里手动添加该 server。`,
         );
     }

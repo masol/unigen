@@ -28,25 +28,28 @@
   let stats = $state<McpProcessPoolStats>(emptyStats());
   let open = $state(false);
 
+  /**
+   * 状态栏只报告"当前运行中的进程"。
+   * 已退出的进程属于历史/日志视图（另一处职责），
+   * 不进入状态栏——这里不是进程池管理面板。
+   */
   const runningCommands = $derived(
     stats.commands.filter((command) => command.running),
   );
 
-  const hasActive = $derived(stats.runningProcesses > 0);
+  const hasActive = $derived(runningCommands.length > 0);
+
+  /** 只有存在"被引用"的进程时才脉冲，否则空转动画会误导为"繁忙"。 */
   const hasReferenced = $derived(stats.referencedProcesses > 0);
 
   const countText = $derived(
-    stats.runningProcesses > 99 ? "99+" : String(stats.runningProcesses),
+    runningCommands.length > 99 ? "99+" : String(runningCommands.length),
   );
 
   const sortedCommands = $derived.by(() =>
-    [...stats.commands].sort((a, b) => {
-      const runningDelta = Number(b.running) - Number(a.running);
-      if (runningDelta !== 0) return runningDelta;
-
+    [...runningCommands].sort((a, b) => {
       const refDelta = b.refCount - a.refCount;
       if (refDelta !== 0) return refDelta;
-
       return a.command.localeCompare(b.command);
     }),
   );
@@ -69,7 +72,7 @@
 
   const ariaLabel = $derived(
     hasActive
-      ? `本地 MCP 进程运行中，${stats.runningProcesses} 个`
+      ? `本地 MCP 进程运行中，${runningCommands.length} 个`
       : "本地 MCP 进程未运行",
   );
 
@@ -78,11 +81,8 @@
     return firstLine.replace(/\s+/g, " ").trim() || command;
   }
 
-  function commandStatus(command: CommandInfo): string {
-    if (command.running) {
-      return command.refCount > 0 ? "运行中" : "空闲运行";
-    }
-    return "已退出";
+  function referenceState(command: CommandInfo): string {
+    return command.refCount > 0 ? "被引用" : "空闲";
   }
 
   onMount(() => {
@@ -159,15 +159,15 @@
         <span class="text-xs font-medium text-foreground">本地 MCP 进程</span>
         <span class="text-[11px] text-muted-foreground">
           {hasActive
-            ? `${stats.runningProcesses} 运行 / ${stats.referencedProcesses} 引用`
+            ? `${runningCommands.length} 运行 / ${stats.referencedProcesses} 引用`
             : "无运行进程"}
         </span>
       </div>
     </div>
 
-    {#if stats.totalCommands === 0}
+    {#if !hasActive}
       <div class="px-3 py-4 text-xs text-muted-foreground">
-        尚未启动本地 MCP 进程。
+        当前没有运行中的本地 MCP 进程。
       </div>
     {:else}
       <div class="max-h-64 overflow-y-auto p-2">
@@ -176,9 +176,7 @@
             <div class="flex items-start gap-2">
               <span
                 aria-hidden="true"
-                class="mt-1.5 size-1.5 shrink-0 rounded-full {command.running
-                  ? 'bg-sky-500'
-                  : 'bg-muted-foreground/30'}"
+                class="mt-1.5 size-1.5 shrink-0 rounded-full bg-sky-500"
               ></span>
 
               <div class="min-w-0 flex-1">
@@ -202,7 +200,7 @@
                 <div
                   class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
                 >
-                  <span>{commandStatus(command)}</span>
+                  <span>{referenceState(command)}</span>
                   <span aria-hidden="true">·</span>
                   <span>{command.refCount} 个引用</span>
                 </div>
@@ -210,12 +208,6 @@
             </div>
           </div>
         {/each}
-      </div>
-
-      <div
-        class="border-t border-border/50 px-3 py-1.5 text-[11px] text-muted-foreground"
-      >
-        共 {stats.totalCommands} 条命令，{stats.runningProcesses} 个运行中
       </div>
     {/if}
   </PopoverContent>

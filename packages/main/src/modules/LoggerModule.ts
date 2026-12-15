@@ -1,6 +1,6 @@
+import log from 'electron-log/main';
 import type { AppModule } from '../AppModule.js';
 import { ModuleContext } from '../types/ModuleContext.js';
-import log from 'electron-log/main';
 
 class LoggerModule implements AppModule {
   enable({ app }: ModuleContext): void {
@@ -8,7 +8,7 @@ class LoggerModule implements AppModule {
     log.info(`Logger initialized in the path: "${log.transports.file.getFile().path}"`);
 
     app.on('ready', () => {
-      log.info('Electron app is ready');
+      log.info('app ready');
     });
   }
 }

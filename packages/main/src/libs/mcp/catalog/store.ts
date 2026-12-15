@@ -12,6 +12,22 @@
 //
 // searchdb 尚未 open 的极端路径（启动早期）回退到直接扫描 data 目录，
 // 这时不缓存结果，保证与“权威数据”语义一致。
+//
+// ── 日志策略 ─────────────────────────────────────────────────
+//
+// 本文件的查询路径（`getCatalogEntry` / `listCatalogEntries`）在
+// 生产环境里会被高频调用（每次工具检索、每次 UI 打开 catalog 页），
+// 因此**刻意保持低噪音**：
+//   - warm / hit 分支：不打印（正常路径，日志没价值）；
+//   - fallback 分支：DEBUG 一条（说明"当前走的是 data 目录而非 LanceDB"，
+//     是排查"启动时序 / 同步失败"的关键信号，且该路径本来就有一次
+//     data 目录扫描的 IO，日志成本可忽略）；
+//   - miss 分支：只在 `syncMcpCatalogEntries` 里 warn（那才是真正的
+//     "写了但查不到"，值得告警）；
+//   - 校验失败 / 平台过滤：**在 loader.ts 打**（见 loader.ts 的日志），
+//     store.ts 不重复打。
+//
+// 具体的加载诊断（每条 entry 是否被扫到 / 校验 / 过滤）在 `loader.ts`。
 
 import {
     getGlobalSearchDB,
@@ -64,6 +80,13 @@ function toInput(entry: CatalogEntry): McpCatalogInput {
  * searchdb 就绪时直接查 LanceDB（权威数据）；
  * 未就绪时回退到直接扫描 data 目录，保证 `ensure` 在极端启动顺序下
  * 仍可工作。
+ *
+ * **日志**：
+ *   - fallback 路径（searchdb 未 open）：debug 一条，说明"正在走 data 目录"；
+ *   - warm 路径（LanceDB 命中）：不打印；
+ *   - warm 路径 miss：不打印——这是"用户没配过这个 id"的**正常路径**，
+ *     打 warn 会刷屏。若确实需要诊断"catalog JSON 存在但 ensure 报
+ *     unknown"，请检查 `loader.ts` 的加载汇总日志（那里有最终 ids 列表）。
  */
 export async function getCatalogEntry(
     id: string,
@@ -73,6 +96,9 @@ export async function getCatalogEntry(
 
     const db = getGlobalSearchDB();
     if (!db.opened) {
+        Logger.debug(
+            `[MCP][catalog] searchdb 未就绪，回退扫描 data 目录: id="${trimmed}"`,
+        );
         const all = await loadCatalogEntriesFromDataCenter();
         return all.find((entry) => entry.id === trimmed);
     }
@@ -87,10 +113,16 @@ export async function getCatalogEntry(
  *
  * 语义与 `mcpRoute.listCatalog()` 一致；searchdb 未就绪时回退到
  * 直接扫描 data 目录。
+ *
+ * **日志**：与 `getCatalogEntry` 相同——只打 fallback 路径；warm 路径
+ * 完全不打印（`listCatalog` 可能被 UI 打开 catalog 页时高频调用）。
  */
 export async function listCatalogEntries(): Promise<CatalogEntry[]> {
     const db = getGlobalSearchDB();
     if (!db.opened) {
+        Logger.debug(
+            `[MCP][catalog] searchdb 未就绪，回退扫描 data 目录（list）。`,
+        );
         return loadCatalogEntriesFromDataCenter();
     }
 
@@ -130,6 +162,10 @@ export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResu
  *
  * 调用方负责数据来源；本函数只做 diff + 写入。
  * searchdb 未打开时记录 warn 并跳过（不抛错，启动顺序更宽容）。
+ *
+ * **日志**：只在有变化时打一条 summary debug；无变化时打一条
+ * `Logger.debug` 表示"同步已跳过"（方便排查"启动时到底同步没"），
+ * 但**不打印每一条 id**（避免大规模 catalog 时刷屏）。
  */
 export async function syncMcpCatalogEntries(
     entries: readonly CatalogEntry[],

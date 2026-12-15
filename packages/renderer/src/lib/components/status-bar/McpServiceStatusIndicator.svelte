@@ -36,57 +36,50 @@
   let stats = $state<McpServiceStats>(emptyStats());
   let open = $state(false);
 
-  const connectedServers = $derived(
+  /**
+   * 状态栏只报告"当前活跃连接"。
+   * 可用的 / 已启用但未连接的服务属于设置页（管理视图），
+   * 不进入状态栏——这里不是 MCP 管理面板。
+   */
+  const activeServers = $derived(
     stats.servers.filter((server) => server.connected),
   );
 
-  const hasActive = $derived(stats.connectedServers > 0);
+  const hasActive = $derived(activeServers.length > 0);
 
   const countText = $derived(
-    stats.connectedServers > 99 ? "99+" : String(stats.connectedServers),
+    activeServers.length > 99 ? "99+" : String(activeServers.length),
   );
 
   const sortedServers = $derived.by(() =>
-    [...stats.servers].sort((a, b) => {
-      const activeDelta = Number(b.connected) - Number(a.connected);
-      if (activeDelta !== 0) return activeDelta;
-
-      const enabledDelta = Number(b.enabled) - Number(a.enabled);
-      if (enabledDelta !== 0) return enabledDelta;
-
-      return (a.name ?? a.serverId).localeCompare(b.name ?? b.serverId);
+    [...activeServers].sort((a, b) => {
+      const nameA = a.name ?? a.serverId;
+      const nameB = b.name ?? b.serverId;
+      return nameA.localeCompare(nameB);
     }),
   );
 
   const triggerTitle = $derived.by(() => {
     if (!hasActive) {
-      return stats.enabledServers > 0
-        ? "MCP 服务已启用，当前无连接"
-        : "MCP 服务未配置或未启用";
+      return "当前没有活跃的 MCP 服务连接";
     }
 
-    const names = connectedServers
+    const names = activeServers
       .slice(0, 3)
       .map((server) => server.name ?? server.serverId)
       .join("、");
 
     const more =
-      connectedServers.length > 3 ? ` 等 ${connectedServers.length} 个` : "";
+      activeServers.length > 3 ? ` 等 ${activeServers.length} 个` : "";
 
     return `MCP 服务工作中：${names}${more}`;
   });
 
   const ariaLabel = $derived(
     hasActive
-      ? `MCP 服务工作中，${stats.connectedServers} 个连接`
-      : "MCP 服务无连接",
+      ? `MCP 服务工作中，${activeServers.length} 个活跃连接`
+      : "没有活跃的 MCP 服务连接",
   );
-
-  function serverStatus(server: ServiceInfo): string {
-    if (server.connected) return "已连接";
-    if (!server.enabled) return "已禁用";
-    return "未连接";
-  }
 
   onMount(() => {
     let disposed = false;
@@ -159,14 +152,14 @@
       <div class="flex items-center justify-between gap-2">
         <span class="text-xs font-medium text-foreground">MCP 服务</span>
         <span class="text-[11px] text-muted-foreground">
-          {hasActive ? `${stats.connectedServers} 个连接` : "无活跃连接"}
+          {hasActive ? `${activeServers.length} 个活跃连接` : "无活跃连接"}
         </span>
       </div>
     </div>
 
-    {#if stats.totalServers === 0}
+    {#if !hasActive}
       <div class="px-3 py-4 text-xs text-muted-foreground">
-        尚未配置 MCP 服务。
+        当前没有活跃的 MCP 服务连接。
       </div>
     {:else}
       <div class="max-h-64 overflow-y-auto p-2">
@@ -175,11 +168,7 @@
             <div class="flex items-start gap-2">
               <span
                 aria-hidden="true"
-                class="mt-1.5 size-1.5 shrink-0 rounded-full {server.connected
-                  ? 'bg-emerald-500'
-                  : server.enabled
-                    ? 'bg-muted-foreground/30'
-                    : 'bg-muted-foreground/20'}"
+                class="mt-1.5 size-1.5 shrink-0 rounded-full bg-emerald-500"
               ></span>
 
               <div class="min-w-0 flex-1">
@@ -205,27 +194,10 @@
                     </span>
                   {/if}
                 </div>
-
-                <div
-                  class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
-                >
-                  <span>{serverStatus(server)}</span>
-
-                  {#if server.connected}
-                    <span aria-hidden="true">·</span>
-                    <span>连接活跃</span>
-                  {/if}
-                </div>
               </div>
             </div>
           </div>
         {/each}
-      </div>
-
-      <div
-        class="border-t border-border/50 px-3 py-1.5 text-[11px] text-muted-foreground"
-      >
-        共 {stats.totalServers} 个服务，{stats.enabledServers} 个启用
       </div>
     {/if}
   </PopoverContent>
