@@ -4,6 +4,7 @@
   import { Skeleton } from "$lib/components/ui/skeleton";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
+  import type { TaskSnapshot } from "@app/main/types";
   import {
     IconAlertTriangle,
     IconApps,
@@ -19,11 +20,123 @@
   import CodeRuntimeToolbar from "./CodeRuntimeToolbar.svelte";
   import PackageCard from "./PackageCard.svelte";
   import RuntimeCard from "./RuntimeCard.svelte";
-  import type { CodeRuntimeEntry, PackageRow } from "./types";
+  import type {
+    CodeRuntimeEntry,
+    CodeRuntimeInfo,
+    CodeRuntimeState,
+    PackageRow,
+  } from "./types";
 
   const refreshing = $derived(
     codeRuntimeStore.loadingSoftware || codeRuntimeStore.loadingPackages,
   );
+
+  /**
+   * 从任务 id 提取业务 id（去掉 `<prefix>:` 前缀）。
+   *
+   * 例：`code-runtime:python` → `python`；`packages:ripgrep` → `ripgrep`。
+   */
+  function taskIdSuffix(task: TaskSnapshot, prefix: string): string {
+    return task.id.slice(prefix.length);
+  }
+
+  /**
+   * 尚未在 `codeRuntimeStore.software` 中出现的 `code-runtime:*` 任务。
+   *
+   * 背景：`setEnabled(id, true)` 只会向主进程提交「准备中」，真正的 ready
+   * 状态需要等 `listRuntimes` 刷新；而对**通过其他途径**（MCP / 外部工具
+   * 调用）触发的安装，`setEnabled` 根本没有被调用过，`software` 列表里
+   * 可能压根还没有这一项。这些任务的进度 snapshot 已经到达 renderer，
+   * 但 UI 上没有任何卡片消费它 —— 用户视角就是「任务进度被静默丢弃」。
+   *
+   * 这里派生出的就是这些「孤儿任务」。UI 会用占位卡片把它们展示出来，
+   * 等 `listRuntimes` 下一次刷新带回真实元数据后自然收敛。
+   */
+  const orphanSoftwareTasks = $derived.by(() => {
+    const result: TaskSnapshot[] = [];
+    for (const task of taskProgressStore.all) {
+      if (!task.id.startsWith("code-runtime:")) continue;
+      if (task.status !== "running" && task.status !== "pending") continue;
+      const id = taskIdSuffix(task, "code-runtime:");
+      if (!codeRuntimeStore.software.some((entry) => entry.info.id === id)) {
+        result.push(task);
+      }
+    }
+    return result;
+  });
+
+  /**
+   * 包任务同理：`listPackages(installedOnly: true)` 里尚未包含该包时
+   * （刚导入 spec、安装尚在进行、或主进程尚未把 installing 状态写回缓存），
+   * 进度同样无处展示。这里的占位卡片会以「安装中 + 进度条」呈现。
+   */
+  const orphanPackageTasks = $derived.by(() => {
+    const result: TaskSnapshot[] = [];
+    for (const task of taskProgressStore.all) {
+      if (!task.id.startsWith("packages:")) continue;
+      if (task.status !== "running" && task.status !== "pending") continue;
+      const id = taskIdSuffix(task, "packages:");
+      if (!codeRuntimeStore.packages.some((pkg) => pkg.spec.id === id)) {
+        result.push(task);
+      }
+    }
+    return result;
+  });
+
+  /**
+   * 孤儿 software 任务的占位 info / state。
+   *
+   * - `kind: 'utility'`：不触发 `kind === 'sandbox'` 的「隔离模式」标签；
+   * - `testSnippet: ''`：既然元数据还不知道，就不展示「测试一下」入口；
+   * - `available: true`：占位并非「即将支持」，而是「正在准备」；
+   * - `status: 'preparing'`：让 `RuntimeCard` 走「准备中」分支并展示进度条。
+   *
+   * 占位名使用 id 兜底（例如 `python`）。等 `listRuntimes` 回来后会展示
+   * 真实的 name / tagline / badge / version。
+   */
+  function placeholderSoftware(task: TaskSnapshot): {
+    info: CodeRuntimeInfo;
+    state: CodeRuntimeState;
+  } {
+    const id = taskIdSuffix(task, "code-runtime:");
+    return {
+      info: {
+        id,
+        name: id,
+        kind: "utility",
+        tagline: "正在准备本机运行时…",
+        testSnippet: "",
+        available: true,
+      },
+      state: {
+        id,
+        status: "preparing",
+        progress: task.progress,
+        message: task.message,
+      },
+    };
+  }
+
+  /**
+   * 孤儿 package 任务的占位 spec。
+   *
+   * `manager` 用 `'uv'` 顶一下——`PackageSpec.manager` 是必填枚举，但我们
+   * 拿不到真值；`PackageCard` 在 `placeholder` 模式下**不会**渲染 manager
+   * badge，所以不会误导用户。等真实 `listPackages` 返回后，卡片会被替换。
+   */
+  function placeholderPackage(task: TaskSnapshot): PackageRow {
+    const id = taskIdSuffix(task, "packages:");
+    return {
+      spec: {
+        id,
+        name: id,
+        manager: "uv",
+        package: id,
+        executable: "",
+      },
+      status: { status: "installing" },
+    };
+  }
 
   /**
    * 去重表：`task.id → 已处理过的版本串`。
@@ -120,11 +233,12 @@
   /**
    * 服务器状态收敛：
    *
-   * - `code-runtime:*` 任务结束 → 刷新 software（启用后立即返回“准备中”，
-   *   真正的 ready / failed 由任务结束事件兜底收敛）；
-   * - `packages:*` 任务（进行中 / 结束）→ 刷新 packages（包安装期间的
-   *   “进行中”和完成后的“就绪 / 失败”都以主进程 `listPackages` 为准，
-   *   客户端不推断、不猜测，只重新拉取）。
+   * - `code-runtime:*` 任务（进行中 / 结束）→ 刷新 software；
+   *   running 时立刻刷新一次是为了让 server 侧状态从 `disabled` 尽快切到
+   *   `preparing`（MCP 触发等场景下 setEnabled 从未被调用过），避免
+   *   「占位卡片先出现、真实卡片慢半拍」的闪切。
+   * - `packages:*` 任务（进行中 / 结束）→ 刷新 packages；
+   *   客户端不推断、不猜测，只重新拉取。
    *
    * 去重规则见 `settledTasks` 注释。
    */
@@ -138,11 +252,7 @@
       const isTerminal =
         status === "completed" || status === "failed" || status === "cancelled";
       const isActive = status === "running" || status === "pending";
-
-      // software 只在终态收敛；packages 进行中也要刷新——这样新 id 的
-      // 包卡片在安装一开始就会以 “installing” 出现，避免出现「点了安装
-      // 但什么都没有」的空窗期。
-      if (!isTerminal && !(isPackageTask && isActive)) continue;
+      if (!isActive && !isTerminal) continue;
 
       const stamp = isTerminal
         ? `${status}:${task.finishedAt ?? task.updatedAt}`
@@ -247,8 +357,10 @@
       <div class="space-y-6 px-8 py-8 lg:px-12">
         <CodeRuntimeToolbar
           activeTab={codeRuntimeStore.activeTab}
-          softwareCount={codeRuntimeStore.software.length}
-          packageCount={codeRuntimeStore.packages.length}
+          softwareCount={codeRuntimeStore.software.length +
+            orphanSoftwareTasks.length}
+          packageCount={codeRuntimeStore.packages.length +
+            orphanPackageTasks.length}
           onTabChange={(tab) => (codeRuntimeStore.activeTab = tab)}
         />
 
@@ -272,13 +384,13 @@
         {/if}
 
         {#if codeRuntimeStore.activeTab === "software"}
-          {#if codeRuntimeStore.loadingSoftware && codeRuntimeStore.software.length === 0}
+          {#if codeRuntimeStore.loadingSoftware && codeRuntimeStore.software.length === 0 && orphanSoftwareTasks.length === 0}
             <div class="space-y-3">
               {#each Array(2) as _, i (i)}
                 <Skeleton class="h-28 rounded-2xl" />
               {/each}
             </div>
-          {:else if codeRuntimeStore.software.length === 0}
+          {:else if codeRuntimeStore.software.length === 0 && orphanSoftwareTasks.length === 0}
             <div
               class="animate-fade-in rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
             >
@@ -299,10 +411,20 @@
                   onRemove={() => void handleRemoveSoftware(entry)}
                 />
               {/each}
+              {#each orphanSoftwareTasks as task (task.id)}
+                {@const placeholder = placeholderSoftware(task)}
+                <RuntimeCard
+                  info={placeholder.info}
+                  runtimeState={placeholder.state}
+                  {task}
+                  busy={true}
+                  onToggle={async () => false}
+                />
+              {/each}
             </div>
           {/if}
         {:else}
-          {#if codeRuntimeStore.loadingPackages && codeRuntimeStore.packages.length === 0}
+          {#if codeRuntimeStore.loadingPackages && codeRuntimeStore.packages.length === 0 && orphanPackageTasks.length === 0}
             <div
               class="grid gap-6 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4"
             >
@@ -310,7 +432,7 @@
                 <Skeleton class="h-48 rounded-2xl" />
               {/each}
             </div>
-          {:else if codeRuntimeStore.packages.length === 0}
+          {:else if codeRuntimeStore.packages.length === 0 && orphanPackageTasks.length === 0}
             <div
               class="animate-fade-in rounded-2xl border border-dashed border-border/60 bg-card p-8 text-center text-sm text-muted-foreground shadow-sm"
             >
@@ -330,8 +452,16 @@
               {#each codeRuntimeStore.packages as pkg (pkg.spec.id)}
                 <PackageCard
                   {pkg}
+                  task={taskProgressStore.get(`packages:${pkg.spec.id}`)}
                   removing={codeRuntimeStore.isPackageRemoving(pkg.spec.id)}
                   onRemove={() => void handleRemovePackage(pkg)}
+                />
+              {/each}
+              {#each orphanPackageTasks as task (task.id)}
+                <PackageCard
+                  pkg={placeholderPackage(task)}
+                  {task}
+                  placeholder={true}
                 />
               {/each}
             </div>

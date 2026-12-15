@@ -181,16 +181,16 @@ export type McpPromptInfo = z.infer<typeof mcpPromptInfoSchema>;
 /**
  * 单个 MCP server 的运行时快照（供状态条 / 详情面板使用）。
  */
-export interface McpServiceInfo {
+export const mcpServiceInfoSchema = z.object({
     /** 服务标识（= config.id）。 */
-    serverId: string;
+    serverId: z.string(),
     /** 展示名（可能缺省；UI 用 `name ?? serverId` 兜底）。 */
-    name?: string;
-    transport: 'http' | 'sse' | 'stdio';
+    name: z.string().optional(),
+    transport: z.enum(['http', 'sse', 'stdio']),
     /** 是否在配置中处于启用状态（`enabled !== false`）。 */
-    enabled: boolean;
+    enabled: z.boolean(),
     /** 当前是否有一个活跃的连接（state === "ready"）。 */
-    connected: boolean;
+    connected: z.boolean(),
     /**
      * 该 server 的连接是否占用一个本机进程：
      *   - stdio：占用（MCP 服务端进程本身）；
@@ -198,24 +198,28 @@ export interface McpServiceInfo {
      *   - http/sse 无前置：不占用（纯远程网络）。
      * 仅当 `connected === true` 时该项对“运行进程数”有贡献。
      */
-    usesLocalProcess: boolean;
-}
+    usesLocalProcess: z.boolean(),
+});
+
+export type McpServiceInfo = z.infer<typeof mcpServiceInfoSchema>;
 
 /**
  * 聚合统计。字段命名即为状态条上的展示量。
  */
-export interface McpServiceStats {
+export const mcpServiceStatsSchema = z.object({
     /** 配置中登记的 server 总数（含 disabled）。 */
-    totalServers: number;
+    totalServers: z.number().int().nonnegative(),
     /** 启用中的 server 数（`enabled !== false`）。 */
-    enabledServers: number;
+    enabledServers: z.number().int().nonnegative(),
     /** 当前有活跃连接的 server 数。 */
-    connectedServers: number;
+    connectedServers: z.number().int().nonnegative(),
     /** 当前占用本机进程的连接数（stdio / 有前置命令）。 */
-    localProcessCount: number;
+    localProcessCount: z.number().int().nonnegative(),
     /** 每个 server 的运行时快照；与 `totalServers` 同序。 */
-    servers: McpServiceInfo[];
-}
+    servers: z.array(mcpServiceInfoSchema),
+});
+
+export type McpServiceStats = z.infer<typeof mcpServiceStatsSchema>;
 
 /**
  * 广播事件类型：
@@ -262,9 +266,9 @@ export interface McpServiceBroadcastPayload {
 /**
  * 单个前置命令的运行快照。
  */
-export interface McpProcessCommandInfo {
+export const mcpProcessCommandInfoSchema = z.object({
     /** 完整的前置命令字符串（shell）。用作进程池的 key。 */
-    command: string;
+    command: z.string(),
     /**
      * 进程池的复合 key（`command + env 指纹`）。
      *
@@ -275,32 +279,38 @@ export interface McpProcessCommandInfo {
      * 对客户端：`command` 仍用作人类可读展示；`key` 用作稳定 id（同
      * `command` 不同 `key` 视为两个独立进程）。
      */
-    key: string;
+    key: z.string(),
     /** 进程是否仍在运行（`!exited`）。 */
-    running: boolean;
+    running: z.boolean(),
     /** 进程 PID；进程尚未成功启动 / 已退出时为 undefined。 */
-    pid?: number;
+    pid: z.number().int().positive().optional(),
     /**
      * 当前被多少个 MCP 连接引用。
      * - >0：正在被使用，不会被 idle 超时关闭；
      * - =0：进入 idle 计时（若计时器已到期会被终止）。
      */
-    refCount: number;
-}
+    refCount: z.number().int().nonnegative(),
+});
+
+export type McpProcessCommandInfo = z.infer<
+    typeof mcpProcessCommandInfoSchema
+>;
 
 /**
  * 前置进程池聚合统计。
  */
-export interface McpProcessPoolStats {
+export const mcpProcessPoolStatsSchema = z.object({
     /** 池中登记的命令数（含 idle 中、等待关闭的）。 */
-    totalCommands: number;
+    totalCommands: z.number().int().nonnegative(),
     /** 实际存活的进程数。 */
-    runningProcesses: number;
+    runningProcesses: z.number().int().nonnegative(),
     /** 被至少一个连接引用的进程数（refCount > 0）。 */
-    referencedProcesses: number;
+    referencedProcesses: z.number().int().nonnegative(),
     /** 每个命令的详细信息；遍历顺序为插入顺序。 */
-    commands: McpProcessCommandInfo[];
-}
+    commands: z.array(mcpProcessCommandInfoSchema),
+});
+
+export type McpProcessPoolStats = z.infer<typeof mcpProcessPoolStatsSchema>;
 
 /**
  * `mcp-process` 广播事件类型。

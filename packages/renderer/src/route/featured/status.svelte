@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/featured/status.svelte -->
 <script lang="ts">
   // ── Tabler Icons ──
   import { location } from "@keenmate/svelte-spa-router";
@@ -5,9 +6,8 @@
   // ── Stores ──
   import { projectStore } from "$lib/store/project.svelte";
   // ── Sub-views ──
-  import DiagnosticsPopover from "$lib/components/diagnostics/DiagnosticsPopover.svelte";
   import StatusBarProject from "$lib/components/diagnostics/StatusBarProject.svelte";
-  import IndexStatusIndicator from "$lib/components/index-status/IndexStatusIndicator.svelte";
+  import StatusBarGlobalIndicators from "$lib/components/status-bar/StatusBarGlobalIndicators.svelte";
   import { safeApi } from "$lib/utils/api";
   import { onMount } from "svelte";
   import EditorStatusBar from "../page/editor/EditorStatusBar.svelte";
@@ -24,10 +24,11 @@
   const AUTHOR = "masol";
   const AUTHOR_EMAIL = "13501031450@163.com";
 
-  const versionText = $derived(appVersion ? `v${appVersion}` : "");
-
   onMount(async () => {
-    appVersion = await safeApi().system.version();
+    const version = await safeApi().system.version();
+    if (version) {
+      appVersion = version;
+    }
   });
 
   // ═══════════════════════════════════════════════════════════
@@ -83,23 +84,8 @@
       {appVersion}
     />
   {:else}
-    <!--╭─────────────────────────────────────────────────────╮ -->
-    <!-- │ [可抽取子组件 → StatusBarIdle.svelte]               │ -->
-    <!-- │ 职责：无项目态 — 左版本/索引/诊断,右作者(可邮件)     │ -->
-    <!-- ╰─────────────────────────────────────────────────────╯ -->
-
-    <!-- 左侧：全局共享区。与项目态保持完全一致，未来改动须同步两处。 -->
-    <div class="flex shrink-0 items-center gap-2">
-      {#if versionText}
-        <span class="font-mono text-[11px] text-muted-foreground/60">
-          {versionText}
-        </span>
-      {/if}
-      <IndexStatusIndicator />
-      <div class="min-w-0 shrink-0">
-        <DiagnosticsPopover />
-      </div>
-    </div>
+    <!-- 左侧：全局共享区（版本 / 索引 / 诊断 / MCP）。 -->
+    <StatusBarGlobalIndicators {appVersion} />
 
     <!-- 右侧：作者(点击发邮件) -->
     <div class="flex shrink-0 items-center gap-3">
@@ -112,7 +98,5 @@
         <span>{AUTHOR}</span>
       </button>
     </div>
-
-    <!-- ╭─── / StatusBarIdle ───╮ -->
   {/if}
 </div>

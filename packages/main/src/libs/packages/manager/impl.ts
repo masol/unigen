@@ -10,19 +10,30 @@
 //   - isInstalled(spec) ：快速、只读检查安装产物是否存在（启动清理用）
 //   - resolveManagerPath(spec)：定位管理器二进制（供 install 使用，含授权）
 //
-// 所有命令都走 `runCommand`（统一 timeout / stdin:ignore / 输出截断）。
+// ── 入口探测策略（三级回退） ─────────────────────────────────
+//
+// 对一个 spec，`probe` 会依次尝试以下**入口候选**（前一个不存在才试下一个）：
+//
+//   1. `executableMap[process.platform]`  （平台显式覆盖；仅在配置了该平台时）
+//   2. `spec.executable`                  （基础入口）
+//   3. Windows：`spec.executable + .cmd / .ps1 / .bat`
+//              （**仅当第 1 步未命中时**；显式覆盖不再猜后缀）
+//
+// 说明：
+//   - 每个候选还要按管理器落点补后缀：
+//       - uv：Windows 下自动追加 `.exe`（uv 安装的 CLI 在 Windows 上
+//             永远是 `<name>.exe`）；
+//       - npm：候选即为文件名，**不再补后缀**（basis 候选已经包含
+//             `.cmd` / `.ps1` / `.bat` 的尝试）。
+//   - 顺序严格遵循"越明确越优先"：
+//         显式平台 > 基础 > 后缀启发式。
+//   - 用户显式声明 `executableMap[win32] = "foo.ps1"` 时，**不再**尝试
+//     `foo.ps1.cmd` / `foo.ps1.ps1` 这类脑残兜底。
 //
 // ── PATH 前置到 runtime bin ───────────────────────────────
 //
 // `uvEnv(binDir?)` / `npmEnv(binDir?)` 会把 `dirname(uv)` / `dirname(npm)`
-// 前置到 PATH，保证包安装 / 脚本执行优先看到本地 runtime，而不是系统 PATH
-// 中的旧版 node / python / uv。
-//
-// 为什么 `dirname(uv)` / `dirname(npm)` 就是 runtime bin：
-//   - uv 交给包管理器安装到 `codeRuntimeDir("python", "bin")`，`uv` 自身
-//     即在 `<python bin>/uv`（`UV_INSTALL_DIR` 已指向该目录）；
-//   - npm 在官方 node 归档里位于 `<node-root>/bin/npm`（Unix）/
-//     `<node-root>/npm.cmd`（Windows），`dirname` 就是 node 所在目录。
+// 前置到 PATH，保证包安装 / 脚本执行优先看到本地 runtime。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { stableConfig } from "$libs/store/stable.js";
@@ -50,13 +61,27 @@ import type {
 /** 单次 probe 的返回值。`null` = 未装。 */
 export interface ProbeResult {
     version?: string;
+    /** 命中的可执行文件**绝对路径**。 */
     executablePath: string;
+    /**
+     * 命中的入口形态（供日志 / 上层提示）：
+     *   - "explicit" → `executableMap[platform]` 命中；
+     *   - "base"     → `spec.executable` 命中；
+     *   - "suffix"   → Windows 后缀自动补齐命中。
+     *
+     * 上层可据此判断"是否需要包一层 PowerShell"等策略性问题；
+     * 当前 packages 层不做这层包装，只把事实如实上报。
+     */
+    via: "explicit" | "base" | "suffix";
 }
 
 export interface PackageImpl {
-    /** 该管理器约定的包根（install 的落点由管理器自己决定；这里给出统一前缀）。 */
     rootFor(spec: PackageSpec): string;
-    /** 该管理器下“可执行文件”的绝对路径约定。 */
+
+    /**
+     * 只供**展示 / 日志**使用；**不要**拿它来判定"是否装成功"。
+     * 判定必须走 `probe`（会按三级回退）。
+     */
     executablePath(spec: PackageSpec): string;
 
     /**
@@ -66,19 +91,13 @@ export interface PackageImpl {
      *   - **不**调用包管理器二进制；
      *   - **不**触发授权；
      *   - 失败时不抛错（由调用方保守保留记录）。
+     *
+     * 语义上等价于 `probe(spec).then(Boolean).catch(() => false)`，
+     * 但**不应**调用 probe —— probe 会跑子进程；启动清理阶段
+     * runtime 可能尚未就绪，跑子进程只会返回 null 而误删记录。
      */
     isInstalled(spec: PackageSpec): Promise<boolean>;
 
-    /**
-     * 定位管理器二进制（**仅供 install 使用**）。
-     *
-     * 语义：**会触发授权**（runtime 未启用时走 `appLife.coderuntime` 的
-     * 权限链）。只能在用户**明确表达安装意图**时调用（`install`）。
-     *
-     * **不要**在 `probe` / `probeAll` / `uninstall` 里调用本方法——那些场景
-     * 是只读 / 幂等操作，不应弹权限窗。请使用模块级
-     * `resolveManagerPathForRead`。
-     */
     resolveManagerPath(spec: PackageSpec): Promise<string>;
 
     install(
@@ -88,22 +107,8 @@ export interface PackageImpl {
     ): Promise<void>;
     uninstall(spec: PackageSpec, signal?: AbortSignal): Promise<void>;
 
-    /**
-     * 探测**单个** spec 的已装状态。
-     *
-     * 返回 `null` 表示：**runtime 未就绪**（未启用 / 未装 / 已卸载），或
-     * 「已就绪但该包没装」。**不允许抛错**：探测失败按未安装处理，但会写
-     * **debug** 日志（不是 warn -- warn 是给“真错误”用的）。
-     */
     probe(spec: PackageSpec, signal?: AbortSignal): Promise<ProbeResult | null>;
 
-    /**
-     * 批量探测多个 spec 的已装状态（可选）。
-     *
-     * 语义：**优于逐个 `probe`**。若实现者能通过「一次子进程」拿到
-     * 全部 spec 的结果（例如 `uv tool list` 一次列全清单），应实现它；
-     * 否则不实现，由 `PackageManager.listStatus` 退回逐个 `probe`。
-     */
     probeAll?(
         specs: readonly PackageSpec[],
         signal?: AbortSignal,
@@ -134,31 +139,101 @@ function bareNpmPackageName(pkg: string): string {
     return at > 0 ? pkg.slice(0, at) : pkg;
 }
 
-function uvExecutablePath(spec: PackageSpec): string {
-    const installDir = codeRuntimeDir("python", "bin");
-    const execName =
-        process.platform === "win32"
-            ? `${spec.executable}.exe`
-            : spec.executable;
-    return join(installDir, execName);
-}
+// ─────────────────────────────────────────────────────────────
+// 入口候选解析（uv / npm 共用）
+// ─────────────────────────────────────────────────────────────
 
-function npmExecutablePath(spec: PackageSpec): string {
-    const dir = codeRuntimePackageRoot("npm", spec.id);
-    return process.platform === "win32"
-        ? join(dir, "bin", `${spec.executable}.cmd`)
-        : join(dir, "bin", spec.executable);
+/** Windows 下按优先级尝试的后缀列表（仅当未显式覆盖时使用）。 */
+const WINDOWS_EXECUTABLE_SUFFIXES = [".cmd", ".ps1", ".bat"] as const;
+
+type ExecutableVia = "explicit" | "base" | "suffix";
+
+interface ExecutableCandidate {
+    name: string;
+    via: ExecutableVia;
 }
 
 /**
- * 该包管理器依赖的 coderuntime 引擎。
+ * 生成某 spec 在**当前平台**下的可执行文件名候选列表，按优先级排序。
  *
- * 语义：
- *   - `runtimeId`    ：`codeRuntime.engines[runtimeId]` 是用户需要启用的运行时；
- *   - `managerLabel` ：包管理器名，用于 error / purpose 文案；
- *   - `mainKey`      ：该引擎 `ReadyRuntime.executables` 中，`forInstall`
- *                      需要的可执行文件 key（uv / node）。
+ * 规则：
+ *   1. explicit  ：`spec.executableMap?.[process.platform]`（若存在）
+ *   2. base      ：`spec.executable`
+ *   3. suffix    ：Windows 下 `spec.executable + .cmd / .ps1 / .bat`
+ *                  （**仅当第 1 步未命中时**；显式覆盖意味着"用户要的
+ *                  就是这个文件名"，不再做后缀猜测）
+ *
+ * Linux / macOS 不加后缀：POSIX 不会自动补后缀；即使 `foo.sh` 存在，
+ * 直接调用 `foo` 才是正确入口。若确实要 `foo.sh`，用户必须在
+ * `executableMap.linux` / `executableMap.darwin` 里显式声明。
  */
+function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
+    const out: ExecutableCandidate[] = [];
+    const seen = new Set<string>();
+
+    const explicit = spec.executableMap?.[process.platform]?.trim();
+    if (explicit && !seen.has(explicit)) {
+        out.push({ name: explicit, via: "explicit" });
+        seen.add(explicit);
+    }
+
+    const base = spec.executable?.trim();
+    if (base && !seen.has(base)) {
+        out.push({ name: base, via: "base" });
+        seen.add(base);
+    }
+
+    if (process.platform === "win32" && explicit) {
+        // 用户显式声明了 Windows 入口 → 不再猜后缀。
+        // 继续猜可能命中一个名字相似的旧文件，掩盖用户意图。
+        return out;
+    }
+
+    if (process.platform === "win32" && base) {
+        const hasKnownSuffix = WINDOWS_EXECUTABLE_SUFFIXES.some((s) =>
+            base.endsWith(s),
+        );
+        if (!hasKnownSuffix) {
+            for (const suffix of WINDOWS_EXECUTABLE_SUFFIXES) {
+                const candidate = `${base}${suffix}`;
+                if (seen.has(candidate)) continue;
+                out.push({ name: candidate, via: "suffix" });
+                seen.add(candidate);
+            }
+        }
+    }
+
+    return out;
+}
+
+/**
+ * 在给定目录下，按候选顺序找到第一个存在的可执行文件。
+ *
+ * - `transformName`：给候选名补后缀（uv 在 Windows 补 `.exe`；npm 不补）；
+ * - 严格 `fileExists`（不依赖 `X_OK`：Windows 下无 X_OK 概念，
+ *   `stat.isFile()` 足够）；
+ * - 返回第一个命中的 `{ name, via, path }`；未命中返回 null。
+ */
+async function resolveExecutable(
+    spec: PackageSpec,
+    dir: string,
+    transformName: (name: string) => string,
+): Promise<{ name: string; via: ExecutableVia; path: string } | null> {
+    const candidates = executableCandidates(spec);
+    for (const candidate of candidates) {
+        const fileName = transformName(candidate.name);
+        const path = join(dir, fileName);
+        if (await fileExists(path)) {
+            return { name: candidate.name, via: candidate.via, path };
+        }
+    }
+    return null;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 运行时依赖 + 管理器路径解析
+// ─────────────────────────────────────────────────────────────
+
 interface RuntimeDependency {
     runtimeId: string;
     managerLabel: PackageManagerId;
@@ -170,15 +245,6 @@ const RUNTIME_DEPS: Record<PackageManagerId, RuntimeDependency> = {
     npm: { runtimeId: "nodejs", managerLabel: "npm", mainKey: "node" },
 };
 
-/**
- * 从 node 可执行文件路径反推 npm 可执行路径。
- *
- * `nodejs` spec 的归档（官方 node-v*-<os>-<arch>）布局：
- *   - Unix：`<root>/bin/node`，`<root>/bin/npm`（symlink）；
- *   - Windows：`<root>/node.exe`，`<root>/npm.cmd`。
- *
- * 若都不存在，抛错让上层转成可读错误。
- */
 async function locateNpmFromNode(
     nodeExecutablePath: string,
 ): Promise<string> {
@@ -211,13 +277,6 @@ async function locateNpmFromNode(
     );
 }
 
-/**
- * 「引擎的 primary executable 路径」→「包管理器可执行路径」的映射。
- *
- * 为什么用映射表：uv 的 primary 就是 uv 本身；npm 的 primary 是 node，
- * 需要反推同目录下的 npm。把「路径变换」与「路径获取」解耦后，
- * forRead / forInstall 两条路径可以共享同一套变换逻辑。
- */
 const MANAGER_PATH_FROM_PRIMARY: Record<
     PackageManagerId,
     (primaryExecutablePath: string) => Promise<string>
@@ -226,23 +285,6 @@ const MANAGER_PATH_FROM_PRIMARY: Record<
     npm: locateNpmFromNode,
 };
 
-/**
- * **只读**路径解析：不触发授权、不触发磁盘自愈、不触发系统兜底。
- *
- * 语义：
- *   1. 用户显式配置 `spec.managerPath` → 直接用（用户自己负责）；
- *   2. 否则读 `appLife.coderuntime.getState(runtimeId)`：
- *      - 状态不是 `ready` → **返回 null**（= 未安装）；
- *      - 状态是 `ready` 但 `executablePath` 缺失 → 返回 null；
- *   3. 磁盘校验 `executablePath` 存在（防止“状态 ready 但文件被外部删除”）；
- *   4. 通过 `MANAGER_PATH_FROM_PRIMARY` 变换成管理器路径（uv 直通，npm 反推）；
- *      - 变换失败（npm 找不到）→ 返回 null。
- *
- * **不**调用 `assertReady` —— 因为 `assertReady` 语义是“尽力自愈”（磁盘
- * 自愈 + 系统运行时兜底），会在“文件被删”时探测系统已装的 uv/node，
- * **违背 packages 完全隔离于系统 PATH 的架构目标**。只读 status 是当前
- * 用户意图下**唯一正确**的方式。
- */
 async function resolveManagerPathForRead(
     dep: RuntimeDependency,
     spec: PackageSpec,
@@ -275,18 +317,10 @@ async function resolveManagerPathForRead(
             status.executablePath,
         );
     } catch {
-        // npm 反推失败（node 目录里没有 npm）：视为未就绪。
         return null;
     }
 }
 
-/**
- * 构造给用户的「本次要做什么」描述（展示在权限窗里）。
- *
- * 只在 `forInstall` 使用（会弹权限窗）。粒度刻意选「包名 + 管理器名」：
- *   - 用户最关心「装的是什么，通过什么工具装」；
- *   - 不展开完整 npm / uv spec 字符串（可能很长）。
- */
 function buildPurpose(
     dep: RuntimeDependency,
     operation: "安装" | "卸载",
@@ -295,21 +329,6 @@ function buildPurpose(
     return `${operation}软件包 ${spec.package}（通过 ${dep.managerLabel}）`;
 }
 
-/**
- * **会授权**的路径解析：用于 `install`（用户明确的安装意图）。
- *
- * 语义：
- *   1. 用户显式配置 `spec.managerPath` → 直接用；
- *   2. 否则 `appLife.coderuntime.ensureEngineReadyOrThrow(runtimeId, { purpose })`：
- *      - 已启用 + 已就绪 → 快路径立即返回；
- *      - 未启用 + 有项目 → 弹 config 权限窗（展示 purpose）→
- *                            写入 enabled=true → 触发安装 → 等就绪；
- *      - 未启用 + 无项目 → 抛错「请先打开项目」；
- *      - 用户拒绝 → 抛错；
- *   3. `assertReady(runtimeId)` 拿 `ReadyRuntime`；
- *   4. 取 `executables[mainKey]`（uv / node），经 `MANAGER_PATH_FROM_PRIMARY`
- *      变换出管理器路径。
- */
 async function resolveManagerPathForInstall(
     dep: RuntimeDependency,
     operation: "安装" | "卸载",
@@ -332,26 +351,12 @@ async function resolveManagerPathForInstall(
     return MANAGER_PATH_FROM_PRIMARY[dep.managerLabel](primary);
 }
 
-/**
- * 把 `binDir` 前置到 PATH（幂等：不处理重复，用户可能确实需要）。
- *
- * 为什么不用 `path.delimiter` 之外的字符串：Windows 上是 `;`，POSIX
- * 是 `:`；跨平台正确性依赖 `path.delimiter`。
- */
 function prependPath(env: NodeJS.ProcessEnv, binDir: string): void {
     if (!binDir) return;
     const prev = env.PATH ?? "";
     env.PATH = prev ? `${binDir}${delimiter}${prev}` : binDir;
 }
 
-/**
- * uv 环境变量。
- *
- * 用**工具级**目录，避免污染 `python` 引擎共享的 interpreter 目录。
- * 可选 `binDir` 前置到 PATH（来自 `dirname(uv)`），保证 `uv tool install`
- * 期间的 shell / 脚本 / 依赖探测能看见**本地** uv 所在的 runtime 目录，
- * 优先于系统 PATH 中的同名工具。
- */
 function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
@@ -372,14 +377,6 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     return env;
 }
 
-/**
- * npm 环境变量（npm 的全局前缀走 `-g --prefix`，不依赖 env）。
- *
- * 可选 `binDir` 前置到 PATH（来自 `dirname(npm)`），保证：
- *   - `npm install` / `npm ls` 子进程能看见**本地 node**；
- *   - 包自身 `preinstall / postinstall` 的 shebang 脚本能解析 `node`；
- *   - 系统 PATH 里的旧版 node 被优先级压制。
- */
 function npmEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
@@ -394,21 +391,10 @@ function npmEnv(binDir?: string): NodeJS.ProcessEnv {
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
-// ── uv 专用工具函数 ──────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────
+// uv 专用辅助
+// ─────────────────────────────────────────────────────────────
 
-/**
- * 解析 `uv tool list` 的 stdout，返回「包名 → 版本」。
- *
- * 输出形如：
- *   jq v1.7.1
- *   - jq
- *   - jq-bin
- *   ruff v0.5.0
- *   - ruff
- *
- * 顶层（无缩进）是包名 + 版本；`-` 开头是暴露的入口名。
- * 我们**只关心包名**（及其版本）：入口路径统一从 `UV_INSTALL_DIR` 推导。
- */
 function parseUvToolList(
     stdout: string,
 ): Map<string, { version?: string }> {
@@ -424,12 +410,12 @@ function parseUvToolList(
 }
 
 /**
- * 从「spec」+「uv tool list 解析结果」组合出最终 ProbeResult。
+ * 用 uv 的候选栈探测一个 spec。
  *
- * 三步：
- *   1. 包名匹配：`spec.package` 去 `@` / `==` 后与清单 key 命中；
- *   2. 入口存在：`UV_INSTALL_DIR/spec.executable(.exe)` 是文件；
- *   3. 版本：从清单里取（可能 undefined）。
+ * 与旧实现的差异：
+ *   - 旧实现固定 `spec.executable + .exe`，只认一个名字；
+ *   - 新实现用 `resolveExecutable` 走三级回退；
+ *   - 命中后返回 `via`，供上层区分"用户显式写了 .ps1"与"我们猜的"。
  */
 async function probeUvForSpec(
     spec: PackageSpec,
@@ -439,40 +425,75 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
-    const execPath = uvExecutablePath(spec);
-    if (!(await fileExists(execPath))) return null;
+    const installDir = codeRuntimeDir("python", "bin");
+    const hit = await resolveExecutable(spec, installDir, (name) =>
+        process.platform === "win32" ? `${name}.exe` : name,
+    );
+    if (!hit) return null;
 
-    return { version: entry.version, executablePath: execPath };
+    return {
+        version: entry.version,
+        executablePath: hit.path,
+        via: hit.via,
+    };
 }
 
 const uvImpl: PackageImpl = {
     rootFor: (spec) => codeRuntimePackageRoot("uv", spec.id),
-    executablePath: uvExecutablePath,
-    async isInstalled(spec) {
-        return fileExists(uvExecutablePath(spec));
+
+    /**
+     * 仅用于展示 / 日志；判定成功请用 `probe`。
+     * 保守返回"基础入口"（Windows 补 `.exe`），不代表实际存在的路径。
+     */
+    executablePath(spec) {
+        const name =
+            spec.executableMap?.[process.platform]?.trim() ||
+            spec.executable;
+        const fileName =
+            process.platform === "win32" && !name.endsWith(".exe")
+                ? `${name}.exe`
+                : name;
+        return join(codeRuntimeDir("python", "bin"), fileName);
     },
+
+    /**
+     * 启动清理用：只看"候选链里是否有一个真实文件"。
+     * - **不**跑 `uv tool list`（runtime 未就绪时它只会失败）；
+     * - 只要有一个候选文件存在，就认为"记录仍然有效"。
+     *
+     * 这**不**证明包能启动（比如只装了 `.cmd` shim 但 node 挂了）——
+     * 但启动清理的目标就是"删除入口文件都没有的死亡记录"，
+     * 而非保证运行。真正"能否跑起来"由 `probe` + MCP 侧负责。
+     */
+    async isInstalled(spec) {
+        const installDir = codeRuntimeDir("python", "bin");
+        const candidates = executableCandidates(spec);
+        for (const candidate of candidates) {
+            const fileName =
+                process.platform === "win32" && !candidate.name.endsWith(".exe")
+                    ? `${candidate.name}.exe`
+                    : candidate.name;
+            if (await fileExists(join(installDir, fileName))) return true;
+        }
+        return false;
+    },
+
     async resolveManagerPath(spec) {
-        // 走 install 场景的授权链（不缓存）。
         return resolveManagerPathForInstall(RUNTIME_DEPS.uv, "安装", spec);
     },
+
     async probe(spec) {
-        // 只读路径：runtime 未就绪 → 直接返回 null，不授权、不打 warning。
         const uv = await resolveManagerPathForRead(RUNTIME_DEPS.uv, spec);
         if (!uv) return null;
         const result = await runCommand({
             executable: uv,
             args: ["tool", "list"],
             cwd: process.cwd(),
-            // 用 dirname(uv) 而不是固定 codeRuntimeDir：让“用户自定义
-            // managerPath” 的场景也能把 uv 所在的 bin 前置到 PATH。
             env: uvEnv(dirname(uv)),
             timeoutMs: 30_000,
             stdin: "ignore",
         });
         if (result.exit_code !== 0) {
-            // debug 级：这是「uv 装好了，但 uv tool list 挂了」的真错误，
-            // 值得记录。用 warn 是因为默认日志级别下 debug 看不到；但
-            // 不会像原来那样被误认为「runtime 未启用」。
             Logger.warn(
                 `[packages:uv] uv tool list 失败（exit=${result.exit_code
                 }）：` + (result.stderr || result.stdout).trim(),
@@ -482,18 +503,14 @@ const uvImpl: PackageImpl = {
         const entries = parseUvToolList(result.stdout);
         return probeUvForSpec(spec, entries);
     },
+
     async probeAll(specs, signal) {
         if (specs.length === 0) return new Map();
 
-        // 按实际 uv 二进制分组：
-        //   - 全部 spec 都没有自定义 `managerPath` 时，等价于“一次
-        //     `uv tool list` 拿全清单”；
-        //   - 若某些 spec 配了 `managerPath`（例如用户私有 uv），不同 uv 的
-        //     `uv tool list` 输出可能不同，必须按路径分组、分别执行。
         const groups = new Map<string, PackageSpec[]>();
         for (const spec of specs) {
             const uv = await resolveManagerPathForRead(RUNTIME_DEPS.uv, spec);
-            if (!uv) continue; // runtime 未就绪 → 保留默认 null
+            if (!uv) continue;
             const list = groups.get(uv) ?? [];
             list.push(spec);
             groups.set(uv, list);
@@ -536,8 +553,8 @@ const uvImpl: PackageImpl = {
         );
         return out;
     },
+
     async install(spec, signal, onProgress) {
-        // 安装走授权链（this.resolveManagerPath）。
         const uv = await this.resolveManagerPath(spec);
         onProgress?.({
             phase: "installing",
@@ -565,10 +582,8 @@ const uvImpl: PackageImpl = {
             progress: 75,
         });
     },
+
     async uninstall(spec) {
-        // 只读路径：runtime 未就绪 → 视为已装过 uv 但 uv 已不可用 → 幂等成功。
-        // 这是一个合理语义：用户禁用 python 后想卸载 jq 包，包已经“不可用”，
-        // uninstall 报“已卸载”不会误导。
         const uv = await resolveManagerPathForRead(RUNTIME_DEPS.uv, spec);
         if (!uv) return;
         const result = await runCommand({
@@ -590,15 +605,40 @@ const uvImpl: PackageImpl = {
     },
 };
 
+// ─────────────────────────────────────────────────────────────
+// npm
+// ─────────────────────────────────────────────────────────────
+
+function npmExecutablePathFor(spec: PackageSpec, name: string): string {
+    const dir = codeRuntimePackageRoot("npm", spec.id);
+    return process.platform === "win32"
+        ? join(dir, "bin", name)
+        : join(dir, "bin", name);
+}
+
 const npmImpl: PackageImpl = {
     rootFor: (spec) => codeRuntimePackageRoot("npm", spec.id),
-    executablePath: npmExecutablePath,
-    async isInstalled(spec) {
-        return fileExists(npmExecutablePath(spec));
+
+    executablePath(spec) {
+        const name =
+            spec.executableMap?.[process.platform]?.trim() ||
+            spec.executable;
+        return npmExecutablePathFor(spec, name);
     },
+
+    async isInstalled(spec) {
+        const dir = join(codeRuntimePackageRoot("npm", spec.id), "bin");
+        const candidates = executableCandidates(spec);
+        for (const candidate of candidates) {
+            if (await fileExists(join(dir, candidate.name))) return true;
+        }
+        return false;
+    },
+
     async resolveManagerPath(spec) {
         return resolveManagerPathForInstall(RUNTIME_DEPS.npm, "安装", spec);
     },
+
     async probe(spec) {
         const npm = await resolveManagerPathForRead(RUNTIME_DEPS.npm, spec);
         if (!npm) return null;
@@ -629,12 +669,14 @@ const npmImpl: PackageImpl = {
                 parsed.dependencies?.[bare];
             if (!entry) return null;
 
-            const execPath = npmExecutablePath(spec);
-            if (!(await fileExists(execPath))) return null;
+            const binDir = join(root, "bin");
+            const hit = await resolveExecutable(spec, binDir, (name) => name);
+            if (!hit) return null;
 
             return {
                 version: entry.version,
-                executablePath: execPath,
+                executablePath: hit.path,
+                via: hit.via,
             };
         } catch (error) {
             Logger.warn(
@@ -647,9 +689,7 @@ const npmImpl: PackageImpl = {
             return null;
         }
     },
-    // 不实现 probeAll：
-    //   - 每个 spec 一个独立 prefix（rootFor），无法共享一次 npm ls；
-    //   - 逐个 probe 与「一次 probeAll」成本等价，保留默认行为即可。
+
     async install(spec, _signal, onProgress) {
         const npm = await this.resolveManagerPath(spec);
         const root = this.rootFor(spec);
@@ -687,6 +727,7 @@ const npmImpl: PackageImpl = {
             progress: 75,
         });
     },
+
     async uninstall(spec) {
         const npm = await resolveManagerPathForRead(RUNTIME_DEPS.npm, spec);
         if (!npm) return;

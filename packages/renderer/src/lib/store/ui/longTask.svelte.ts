@@ -47,6 +47,12 @@ class LongTaskStore {
         if (!this.has("code-runtime")) {
             this.registerTaskPrefix("code-runtime", "code-runtime:");
         }
+        if (!this.has("packages")) {
+            // 包安装 / 卸载任务（id 形如 `packages:${specId}`）。
+            // 与 code-runtime 分开注册：两者由不同主进程子系统
+            // （PackageManager vs. CodeRuntimeManager）广播。
+            this.registerTaskPrefix("packages", "packages:");
+        }
         if (!this.has("search")) {
             // 全文索引重建 / 向量重建，见 packages/main/src/libs/searchsrv/task-ids.ts
             this.registerTaskPrefix("search", "search:");

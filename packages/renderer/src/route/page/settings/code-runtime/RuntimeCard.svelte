@@ -62,6 +62,17 @@
     task?.status === "running" || task?.status === "pending",
   );
 
+  /**
+   * 展示层「开关状态」：
+   *
+   * 单看 `runtimeState` 会出现一种错位——安装任务由 MCP / 外部调用触发时，
+   * `runtimeState.status` 可能还停留在 `disabled`（server 尚未写回
+   * `preparing`），但 `task:update` 已经在推送进度。此时如果只看
+   * `runtimeState`，UI 会出现「任务在跑、开关仍显示关、展开区空白」。
+   * 因此把 `taskRunning` 纳入展示开关状态。
+   */
+  const displayEnabled = $derived(enabled || taskRunning);
+
   const displayStatus = $derived(
     (taskRunning ? "preparing" : runtimeState.status) as CodeRuntimeStatus,
   );
@@ -76,7 +87,7 @@
     taskRunning ? (task?.message ?? "准备中…") : runtimeState.message,
   );
 
-  const canExpand = $derived(enabled || unavailable);
+  const canExpand = $derived(displayEnabled || unavailable);
 
   /**
    * 是否提供「测试一下」。
@@ -281,7 +292,7 @@
       因此在窄窗口下也不会把内容顶出卡片。
     -->
     <div class="flex min-w-0 items-center gap-2">
-      {#if removable && !enabled && !unavailable}
+      {#if removable && !displayEnabled && !unavailable}
         <Button
           variant="ghost"
           size="icon"
@@ -306,7 +317,7 @@
         >
           即将支持
         </span>
-      {:else if enabled}
+      {:else if displayEnabled}
         <span
           class="inline-flex min-w-0 max-w-36 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium {STATUS_CLASS[
             displayStatus
@@ -323,13 +334,13 @@
       {/if}
 
       <Switch
-        checked={enabled}
+        checked={displayEnabled}
         onCheckedChange={handleCheckedChange}
         disabled={busy || unavailable}
         class="shrink-0"
         aria-label={unavailable
           ? `${info.name} 尚未支持`
-          : `${enabled ? "停用" : "启用"} ${info.name}`}
+          : `${displayEnabled ? "停用" : "启用"} ${info.name}`}
       />
     </div>
   </div>
@@ -356,7 +367,7 @@
             的界面入口已预留。主进程接入该工具后，可在这里启用。
           </div>
         </div>
-      {:else if enabled}
+      {:else if displayEnabled}
         <div class="space-y-3 border-t border-border/30 px-6 pb-6 pt-4">
           {#if displayStatus === "preparing"}
             <RuntimeProgress

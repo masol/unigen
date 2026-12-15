@@ -1,10 +1,10 @@
+<!-- packages/renderer/src/lib/components/diagnostics/StatusBarProject.svelte -->
 <script lang="ts">
-  import IndexStatusIndicator from "$lib/components/index-status/IndexStatusIndicator.svelte";
   import { RuntimeIcon } from "$lib/components/runtimeicon";
+  import StatusBarGlobalIndicators from "$lib/components/status-bar/StatusBarGlobalIndicators.svelte";
   import { projectStore } from "$lib/store/project.svelte";
   import { safeApi } from "$lib/utils/api";
   import { IconFolder } from "@tabler/icons-svelte";
-  import DiagnosticsPopover from "./DiagnosticsPopover.svelte";
 
   interface Props {
     /** 完整项目路径，用于 title tooltip 与资源管理器定位 */
@@ -19,8 +19,6 @@
 
   let { path, displayPath, activityIcon, appVersion }: Props = $props();
 
-  const versionText = $derived(appVersion ? `v${appVersion}` : "");
-
   async function revealInFolder(): Promise<void> {
     if (!path) return;
     await safeApi().system.showItemInFolder({ path });
@@ -28,18 +26,8 @@
 </script>
 
 <div class="flex w-full min-w-0 items-center justify-between gap-3">
-  <!-- 左侧：全局共享区。与无项目态保持完全一致，未来改动须同步两处。 -->
-  <div class="flex shrink-0 items-center gap-2">
-    {#if versionText}
-      <span class="font-mono text-[11px] text-muted-foreground/60">
-        {versionText}
-      </span>
-    {/if}
-    <IndexStatusIndicator />
-    <div class="min-w-0 shrink-0">
-      <DiagnosticsPopover />
-    </div>
-  </div>
+  <!-- 左侧：全局共享区。无项目态 / 项目态统一由同一个组件维护。 -->
+  <StatusBarGlobalIndicators {appVersion} />
 
   <!-- 右侧：项目上下文 + 资源管理器定位（最右）。 -->
   <div class="flex min-w-0 items-center justify-end gap-3">

@@ -1,4 +1,44 @@
 // packages/main/src/libs/mcp/connection.ts
+//
+// MCP 连接池：以 serverId 为键管理配置与连接。
+//
+// 懒加载 + idle 超时、前置进程池化、warning 去重 —— 语义与旧实现一致。
+//
+// ── 本次改动（诉求 3 连接层落地） ─────────────────────────────
+//
+//   原实现：`#connectEntry` 失败 → `notifyMcpWarning` → `throw`。
+//          用户无从得知"包丢了 / 入口不存在"，只能自己猜。
+//
+//   新实现：
+//     1. **分类错误**：`classifyConnectError` 把错误分成三类：
+//        - "entry-missing"：入口文件不存在 / ENOENT / not found /
+//          cannot execute / no such file —— **可自愈**；
+//        - "runtime-missing"：node / npm / uv 找不到 —— **可自愈**；
+//        - "other"：网络超时 / 握手失败 / 4xx —— **不可自愈**。
+//     2. **自愈触发条件**（**仅本地 stdio 或带 prerequisiteCommand**）：
+//        - 错误类别为 "entry-missing" 或 "runtime-missing"；
+//        - `autoHealOnConnectFailure === true`（**默认关闭**）；
+//        - 同一 serverId 无正在进行的自愈（`#autoHealInflight` 去重）；
+//        - 未关闭。
+//     3. **自愈动作**：fire-and-forget `appLife.mcpRoute.ensureServer(serverId)`。
+//        成功后，用户**下一次**调用 tool 时会走 `#ensureEntry`，能连上。
+//        本次调用**仍然**失败，抛原始错误（不阻塞用户）。
+//
+//   为什么"默认关闭"：
+//     - 生产环境，连接失败 99% 是网络 / 用户临时关服务 / 用户配置错误；
+//       静默 reinstall 会产生大量后台 IO、日志噪音、甚至覆盖用户当前
+//       正在编辑的包；
+//     - 更安全的路径是：用户主动 `ensureTool` 时由 `ensure.ts` 做自愈
+//       （那条路径**已经实现**且是**用户明确意图**触发的）；
+//     - 若产品需要"连接失败即自愈"，在 `McpRoute` 构造时注入
+//       `{ autoHealOnConnectFailure: true }` 即可。
+//
+//   为什么错误分类放这里而非 `ensure.ts`：
+//     - 只有连接池**知道**错误原因（抛什么异常 / 怎么失败）；
+//     - `ensure.ts` 只看"配置是否存在"，它不知道运行时到底碰到了什么；
+//     - 分类后用 `#emitWarning` 把人类可读提示给到用户，比自动动作更
+//       安全、更符合"用户可感知"的容错原则。
+
 import { SerializedQueue } from "$libs/utils/async-queue.js";
 import type {
     McpServiceInfo,
@@ -40,7 +80,7 @@ import { wrapMcpTool } from "./wrap.js";
 
 const CLOSE_CONCURRENCY = 4;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-/** 同一 (serverId, message) 的 warning 在这一时间窗内不重复 emit（毫秒）。 */
+/** 同一 (serverId, message) 的 warning 在这一时间窗内不重复 emit。 */
 const WARNING_DEDUPE_WINDOW_MS = 60_000;
 
 interface ConfigRecord {
@@ -58,21 +98,10 @@ interface Entry {
     refCount: number;
     state: "ready" | "draining" | "closed";
     closePromise?: Promise<void>;
-    /** 引用归零后启动的 idle 计时器；再次 acquire 会清除。 */
     idleTimer?: ReturnType<typeof setTimeout>;
-    /** 池化路径下由 `PrerequisitePool.acquire` 取得的前置进程租约。 */
     prerequisiteLease?: PrerequisiteLease;
 }
 
-/**
- * 连接池对外事件。
- *
- * 默认消费路径（两者都在 `notify.ts` 中实现）：
- *   - `warning` → `notifyMcpWarning`（同步触发 toast + 日志）；
- *   - 其它      → `broadcastMcpService`（`mcp-service` 全量快照）。
- *
- * 如需在测试或旁路场景中拦截，可注入 `onEvent` 覆盖默认行为。
- */
 export type McpConnectionPoolEventKind =
     | "connected"
     | "disconnected"
@@ -81,71 +110,117 @@ export type McpConnectionPoolEventKind =
 
 export interface McpConnectionPoolEvent {
     kind: McpConnectionPoolEventKind;
-    /** 与本次动作相关的 serverId（warning 必有）。 */
     serverId?: string;
-    /** 仅 kind === "warning"：面向用户的、无堆栈的人话消息。 */
     message?: string;
 }
 
 export interface McpConnectionPoolOptions {
-    /** 测试注入点，默认走真实连接。 */
     connect?: typeof connectMcpServer;
-    /** 测试注入点，默认走真实关闭。 */
     close?: typeof closeMcpClient;
-    /**
-     * 引用归零后的空闲超时（毫秒）。超时后自动关闭连接，
-     * 下次真实调用会重新连接（懒加载）。默认 5 分钟。
-     * 设为 0 或负数表示不超时（不推荐）。
-     */
     idleTimeoutMs?: number;
-    /**
-     * 前置进程池。默认 `new PrerequisitePool()`（连接池自持、自关闭）。
-     * **推荐**：由 `McpRoute` 注入共享实例（便于路由暴露
-     * `getProcessStats()` 与统一 `close()`）。
-     */
     prerequisitePool?: PrerequisitePool;
-    /**
-     * 状态变化回调，覆盖默认 `notify.ts` 的消费逻辑。
-     *
-     * 契约：
-     *   - 由 pool 在状态变更点**同步**调用；回调本身的异步/异常不得
-     *     影响 pool 的状态机，调用方须自行 catch / fire-and-forget；
-     *   - 不保证按调用顺序串行（pool 内部的 SerializedQueue 会串行
-     *     状态变更，但 onEvent 立即返回，不与状态变更同频）；
-     *   - 可能在最早期（init）或最末期（close）触发，订阅方须容忍；
-     *   - **生产环境应留空**（默认走 `notify.ts`；测试场景注入假事件
-     *     接收器以避免真实广播 / toast）。
-     */
     onEvent?: (event: McpConnectionPoolEvent) => void;
+
+    /**
+     * 连接失败时是否尝试一次自愈（`mcpRoute.ensureServer`）。
+     *
+     * 语义：
+     *   - 仅对**本地 stdio** server 或**带 prerequisiteCommand** 的
+     *     server 生效（远端纯网络 server 失败无意义重装本地包）；
+     *   - 只在错误分类为 "entry-missing" / "runtime-missing" 时触发；
+     *   - **异步** fire-and-forget，不阻塞本次调用，本次仍抛原始错误；
+     *   - 同一 serverId 同时最多一次自愈尝试（`#autoHealInflight` 去重）；
+     *   - 自愈成功后，用户**下次**调用时能连上；本次调用依旧失败。
+     *
+     * 默认 `false` —— 生产默认应与旧行为一致（不悄悄重装）。
+     * 若启用，建议在 `McpRoute` 构造时注入，而非全局打开。
+     */
+    autoHealOnConnectFailure?: boolean;
 }
 
 /**
- * MCP 连接池：以 serverId 为键管理配置与连接。
+ * 连接错误的分类结果。
  *
- * 懒加载 + idle 超时：
- *   - init / setServers 只管理配置，不连接；
- *   - discoverTools / acquire / callTool 触发惰性连接；
- *   - 连接被引用期间（refCount > 0）不关闭；
- *   - 引用归零后启动 idle 计时器，超时关闭；再次 acquire 取消计时器并复用。
- *
- * 前置进程：
- *   - 在 `#connectEntry` 中按 `transport.prerequisiteCommand`
- *     + `transport.env` 向 `PrerequisitePool` acquire，并把租约挂在
- *     Entry 上；
- *   - `#closeEntry` 中先关 MCP 客户端、再释放租约；
- *   - 池的 idle 关闭与连接池的 idle 关闭各自独立：
- *     连接池 idle → 释放前置租约 → 进程池 idle 后再 close 进程；
- *     多个 server 共享同一前置命令时，refCount 保证不会被过早关闭。
- *
- * 状态机：
- *   ready    ── retire ──▶ draining ── refCount==0 ──▶ closed
- *   ready    ── retire ──▶ closed    （refCount==0 时立即关闭）
- *   ready    ── idle 超时 ─▶ closed  （refCount==0 时由计时器触发）
- *
- * 并发：
- *   - 所有状态变更经过 SerializedQueue 串行化；
- *   - close() 中多个独立 entry 用 p-map 并发关闭。
+ * - "entry-missing"  ：入口文件不存在（如用户手删了 npm bin / uv bin）；
+ * - "runtime-missing"：node / npm / uv 等运行时找不到；
+ * - "other"          ：远程网络 / 握手 / 用户配置错误 —— 不建议自愈。
  */
+type ConnectErrorKind = "entry-missing" | "runtime-missing" | "other";
+
+// ── 错误分类 ─────────────────────────────────────────────────
+
+/**
+ * 常见的"入口丢失"错误特征（大小写不敏感）。
+ *
+ * 选词理由：
+ *   - 均为 Node.js `child_process.spawn` / `StdioMCPTransport` 抛的
+ *     **典型**错误字符串；不误伤"超时" / "connection refused" 这类
+ *     远程错误；
+ *   - `cannot find the file` 是 Windows 上 `spawn(cmd, ...)` 的典型提示；
+ *   - `command not found` 是 POSIX shell 场景下的典型提示（如
+ *     `prerequisiteCommand` 内部的 `npx` 消失）；
+ *   - `no such file or directory` 是 POSIX spawn ENOENT 的提示。
+ */
+const ENTRY_MISSING_PATTERNS: readonly RegExp[] = [
+    /\bENOENT\b/,
+    /\bnot found\b/i,
+    /\bcannot find the file\b/i,
+    /\bno such file or directory\b/i,
+    /\bcannot execute\b/i,
+    /\bnot executable\b/i,
+    /permission denied/i,
+];
+
+/**
+ * "运行时丢失"特征：与 entry-missing 有重叠，靠额外关键词优先判定。
+ *
+ * 之所以单列，是因为 runtime-missing 的**根因**通常不是"某个文件丢了"，
+ * 而是"用户禁用了 python / nodejs 引擎"。二者自愈语义相同（都走
+ * `ensureServer`），但给用户看的提示文案应该不同。
+ */
+const RUNTIME_MISSING_PATTERNS: readonly RegExp[] = [
+    /\buv:?\s*command not found\b/i,
+    /\bnpm:?\s*command not found\b/i,
+    /\bnode:?\s*command not found\b/i,
+    /\bnodejs 运行时缺少 npm\b/i,
+    /\b运行时就绪但缺少可执行文件\b/i,
+];
+
+function classifyConnectError(err: unknown): ConnectErrorKind {
+    const text = err instanceof Error ? err.message : String(err ?? "");
+    if (!text) return "other";
+
+    for (const re of RUNTIME_MISSING_PATTERNS) {
+        if (re.test(text)) return "runtime-missing";
+    }
+    for (const re of ENTRY_MISSING_PATTERNS) {
+        if (re.test(text)) return "entry-missing";
+    }
+    return "other";
+}
+
+// /**
+//  * 该错误分类是否值得自愈（触发 `ensureServer`）。
+//  */
+function isHealableKind(kind: ConnectErrorKind): boolean {
+    return kind === "entry-missing" || kind === "runtime-missing";
+}
+
+/**
+ * 该 server 配置是否**本地**（自愈才有意义）。
+ *
+ * - stdio：依赖本地进程，可自愈；
+ * - http/sse + prerequisiteCommand：依赖本地前置进程，可自愈；
+ * - http/sse 无前置：纯网络，自愈无意义。
+ */
+function isLocalServer(cfg: McpServerConfig): boolean {
+    const t = cfg.transport;
+    if (t.type === "stdio") return true;
+    return !!t.prerequisiteCommand?.trim();
+}
+
+// ── Pool 主体 ────────────────────────────────────────────────
+
 export class McpConnectionPool {
     readonly #queue = new SerializedQueue();
     readonly #configs = new Map<string, ConfigRecord>();
@@ -156,7 +231,9 @@ export class McpConnectionPool {
     readonly #onEvent?: (event: McpConnectionPoolEvent) => void;
     readonly #prerequisitePool: PrerequisitePool;
     readonly #ownsPrerequisitePool: boolean;
-    /** 相同 (serverId, message) 的 warning 去重。 */
+    readonly #autoHealOnConnectFailure: boolean;
+    /** 进行中的自愈 serverId 集合；防止同一 server 并发多次 ensureServer。 */
+    readonly #autoHealInflight = new Set<string>();
     readonly #warningAt = new Map<string, number>();
     #closed = false;
     #generation = 0;
@@ -170,11 +247,11 @@ export class McpConnectionPool {
         this.#ownsPrerequisitePool = !opts.prerequisitePool;
         this.#prerequisitePool =
             opts.prerequisitePool ?? new PrerequisitePool();
+        this.#autoHealOnConnectFailure = opts.autoHealOnConnectFailure === true;
     }
 
     // ---------- 事件 ----------
 
-    /** 默认消费路径：`onEvent` 有值走覆盖，否则走 `notify.ts`。 */
     #emit(event: McpConnectionPoolEvent): void {
         try {
             if (this.#onEvent) {
@@ -209,14 +286,6 @@ export class McpConnectionPool {
         });
     }
 
-    /**
-     * 触发一次 warning（会自动去重）。
-     *
-     * 去重策略：同一 (serverId, message 前 120 字符) 在
-     * WARNING_DEDUPE_WINDOW_MS 内只 emit 一次 —— 目的：
-     * idle 超时后的反复重连、多次 tool 调用同时打同一 server、
-     * 崩溃重启时的雪崩式 toast。
-     */
     #emitWarning(serverId: string, message: string): void {
         const key = `${serverId}:${message.slice(0, 120)}`;
         const now = Date.now();
@@ -325,8 +394,6 @@ export class McpConnectionPool {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
             const entry = await this.#ensureEntry(serverId);
-            // discover 不持有引用，若本次新建则立即进入 idle 计时，
-            // 若已有连接且 refCount 为 0 则刷新计时器。
             this.#armIdleTimerIfIdle(entry);
             return entry.descriptors;
         });
@@ -336,8 +403,6 @@ export class McpConnectionPool {
         cfg: McpServerConfig,
         key: string,
     ): Promise<Entry> {
-        // 前置进程：仅 http/sse 且声明 prerequisiteCommand 时启用。
-        // 由 `PrerequisitePool` 池化；本层只持有租约，不负责 spawn / terminate。
         const prereqCmd = extractPrerequisiteCommand(cfg);
         const prereqEnv = extractPrerequisiteEnv(cfg);
         let prerequisiteLease: PrerequisiteLease | undefined;
@@ -382,14 +447,93 @@ export class McpConnectionPool {
             };
         } catch (e) {
             prerequisiteLease?.release();
+
+            // ── 错误分类 + 提示 + 可选自愈 ──
+            const kind = classifyConnectError(e);
             const name = cfg.name?.trim() || cfg.id;
             const detail =
                 e instanceof Error ? e.message : String(e ?? "未知错误");
-            this.#emitWarning(
-                cfg.id,
-                `MCP 服务「${name}」连接失败：${detail}。该服务的工具将暂时不可用。`,
-            );
+
+            type Hint = { message: string; canHeal: boolean };
+            const hint: Hint = (() => {
+                if (!isLocalServer(cfg)) {
+                    return {
+                        message:
+                            `MCP 服务「${name}」连接失败：${detail}。` +
+                            `该服务的工具将暂时不可用。`,
+                        canHeal: false,
+                    };
+                }
+                if (kind === "entry-missing") {
+                    return {
+                        message:
+                            `MCP 服务「${name}」连接失败：入口文件不存在。` +
+                            `可能原因：包被手动删除 / 换了机器 / 目录被清理。` +
+                            `请下次使用该工具（或重启应用）时自动重装，` +
+                            `或在「软件」页面手动重新安装。` +
+                            `（原始错误：${detail}）`,
+                        canHeal: true,
+                    };
+                }
+                if (kind === "runtime-missing") {
+                    return {
+                        message:
+                            `MCP 服务「${name}」连接失败：运行时缺失（node / npm / uv）。` +
+                            `请在「代码运行时」中启用对应运行时后重试。` +
+                            `（原始错误：${detail}）`,
+                        canHeal: true,
+                    };
+                }
+                return {
+                    message:
+                        `MCP 服务「${name}」连接失败：${detail}。` +
+                        `该服务的工具将暂时不可用。`,
+                    canHeal: false,
+                };
+            })();
+
+            this.#emitWarning(cfg.id, hint.message);
+
+            // 可选自愈（默认关闭）。
+            if (
+                this.#autoHealOnConnectFailure &&
+                hint.canHeal
+            ) {
+                void this.#maybeTriggerEnsureServer(cfg.id);
+            }
+
             throw e;
+        }
+    }
+
+    /**
+     * 触发一次 `ensureServer(serverId)`（**异步**、fire-and-forget）。
+     *
+     * 语义：
+     *   - 同一 serverId 同时只允许一次（`#autoHealInflight`）；
+     *   - 失败只 warn，不抛；
+     *   - 成功后**不**主动重连本次调用 —— 让用户下次调用触发懒加载，
+     *     保证幂等且不会在失败现场反复打转。
+     */
+    async #maybeTriggerEnsureServer(serverId: string): Promise<void> {
+        if (this.#closed) return;
+        if (this.#autoHealInflight.has(serverId)) return;
+        this.#autoHealInflight.add(serverId);
+
+        try {
+            // 动态 import：连接池不静态依赖 ensure.ts（保持层间单向）。
+            const { ensureMcpServer } = await import("./ensure.js");
+            await ensureMcpServer(serverId, { reason: "auto-heal" });
+            Logger.info(
+                `[MCP] [${serverId}] 自愈完成；下次调用将使用新安装的依赖。`,
+            );
+        } catch (e) {
+            Logger.warn(
+                `[MCP] [${serverId}] 自愈失败（忽略）: ${e instanceof Error ? e.message : String(e)
+                }`,
+            );
+        } finally {
+            this.#autoHealInflight.delete(serverId);
         }
     }
 
@@ -440,13 +584,11 @@ export class McpConnectionPool {
                     );
                 });
         }, this.#idleTimeoutMs);
-        // 让计时器不阻塞进程退出。
         timer.unref?.();
         entry.idleTimer = timer;
     }
 
     async #maybeCloseIdle(entry: Entry): Promise<void> {
-        // 期间可能被 acquire / 替换 / 已关闭，重新校验。
         if (entry.state !== "ready") return;
         if (entry.refCount !== 0) return;
         if (this.#entries.get(entry.serverId) !== entry) return;
@@ -463,7 +605,6 @@ export class McpConnectionPool {
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpRouteClosedError();
             const entry = await this.#ensureEntry(serverId);
-            // 即将被引用，取消 idle 计时。
             this.#clearIdleTimer(entry);
             entry.refCount++;
 
@@ -502,10 +643,8 @@ export class McpConnectionPool {
         if (entry.refCount !== 0) return;
 
         if (entry.state === "draining") {
-            // 配置已变更：引用归零立即关闭。
             await this.#closeEntry(entry);
         } else if (entry.state === "ready") {
-            // 配置仍有效：进入 idle 计时，超时再关闭。
             this.#armIdleTimerIfIdle(entry);
         }
     }
@@ -532,7 +671,6 @@ export class McpConnectionPool {
             try {
                 await this.#close(entry.serverId, entry.client);
             } finally {
-                // 先关 MCP 客户端再释放前置租约，避免"进程没了但客户端还在等"。
                 entry.prerequisiteLease?.release();
             }
         })();
@@ -578,12 +716,43 @@ export class McpConnectionPool {
             abortSignal: options?.abortSignal,
         };
 
-        return await (
-            execute as (
-                input: unknown,
-                options: typeof execOptions,
-            ) => Promise<unknown>
-        )(args, execOptions);
+        try {
+            return await (
+                execute as (
+                    input: unknown,
+                    options: typeof execOptions,
+                ) => Promise<unknown>
+            )(args, execOptions);
+        } catch (e) {
+            // ── 工具调用失败后的自愈（不阻塞本次调用） ────────────────
+            //
+            // 与 `#connectEntry` 里的自愈互补：
+            //   - `#connectEntry` 覆盖 "连接从未建立" 的场景（首次 / 重建）；
+            //   - `#invoke`       覆盖 "连接建立后进程被杀 / bin 被删 / 前置
+            //                     进程崩溃" 的场景——此时 `entry` 已是 ready
+            //                     快照，错误只会从 `execute` 抛出。
+            //
+            // 触发条件（与 `#connectEntry` 完全一致，保证行为对称）：
+            //   - `autoHealOnConnectFailure === true`（默认 false，语义不变）；
+            //   - 当前 server 是本地（stdio / 带前置命令）；
+            //   - 错误分类为 entry-missing / runtime-missing；
+            //   - `#maybeTriggerEnsureServer` 内部做 inflight 去重。
+            //
+            // 拿配置必须走 `#configs`——`Entry` 只持有 `cfgKey`（指纹字符串），
+            // 不持有原始 `cfg`。serverId 是 `Entry` 上唯一稳定的业务键。
+            if (this.#autoHealOnConnectFailure) {
+                const kind = classifyConnectError(e);
+                const rec = this.#configs.get(entry.serverId);
+                if (rec && isLocalServer(rec.cfg) && isHealableKind(kind)) {
+                    Logger.debug(
+                        `[MCP] [${entry.serverId}] 工具调用失败（${kind}），` +
+                        `触发后台自愈：${toolName}`,
+                    );
+                    void this.#maybeTriggerEnsureServer(entry.serverId);
+                }
+            }
+            throw e;
+        }
     }
 
     // ---------- 查询 ----------
@@ -601,19 +770,6 @@ export class McpConnectionPool {
         });
     }
 
-    /**
-     * 返回当前运行时统计快照（进程数 / 连接数 / 每个 server 详情）。
-     *
-     * 不走 SerializedQueue —— 状态是只读的，且我们希望在 pending
-     * 长连接发生时也尽快返回。允许瞬时不一致（正连接中的 entry
-     * 会短暂显示 connected=false，下一秒 connected 事件后即可纠正）。
-     *
-     * **前置进程统计**：
-     *   - `localProcessCount` 仍是「占用本机进程的**已连接** server 数」
-     *     （向后兼容）；
-     *   - 精确的「进程数 / PID / 引用计数」由 `PrerequisitePool.getStats()`
-     *     提供，路由通过 `getProcessStats()` 暴露。
-     */
     getStats(): McpServiceStats {
         const servers: McpServiceInfo[] = [];
         let enabledServers = 0;
@@ -665,13 +821,10 @@ export class McpConnectionPool {
             this.#entries.clear();
             this.#configs.clear();
 
-            // #closeEntry 内会清理 idleTimer 并释放 prerequisiteLease；
-            // #retireEntry 也走 #closeEntry。
             await pMap(entries, (entry) => this.#retireEntry(entry), {
                 concurrency: CLOSE_CONCURRENCY,
             });
 
-            // 自持的前置进程池由本池负责关闭；外部注入的由调用方负责。
             if (this.#ownsPrerequisitePool) {
                 await this.#prerequisitePool.close();
             }
@@ -683,11 +836,6 @@ export class McpConnectionPool {
 // 内部工具
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 从 server 配置中提取前置命令（仅 http/sse 运输支持）。
- *
- * 单独抽出，便于测试与两侧（connectEntry / prerequisites）使用一致。
- */
 function extractPrerequisiteCommand(
     cfg: McpServerConfig,
 ): string | undefined {
@@ -697,17 +845,6 @@ function extractPrerequisiteCommand(
     return cmd && cmd.length > 0 ? cmd : undefined;
 }
 
-/**
- * 从 server 配置中提取前置进程使用的 env（仅 http/sse 运输支持）。
- *
- * 与 `extractPrerequisiteCommand` 一一对应：
- *   - http/sse 的 `transport.env` **只**给前置进程消费；
- *   - stdio 的 `transport.env` 由 `StdioMCPTransport` 直接消费，本函数
- *     不参与（避免双重语义）。
- *
- * `env` 为空 / 未声明 → 返回 undefined（与"未声明"等价，让 Pool 走老
- * 单 command key 分支）。
- */
 function extractPrerequisiteEnv(
     cfg: McpServerConfig,
 ): Record<string, string> | undefined {

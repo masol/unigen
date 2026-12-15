@@ -37,7 +37,7 @@ class McpCatalogLibrary {
         }
 
         const pending = (async () => {
-            const result = await safeApi().agent.listMcpCatalog();
+            const result = await safeApi().mcp.listMcpCatalog();
             const seen = new Set<string>();
             const items: McpCatalogItem[] = [];
 

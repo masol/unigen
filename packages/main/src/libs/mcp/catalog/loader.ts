@@ -31,21 +31,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { CatalogEntry } from "./types.js";
 
-/** 目录名；相对 data 根。 */
 export const MCP_CATALOG_DIR_NAME = "mcp_catalog";
 
-/**
- * `NodeJS.Platform` 的枚举值。
- *
- * Zod 侧需要显式列出（`z.enum` 要求字面量数组），无法直接引用
- * `NodeJS.Platform` 类型。这里用 `satisfies` 保证与 TS 类型对齐：
- *   - 若未来 Node.js 增加新平台而本列表未同步，`satisfies` 会报错
- *     （缺项），提醒维护者补齐；
- *   - 若列表里出现了 Node.js 类型中不存在的值（拼写错误），
- *     `satisfies` 也会报错。
- *
- * 这一层防护**纯类型**，运行时无成本。
- */
 const NODE_PLATFORMS = [
     "aix",
     "android",
@@ -68,7 +55,6 @@ const ApiKeyAuthSchema = z.object({
     kind: z.literal("apiKey"),
     headerName: z.string().trim().min(1),
     headerPrefix: z.string().optional(),
-    // 兼容 Zod v3 / v4：`z.string().url()` 两边都能用。
     acquireUrl: z.string().url(),
     description: z.string(),
     placeholder: z.string().optional(),
@@ -96,6 +82,28 @@ const WebServerSchema = z.object({
         .optional(),
 });
 
+/**
+ * 可执行文件名（只允许安全字符；不允许 `/`、`\`、`..`）。
+ *
+ * 与 `packages/types.ts` 中的 `assertPackageSpec` 用同一套正则
+ * （`[A-Za-z0-9._+-]+`）；两处显式独立声明，而不是从一个常量 import ——
+ * 因为 catalog 与 packages 是**两个层**，不应互相耦合。
+ */
+const EXECUTABLE_PATTERN = /^[A-Za-z0-9._+-]+$/;
+
+const ExecutableNameSchema = z
+    .string()
+    .trim()
+    .min(1)
+    .regex(
+        EXECUTABLE_PATTERN,
+        "executable 必须是安全文件名（字母 / 数字 / 点 / 下划线 / 加 / 减）",
+    );
+
+const ExecutableMapSchema = z
+    .record(z.enum(NODE_PLATFORMS), ExecutableNameSchema)
+    .optional();
+
 const LocalInstallSchema = z.union([
     z.object({
         via: z.literal("package"),
@@ -105,21 +113,31 @@ const LocalInstallSchema = z.union([
         via: z.literal("toolspec"),
         toolspecId: z.string().trim().min(1),
     }),
-    // 内联 manager：四要素全部必填，因为这是**唯一**来源（无外部 spec）。
-    z.object({
-        via: z.literal("manager"),
-        manager: z.enum(["uv", "npm"]),
-        package: z.string().trim().min(1),
-        // executable 限制为安全文件名；不允许含 `/` / `\` / `..` 等。
-        executable: z
-            .string()
-            .trim()
-            .min(1)
-            .regex(
-                /^[A-Za-z0-9._+-]+$/,
-                "executable 必须是安全文件名（字母 / 数字 / 点 / 下划线 / 加 / 减）",
-            ),
-    }),
+    z
+        .object({
+            via: z.literal("manager"),
+            manager: z.enum(["uv", "npm"]),
+            package: z.string().trim().min(1),
+            executable: ExecutableNameSchema,
+            executableMap: ExecutableMapSchema,
+        })
+        .superRefine((value, ctx) => {
+            // 交叉校验：executableMap 里声明的每个平台，值必须是安全文件名
+            // （已由 ExecutableNameSchema 保证）；此处只验证 key 合法性。
+            // 目前 Zod 的 record(enum, schema) 已保证 key 在枚举内，无需重复。
+
+            // 冗余防线：即便 schema 里已经声明了 min(1) / regex，
+            // 也用纯函数再确认一次 `executable` 非空（防止 Zod 版本差异）。
+            if (!value.executableMap || Object.keys(value.executableMap).length === 0) {
+                if (!value.executable?.trim()) {
+                    ctx.addIssue({
+                        code: z.ZodIssueCode.custom,
+                        path: ["executable"],
+                        message: "via=manager 时必须提供 executable 或 executableMap",
+                    });
+                }
+            }
+        }),
 ]);
 
 const LocalServerSchema = z.object({
@@ -139,27 +157,12 @@ const CatalogEntrySchema = z.discriminatedUnion("kind", [
     LocalServerSchema,
 ]);
 
-/**
- * 平台过滤：`platforms` 缺失 / 空数组 → 保留；非空且含当前平台 → 保留。
- *
- * 语义刻意"空数组 = 不限"：
- *   - 用户手写 `platforms: []` 时，若解释成"不支持任何平台"会把条目
- *     静默过滤掉，且日志里看不出原因（用户会以为 JSON 坏了）；
- *   - 解释成"不限"是**更宽容**的选择，且与"缺失"一致（JSON 里删字段
- *     等价于写 `[]`），用户不会因笔误踩坑。
- */
 function isPlatformSupported(entry: CatalogEntry): boolean {
     const list = entry.platforms;
     if (!list || list.length === 0) return true;
     return list.includes(process.platform);
 }
 
-/**
- * 从 data 中心（resources + userData）扫描 catalog 文件。
- *
- * 不缓存结果：调用方（store.ts）负责在同步时使用；
- * `ensure` 在 searchdb 未就绪时也会复用本函数做兜底查询。
- */
 export async function loadCatalogEntriesFromDataCenter(): Promise<
     CatalogEntry[]
 > {
@@ -169,27 +172,6 @@ export async function loadCatalogEntriesFromDataCenter(): Promise<
     ]);
 }
 
-/**
- * 扫描给定目录列表中的 `*.json` 文件。
- *
- * - 每个文件必须是一个 CatalogEntry 对象；
- * - 文件内的 `id` 是唯一键；同 id 时后者覆盖前者（目录顺序决定优先级）；
- * - 解析 / 校验失败时只告警并跳过，不影响其它条目；
- * - **平台不匹配**的条目也会被跳过（见 `isPlatformSupported`）。
- *
- * 关于过滤的**顺序**：
- *   1. JSON 解析失败 → warn + skip；
- *   2. Zod 校验失败 → warn + skip；
- *   3. 平台不匹配     → debug 日志 + skip；
- *   4. 通过           → 进入 merged。
- *
- * 第 3 步用 **debug** 而非 warn —— 因为它**不是**"用户的错误"：
- *   - 用户下载了包含全部平台的 catalog 发行包，非本平台条目被跳过
- *     是**预期行为**；
- *   - 若用 warn，启动日志会被大量"跳过 xxx（darwin not in [win32]）"
- *     淹没（一次启动可能十几条）；
- *   - 但 debug 仍能让"我明明写了 catalog 却看不到"的场景可以追查。
- */
 export async function loadCatalogEntriesFromDirs(
     dirs: readonly string[],
 ): Promise<CatalogEntry[]> {
@@ -250,10 +232,6 @@ export async function loadCatalogEntriesFromDirs(
 
             const entry = result.data as CatalogEntry;
 
-            // ── 平台过滤 ──
-            // 放在"解析 + 校验成功"之后：
-            //   - JSON 坏了 → 前面已经 warn（用户确实需要修）；
-            //   - 平台不匹配 → 是正常的（用户不该被噪音打扰），debug 即可。
             if (!isPlatformSupported(entry)) {
                 Logger.debug(
                     `[MCP][catalog] 跳过不支持的平台条目: ${entry.id} ` +

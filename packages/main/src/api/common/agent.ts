@@ -13,11 +13,6 @@ import {
     listKnowledgeBases as listKnowledgeBasesFromLoader,
     upsertKnowledgeBase as upsertKnowledgeBaseFromLoader,
 } from "$libs/loader/kb/service.js";
-import {
-    exportMcpServerConfigToPath,
-    getMcpExportDefaultBaseName,
-    importMcpConfigFromPath,
-} from '$libs/loader/mcp/config-io.js';
 import { installSkill as installSkillFromSource } from "$libs/loader/skill/install.js";
 import { uninstallSkill as uninstallSkillFromSource } from "$libs/loader/skill/uninstall.js";
 import type { ProjectContainer } from '$libs/project/project.js';
@@ -77,23 +72,12 @@ import {
     skillSearchOutputSchema,
     type SkillSearchItem,
 } from "$types/shared/api/skill.js";
-import { mcpServerConfigSchema } from '$types/shared/mcp.js';
 import { os } from "@orpc/server";
 import { dialog } from 'electron';
 import Logger from "electron-log/main.js";
 import { basename } from "node:path";
 import { z } from "zod";
 import type { RpcContext } from '../type.js';
-
-const mcpCatalogItemSchema = z.object({
-    id: z.string(),
-    name: z.string(),
-    description: z.string().optional(),
-});
-
-const mcpCatalogOutputSchema = z.object({
-    items: z.array(mcpCatalogItemSchema),
-});
 
 function parseMetadata(raw: unknown): Record<string, unknown> {
     if (typeof raw === "string" && raw) {
@@ -310,27 +294,6 @@ const loadBuildin = os
         Logger.debug(`[Agent] 内建工具加载完成: ${tools.length} 个`);
 
         return { tools };
-    });
-
-/**
- * 列出内建 MCP 目录。
- *
- * 仅暴露 UI 选择器需要的字段（id/name/description），不携带 transport、
- * 安装信息或凭证需求；这些属于主进程内部职责，渲染进程无需感知。
- */
-const listMcpCatalog = os
-    .input(z.void())
-    .output(mcpCatalogOutputSchema)
-    .handler(async () => {
-        const items = (await appLife.mcpRoute.listCatalog()).map((entry) => ({
-            id: entry.id,
-            name: entry.name,
-            description: entry.description,
-        }));
-
-        Logger.debug(`[Agent] MCP 目录加载完成: ${items.length} 个`);
-
-        return { items };
     });
 
 const searchSkills = os
@@ -631,119 +594,6 @@ const installKnowledgeBase = os
         return installKnowledgeBaseFromSource(input);
     });
 
-const mcpImportResultSchema = z.union([
-    z.object({
-        canceled: z.literal(true),
-    }),
-    z.object({
-        canceled: z.literal(false),
-        servers: z.array(mcpServerConfigSchema),
-        sourcePath: z.string(),
-    }),
-]);
-
-const mcpExportResultSchema = z.object({
-    success: z.boolean(),
-    canceled: z.boolean().optional(),
-    filePath: z.string().optional(),
-});
-
-/**
- * 导入 MCP 配置。
- *
- * API 层只负责弹出文件选择框并调用 loader；
- * JSON / ZIP 解析、ZIP 资源落盘、目录安全校验均在
- * $libs/loader/mcp/config-io.ts 中完成。
- */
-const importMcpConfig = os
-    .input(z.void())
-    .output(mcpImportResultSchema)
-    .handler(async ({ context }) => {
-        const { canceled, filePaths } =
-            await WindowService.instance.withModalWindow(
-                context as RpcContext,
-                (parent) =>
-                    dialog.showOpenDialog(parent, {
-                        title: '导入 MCP 配置',
-                        properties: ['openFile', 'dontAddToRecent'],
-                        filters: [
-                            {
-                                name: 'MCP 配置',
-                                extensions: ['json', 'zip'],
-                            },
-                            {
-                                name: 'JSON',
-                                extensions: ['json'],
-                            },
-                            {
-                                name: 'ZIP',
-                                extensions: ['zip'],
-                            },
-                        ],
-                    }),
-            );
-
-        if (canceled || filePaths.length === 0) {
-            return { canceled: true as const };
-        }
-
-        const result = await importMcpConfigFromPath(filePaths[0]);
-
-        return {
-            canceled: false as const,
-            ...result,
-        };
-    });
-
-/**
- * 导出单个 MCP 配置为 JSON。
- *
- * API 层只负责弹出保存框并调用 loader；
- * 文件名兜底、.json 后缀补齐、JSON 序列化均在 loader 中完成。
- */
-const exportMcpServerConfig = os
-    .input(
-        z.object({
-            server: mcpServerConfigSchema,
-        }),
-    )
-    .output(mcpExportResultSchema)
-    .handler(async ({ input, context }) => {
-        const { server } = input;
-
-        const { canceled, filePath } =
-            await WindowService.instance.withModalWindow(
-                context as RpcContext,
-                (parent) =>
-                    dialog.showSaveDialog(parent, {
-                        title: '导出 MCP 配置',
-                        defaultPath: `${getMcpExportDefaultBaseName(server)}.json`,
-                        filters: [
-                            {
-                                name: 'JSON',
-                                extensions: ['json'],
-                            },
-                        ],
-                        properties: ['showOverwriteConfirmation'],
-                    }),
-            );
-
-        if (canceled || !filePath) {
-            return { success: false, canceled: true };
-        }
-
-        const targetPath = await exportMcpServerConfigToPath(
-            server,
-            filePath,
-        );
-
-        return {
-            success: true,
-            canceled: false,
-            filePath: targetPath,
-        };
-    });
-
 /**
  * 获取命令清单。
  *
@@ -936,7 +786,6 @@ const updateCmd = os
 export default {
     searchTools,
     loadBuildin,
-    listMcpCatalog,
     searchKnowledgeBases,
     listKnowledgeBases,
     upsertKnowledgeBase,
@@ -948,8 +797,6 @@ export default {
     reloadSkill,
     reloadAllSkills,
     installKnowledgeBase,
-    importMcpConfig,
-    exportMcpServerConfig,
     getCmds,
     getCmdPath,
     installCmdFromZip,

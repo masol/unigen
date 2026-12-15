@@ -7,6 +7,7 @@ import { alsMiddleware } from "./als.js";
 import agent from './common/agent.js';
 import config from './common/cfg.js';
 import code from './common/code.js';
+import mcp from './common/mcp.js';
 import prjtype from './common/prjtype.js';
 import system from './common/sys.js';
 import project from './project/index.js';
@@ -26,6 +27,7 @@ const appRouter = os
         prjtype,
         agent,
         code,
+        mcp,
     });
 
 export type AppRouter = typeof appRouter;

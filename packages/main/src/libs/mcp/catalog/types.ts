@@ -50,63 +50,34 @@
 //       → 入 toDelete"），无需附加改动。
 
 export interface CatalogBase {
-    /** 稳定 id；即 MCP serverId，也用于 `mcp:<id>:<tool>` 中的 id 段。 */
     id: string;
-    /** 人类可读名。 */
     name: string;
-    /** 简短描述（可展示在 UI）。 */
     description?: string;
-    /**
-     * 支持的操作系统平台白名单（`NodeJS.Platform` 值）。
-     *
-     * - `undefined` / `[]`  → **不限平台**（所有平台支持）；
-     * - 非空               → 严格的**白名单**：只有 `process.platform` 在
-     *                        列表中才保留。
-     *
-     * 过滤点：`loader.ts` 加载时。不通过的条目会被 warn 并跳过，
-     * 既不写入 searchsrv，也不会被 `ensure` 看到。
-     *
-     * **收录式语义**（而非"排除式"）：
-     *   - 排除式（"!win32"）在多值组合时语义歧义（任一排斥 vs 全部排斥）；
-     *   - 白名单只有一种解读，且 JSON 里更容易写。
-     *   需要"排除某平台"时，白名单列出其余平台即可。
-     */
     platforms?: readonly NodeJS.Platform[];
 }
 
-/** API Key 型鉴权。 */
 export interface CatalogWebApiKeyAuth {
     kind: "apiKey";
-    /** 目标头名，如 `Authorization`。当前仅支持 header 注入。 */
     headerName: string;
-    /** 值前缀（如 `Bearer ` / `token ` / 空）。 */
     headerPrefix?: string;
-    /** 用户获取凭证的 URL。 */
     acquireUrl: string;
-    /** 展示给用户看的用途说明（不含敏感信息）。 */
     description: string;
-    /** 输入框提示（如 `sk-...`）。 */
     placeholder?: string;
 }
 
-/** OAuth 型鉴权（占位；UI 侧实现后补全授权流程）。 */
 export interface CatalogWebOAuthAuth {
     kind: "oauth";
-    /** 用户授权入口 URL。 */
     acquireUrl: string;
-    /** 展示给用户看的用途说明。 */
     description: string;
 }
 
 export type CatalogWebAuth = CatalogWebApiKeyAuth | CatalogWebOAuthAuth;
 
-/** Web（HTTP/SSE）型 server。 */
 export interface CatalogWebServer extends CatalogBase {
     kind: "web";
     transport: {
         type: "http" | "sse";
         url: string;
-        /** 静态头（如 `Accept`）；动态头（auth）在运行时注入。 */
         headers?: Record<string, string>;
     };
     auth?: CatalogWebAuth;
@@ -115,56 +86,82 @@ export interface CatalogWebServer extends CatalogBase {
 /**
  * 本地型 server 的安装目标。
  *
- * 三种形态：
- *   - `via: "package"`：引用**外部 PackageSpec**（`<userData>/packages/<id>.json`）。
- *     适合多 server 共享同一个包（如两个 server 都用 `uv` 装的某工具）。
- *   - `via: "toolspec"`：走 `coderuntime`（归档下载 / 解压 / 验证），
- *     适合 C++ 二进制类（如 `ffmpeg` / `aria2` / `bash`）。
- *   - `via: "manager"`：**内联** manager 信息——把 PackageSpec 的
- *     四要素直接写进 catalog；`PackageManager` 通过
- *     `ensureWithSpec()` 直接接受运行时构造的对象，**不落盘**。
- *     推荐给"一 server 一包"的绝大多数场景（Playwright / Sequential
- *     Thinking / Windows-MCP 等）。
+ * ── `via: "manager"` 的可执行文件名解析顺序 ─────────────────
+ *
+ *   1. `executableMap[process.platform]`（**平台级覆盖**，最高优先级）
+ *   2. `executable`（**基础入口**）
+ *   3. 基础入口 + 平台后缀（Windows 下 `a` → `a.cmd` / `a.ps1` / `a.bat`；
+ *      Linux / macOS 下不生成后缀）
+ *   4. 任何一步失败 → 包安装失败 → `PackageManager` 报错
+ *
+ *   为什么把"后缀回退"放到最后一步？
+ *     - 用户如果在 `executableMap` 里显式写了 `win32: "foo.ps1"`，说明他
+ *       明确知道这是 PowerShell；不应该再被 `.cmd` 试探干扰。
+ *     - 后缀回退是**启发式**：npm 包的 bin 在 Windows 上既可能是
+ *       `foo.cmd`（npm 默认 shim）也可能是 `foo.ps1`（PowerShell shim），
+ *       甚至用户会写 `foo.bat`；按 `cmd / ps1 / bat` 顺序回退更安全。
+ *     - Linux / macOS 下不加后缀：POSIX 不允许可执行文件带伪后缀，
+ *       即使 `foo.sh` 存在，`foo` 本身（无后缀）才是正确入口；
+ *       若确实要 `foo.sh`，用户必须在 `executableMap.linux` 中显式声明。
+ *
+ *   为什么 `executable` 保留为**基础字符串**而非映射表？
+ *     - 完全向后兼容：所有已发布的 catalog JSON 无需改动；
+ *     - 大多数包在所有平台上名字一致（`python` / `npx` / `uv`），
+ *       写映射表是噪音；
+ *     - 只有少数"Windows 用 .cmd"的包需要覆盖，用可选字段即可。
  */
+export type CatalogLocalExecutableMap = Partial<
+    Record<NodeJS.Platform, string>
+>;
+
 export type CatalogLocalInstall =
     | {
-        /** 通过 `PackageSpec` 文件安装。 */
         via: "package";
-        /** 传 `PackageManager.ensure(<id>)`；需要 `<id>.json` 存在。 */
         packageId: string;
     }
     | {
-        /** 通过 `CodeRuntimeManager` 安装（归档下载的 toolspec）。 */
         via: "toolspec";
-        /** 传 `appLife.coderuntime.ensureEngine(<id>)`。 */
         toolspecId: string;
     }
     | {
         /** 内联 manager 信息；`PackageManager.ensureWithSpec(...)`。 */
         via: "manager";
-        /** 包管理器；决定 install / uninstall / probe 的实际命令。 */
         manager: "uv" | "npm";
-        /** 传给 `manager install <package>` 的包名 / spec 字符串。 */
         package: string;
+
         /**
-         * 安装后用于启动的可执行文件名（不带路径）。
+         * 基础入口文件名；不带路径、不含 `..`。
          *
-         * 由管理器负责解析为 `<pkgRoot>/bin/<executable>` 之类的绝对路径。
-         * 注意：**不是**绝对路径；不允许 `..` 越界。
+         * - 与 `executableMap` 并存时，作为"未命中平台覆盖"后的默认值；
+         * - 与 `executableMap` 都不写时，安装后**必然**失败（缺入口），
+         *   属于配置错误，由 `assertCatalogEntry` 在加载期拦截。
          */
         executable: string;
+
+        /**
+         * 平台级入口覆盖（**可选**）。
+         *
+         * 典型的"Linux 用 `a`，Windows 用 `a.ps1`"场景：
+         *   ```jsonc
+         *   {
+         *     "via": "manager",
+         *     "manager": "npm",
+         *     "package": "@some/tool",
+         *     "executable": "tool",
+         *         "executableMap": { "win32": "tool.ps1" }
+         *   }
+         *   ```
+         *
+         * 未命中的平台回退到 `executable`（再回退到"基础 + 后缀"启发式）。
+         */
+        executableMap?: CatalogLocalExecutableMap;
     };
 
-/** 本地型（stdio）server。 */
 export interface CatalogLocalServer extends CatalogBase {
     kind: "local";
-    /** 安装目标。 */
     install: CatalogLocalInstall;
-    /** 启动参数（不含 executable；executable 由安装结果决定）。 */
     argvTemplate?: string[];
-    /** 静态环境变量。 */
     env?: Record<string, string>;
-    /** 工作目录；缺省 = 安装结果推荐的 cwd。 */
     cwd?: string;
 }
 

@@ -199,7 +199,7 @@
     exporting = true;
 
     try {
-      const result = await safeApi().agent.exportMcpServerConfig({ server });
+      const result = await safeApi().mcp.exportMcpServerConfig({ server });
 
       if (result.canceled) return;
 

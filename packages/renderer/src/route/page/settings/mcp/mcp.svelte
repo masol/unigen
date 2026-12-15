@@ -92,7 +92,7 @@
     importing = true;
 
     try {
-      const result = await safeApi().agent.importMcpConfig();
+      const result = await safeApi().mcp.importMcpConfig();
 
       if (result.canceled) return;
 

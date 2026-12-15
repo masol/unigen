@@ -3,11 +3,19 @@
     "name": "My WebSearch",
     "description": "网页检索 MCP 服务器。",
     "kind": "local",
+    "platforms": [
+        "win32",
+        "darwin",
+        "linux"
+    ],
     "install": {
         "via": "manager",
         "manager": "npm",
         "package": "my-websearch",
-        "executable": "my-websearch"
+        "executable": "my-websearch",
+        "executableMap": {
+            "win32": "my-websearch.cmd"
+        }
     },
     "argvTemplate": []
 }
