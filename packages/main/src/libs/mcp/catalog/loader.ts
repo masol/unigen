@@ -1,31 +1,25 @@
 // packages/main/src/libs/mcp/catalog/loader.ts
 //
-// catalog 数据由 data 目录下的 JSON 文件驱动：
-//   - <resources>/data/mcp-catalog/*.json  —— 发行包内置（只读）
-//   - <userData>/data/mcp-catalog/*.json   —— 用户覆盖 / 自定义（可写）
+// （头部注释同上一版；本次新增：install / url 可选，oauth issuer，交叉校验）
 //
-// 合并语义：两个目录全部扫描，同一 id 时 userData 覆盖 resources。
-// 每个文件对应一个 CatalogEntry；文件名不参与 id 解析（id 取文件内字段）。
+// ── 本次改动 ────────────────────────────────────────────────
 //
-// 该模块只负责"扫描 + 解析 + 校验 + **平台过滤**"，不做持久化；
-// 写入 LanceDB 与增量 diff 由 `./store.js` 负责。
+//   1. `LocalServerSchema.install` 改为 `.optional()`；
+//      但**追加** `.superRefine()`：当 `install` 缺失时，必须存在
+//      `transport.type` 为 http/sse（否则无法连接），否则报错。
 //
-// 【平台过滤】（略，见原注释）
+//   2. `WebTransportSchema.url` 与 `LocalHttpTransportSchema.url` 均
+//      改为 `.optional()`；若缺失则不校验格式（交由 ensure 阶段处理）。
 //
-// ── 本次改动（local + http/sse 支持）───────────────────────
+//   3. `OAuthAuthSchema` 改为只接受 `issuer`（`acquireUrl` 允许省略，
+//      内部会默认取 `issuer`）：
+//        ```jsonc
+//        { "kind": "oauth", "issuer": "https://auth.example.com",
+//          "description": "..." }
+//        ```
+//       `acquireUrl` 若显式给出则保留（部分服务商的授权页 ≠ issuer）。
 //
-//   在 `LocalServerSchema` 中新增可选 `transport`（含 `auth`），
-//   与 `CatalogLocalHttpTransport` 类型一一对应：
-//     - `type` 严格 enum（"http" / "sse"）；
-//     - `url` 允许非绝对形式（占位符 / 相对路径，避免 `url()` 误判）；
-//     - `headers` / `auth` 与 web 共用同一套 schema；
-//     - 缺省时不产出 `transport` 字段（= stdio，旧行为不变）。
-//
-//   向后兼容：
-//     - 旧 catalog JSON 所有字段都是"存在即校验"，不写 `transport`
-//       不会触发任何新校验；
-//     - 校验完整体的 `.transform()` 只补 `name` / `description`
-//       默认值，`transport` 原样透传。
+//   4. 保持对旧 catalog JSON 的**完全向后兼容**——所有新字段都是"存在才生效"。
 
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
@@ -38,7 +32,6 @@ import type { CatalogEntry } from "./types.js";
 
 export const MCP_CATALOG_DIR_NAME = "mcp_catalog";
 
-/** 全部 Node.js 官方平台（用于 `executableMap` 的 key 合法性检查）。 */
 const NODE_PLATFORMS = [
     "aix",
     "android",
@@ -55,9 +48,6 @@ const NODE_PLATFORMS = [
 
 const NODE_PLATFORM_SET = new Set<string>(NODE_PLATFORMS);
 
-/**
- * 平台白名单（略，见原注释）。
- */
 const PlatformsSchema = z
     .array(z.string())
     .optional()
@@ -81,28 +71,34 @@ const ApiKeyAuthSchema = z.object({
     headerName: z.string().trim().min(1),
     headerPrefix: z.string().optional(),
     acquireUrl: z.string().url(),
-    /** 缺失 → 空串；非必要信息。 */
     description: z.string().optional().default(""),
     placeholder: z.string().optional(),
 });
 
-const OAuthAuthSchema = z.object({
-    kind: z.literal("oauth"),
-    acquireUrl: z.string().url(),
-    description: z.string().optional().default(""),
-});
-
 /**
- * 鉴权 schema（web / local-http 共用）。
+ * ✨ OAuth auth schema（只接受 issuer）。
  *
- * 提取为常量：两个分支（web、local.transport）使用完全相同的结构，
- * 避免两处 schema 漂移。
+ * 兼容性：
+ *   - `acquireUrl` 允许省略（缺省 = issuer）；
+ *   - `headerName` / `headerPrefix` 允许省略（默认 Bearer）。
  */
+const OAuthAuthSchema = z
+    .object({
+        kind: z.literal("oauth"),
+        issuer: z.string().url(),
+        acquireUrl: z.string().url().optional(),
+        description: z.string().optional().default(""),
+        headerName: z.string().trim().min(1).optional(),
+        headerPrefix: z.string().optional(),
+    })
+    .transform((value) => ({
+        ...value,
+        // 归一化：缺少 acquireUrl 时用 issuer 填充（UI 上统一"去授权"按钮）。
+        acquireUrl: value.acquireUrl ?? value.issuer,
+    }));
+
 const AuthSchema = z.union([ApiKeyAuthSchema, OAuthAuthSchema]);
 
-/**
- * 可执行文件名（只允许安全字符；不允许 `/`、`\`、`..`）。
- */
 const EXECUTABLE_PATTERN = /^[A-Za-z0-9._+-]+$/;
 
 const ExecutableNameSchema = z
@@ -114,9 +110,6 @@ const ExecutableNameSchema = z
         "executable 必须是安全文件名（字母 / 数字 / 点 / 下划线 / 加 / 减）",
     );
 
-/**
- * `executableMap` 的 schema（略，见原注释）。
- */
 const ExecutableMapSchema = z
     .record(z.string(), ExecutableNameSchema)
     .optional()
@@ -140,9 +133,6 @@ const ExecutableMapSchema = z
         return Object.keys(out).length === 0 ? undefined : out;
     });
 
-/**
- * 三种 install 变体（略，见原注释）。
- */
 const LocalInstallSchema = z.union([
     z.object({
         via: z.literal("package"),
@@ -186,11 +176,13 @@ const LocalInstallSchema = z.union([
 ]);
 
 /**
- * web 传输字段的 schema（略，见原注释）。
+ * ✨ transport schema（web / local 共用）。
+ *
+ * `url` 可选——缺失时由 `ensure.ts` 走 `askSecrets` 收集。
  */
 const WebTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
-    url: z.string().min(1),
+    url: z.string().min(1).optional(),
     headers: z.record(z.string(), z.string()).optional(),
 });
 
@@ -204,50 +196,62 @@ const WebServerSchema = z.object({
     auth: AuthSchema.optional(),
 });
 
-/**
- * ✨ local 的"前置进程 + http/sse"连接 schema。
- *
- * 与 `WebTransportSchema` 的差异：
- *   - 多了 `auth`（web 是顶层 `auth`，local 是 transport.auth，
- *     避免与外部 `install` 语义混淆）；
- *   - `url` 允许非绝对形式（占位符 / 相对路径）；
- *   - `headers` 语义相同。
- *
- * 校验策略：
- *   - 缺省 `type` → 无效（必须显式指定）；
- *   - 允许 `type` 之外的字段为 undefined（`headers` / `auth` 可选）。
- */
 const LocalHttpTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
-    url: z.string().min(1),
+    url: z.string().min(1).optional(),
     headers: z.record(z.string(), z.string()).optional(),
     auth: AuthSchema.optional(),
 });
 
-const LocalServerSchema = z.object({
-    id: z.string().trim().min(1),
-    name: z.string().trim().min(1).optional(),
-    description: z.string().optional(),
-    kind: z.literal("local"),
-    platforms: PlatformsSchema,
-    install: LocalInstallSchema,
-    argvTemplate: z.array(z.string()).optional(),
-    env: z.record(z.string(), z.string()).optional(),
-    cwd: z.string().optional(),
-    /**
-     * ✨ 非 stdio 连接声明。缺省 = stdio（旧行为）。
-     *
-     * 之所以命名 `transport`（而不是 `httpTransport`）：
-     *   - 与 `CatalogWebServer.transport` 命名一致；
-     *   - 从字段内容（`type: "http"|"sse"`）即可读；
-     *   - 未来若扩展 `type: "websocket"` 等，不需要改字段名。
-     */
-    transport: LocalHttpTransportSchema.optional(),
-});
-
 /**
- * catalog entry 顶层 schema（略，见原注释）。
+ * ✨ local schema。
+ *
+ * 与上一版差异：
+ *   - `install` 改为 `.optional()`；
+ *   - 追加 `.superRefine()` 做交叉校验：
+ *       - `install` 缺失 + `transport` 也缺失 → 非法（stdio 无入口）；
+ *       - `install` 缺失 + `transport.type` 为 http/sse → 合法（纯 web）；
+ *   - **未**强制要求 `transport.auth` 与 `transport.url` 同时存在；
+ *     "如何收集缺失值"是 `ensure.ts` 的职责，不是 schema 的职责。
  */
+const LocalServerSchema = z
+    .object({
+        id: z.string().trim().min(1),
+        name: z.string().trim().min(1).optional(),
+        description: z.string().optional(),
+        kind: z.literal("local"),
+        platforms: PlatformsSchema,
+        install: LocalInstallSchema.optional(),
+        argvTemplate: z.array(z.string()).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+        cwd: z.string().optional(),
+        transport: LocalHttpTransportSchema.optional(),
+    })
+    .superRefine((value, ctx) => {
+        if (!value.install) {
+            // 无 install 时必须声明 http/sse transport，否则无入口。
+            if (
+                !value.transport ||
+                (value.transport.type !== "http" &&
+                    value.transport.type !== "sse")
+            ) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    path: ["install"],
+                    message:
+                        "kind=local 且未提供 install 时，" +
+                        "必须声明 transport.type = http|sse（否则无连接入口）",
+                });
+            }
+            // 提示（非错误）：argoTemplate 在无 install 场景下不生效。
+            if (value.argvTemplate && value.argvTemplate.length > 0) {
+                Logger.warn(
+                    `[MCP][catalog] ${value.id}: install 缺失，argvTemplate 将被忽略。`,
+                );
+            }
+        }
+    });
+
 const CatalogEntrySchema = z
     .discriminatedUnion("kind", [WebServerSchema, LocalServerSchema])
     .transform((entry): CatalogEntry => {

@@ -18,39 +18,54 @@
 //   - **不**发**额外** UI 通知：`packages` 的 task-progress 通道负责进度；
 //     MCP 的连接状态由连接池通过 `mcp-service` / `mcp-process` 广播。
 //
-// ── 自愈（诉求 3）（略，见原注释）
+// ── 自愈（诉求 3）（略）
 //
-// ── local + http/sse 支持 ✨ 本次改动 ────────────────────────
+// ── local + http/sse 支持（略）
 //
-//   原实现把 `CatalogLocalServer` 一律转成 `transport: { type: "stdio" }`。
-//   现在按 `entry.transport?.type` 分流：
-//     - 缺省 → stdio（旧行为不变）；
-//     - "http" / "sse" → 走 `buildLocalWithHttpTransport`：
-//         1. 安装依赖（`resolveLocalCommand`，与 stdio 完全相同）；
-//         2. 若声明了 `transport.auth`，先走 `resolveApiKey` 完成凭证收集
-//            （tokenStore 命中直接复用；否则 `askSecret` 弹窗）；
-//         3. 用 `<execPath> + ' ' + argvTemplate.join(' ')` 构造
-//            `prerequisiteCommand`；
-//         4. 结果 transport：
-//              { type, url, headers, env?, cwd?, prerequisiteCommand }；
-//   前置进程由 `PrerequisitePool` 在首次连接时启动，`connection.ts` 已经
-//   支持通过 `prerequisiteCommand` 触发 spawn + 就绪等待，本文件不需要
-//   再做改动。
+// ── 跳过安装（纯 web 形态）支持 ─────────────────────────────
 //
-//   凭证优先级（与 web 完全一致）：
-//     - `tokenStore` 已有 → 直接用（若为 `##forbidden##` → 抛错）；
-//     - 无 → `askSecret`，三态（accepted / rejected / forbidden）处理
-//       与 web 一致；结果写回 tokenStore。
+//   `kind: "local"` 且 `install === undefined` 时，走 `buildPureWebLocalConfig`：
+//   不安装、不起前置进程，直接把 transport 转成 `McpServerConfig`。
 //
-//   最终 headers 合并顺序（后者覆盖前者）：
-//     1. `entry.transport.headers`（静态头）；
-//     2. `auth.headerName: prefix + token`（若 auth 为 apiKey）。
-//   `auth.kind === "oauth"` 当前与 web 策略一致：抛 "尚未实现"。
-//   （将来接 OAuth 时两端同时接，避免只改一半。） 
+// ── OAuth auth 支持 ─────────────────────────────────────────
+//
+//   `auth.kind === "oauth"` 不再抛"尚未实现"。当前策略为**手工粘贴
+//   access token**：
+//     - `tokenStore` 命中 → 直接用；
+//     - 未命中 → `askSecrets` 弹窗（`acquireUrl` 引导用户去授权页）；
+//     - 结果写入 tokenStore；
+//     - 同时把 `issuer` 放进 `McpServerConfig.transport.issuerUrl`。
+//
+//   真正的"自动 OAuth 浏览器授权 + 回调"需要新模块，未在本次实现。
+//   `client.ts` 的 `issuerUrl` 防护仍然生效，防止"看起来配好了但连不上"。
+//
+// ── 动态 URL 支持 ───────────────────────────────────────────
+//
+//   `transport.url` 缺失时，通过 `resolveRemoteTransport` 一次性收集
+//   url（以及 token 若需要）。收集结果写回 tokenStore：
+//     - `<key>:url`
+//     - `<key>:token`
+//   下次 ensure 时命中则不再弹窗。
+//
+// ── 凭证收集：**只**走 `askSecrets`（多值）─────────────────
+//
+//   本文件**不**使用单值的 `askSecret`——所有凭证收集统一走多值
+//   `askSecrets`，保证 UI 侧有一处实现口径。即使只需要收集一个字段，
+//   也用多值 API 传一个 field 数组；这样调用形态稳定，未来加字段不影响。
+//
+// ── forbidden 语义 ──────────────────────────────────────────
+//
+//   `##forbidden##` 是"用户永不再问"的**显式标记**，存放在 tokenStore。
+//   读取凭证的**任何**入口必须先调用 `checkForbidden(id)`，避免把
+//   `##forbidden##` 当成真实值（历史 bug：当成合法 url 送进连接层）。
 
 import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
-import { FORBIDDEN_SECRET, askSecret } from "$libs/utils/ui/ask-secret.js";
+import {
+    FORBIDDEN_SECRET,
+    askSecrets,
+    type AskSecretField,
+} from "$libs/utils/ui/ask-secret.js";
 import type { McpServerConfig } from "$types/shared/mcp.js";
 import Logger from "electron-log/main.js";
 import { getErrorMessage } from "radashi";
@@ -58,23 +73,72 @@ import {
     isCatalogWeb,
     type CatalogLocalInstall,
     type CatalogLocalServer,
-    type CatalogWebApiKeyAuth,
+    type CatalogWebAuth,
+    type CatalogWebOAuthAuth,
     type CatalogWebServer,
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
-import {
-    isCatalogLocalHttp,
-    type CatalogLocalHttpTransport
-} from "./catalog/types.js";
 import type {
     McpEnsureOptions,
     McpToolBinding,
     McpToolDescriptor,
 } from "./type.js";
 
+import {
+    isCatalogLocalHttp,
+    type CatalogLocalHttpTransport,
+} from "./catalog/types.js";
+
+// ── 存储 key ─────────────────────────────────────────────────
 
 function storageKeyFor(catalogId: string): string {
     return `${TOKEN_KEY_PREFIX}mcp:catalog:${catalogId}`;
+}
+
+function storageKeyForUrl(catalogId: string): string {
+    return `${storageKeyFor(catalogId)}:url`;
+}
+
+function storageKeyForToken(catalogId: string): string {
+    return `${storageKeyFor(catalogId)}:token`;
+}
+
+/**
+ * 读取 tokenStore 里的字符串值；空串 / 非 string 一律返回 undefined。
+ *
+ * **不加 `##forbidden##` 过滤**：由调用方通过 `checkForbidden` 显式
+ * 检查，避免"读到毒值当成正常值"的隐性 bug。
+ */
+function readToken(key: string): string | undefined {
+    const v = tokenStore().get(key);
+    if (typeof v !== "string" || v.length === 0) return undefined;
+    return v;
+}
+
+function writeToken(key: string, value: string): void {
+    tokenStore().setAtKey(key, value);
+}
+
+/**
+ * 检查三个相关 key 是否被标记为"用户禁止自动获取"。
+ *
+ * - 命中任一 → **抛错**（用户上次选"永不再问"，本次 ensure 失败）；
+ * - 未命中 → 返回，调用方继续走正常流程。
+ */
+function checkForbidden(catalogId: string): void {
+    const keys = [
+        storageKeyFor(catalogId),
+        storageKeyForToken(catalogId),
+        storageKeyForUrl(catalogId),
+    ];
+    for (const k of keys) {
+        if (tokenStore().get(k) === FORBIDDEN_SECRET) {
+            throw new Error(
+                `[MCP-Ensure] 该服务的连接信息已被标记为禁止自动获取` +
+                `（##forbidden##）: ${catalogId}`,
+            );
+        }
+    }
 }
 
 // ── identifier 解析 ──────────────────────────────────────────
@@ -258,11 +322,9 @@ export async function ensureMcpServer(
     );
 }
 
-// ── 自愈：本地包联动检查 ───────────────────────────────────
+// ── 自愈：本地包联动检查 ────────────────────────────────────
 //
-// 与 transport 模式无关：安装缺失 → 装；装好后，一旦用户触发 ensure，
-// 无论是 stdio 还是 http/sse，都依赖 `resolveInstallFreshness` 检查
-// `install` 状态。因此这里不需要按 `entry.transport` 分支。
+// 与 transport 模式无关。install 缺失（纯 web 形态）→ 无需自愈，直接返回。
 
 async function selfHealLocalPackage(
     serverId: string,
@@ -271,8 +333,6 @@ async function selfHealLocalPackage(
     const { configService } = await import("$libs/store/index.js");
     const cfg = configService().getMcpServer(serverId);
     if (!cfg) return;
-    // 前置进程 + http/sse 与 stdio 都属于"依赖本地安装"的场景；
-    // 远端 http/sse 无本地依赖，无需自愈。
     const localish =
         cfg.transport.type === "stdio" ||
         !!cfg.transport.prerequisiteCommand?.trim();
@@ -281,6 +341,8 @@ async function selfHealLocalPackage(
     const entry = await getCatalogEntry(serverId);
     if (!entry || isCatalogWeb(entry)) return;
     const local = entry as CatalogLocalServer;
+
+    if (!local.install) return;
 
     try {
         const status = await resolveInstallFreshness(local);
@@ -295,9 +357,6 @@ async function selfHealLocalPackage(
             );
         }
 
-        // 只重装依赖；**不**重新弹凭证——凭证在首次 ensure 时已落库；
-        // 若用户手动清了 tokenStore，下一次 **配置重建**（配置丢失）才会
-        // 触发弹窗；这是有意为之，避免每次启动都弹。
         await resolveLocalCommand(local);
     } catch (e) {
         Logger.warn(
@@ -309,7 +368,8 @@ async function selfHealLocalPackage(
 async function resolveInstallFreshness(
     entry: CatalogLocalServer,
 ): Promise<"fresh" | "stale" | "unknown"> {
-    const { install } = entry;
+    const install = entry.install;
+    if (!install) return "fresh";
 
     if (install.via === "package") {
         const spec = await appLife.packages.getSpec(install.packageId);
@@ -349,21 +409,14 @@ async function buildWebConfig(
         );
     }
 
-    const headers: Record<string, string> = {
-        ...(entry.transport.headers ?? {}),
-    };
-
-    if (entry.auth) {
-        if (entry.auth.kind === "apiKey") {
-            const token = await resolveApiKey(entry.id, entry.auth);
-            headers[entry.auth.headerName] =
-                `${entry.auth.headerPrefix ?? ""}${token}`;
-        } else {
-            throw new Error(
-                `[MCP-Ensure] OAuth 授权尚未实现: ${entry.id}（授权入口: ${entry.auth.acquireUrl}）`,
-            );
-        }
-    }
+    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+        entry.id,
+        entry.name,
+        entry.transport.type,
+        entry.transport.url,
+        entry.transport.headers,
+        entry.auth,
+    );
 
     return {
         id: entry.id,
@@ -371,61 +424,221 @@ async function buildWebConfig(
         enabled: true,
         transport: {
             type: entry.transport.type,
-            url: entry.transport.url,
+            url,
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            ...(issuerUrl ? { issuerUrl } : {}),
         },
     };
 }
 
 /**
- * 解析 API Key（**web / local-http 共用**）。
+ * 收集/复用远程 transport 的 url 与 headers。
  *
- * 与旧实现相比，**唯一**变化：错误信息里的 `catalogId` 后缀不变，
- * 但 `auth.acquireUrl` 已在 `askSecret` 中提供；不引入新行为。
+ * 输入：
+ *   - `catalogUrl`：catalog 声明的 url（可选）；
+ *   - `staticHeaders`：catalog 声明的静态头（可选）；
+ *   - `auth`：鉴权声明（可选）。
+ *
+ * 输出：
+ *   - `url`：**保证有值**——来自 catalog 或 askSecrets 收集；
+ *   - `headers`：合并 auth 结果后的 headers；
+ *   - `issuerUrl`：仅 oauth 时返回（供 client 层识别）。
+ *
+ * 收集策略：
+ *   1. url：catalog 有 → 直接用；否则读 tokenStore；
+ *      再否则进入 askSecrets（与 token 收集同一次）；
+ *   2. token：
+ *        - 有 auth → 读 tokenStore（新 key → 旧 key 回退）；
+ *        - 已有 → 直接用；
+ *        - 无 → askSecrets（与 url 收集同一次）。
+ *   3. **失败的组合**：
+ *        - catalog 里 url 与 auth 都缺失 → 无法弹窗（无字段），**抛错**。
+ *        - catalog 有 url 但 auth 缺失 → 无凭证可收集，直接返回。
+ *
+ * 【关键】始终调用多值 `askSecrets`，即使只需要一个字段。
  */
-async function resolveApiKey(
-    catalogId: string,
-    auth: CatalogWebApiKeyAuth,
-): Promise<string> {
-    const key = storageKeyFor(catalogId);
-    const existing = tokenStore().get(key);
+async function resolveRemoteTransport(
+    id: string,
+    name: string,
+    type: "http" | "sse",
+    catalogUrl: string | undefined,
+    staticHeaders: Record<string, string> | undefined,
+    auth: CatalogWebAuth | undefined,
+): Promise<{
+    url: string;
+    headers: Record<string, string>;
+    issuerUrl?: string;
+}> {
+    // 早期 forbidden 检查：用户上次选"永不再问"时，本次直接失败。
+    checkForbidden(id);
 
-    if (typeof existing === "string" && existing.length > 0) {
-        if (existing === FORBIDDEN_SECRET) {
-            throw new Error(
-                `[MCP-Ensure] API Key 已被标记为禁止自动获取（##forbidden##）: ${catalogId}`,
-            );
-        }
-        return existing;
+    const trimmedCatalogUrl = catalogUrl?.trim();
+
+    // ── 1) 尝试从 tokenStore 读回 ──
+    let url =
+        trimmedCatalogUrl ?? readToken(storageKeyForUrl(id)) ?? "";
+    let token = "";
+
+    if (auth) {
+        token =
+            readToken(storageKeyForToken(id)) ??
+            // 兼容旧 key：历史 catalog 把 token 存在不带后缀的 key 上。
+            readToken(storageKeyFor(id)) ??
+            "";
     }
 
-    const result = await askSecret({
-        title: `填写 API Key：${catalogId}`,
-        description: auth.description,
-        purpose: `用于访问 ${auth.acquireUrl} 提供的 MCP 服务。`,
-        acquireUrl: auth.acquireUrl,
-        placeholder: auth.placeholder,
+    // ── 2) 若还缺值 → 走 askSecrets（一次弹窗）──
+    const missingUrl = !url;
+    const missingToken = !!auth && !token;
+
+    // 无任何缺失 → 直接返回。
+    if (!missingUrl && !missingToken) {
+        return {
+            url,
+            headers: mergeAuthHeaders(staticHeaders, auth, token),
+            ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
+        };
+    }
+
+    // 无值可收集的失败组合：url 缺失且无 auth（token 也无需）。
+    if (missingUrl && !auth) {
+        throw new Error(
+            `[MCP-Ensure] "${id}" 的 catalog 未提供 url，且未声明 auth，` +
+            `无法收集连接信息。请检查 catalog JSON 或联系维护者。`,
+        );
+    }
+
+    // ── 3) 组装待收集字段 ──
+    const fields: AskSecretField[] = [];
+
+    if (missingUrl) {
+        fields.push({
+            key: "url",
+            label: "服务地址 URL",
+            placeholder: `${type}://example.com/mcp`,
+            sensitive: false,
+        });
+    }
+
+    if (missingToken && auth) {
+        const label =
+            auth.kind === "oauth" ? "Access Token（粘贴）" : "API Key";
+        const placeholder =
+            auth.kind === "apiKey"
+                ? auth.placeholder ?? "sk-..."
+                : "粘贴从授权页取得的 access token";
+        fields.push({
+            key: "token",
+            label,
+            placeholder,
+            sensitive: true,
+        });
+    }
+
+    // 防御性：理论上 missingUrl || missingToken 已保证 fields 非空。
+    // 若走到这（极端组合）则直接返回当前推导值，不弹窗。
+    if (fields.length === 0) {
+        return {
+            url,
+            headers: mergeAuthHeaders(staticHeaders, auth, token),
+            ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
+        };
+    }
+
+    const description =
+        auth && auth.description
+            ? auth.description
+            : `请填写「${name}」的连接信息。`;
+    const acquireUrl = auth ? auth.acquireUrl : undefined;
+
+    const result = await askSecrets({
+        title: `配置 MCP 服务：${name}`,
+        description,
+        ...(acquireUrl ? { acquireUrl } : {}),
+        fields,
     });
 
     if (result.status === "rejected") {
         throw new Error(
-            `[MCP-Ensure] 用户拒绝填写 API Key: ${catalogId}`,
+            `[MCP-Ensure] 用户取消填写连接信息: ${id}`,
         );
     }
     if (result.status === "forbidden") {
-        tokenStore().setAtKey(key, FORBIDDEN_SECRET);
+        // 双字段场景下整体标记为 forbidden——避免"只填 url 不填 token"
+        // 或反之。下一次 ensure 直接报错，不再弹窗。
+        writeToken(storageKeyForUrl(id), FORBIDDEN_SECRET);
+        writeToken(storageKeyForToken(id), FORBIDDEN_SECRET);
         throw new Error(
-            `[MCP-Ensure] 用户禁止自动获取 API Key: ${catalogId}`,
+            `[MCP-Ensure] 用户禁止自动获取连接信息: ${id}`,
         );
     }
-    const trimmed = result.value.trim();
-    if (!trimmed) {
-        throw new Error(
-            `[MCP-Ensure] 用户提交的 API Key 为空: ${catalogId}`,
-        );
+
+    // ── 4) 消费返回值 ──
+    if (missingUrl) {
+        const v = (result.values.url ?? "").trim();
+        if (!v) {
+            throw new Error(
+                `[MCP-Ensure] 用户提交的 URL 为空: ${id}`,
+            );
+        }
+        url = v;
+        writeToken(storageKeyForUrl(id), v);
     }
-    tokenStore().setAtKey(key, trimmed);
-    return trimmed;
+    if (missingToken && auth) {
+        const v = (result.values.token ?? "").trim();
+        if (!v) {
+            throw new Error(
+                `[MCP-Ensure] 用户提交的凭证为空: ${id}`,
+            );
+        }
+        token = v;
+        writeToken(storageKeyForToken(id), v);
+    }
+
+    return {
+        url,
+        headers: mergeAuthHeaders(staticHeaders, auth, token),
+        ...(isOAuthAuth(auth) ? { issuerUrl: auth.issuer } : {}),
+    };
+}
+
+/**
+ * Type guard：判断 auth 是否为 OAuth。
+ */
+function isOAuthAuth(
+    auth: CatalogWebAuth | undefined,
+): auth is CatalogWebOAuthAuth {
+    return !!auth && auth.kind === "oauth";
+}
+
+/**
+ * 合并静态头与 auth 结果。
+ *
+ * 顺序：先 `staticHeaders`，后 auth 注入（后者覆盖前者）。
+ *
+ * 各 kind 的处理：
+ *   - apiKey：`<headerName>: <headerPrefix ?? ""> + token`；
+ *   - oauth：`<headerName ?? "Authorization">: <headerPrefix ?? "Bearer "> + token`；
+ *   - 无 auth → 直接返回 staticHeaders。
+ */
+function mergeAuthHeaders(
+    staticHeaders: Record<string, string> | undefined,
+    auth: CatalogWebAuth | undefined,
+    token: string,
+): Record<string, string> {
+    const headers: Record<string, string> = { ...(staticHeaders ?? {}) };
+    if (!auth) return headers;
+
+    if (auth.kind === "apiKey") {
+        headers[auth.headerName] =
+            `${auth.headerPrefix ?? ""}${token}`;
+        return headers;
+    }
+
+    const headerName = auth.headerName ?? "Authorization";
+    const headerPrefix = auth.headerPrefix ?? "Bearer ";
+    headers[headerName] = `${headerPrefix}${token}`;
+    return headers;
 }
 
 // ── local 配置 ──────────────────────────────────────────────
@@ -433,20 +646,28 @@ async function resolveApiKey(
 async function buildLocalConfig(
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
-    const installTarget = describeInstallTarget(entry.install);
-
-    // ✨ 分流：http/sse 前置进程模式走独立 helper，
-    //    stdio 保持原有流程（安装 → 组装 stdio transport）。
-    //
-    //    权限提示文案在两种模式下**分开**：
-    //      - stdio：安装 + 以 stdio 暴露；
-    //      - http/sse：安装 + **启动**（并暴露 url）。
-    //    分开文案是为了让用户看到明确的"暴露 URL"提示——避免
-    //    "我只是想用本地 CLI，怎么给我开了个端口"的认知落差。
-    if (isCatalogLocalHttp(entry)) {
-        return buildLocalWithHttpTransport(entry, entry.transport, installTarget);
+    // ── 分词 1：install 缺失 = 纯 web ──
+    if (!entry.install) {
+        if (!entry.transport) {
+            throw new Error(
+                `[MCP-Ensure] "${entry.id}" 既无 install 也无 transport，无法构建配置。`,
+            );
+        }
+        return buildPureWebLocalConfig(entry, entry.transport);
     }
 
+    const installTarget = describeInstallTarget(entry.install);
+
+    // ── 分词 2：install 存在 + http/sse transport ──
+    if (isCatalogLocalHttp(entry)) {
+        return buildLocalWithHttpTransport(
+            entry,
+            entry.transport,
+            installTarget,
+        );
+    }
+
+    // ── 分词 3：install 存在 + stdio（旧行为）──
     const ok = await requirePermission(
         "config",
         `安装并启用本地 MCP 服务器「${entry.name}」(${entry.id})；` +
@@ -503,29 +724,59 @@ async function buildLocalConfig(
 }
 
 /**
- * ✨ 本地 server 的"前置进程 + http/sse"构建路径。
+ * 纯 web 形态（kind: local + 无 install + transport http/sse）。
  *
- * 步骤：
- *   1. 申请 config 权限（提示文案强调"会启动本地服务 + 暴露 url"）；
- *   2. **先安装再收集凭证**——安装是必要条件（探到 executablePath 才能
- *      拼 prerequisiteCommand）；如果安装失败则凭证收集也无意义。
- *      但**凭证弹窗触发的优先**对齐用户直觉：
- *      用户可能刚被引导到 acquireUrl，先弹窗拿 key 再等安装，
- *      这里选择"先安装"是因为**避免用户在长期挂起的弹窗中迷失**，
- *      安装通常是 UI task-progress 可以观察到的；
- *      ——若你希望反序，仅调换两个 await 的顺序即可。
- *   3. 组装 `prerequisiteCommand = <execPath> + ' ' + argv.join(' ')`；
- *   4. 组装 `headers`：静态头 → auth 注入；
- *   5. 返回 `transport.type` = http/sse 的 `McpServerConfig`。
+ * 行为与 `buildWebConfig` 大体一致，差异：
+ *   - 权限提示文案仍是"本地 MCP 服务器"（因为 kind 还是 local）；
+ *   - 不安装、不起前置进程；
+ *   - 复用 `resolveRemoteTransport` 收集 url / token。
+ */
+async function buildPureWebLocalConfig(
+    entry: CatalogLocalServer,
+    transport: CatalogLocalHttpTransport,
+): Promise<McpServerConfig> {
+    const ok = await requirePermission(
+        "config",
+        `添加 MCP 服务器「${entry.name}」(${entry.id})（无需安装，直接连 url）。`,
+        { title: "添加 MCP 服务器" },
+    );
+    if (!ok) {
+        throw new Error(
+            `[MCP-Ensure] 用户拒绝添加 MCP 服务器: ${entry.id}`,
+        );
+    }
+
+    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+        entry.id,
+        entry.name,
+        transport.type,
+        transport.url,
+        transport.headers,
+        transport.auth,
+    );
+
+    return {
+        id: entry.id,
+        name: entry.name,
+        enabled: true,
+        transport: {
+            type: transport.type,
+            url,
+            ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            ...(issuerUrl ? { issuerUrl } : {}),
+        },
+    };
+}
+
+/**
+ * 本地 server 的"前置进程 + http/sse"构建路径。
  *
- * 关于 argvTemplate 的用途：
- *   - **stdio 模式**：作为 `args`（由 `spawn(cmd, args)` 处理，有 shell 语义
- *     与参数边界）；
- *   - **http/sse 模式**：argvTemplate 会被 `shell: true` 拼成字符串，
- *     交给 `launchPrerequisite`——**这正是现有实现**，不做替换；
- *   - 若某天需要"参数边界严格"，可以改为 `prerequisiteCommand` +
- *     `prerequisiteArgs` 的结构，但那需要同步改 `McpServerConfig`，
- *     不在本次改动范围内。
+ * 与纯 web 的差异：
+ *   - **先**安装依赖拿 executablePath；
+ *   - **再**收集 url / auth；
+ *   - **最后**组装 prerequisiteCommand。
+ *
+ * 这样"安装失败"不会走到凭证收集（避免让用户白填）。
  */
 async function buildLocalWithHttpTransport(
     entry: CatalogLocalServer,
@@ -537,7 +788,7 @@ async function buildLocalWithHttpTransport(
         `安装并启用本地 MCP 服务器「${entry.name}」(${entry.id})。\n` +
         `安装目标: ${installTarget}。\n` +
         `启动方式: 作为本地进程启动，并暴露 ${transport.type.toUpperCase()} ` +
-        `接口 ${transport.url}。`,
+        `接口${transport.url ? ` ${transport.url}` : ""}。`,
         { title: "安装本地 MCP 服务器" },
     );
     if (!ok) {
@@ -549,29 +800,17 @@ async function buildLocalWithHttpTransport(
     // 1. 安装依赖。
     const executablePath = await resolveLocalCommand(entry);
 
-    // 2. 收集凭证（如果声明了 auth）。
-    const headers: Record<string, string> = {
-        ...(transport.headers ?? {}),
-    };
-    if (transport.auth) {
-        if (transport.auth.kind === "apiKey") {
-            const token = await resolveApiKey(entry.id, transport.auth);
-            headers[transport.auth.headerName] =
-                `${transport.auth.headerPrefix ?? ""}${token}`;
-        } else {
-            throw new Error(
-                `[MCP-Ensure] OAuth 授权尚未实现: ${entry.id}（授权入口: ${transport.auth.acquireUrl}）`,
-            );
-        }
-    }
+    // 2. 收集 url / headers。
+    const { url, headers, issuerUrl } = await resolveRemoteTransport(
+        entry.id,
+        entry.name,
+        transport.type,
+        transport.url,
+        transport.headers,
+        transport.auth,
+    );
 
     // 3. 组装前置命令。
-    //
-    // 注意：`shell: true` 已在 `launchPrerequisite` 内部打开，因此
-    // `prerequisiteCommand` 是**整条 shell 命令**（可包含引号 / 参数）；
-    // 调用方提供的 `argvTemplate` 元素**原样拼接**，不做额外转义——
-    // 这是现有 promise("保真：由 catalog 作者控制") 的一部分。
-    // 若某个参数本身可能包含空格，请在 catalog 中**自行**加引号。
     const argv = entry.argvTemplate ?? [];
     const prerequisiteCommand =
         argv.length > 0
@@ -579,26 +818,20 @@ async function buildLocalWithHttpTransport(
             : executablePath;
 
     // 4. 组装 transport。
-    //
-    // `env` / `cwd` 会同时作用于前置进程与连接（`McpServerConfig`
-    // 的既有约定：`env` 走 `PrerequisitePool` 的 spawn 与连接头的
-    // 共用来源；`cwd` 仅前置进程有效）。
-    //
-    // 注意 `type` 是 `string`（"http"/"sse"），因为我们只在此处
-    // 处理 `CatalogLocalHttpTransport`（`type` 已被 schema 收窄）。
     return {
         id: entry.id,
         name: entry.name,
         enabled: true,
         transport: {
             type: transport.type,
-            url: transport.url,
+            url,
             ...(Object.keys(headers).length > 0
                 ? { headers }
                 : {}),
             prerequisiteCommand,
             ...(entry.env ? { env: entry.env } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
+            ...(issuerUrl ? { issuerUrl } : {}),
         },
     };
 }
@@ -622,7 +855,12 @@ function describeInstallTarget(install: CatalogLocalInstall): string {
 async function resolveLocalCommand(
     entry: CatalogLocalServer,
 ): Promise<string> {
-    const { install } = entry;
+    const install = entry.install;
+    if (!install) {
+        throw new Error(
+            `[MCP-Ensure] "${entry.id}" 未声明 install，不能调用 resolveLocalCommand。`,
+        );
+    }
     switch (install.via) {
         case "package":
             return ensurePackageInstalled(install.packageId);
