@@ -10,25 +10,29 @@
 //   - isInstalled(spec) ：快速、只读检查安装产物是否存在（启动清理用）
 //   - resolveManagerPath(spec)：定位管理器二进制（供 install 使用，含授权）
 //
-// ── 入口探测策略（三级回退） ─────────────────────────────────
+// ── 入口探测策略（多级回退） ──────────────────────────────────
 //
-// 对一个 spec，`probe` 会依次尝试以下**入口候选**（前一个不存在才试下一个）：
+// `executable` / `executableMap[platform]` 的语义是**相对 `root` 的 POSIX 路径**：
+//   - `"my-websearch"`           → `<root>/my-websearch(.cmd/.ps1/.bat)`
+//   - `"bin/my-websearch"`       → `<root>/bin/my-websearch(...)`
+//   - `"bin\\my-websearch.cmd"`  → 也接受（`\` 与 `/` 都会被 `join` 规范化）
 //
-//   1. `executableMap[process.platform]`  （平台显式覆盖；仅在配置了该平台时）
-//   2. `spec.executable`                  （基础入口）
+// 不再由代码**硬编码** `bin/` 子目录。对于一个**不含目录分隔符**的候选名
+// （例如 `my-websearch`），会按以下顺序尝试物理路径：
+//   1. `<root>/<candidate>`                ← 首选（配置文件 POSIX 相对）
+//   2. `<root>/bin/<candidate>`            ← 兼容老落点 / uv 在 Linux 下的落点
+//
+// 候选的构造仍然遵循"越明确越优先"：
+//   1. `executableMap[process.platform]`  （显式，最高优先）
+//   2. `spec.executable`                  （基础）
 //   3. Windows：`spec.executable + .cmd / .ps1 / .bat`
-//              （**仅当第 1 步未命中时**；显式覆盖不再猜后缀）
+//              （**仅在未显式声明时**；显式声明不再猜后缀）
 //
-// 说明：
-//   - 每个候选还要按管理器落点补后缀：
-//       - uv：Windows 下自动追加 `.exe`（uv 安装的 CLI 在 Windows 上
-//             永远是 `<name>.exe`）；
-//       - npm：候选即为文件名，**不再补后缀**（basis 候选已经包含
-//             `.cmd` / `.ps1` / `.bat` 的尝试）。
-//   - 顺序严格遵循"越明确越优先"：
-//         显式平台 > 基础 > 后缀启发式。
-//   - 用户显式声明 `executableMap[win32] = "foo.ps1"` 时，**不再**尝试
-//     `foo.ps1.cmd` / `foo.ps1.ps1` 这类脑残兜底。
+// 上面所有物理路径都 miss 时，进入**fast-glob 兜底扫描**：
+//   - 从 `root` 起递归扫描（depth 有限）；
+//   - 跳过已知"不可能放入口"的目录（node_modules / src / lib / dist / test / .git …）；
+//   - 文件名必须与某个候选的 `basename` **完全相等**；
+//   - 结果只接受普通文件、且路径必须仍在 `root` 之下（防符号链接逃逸）。
 //
 // ── PATH 前置到 runtime bin ───────────────────────────────
 //
@@ -50,8 +54,9 @@ import {
 import { appLife } from "$libs/utils/tapable/applife.js";
 import type { CodeRuntimeEngineStatus } from "$types/appconfig.js";
 import Logger from "electron-log/main.js";
+import fg from "fast-glob";
 import { promises as fs } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative, sep } from "node:path";
 import type {
     PackageManagerId,
     PackageProgressReporter,
@@ -67,12 +72,13 @@ export interface ProbeResult {
      * 命中的入口形态（供日志 / 上层提示）：
      *   - "explicit" → `executableMap[platform]` 命中；
      *   - "base"     → `spec.executable` 命中；
-     *   - "suffix"   → Windows 后缀自动补齐命中。
-     *
-     * 上层可据此判断"是否需要包一层 PowerShell"等策略性问题；
-     * 当前 packages 层不做这层包装，只把事实如实上报。
+     *   - "suffix"   → Windows 后缀自动补齐命中；
+     *   - "scan"     → 候选物理路径全 miss，通过 fast-glob 兜底命中；
+     *                 此时 `hint` 会带上扫描命中的相对路径，供提示 / 归档。
      */
-    via: "explicit" | "base" | "suffix";
+    via: "explicit" | "base" | "suffix" | "scan";
+    /** 当 `via === "scan"` 时，记录命中的相对 root 路径（POSIX 表达）。 */
+    scanRelPath?: string;
 }
 
 export interface PackageImpl {
@@ -80,7 +86,7 @@ export interface PackageImpl {
 
     /**
      * 只供**展示 / 日志**使用；**不要**拿它来判定"是否装成功"。
-     * 判定必须走 `probe`（会按三级回退）。
+     * 判定必须走 `probe`（会按三级回退 + fast-glob）。
      */
     executablePath(spec: PackageSpec): string;
 
@@ -90,11 +96,12 @@ export interface PackageImpl {
      * 用于启动时清理 `_state.json` 中的失效记录：
      *   - **不**调用包管理器二进制；
      *   - **不**触发授权；
+     *   - **不**做 fast-glob 全树扫描（启动阶段做这个代价太大）；
      *   - 失败时不抛错（由调用方保守保留记录）。
      *
-     * 语义上等价于 `probe(spec).then(Boolean).catch(() => false)`，
-     * 但**不应**调用 probe —— probe 会跑子进程；启动清理阶段
-     * runtime 可能尚未就绪，跑子进程只会返回 null 而误删记录。
+     * 命中判定只走"根 / bin 两条物理路径"，与 `probe` 的**候选枚举**
+     * 一致，从而保证"先 probe 后 isInstalled"之间不会出现"probe 死但
+     * isInstalled 活"的反向偏差。
      */
     isInstalled(spec: PackageSpec): Promise<boolean>;
 
@@ -149,12 +156,44 @@ const WINDOWS_EXECUTABLE_SUFFIXES = [".cmd", ".ps1", ".bat"] as const;
 type ExecutableVia = "explicit" | "base" | "suffix";
 
 interface ExecutableCandidate {
+    /** 用户书写的入口名（可能是 `foo`，也可能是 `bin/foo` / `bin\foo.cmd`）。 */
     name: string;
     via: ExecutableVia;
+    /** `basename(name)`：用于 fast-glob 兜底时按文件名精确匹配。 */
+    basename: string;
 }
 
 /**
- * 生成某 spec 在**当前平台**下的可执行文件名候选列表，按优先级排序。
+ * 规范化用户声明的入口路径。
+ *
+ * 语义：
+ *   - 输入被视为**相对 `root` 的 POSIX 路径**；
+ *   - 反斜杠统一成 `/`（兼容 Windows 习惯写法）；
+ *   - 去掉首尾空白与开头的 `/`；
+ *   - 拒绝 `..` 段（路径穿越防御，与 schema 层保持双保险）；
+ *   - 拒绝绝对路径（`C:\` / `\\\\server\\` / `/abs` 全部拒绝）。
+ *
+ * 返回 `null` = 非法，直接跳过。
+ */
+function normalizeExecutableName(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+
+    const unified = trimmed.replace(/\\/g, "/");
+    if (unified.startsWith("/")) return null;
+    // Windows 盘符：`C:` / `C:\` / `C:/`
+    if (/^[A-Za-z]:/.test(unified)) return null;
+
+    const parts = unified.split("/").filter((s) => s.length > 0);
+    if (parts.length === 0) return null;
+    for (const part of parts) {
+        if (part === "." || part === "..") return null;
+    }
+    return parts.join("/");
+}
+
+/**
+ * 生成某 spec 在**当前平台**下的入口候选列表，按优先级排序。
  *
  * 规则：
  *   1. explicit  ：`spec.executableMap?.[process.platform]`（若存在）
@@ -162,6 +201,9 @@ interface ExecutableCandidate {
  *   3. suffix    ：Windows 下 `spec.executable + .cmd / .ps1 / .bat`
  *                  （**仅当第 1 步未命中时**；显式覆盖意味着"用户要的
  *                  就是这个文件名"，不再做后缀猜测）
+ *
+ * 每条候选都经过 `normalizeExecutableName`，得到相对 root 的 POSIX 路径；
+ * `basename` 单独导出，供 fast-glob 兜底按文件名匹配。
  *
  * Linux / macOS 不加后缀：POSIX 不会自动补后缀；即使 `foo.sh` 存在，
  * 直接调用 `foo` 才是正确入口。若确实要 `foo.sh`，用户必须在
@@ -171,34 +213,36 @@ function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
     const out: ExecutableCandidate[] = [];
     const seen = new Set<string>();
 
-    const explicit = spec.executableMap?.[process.platform]?.trim();
-    if (explicit && !seen.has(explicit)) {
-        out.push({ name: explicit, via: "explicit" });
-        seen.add(explicit);
-    }
+    const push = (raw: string, via: ExecutableVia): void => {
+        const normalized = normalizeExecutableName(raw);
+        if (!normalized) return;
+        // 去重：同一 POSIX 规范化路径只保留优先级高的一次。
+        if (seen.has(normalized)) return;
+        seen.add(normalized);
+        out.push({
+            name: normalized,
+            via,
+            basename: normalized.split("/").pop() ?? normalized,
+        });
+    };
 
-    const base = spec.executable?.trim();
-    if (base && !seen.has(base)) {
-        out.push({ name: base, via: "base" });
-        seen.add(base);
-    }
+    const explicit = spec.executableMap?.[process.platform];
+    if (explicit) push(explicit, "explicit");
 
-    if (process.platform === "win32" && explicit) {
-        // 用户显式声明了 Windows 入口 → 不再猜后缀。
-        // 继续猜可能命中一个名字相似的旧文件，掩盖用户意图。
-        return out;
-    }
+    const base = spec.executable;
+    if (base) push(base, "base");
 
-    if (process.platform === "win32" && base) {
+    const hasExplicit = explicit !== undefined;
+    if (process.platform === "win32" && !hasExplicit && base) {
+        // 只在**未显式声明 Windows 入口**时猜后缀；
+        // 用户既然显式写了 `.cmd` / `.ps1` / `.bat`，就不要自作主张。
+        const lowered = base.toLowerCase();
         const hasKnownSuffix = WINDOWS_EXECUTABLE_SUFFIXES.some((s) =>
-            base.endsWith(s),
+            lowered.endsWith(s),
         );
         if (!hasKnownSuffix) {
             for (const suffix of WINDOWS_EXECUTABLE_SUFFIXES) {
-                const candidate = `${base}${suffix}`;
-                if (seen.has(candidate)) continue;
-                out.push({ name: candidate, via: "suffix" });
-                seen.add(candidate);
+                push(`${base}${suffix}`, "suffix");
             }
         }
     }
@@ -207,27 +251,255 @@ function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
 }
 
 /**
- * 在给定目录下，按候选顺序找到第一个存在的可执行文件。
+ * 为一个候选生成**物理路径候选**（相对 root 的**相对**路径列表）。
  *
- * - `transformName`：给候选名补后缀（uv 在 Windows 补 `.exe`；npm 不补）；
- * - 严格 `fileExists`（不依赖 `X_OK`：Windows 下无 X_OK 概念，
- *   `stat.isFile()` 足够）；
- * - 返回第一个命中的 `{ name, via, path }`；未命中返回 null。
+ * 语义（按顺序、优先 root 根、再退 `bin/`）：
+ *
+ *   - 候选名**含目录**（`bin/foo`）：
+ *       只产出一条 `bin/foo`（不再强行补 `bin/`；用户已表达目录）。
+ *
+ *   - 候选名**不含目录**（`foo`）：
+ *       ① `foo`             （root 根下）
+ *       ② `bin/foo`         （历史 / uv-on-linux 落点）
+ *
+ * 这两条都不命中时，`probe` 会进入 fast-glob 兜底。
+ *
+ * 注：把"是否含目录"作为判断依据，正是"用户显式写了路径就尊重，
+ * 没写就猜"的落地方式。这样：
+ *   - 用户配置 `executable: "bin/my-websearch"` → 只查 `<root>/bin/my-websearch*`；
+ *   - 用户配置 `executable: "my-websearch"`    → 先查 `<root>/my-websearch*`，
+ *     再查 `<root>/bin/my-websearch*`；
+ *   - 用户配置 `executableMap.win32: "bin\\my-websearch.cmd"` → 只查
+ *     `<root>/bin/my-websearch.cmd`。
  */
-async function resolveExecutable(
+function physicalRelCandidates(candidate: ExecutableCandidate): string[] {
+    const hasDir = candidate.name.includes("/");
+    if (hasDir) return [candidate.name];
+    return [candidate.name, `bin/${candidate.name}`];
+}
+
+/**
+ * 校验路径仍在 root 之下（拒绝 symbol link 逃逸 / join 尾部 `../`）。
+ */
+function isUnder(root: string, path: string): boolean {
+    const rel = relative(root, path);
+    if (!rel || rel.startsWith("..") || rel.includes(`..${sep}`)) return false;
+    return rel.split(sep)[0] !== "..";
+}
+
+// ─────────────────────────────────────────────────────────────
+// fast-glob 兜底扫描
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 兜底扫描时跳过的目录名集合。
+ *
+ * 目的：spawn 真实入口文件，而入口文件永远**不会**出现在这些目录里：
+ *   - `node_modules` / `vendor`  —— 依赖树；
+ *   - `src` / `lib` / `dist` / `build` / `out` / `out-tsc` —— 源码 / 构建产物；
+ *   - `test` / `tests` / `__tests__` / `spec` / `__mocks__` —— 测试；
+ *   - `.git` / `.svn` / `.hg` / `.github` / `.cache` / `.npm` —— 版本控制 / 缓存。
+ *
+ * 这些都是**广为人知**且低风险跳过项；不删任何可能承载入口的目录。
+ */
+const SCAN_SKIP_DIR_NAMES: ReadonlySet<string> = new Set([
+    "node_modules",
+    "vendor",
+    "src",
+    "lib",
+    "dist",
+    "build",
+    "out",
+    "out-tsc",
+    "test",
+    "tests",
+    "__tests__",
+    "spec",
+    "specs",
+    "__mocks__",
+    ".git",
+    ".svn",
+    ".hg",
+    ".github",
+    ".cache",
+    ".npm",
+]);
+
+/**
+ * 从 `root` 起 fast-glob 扫描，按 `basename` 精确定位候选。
+ *
+ * 关键点：
+ *   - `depth` 限制为 4：入口文件一般在不深于 2–3 层的位置；过深的结果
+ *     大概率是包内脚本（例如 cli 内部工具），误选风险高。命中多个时
+ *     取**层数最浅**的那个。
+ *   - `ignore` 走"任意深度"模式（`*\*\/foo/**`）；fast-glob 的 `ignore` 是
+ *     相对于 `cwd=root` 的，所以 `**\/node_modules/**` 即可命中所有层级。
+ *   - 候选文件名用 `names` 精确匹配（不区分大小写**不**启用：Windows
+ *     filesystem 本身不区分，但 fast-glob 的 pattern 区分；故对每个候选
+ *     的 `basename` 单独扫一遍，不依赖大小写折叠）。
+ *   - 返回结果**只接受**：`isFile()` 为 true、且 `isUnder(root, path)` 通过。
+ *   - `order` 无所谓（命中多个时我们自己按相对深度排序）。
+ *
+ * @returns 命中的绝对路径（按相对深度升序排列）；空数组表示未命中。
+ */
+async function scanCandidatesUnder(
+    root: string,
+    candidates: readonly ExecutableCandidate[],
+): Promise<string[]> {
+    if (candidates.length === 0) return [];
+
+    const basenames = [...new Set(candidates.map((c) => c.basename))];
+    const pattern =
+        basenames.length === 1
+            ? `**/${basenames[0]}`
+            : `**/{${basenames.join(",")}}`;
+
+    const ignore = [...SCAN_SKIP_DIR_NAMES].map((name) => `**/${name}/**`);
+
+    let matches: string[];
+    try {
+        matches = await fg(pattern, {
+            cwd: root,
+            absolute: true,
+            onlyFiles: true,
+            dot: false,
+            followSymbolicLinks: false,
+            ignore,
+            deep: 4,
+            caseSensitiveMatch:
+                process.platform === "win32" ? false : true,
+            // 不做 `supressErrors`：IO 异常需要被 try/catch 捕获并降级到 warn。
+        });
+    } catch (error) {
+        Logger.warn(
+            `[packages:scan] fast-glob 扫描失败（root=${root}）：${error instanceof Error ? error.message : String(error)
+            }`,
+        );
+        return [];
+    }
+
+    // 二次防御：过滤掉 path 逃逸 / 非常规文件名。
+    const safe: string[] = [];
+    for (const path of matches) {
+        if (!isUnder(root, path)) {
+            Logger.warn(
+                `[packages:scan] 跳过疑似逃逸路径：${path}（root=${root}）`,
+            );
+            continue;
+        }
+        if (await fileExists(path)) safe.push(path);
+    }
+
+    // 按相对深度升序（层数越浅越可能是真入口）。
+    safe.sort((a, b) => {
+        const da = relative(root, a).split(sep).length;
+        const db = relative(root, b).split(sep).length;
+        if (da !== db) return da - db;
+        return a.localeCompare(b);
+    });
+    return safe;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 统一的 probe 主逻辑
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 给定 spec 与 `root`，按"候选 → 根 → bin → fast-glob"顺序解析入口。
+ *
+ * 供 `uvImpl` / `npmImpl` 共用；`transformName` 用于给候选名补后缀
+ * （uv 在 Windows 追加 `.exe`，npm 不追加）。
+ *
+ * `onWarn`：当候选 + 根 + bin 全部 miss、即将进入 fast-glob 前调用，
+ * 由调用方打实例化的 warn（携带 manager 前缀）。
+ */
+async function resolveExecutableAcrossRootAndBin(
     spec: PackageSpec,
-    dir: string,
+    root: string,
     transformName: (name: string) => string,
-): Promise<{ name: string; via: ExecutableVia; path: string } | null> {
+    onWarn: (message: string) => void,
+): Promise<ProbeResult | null> {
     const candidates = executableCandidates(spec);
+    if (candidates.length === 0) {
+        Logger.warn(
+            `[packages] spec=${spec.id} 没有任何合法的 executable / executableMap 候选，无法探测。`,
+        );
+        return null;
+    }
+
+    // 阶段 1：逐候选、逐物理路径（root → bin）。
     for (const candidate of candidates) {
-        const fileName = transformName(candidate.name);
-        const path = join(dir, fileName);
-        if (await fileExists(path)) {
-            return { name: candidate.name, via: candidate.via, path };
+        for (const rel of physicalRelCandidates(candidate)) {
+            const fileName = transformName(rel);
+            const path = join(root, fileName);
+            if (!isUnder(root, path)) {
+                Logger.warn(
+                    `[packages] spec=${spec.id} 跳过路径逃逸候选：${fileName}`,
+                );
+                continue;
+            }
+            if (await fileExists(path)) {
+                return {
+                    executablePath: path,
+                    via: candidate.via,
+                };
+            }
         }
     }
-    return null;
+
+    // 阶段 2：全部 miss → 打 warn（携带 root 与候选清单），进入 fast-glob。
+    const tried = candidates
+        .map((c) => `[${c.via}] ${c.name}`)
+        .join(", ");
+    onWarn(
+        `[packages] spec=${spec.id} 在 root=${root} 下未命中候选入口 ` +
+        `(${tried})；进入 fast-glob 兜底扫描。`,
+    );
+
+    // 阶段 3：fast-glob 兜底。
+    const scanned = await scanCandidatesUnder(root, candidates);
+    if (scanned.length === 0) {
+        Logger.error(
+            `[packages] spec=${spec.id} fast-glob 兜底扫描也未找到入口；` +
+            `候选=[${tried}] root=${root}`,
+        );
+        return null;
+    }
+
+    const hit = scanned[0]!;
+    const relHit = relative(root, hit).split(sep).join("/");
+    Logger.info(
+        `[packages] spec=${spec.id} 通过 fast-glob 兜底命中入口：${relHit}` +
+        (scanned.length > 1
+            ? `（另有 ${scanned.length - 1} 个候选，按层数取最浅）`
+            : ""),
+    );
+
+    return {
+        executablePath: hit,
+        via: "scan",
+        scanRelPath: relHit,
+    };
+}
+
+/**
+ * `isInstalled` 的共用实现：只走"根 → bin"两条物理路径，不做 fast-glob。
+ */
+async function checkInstalledAcrossRootAndBin(
+    spec: PackageSpec,
+    root: string,
+    transformName: (name: string) => string,
+): Promise<boolean> {
+    const candidates = executableCandidates(spec);
+    for (const candidate of candidates) {
+        for (const rel of physicalRelCandidates(candidate)) {
+            const fileName = transformName(rel);
+            const path = join(root, fileName);
+            if (!isUnder(root, path)) continue;
+            if (await fileExists(path)) return true;
+        }
+    }
+    return false;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -410,12 +682,24 @@ function parseUvToolList(
 }
 
 /**
+ * uv 的入口名字变换：在 Windows 上补 `.exe`（uv 安装的 CLI 在 Windows
+ * 上永远是 `<name>.exe`）；其它平台不变。
+ *
+ * 作用对象是**已经规范化后的 POSIX 相对路径**（可能含 `bin/`）。
+ */
+function uvTransformName(rel: string): string {
+    if (process.platform !== "win32") return rel;
+    return rel.toLowerCase().endsWith(".exe") ? rel : `${rel}.exe`;
+}
+
+/**
  * 用 uv 的候选栈探测一个 spec。
  *
  * 与旧实现的差异：
- *   - 旧实现固定 `spec.executable + .exe`，只认一个名字；
- *   - 新实现用 `resolveExecutable` 走三级回退；
- *   - 命中后返回 `via`，供上层区分"用户显式写了 .ps1"与"我们猜的"。
+ *   - 旧实现固定 `join(codeRuntimeDir("python", "bin"), executable + .exe)`；
+ *   - 新实现走 `resolveExecutableAcrossRootAndBin`：
+ *       候选（含用户显式目录） → root 根 → bin → fast-glob。
+ *   - 命中后返回 `via` 与（若是扫描）`scanRelPath`，供上层区分来源。
  */
 async function probeUvForSpec(
     spec: PackageSpec,
@@ -425,16 +709,30 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
-    const installDir = codeRuntimeDir("python", "bin");
-    const hit = await resolveExecutable(spec, installDir, (name) =>
-        process.platform === "win32" ? `${name}.exe` : name,
+    // uv 的安装根就是 `codeRuntimeDir("python", "bin")` 本身
+    // —— 它的"根"和"bin"是同一目录；为了统一逻辑，把 `root` 当作那个 bin 目录。
+    //
+    // ⚠️ 但 `executable: "bin/foo"` 这种声明在 uv 下不应再追加一层 bin；
+    // 因此 uv 的 root **不**是 `codeRuntimePackageRoot`，而是
+    // `codeRuntimeDir("python", "bin")` —— 与旧实现一致。
+    const root = codeRuntimeDir("python", "bin");
+
+    const result = await resolveExecutableAcrossRootAndBin(
+        spec,
+        root,
+        uvTransformName,
+        (message) =>
+            Logger.warn(
+                `[packages:uv] ${message}`,
+            ),
     );
-    if (!hit) return null;
+    if (!result) return null;
 
     return {
         version: entry.version,
-        executablePath: hit.path,
-        via: hit.via,
+        executablePath: result.executablePath,
+        via: result.via,
+        ...(result.scanRelPath ? { scanRelPath: result.scanRelPath } : {}),
     };
 }
 
@@ -449,33 +747,19 @@ const uvImpl: PackageImpl = {
         const name =
             spec.executableMap?.[process.platform]?.trim() ||
             spec.executable;
-        const fileName =
-            process.platform === "win32" && !name.endsWith(".exe")
-                ? `${name}.exe`
-                : name;
+        const fileName = uvTransformName(name.replace(/\\/g, "/"));
         return join(codeRuntimeDir("python", "bin"), fileName);
     },
 
     /**
      * 启动清理用：只看"候选链里是否有一个真实文件"。
-     * - **不**跑 `uv tool list`（runtime 未就绪时它只会失败）；
-     * - 只要有一个候选文件存在，就认为"记录仍然有效"。
-     *
-     * 这**不**证明包能启动（比如只装了 `.cmd` shim 但 node 挂了）——
-     * 但启动清理的目标就是"删除入口文件都没有的死亡记录"，
-     * 而非保证运行。真正"能否跑起来"由 `probe` + MCP 侧负责。
+     * 与 `probe` 的候选枚举保持一致（根 / bin 两条路径），
+     * **不**跑 `uv tool list`（runtime 未就绪时它只会失败），
+     * **不**做 fast-glob（启动期代价太大）。
      */
     async isInstalled(spec) {
-        const installDir = codeRuntimeDir("python", "bin");
-        const candidates = executableCandidates(spec);
-        for (const candidate of candidates) {
-            const fileName =
-                process.platform === "win32" && !candidate.name.endsWith(".exe")
-                    ? `${candidate.name}.exe`
-                    : candidate.name;
-            if (await fileExists(join(installDir, fileName))) return true;
-        }
-        return false;
+        const root = codeRuntimeDir("python", "bin");
+        return checkInstalledAcrossRootAndBin(spec, root, uvTransformName);
     },
 
     async resolveManagerPath(spec) {
@@ -609,11 +893,10 @@ const uvImpl: PackageImpl = {
 // npm
 // ─────────────────────────────────────────────────────────────
 
-function npmExecutablePathFor(spec: PackageSpec, name: string): string {
+/** 保留给外部可能的使用方（`ensure.ts` 未使用，但语义仍是"npm 下的入口绝对路径"）。 */
+function npmExecutablePathFor(spec: PackageSpec, rel: string): string {
     const dir = codeRuntimePackageRoot("npm", spec.id);
-    return process.platform === "win32"
-        ? join(dir, "bin", name)
-        : join(dir, "bin", name);
+    return join(dir, rel.replace(/\\/g, "/"));
 }
 
 const npmImpl: PackageImpl = {
@@ -627,12 +910,9 @@ const npmImpl: PackageImpl = {
     },
 
     async isInstalled(spec) {
-        const dir = join(codeRuntimePackageRoot("npm", spec.id), "bin");
-        const candidates = executableCandidates(spec);
-        for (const candidate of candidates) {
-            if (await fileExists(join(dir, candidate.name))) return true;
-        }
-        return false;
+        const root = codeRuntimePackageRoot("npm", spec.id);
+        // npm 侧的入口名不追加后缀（Windows 后缀由候选枚举里的 `.cmd` 等承担）。
+        return checkInstalledAcrossRootAndBin(spec, root, (rel) => rel);
     },
 
     async resolveManagerPath(spec) {
@@ -669,14 +949,24 @@ const npmImpl: PackageImpl = {
                 parsed.dependencies?.[bare];
             if (!entry) return null;
 
-            const binDir = join(root, "bin");
-            const hit = await resolveExecutable(spec, binDir, (name) => name);
+            // 关键修复点：不再硬编码 `join(root, "bin")`。
+            // 统一走"候选根 → bin → fast-glob"的容错链。
+            const hit = await resolveExecutableAcrossRootAndBin(
+                spec,
+                root,
+                (rel) => rel, // npm 侧入口名不追加后缀
+                (message) =>
+                    Logger.warn(
+                        `[packages:npm] ${message}`,
+                    ),
+            );
             if (!hit) return null;
 
             return {
                 version: entry.version,
-                executablePath: hit.path,
+                executablePath: hit.executablePath,
                 via: hit.via,
+                ...(hit.scanRelPath ? { scanRelPath: hit.scanRelPath } : {}),
             };
         } catch (error) {
             Logger.warn(
