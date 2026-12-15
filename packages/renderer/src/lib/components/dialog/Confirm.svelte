@@ -17,11 +17,20 @@
   } from "@tabler/icons-svelte";
   import { RuntimeIcon } from "../runtimeicon";
 
+  // 是否支持自动换行（只对普通文本有效），响应 requestStore
+  const linefeed = $derived(confirmStore.linefeed ?? false);
+
   const message: MarkdownMessage = $derived.by(() => {
     return {
       content: confirmStore.message,
       isError: confirmStore.variant === "error",
     };
+  });
+
+  // 非 markdown 且启用 linefeed 时，拆行数组；否则返回 null
+  const plainLines = $derived.by(() => {
+    if (confirmStore.markdown || !linefeed) return null;
+    return confirmStore.message.split(/\r?\n/);
   });
 </script>
 
@@ -140,6 +149,10 @@
             >
               {#if confirmStore.markdown}
                 <ChatMessage {message} />
+              {:else if plainLines && plainLines.length > 0}
+                {#each plainLines as line, idx (idx)}
+                  {#if idx > 0}<br />{/if}{line}
+                {/each}
               {:else}
                 {confirmStore.message}
               {/if}

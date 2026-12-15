@@ -11,6 +11,7 @@ type ConfirmOptions = {
   message: string;
   icon?: string;
   markdown?: boolean;
+  linefeed?: boolean;
   size?: DialogSize;
   hideCancel?: boolean;
   variant?: VariantType;
@@ -30,6 +31,7 @@ class ConfirmStore {
   message = $state("");
   icon = $state("");
   markdown = $state(false);
+  linefeed = $state(false); // 是否支持自动换行--只对普通文本有效。 
   size = $state<DialogSize>("md");
   variant = $state<VariantType>("question");
   hideCancel = $state(false);

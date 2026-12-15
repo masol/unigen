@@ -81,6 +81,7 @@
 
       const confirmed = await confirmStore.request({
         title: "即将离开 UniGen",
+        linefeed: true,
         message:
           `你即将在系统浏览器中打开一个外部网站：\n\n` +
           `${host}\n\n` +
