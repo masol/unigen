@@ -12,7 +12,7 @@
 //      回应仍会被同一对子丢弃 —— 这是保守策略：宁可丢一对，不让"命令的回应"
 //      混进对话历史。
 //   2. excludeMessageIds 命中 → 跳过 (通常用于排除本轮 user / assistant 占位)。
-//   3. 内容为空的 assistant 消息 → 跳过 (流式生成尚未落内容的占位行)。
+//   3. 内容为空的 assistant 消息 → **直接丢弃** (见下方"为什么丢弃空 assistant")。
 //   4. isError 的 assistant → 替换为 SYSTEM_FAILURE_MARKER (成对且不污染正文)。
 //   5. **末尾孤立 user 防御性补全**：追加占位 assistant，规避某些 provider
 //      对未配对 user 消息报错。
@@ -23,6 +23,31 @@
 //   - 若回应的 mode 与 user 一致（正常路径），丢弃行为与旧逻辑等价；
 //   - 若回应的 mode 因数据迁移 / 旧版本等原因丢失，仍然保守丢弃，
 //     避免出现「孤儿 assistant 回应」污染历史。
+//
+// **为什么丢弃空 assistant（而非替换为 SYSTEM_FAILURE_MARKER）**：
+//
+//   空 assistant（content === "" 且 isError !== true）是数据库中的**中间态脏数据**：
+//   流式生成未落内容、占位行、异常路径未清理等。它本身不代表"一次失败的对话"，
+//   没有语义价值，也**不携带任何需要传给 LLM 的信息**。
+//
+//   曾经的实现把空 assistant 替换为 SYSTEM_FAILURE_MARKER 并**保留到 messages**，
+//   理由是"避免相邻 user 连排"。实践发现该推导不成立：
+//     - 空 assistant 往往**成片出现**（例如流式中断恢复、占位行未清理等），
+//       替换后会形成**连续的 assistant 消息**；
+//     - Anthropic / Gemini 等严格 provider 要求消息**严格交替**
+//       user, assistant, user, assistant...，连续 assistant 会直接报 400；
+//     - 而"避免相邻 user"的担忧在这种场景下并不必然发生（空 assistant 后面
+//       通常还是 assistant 或本轮 user），后处理阶段已有的"末尾孤立 user 补齐"
+//       已经能兜住真正需要补齐的场景。
+//
+//   因此：空且非 error 的 assistant → **直接丢弃**。
+//
+// **为什么不丢弃 isError 且 content 为空的 assistant**：
+//
+//   这类消息代表**上一轮真的失败了**，它对应的 user 已经存在于历史中。
+//   丢弃它会让那个 user 变成孤立 user，反而触发 provider 报错。
+//   保留为 SYSTEM_FAILURE_MARKER 是正确且必要的——它维护了 user 与 assistant
+//   的**成对关系**，且明确告诉 LLM"上一轮失败了，请忽略"。
 //
 // **告警级别**（关键）：
 //   - 正常配对（user=cmd, assistant=cmd）：这是**设计行为**，正常丢弃即预期效果，
@@ -171,7 +196,8 @@ function toModelMessage(m: ChatMessage): ModelMessage {
  *
  * 过滤器分两阶段：
  *   1) **逐条预处理**：标记 cmd 标记的 user 以便后续成对丢弃；跳过 exclude；
- *      跳过空 assistant；isError 的 assistant 替换为 SYSTEM_FAILURE_MARKER。
+ *      跳过空且非 error 的 assistant（详见文件顶部"为什么丢弃空 assistant"）；
+ *      isError 的 assistant 替换为 SYSTEM_FAILURE_MARKER。
  *   2) **成对清理（关键）**：遍历 1) 的结果，遇到 `role === "user" && mode === "cmd"`
  *      时，连同紧随其后的 assistant 一起丢弃（无论该 assistant 本身的 mode 是什么）。
  *
@@ -224,6 +250,11 @@ function readSessionMessages(
             // isError 必须优先于空内容判断：
             // 错误消息即使 content 为空，也要归一化为失败占位，
             // 而不是被静默丢弃。
+            //
+            // 保留理由：isError 代表"上一轮真的失败了"，它对应的 user 已经
+            // 存在于历史中；丢弃它会制造孤立 user，触发严格 provider 报错。
+            // 使用 SYSTEM_FAILURE_MARKER 保留这次"失败"的占位，保证
+            // user / assistant 成对、且明确告知 LLM "上一轮失败，忽略即可"。
             if (m.isError) {
                 staged.push({
                     role: "assistant",
@@ -234,17 +265,20 @@ function readSessionMessages(
                 continue;
             }
 
-            // 有 assistant 记录但正文为空：
-            // 不原样发送空 assistant，也不静默丢弃。
-            // 静默丢弃会让相邻 user 连排，破坏 user/assistant 交替；
-            // 用失败占位保持成对。这不是异常，不产生 warning/toast。
+            // 空 assistant（content === "" 且 isError !== true）：
+            // **直接丢弃**，详见文件顶部的"为什么丢弃空 assistant"。
+            //
+            // 曾用 SYSTEM_FAILURE_MARKER 保留，但实践发现：
+            //   - 空 assistant 常成片出现（流式中断、占位未清理等），
+            //     替换后会形成**连续的 assistant 消息**；
+            //   - Anthropic / Gemini 等严格 provider 要求 user/assistant 严格交替，
+            //     连续 assistant 会直接 400。
+            //   - 空 assistant 本身没有语义，替换后的占位也没有——没有任何信息
+            //     需要传给 LLM。
+            //
+            // 丢弃空 assistant 后，末尾可能需要"孤立 user 补齐"，由阶段 2
+            // 统一后处理（trailing-user-orphan），语义仍然正确。
             if (!m.content) {
-                staged.push({
-                    role: "assistant",
-                    mode: m.mode,
-                    id: m.id,
-                    model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
-                });
                 continue;
             }
 
@@ -419,6 +453,7 @@ function notifyCmdDrops(
  *
  * **防御性修复**:
  *  - 命令消息与其 AI 回应成对丢弃（含 assistant mode 漏标场景）；
+ *  - 空且非 error 的 assistant 直接丢弃（避免制造连续 assistant）；
  *  - 过滤后末尾若是孤立 user，追加占位 assistant 保证消息成对,
  *    规避某些 provider 对未配对 user 消息报错。
  */
@@ -507,7 +542,8 @@ export async function loadHistoryForTemplate(
  *   - 保留与 `loadPriorMessages` **完全一致**的 cmd 成对丢弃语义：
  *     命中 cmd user 时，连同紧随其后的 assistant 成对丢弃（不看其 mode），
  *     从而保证 `{{fullHistory}}` 与 `{{history}}` 对 cmd 的过滤口径一致。
- *   - 保留过滤器（mode=cmd 跳过、isError 换 SYSTEM_FAILURE_MARKER、空 assistant 跳过）。
+ *   - 保留过滤器（mode=cmd 跳过、isError 换 SYSTEM_FAILURE_MARKER、
+ *     空且非 error 的 assistant 直接丢弃）。
  *
  * 作用域语义：
  *   - 一律以 ctx.sessId 从 PrjDB 读取；不受 settings.history 截断（"全量"）；
@@ -576,6 +612,7 @@ export async function loadFullHistoryFromPrjDB(
         const hasTraces = Array.isArray(m.traces) && m.traces.length > 0;
 
         // isError 优先：即使 content 为空，也要用失败占位保留这一轮。
+        // 保留理由见 readSessionMessages 中的同段注释（避免孤立 user）。
         if (m.isError) {
             staged.push({
                 role: "assistant",
@@ -586,14 +623,11 @@ export async function loadFullHistoryFromPrjDB(
             continue;
         }
 
-        // 无正文且无 trace：用占位保持成对；不告警。
+        // 无正文且无 trace：**直接丢弃**（详见文件顶部"为什么丢弃空 assistant"）。
+        //
+        // 之前用 SYSTEM_FAILURE_MARKER 保留，会制造连续 assistant 消息；
+        // 现在直接丢弃，末尾孤立 user 由阶段 2 后处理补齐。
         if (!m.content && !hasTraces) {
-            staged.push({
-                role: "assistant",
-                mode: m.mode,
-                id: m.id,
-                model: { role: "assistant", content: SYSTEM_FAILURE_MARKER },
-            });
             continue;
         }
 
