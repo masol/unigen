@@ -18,8 +18,6 @@ tools:
   - type: builtin
     id: "builtin::query_all_knowledge"
     alias: query_all_knowledge
-  - type: builtin
-    id: "mcp:modelscope-mcp-server:*"
 ---
 
 # IDENTITY

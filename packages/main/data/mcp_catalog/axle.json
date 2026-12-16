@@ -1,0 +1,18 @@
+{
+    "id": "axle",
+    "name": "axle",
+    "description": "专注于构建和操作形式化证明，尤其是与 Lean 4 定理证明器相关的任务。",
+    "kind": "web",
+    "transport": {
+        "type": "http",
+        "url": "https://mcp.axiommath.ai/mcp"
+    },
+    "auth": {
+        "kind": "apiKey",
+        "headerName": "Authorization",
+        "headerPrefix": "Bearer ",
+        "acquireUrl": "https://axle.axiommath.ai/app/console",
+        "description": "登录后在右侧点击“+New key”",
+        "placeholder": "pk_"
+    }
+}

@@ -1,0 +1,13 @@
+{
+    "id": "axiom-math",
+    "name": "axiom-math",
+    "description": "提供数学求解能力,扮演AI的“精确计算器”。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "axiom-math",
+        "executable": "axiom-math"
+    },
+    "argvTemplate": []
+}
