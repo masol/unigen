@@ -4,11 +4,11 @@
   import { Slider } from "$lib/components/ui/slider";
   import { modelConfigStore } from "$lib/store/local/model-config.store.svelte";
   import { onDestroy } from "svelte";
-  import { temperatureLabel } from "./model-config.types";
+  import { DEFAULT_TEMPERATURE, temperatureLabel } from "./model-config.types";
 
   const DEBOUNCE_MS = 250;
 
-  let draft = $state(modelConfigStore.temperature ?? 0.7);
+  let draft = $state(modelConfigStore.temperature ?? DEFAULT_TEMPERATURE);
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending = false;
 
@@ -29,7 +29,8 @@
     timer = setTimeout(() => {
       timer = null;
       pending = false;
-      modelConfigStore.temperature = value;
+      // setter 内部会自身 scheduleSave（debounce 500ms）
+      modelConfigStore.setTemperature(value);
     }, DEBOUNCE_MS);
   }
 
@@ -39,9 +40,10 @@
     clearTimeout(timer);
     timer = null;
 
-    // 因折叠等原因卸载时保留最后一次拖动值；因关闭覆盖而卸载时 temperature 已为 null，不写回。
+    // 因折叠等原因卸载时保留最后一次拖动值；
+    // 因关闭覆盖而卸载时 temperature 已为 null，不写回。
     if (modelConfigStore.temperature !== null) {
-      modelConfigStore.temperature = draft;
+      modelConfigStore.setTemperature(draft);
     }
   });
 </script>

@@ -14,12 +14,10 @@
    * 折叠 userSelModelEnabled + userSelModelDefault → 单一 Select value：
    *   ""                → 自动（不覆盖，跟随用户配置 / 项目默认）
    *   "provider::model" → 覆盖并指定了具体模型
-   * 空字符串是 Select 的合法 value（与 ModelSelector.svelte 用法一致），
-   * 因此无需引入额外 sentinel。
    */
   let value = $derived.by(() => {
     if (!modelConfigStore.userSelModelEnabled) return "";
-    return modelConfigStore.userSelModelDefault ?? "";
+    return modelConfigStore.userSelModelDefault;
   });
 
   /** 触发器只展示模型 id 部分，避免 "provider / model" 撑宽工具栏 */
@@ -34,11 +32,11 @@
     const v = next ?? "";
     if (!v) {
       // 选「自动」→ 关闭覆盖；保留 userSelModelDefault 便于下次切回
-      modelConfigStore.userSelModelEnabled = false;
+      modelConfigStore.setUserSelModelEnabled(false);
       return;
     }
-    modelConfigStore.userSelModelEnabled = true;
-    modelConfigStore.userSelModelDefault = v;
+    // 非空值：setUserSelModelDefault 内部会自动开启覆盖并 scheduleSave
+    modelConfigStore.setUserSelModelDefault(v);
   }
 </script>
 

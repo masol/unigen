@@ -37,6 +37,7 @@ export type FtsTokenizer = "jieba" | "icu" | "simple";
 
 
 export type TitleMethod = "keyword" | "truncate"
+export type ModelNotFound = "throw" | "continue" | "force"
 export interface AppConfig {
     theme: 'light' | 'dark' | 'system';
     lang: string;
@@ -65,6 +66,7 @@ export interface AppConfig {
     autoSearchCfg: boolean; // 是否自动设置搜索项。 -- 默认启用，设置为true禁用--此时各类搜索工具不再尝试自动安装rerank/embeding模型。
     keybindings: Record<string, string[]>;
     titleMethod: TitleMethod;
+    modelNotFound: ModelNotFound; // 当精确模型指定失败时，如何处理。默认抛出异常。
     // 其他配置...
 
     // ── Markdown 阅读外观 ─────────────────────────────────────

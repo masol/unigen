@@ -76,6 +76,11 @@ export const configSchema: Schema<AppConfig> = {
         enum: ['keyword', 'truncate'],
         default: 'keyword',
     },
+    modelNotFound: {
+        type: 'string',
+        enum: ['throw', 'continue', 'force'],
+        default: 'throw',
+    },
     autoupdate: {
         type: "boolean",
         default: true,

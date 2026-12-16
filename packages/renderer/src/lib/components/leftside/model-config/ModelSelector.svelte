@@ -17,10 +17,8 @@
       <Select.Root
         type="single"
         value={modelConfigStore.userSelModelMap[entry] ?? ""}
-        onValueChange={(v) => {
-          if (v) modelConfigStore.userSelModelMap[entry] = v;
-          else delete modelConfigStore.userSelModelMap[entry];
-        }}
+        onValueChange={(v) =>
+          modelConfigStore.setUserSelModelMapEntry(entry, v ?? "")}
       >
         <Select.Trigger class="w-full rounded-xl">
           {modelConfigStore.userSelModelMap[entry]
@@ -43,7 +41,7 @@
     <Select.Root
       type="single"
       value={modelConfigStore.userSelModelDefault}
-      onValueChange={(v) => (modelConfigStore.userSelModelDefault = v)}
+      onValueChange={(v) => modelConfigStore.setUserSelModelDefault(v ?? "")}
     >
       <Select.Trigger class="w-full rounded-xl">
         {modelConfigStore.userSelModelDefault

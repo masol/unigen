@@ -8,6 +8,7 @@ import type {
     MarkdownFontFamily,
     McpServerConfig,
     Model,
+    ModelNotFound,
     Provider,
     TitleMethod
 } from '@app/main/types';
@@ -53,6 +54,7 @@ class ConfigStore {
     #telemetry = $state<string>("");
     #concurrency = $state<number>(12);
     #titleMethod = $state<TitleMethod>("keyword");
+    #modelNotFound = $state<ModelNotFound>("throw");
 
     #itemsPerPage = $state(10);
     #fontSize = $state(14);
@@ -99,6 +101,7 @@ class ConfigStore {
     get telemetry() { return this.#telemetry }
     get concurrency() { return this.#concurrency }
     get titleMethod() { return this.#titleMethod }
+    get modelNotFound() { return this.#modelNotFound }
 
     get task_dir() { return this.#task_dir }
     get model_dir() { return this.#model_dir }
@@ -224,6 +227,9 @@ class ConfigStore {
             case 'titleMethod':
                 this.#titleMethod = value as AppConfig['titleMethod'];
                 break;
+            case 'modelNotFound':
+                this.#modelNotFound = value as AppConfig['modelNotFound'];
+                break;
             case 'showDevUI':
                 this.#showDevUI = value as AppConfig['showDevUI'];
                 break;
@@ -347,6 +353,7 @@ class ConfigStore {
         this.#telemetry = config.telemetry
         this.#concurrency = config.concurrency
         this.#titleMethod = config.titleMethod
+        this.#modelNotFound = config.modelNotFound
         this.#task_dir = config.task_dir
         this.#model_dir = config.model_dir
         this.#fts_tokenizer = config.fts_tokenizer

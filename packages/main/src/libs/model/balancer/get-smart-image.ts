@@ -9,8 +9,13 @@ import {
 import Logger from 'electron-log/main.js';
 import { createImageModel } from '../factory/image/index.js';
 import { getImageOptsTransformer } from '../opts-transform/registry.js';
+import {
+    isAbortError,
+    isRetryableError,
+    mergeAbortSignal,
+} from './abort-utils.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
-import { getLimiter, syncAndGetProviders } from './pool-registry.js';
+import { attemptExact } from './exact.js';
 
 export interface GetSmartImageOptions {
     requiredAbilities?: ModelTags[];
@@ -22,34 +27,6 @@ export interface GetSmartImageOptions {
     sort?: SortStrategy;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRetryable(error: any): boolean {
-    const status = error?.statusCode ?? error?.status;
-    return status === 429 || status === 500 || status === 502 || status === 503;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isAbortError(error: any): boolean {
-    return (
-        error?.name === 'AbortError' ||
-        error?.name === 'TimeoutError' ||
-        error?.code === 'ABORT_ERR'
-    );
-}
-
-function mergeSignal(
-    options: ImageModelV4CallOptions,
-    ctx?: IRunnerContext,
-): ImageModelV4CallOptions {
-    if (!ctx?.signal) return options;
-    const existing = options.abortSignal;
-    const merged =
-        existing && typeof AbortSignal.any === 'function'
-            ? AbortSignal.any([existing, ctx.signal])
-            : ctx.signal;
-    return { ...options, abortSignal: merged };
-}
-
 function buildImageProxy(
     candidates: Candidate[],
     ctx?: IRunnerContext,
@@ -57,7 +34,7 @@ function buildImageProxy(
     const models = candidates.map((c) => ({
         c,
         model: createImageModel(c.provider, c.model.id),
-        transformer: getImageOptsTransformer(c.provider)
+        transformer: getImageOptsTransformer(c.provider),
     }));
 
     const first = models[0].model;
@@ -72,7 +49,7 @@ function buildImageProxy(
             options: ImageModelV4CallOptions,
         ): Promise<ImageModelV4Result> {
             let lastErr: unknown;
-            const merged = mergeSignal(options, ctx);
+            const merged = mergeAbortSignal(options, ctx);
 
             for (let i = 0; i < models.length; i++) {
                 if (ctx?.isAborted) {
@@ -80,7 +57,9 @@ function buildImageProxy(
                 }
                 const { c, model, transformer } = models[i];
                 try {
-                    const transformed = transformer ? transformer(merged, c.provider, c.model.id) : merged;
+                    const transformed = transformer
+                        ? transformer(merged, c.provider, c.model.id)
+                        : merged;
                     return await c.limiter.run(() => model.doGenerate(transformed));
                 } catch (e) {
                     lastErr = e;
@@ -93,7 +72,7 @@ function buildImageProxy(
                     (ctx?.warn ?? Logger.warn)(
                         `🚨 [image] 候选 [${c.provider.id}::${c.model.id}] 失败,尝试下一个...`,
                     );
-                    if (!isRetryable(e)) throw e;
+                    if (!isRetryableError(e)) throw e;
                 }
             }
             throw lastErr;
@@ -108,28 +87,12 @@ export function getSmartImage(
     ctx?: IRunnerContext,
 ): ImageModelV4 {
     // ========== 分支 1:精确指定 ==========
+    // modelNotFound: throw(默认) / continue(转负载均衡) / force(伪造 model 继续)
     if (opts.exact) {
-        const { providerId, modelId } = opts.exact;
-        const providers = syncAndGetProviders();
-        const pv = providers.find((p) => p.id === providerId);
-        if (!pv) {
-            throwNotfound(
-                `[getSmartImage] 精确指定失败:找不到 provider "${providerId}"`,
-            );
-        }
-        const model = pv.models.find((m) => m.id === modelId);
-        if (!model) {
-            throwNotfound(
-                `[getSmartImage] 精确指定失败:provider "${providerId}" 下无模型 "${modelId}"`,
-            );
-        }
-        const limiter = getLimiter(providerId);
-        if (!limiter) {
-            throwNotfound(
-                `[getSmartImage] 精确指定失败:provider "${providerId}" 无并发通道`,
-            );
-        }
-        return buildImageProxy([{ provider: pv, model, limiter }], ctx);
+        const attempt = attemptExact(opts.exact, 'getSmartImage', ctx);
+        if (attempt.action === 'throw') throwNotfound(attempt.message);
+        if (attempt.action === 'use') return buildImageProxy([attempt.candidate], ctx);
+        // action === 'continue': 落到下方普通候选流程
     }
 
     // ========== 分支 2:能力筛选 + 正则 + fallback ==========

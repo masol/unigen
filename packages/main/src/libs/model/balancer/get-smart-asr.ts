@@ -8,8 +8,13 @@ import type {
 } from '@ai-sdk/provider';
 import Logger from 'electron-log/main.js';
 import { createTranscriptionModel } from '../factory/transcription/index.js';
+import {
+    isAbortError,
+    isRetryableError,
+    mergeAbortSignal,
+} from './abort-utils.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
-import { getLimiter, syncAndGetProviders } from './pool-registry.js';
+import { attemptExact } from './exact.js';
 
 export interface GetSmartASROptions {
     requiredAbilities?: ModelTags[];
@@ -18,34 +23,6 @@ export interface GetSmartASROptions {
     modelPattern?: RegExp;
     exact?: { providerId: string; modelId: string };
     sort?: SortStrategy;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRetryable(error: any): boolean {
-    const status = error?.statusCode ?? error?.status;
-    return status === 429 || status === 500 || status === 502 || status === 503;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isAbortError(error: any): boolean {
-    return (
-        error?.name === 'AbortError' ||
-        error?.name === 'TimeoutError' ||
-        error?.code === 'ABORT_ERR'
-    );
-}
-
-function mergeSignal(
-    options: TranscriptionModelV4CallOptions,
-    ctx?: IRunnerContext,
-): TranscriptionModelV4CallOptions {
-    if (!ctx?.signal) return options;
-    const existing = options.abortSignal;
-    const merged =
-        existing && typeof AbortSignal.any === 'function'
-            ? AbortSignal.any([existing, ctx.signal])
-            : ctx.signal;
-    return { ...options, abortSignal: merged };
 }
 
 function buildASRProxy(
@@ -68,7 +45,7 @@ function buildASRProxy(
             options: TranscriptionModelV4CallOptions,
         ): Promise<TranscriptionModelV4Result> {
             let lastErr: unknown;
-            const merged = mergeSignal(options, ctx);
+            const merged = mergeAbortSignal(options, ctx);
 
             for (let i = 0; i < models.length; i++) {
                 if (ctx?.isAborted) {
@@ -88,7 +65,7 @@ function buildASRProxy(
                     (ctx?.warn ?? Logger.warn)(
                         `🚨 [asr] 候选 [${c.provider.id}::${c.model.id}] 失败,尝试下一个...`,
                     );
-                    if (!isRetryable(e)) throw e;
+                    if (!isRetryableError(e)) throw e;
                 }
             }
             throw lastErr;
@@ -102,30 +79,16 @@ export function getSmartASR(
     opts: GetSmartASROptions = {},
     ctx?: IRunnerContext,
 ): TranscriptionModelV4 {
+    // ========== 分支 1:精确指定 ==========
+    // modelNotFound: throw(默认) / continue(转负载均衡) / force(伪造 model 继续)
     if (opts.exact) {
-        const { providerId, modelId } = opts.exact;
-        const providers = syncAndGetProviders();
-        const pv = providers.find((p) => p.id === providerId);
-        if (!pv) {
-            throwNotfound(
-                `[getSmartASR] 精确指定失败:找不到 provider "${providerId}"`,
-            );
-        }
-        const model = pv.models.find((m) => m.id === modelId);
-        if (!model) {
-            throwNotfound(
-                `[getSmartASR] 精确指定失败:provider "${providerId}" 下无模型 "${modelId}"`,
-            );
-        }
-        const limiter = getLimiter(providerId);
-        if (!limiter) {
-            throwNotfound(
-                `[getSmartASR] 精确指定失败:provider "${providerId}" 无并发通道`,
-            );
-        }
-        return buildASRProxy([{ provider: pv, model, limiter }], ctx);
+        const attempt = attemptExact(opts.exact, 'getSmartASR', ctx);
+        if (attempt.action === 'throw') throwNotfound(attempt.message);
+        if (attempt.action === 'use') return buildASRProxy([attempt.candidate], ctx);
+        // action === 'continue': 落到下方普通候选流程
     }
 
+    // ========== 分支 2:能力筛选 + 正则 + fallback ==========
     let candidates = selectCandidates({
         category: ModelTags.AudioUnderstanding, // ASR 属于音频理解
         requiredAbilities: opts.requiredAbilities,

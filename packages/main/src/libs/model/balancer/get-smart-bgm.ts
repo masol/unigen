@@ -4,7 +4,7 @@ import { ModelTags } from '$types/shared/model.js';
 import Logger from 'electron-log/main.js';
 import { createBGMModel, type BGMModel } from '../factory/bgm/index.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
-import { getLimiter, syncAndGetProviders } from './pool-registry.js';
+import { attemptExact } from './exact.js';
 
 export interface GetSmartBGMOptions {
     requiredAbilities?: ModelTags[];
@@ -62,18 +62,15 @@ export function getSmartBGM(
     opts: GetSmartBGMOptions = {},
     ctx?: IRunnerContext,
 ): BGMModel {
+    // ========== 分支 1:精确指定 ==========
     if (opts.exact) {
-        const { providerId, modelId } = opts.exact;
-        const providers = syncAndGetProviders();
-        const pv = providers.find((p) => p.id === providerId);
-        if (!pv) throwNotfound(`[getSmartBGM] 精确指定失败:找不到 provider "${providerId}"`);
-        const model = pv.models.find((m) => m.id === modelId);
-        if (!model) throwNotfound(`[getSmartBGM] 精确指定失败:provider "${providerId}" 下无模型 "${modelId}"`);
-        const limiter = getLimiter(providerId);
-        if (!limiter) throwNotfound(`[getSmartBGM] 精确指定失败:provider "${providerId}" 无并发通道`);
-        return buildBGMProxy([{ provider: pv, model, limiter }], ctx);
+        const attempt = attemptExact(opts.exact, 'getSmartBGM', ctx);
+        if (attempt.action === 'throw') throwNotfound(attempt.message);
+        if (attempt.action === 'use') return buildBGMProxy([attempt.candidate], ctx);
+        // action === 'continue': 落到下方普通候选流程
     }
 
+    // ========== 分支 2:能力筛选 + 正则 + fallback ==========
     let candidates = selectCandidates({
         category: ModelTags.BGM,
         requiredAbilities: opts.requiredAbilities,

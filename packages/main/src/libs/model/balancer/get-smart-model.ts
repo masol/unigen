@@ -3,15 +3,15 @@ import { IRunnerContext } from '$types/blueprint/context.js';
 import { ModelTags } from '$types/shared/model.js';
 import {
     LanguageModelV4,
-    LanguageModelV4CallOptions,
-    LanguageModelV4Middleware,
+    LanguageModelV4Middleware
 } from '@ai-sdk/provider';
 import { wrapLanguageModel } from 'ai';
 import Logger from 'electron-log/main.js';
 import { getErrorMessage } from 'radashi';
 import { createModel } from '../factory/chat.js';
+import { isAbortError, mergeAbortSignal } from './abort-utils.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
-import { getLimiter, syncAndGetProviders } from './pool-registry.js';
+import { attemptExact } from './exact.js';
 import { DEFAULT_HOLD_TIMEOUT_MS } from './provider-pool.js';
 
 export interface GetSmartModelOptions {
@@ -39,28 +39,6 @@ export interface GetSmartModelOptions {
     minInctx?: number;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isAbortError(error: any): boolean {
-    return (
-        error?.name === 'AbortError' ||
-        error?.name === 'TimeoutError' ||
-        error?.code === 'ABORT_ERR'
-    );
-}
-
-function withAbortSignal(
-    params: LanguageModelV4CallOptions,
-    ctx?: IRunnerContext,
-): LanguageModelV4CallOptions {
-    if (!ctx?.signal) return params;
-    const existing = params.abortSignal;
-    const merged =
-        existing && typeof AbortSignal.any === 'function'
-            ? AbortSignal.any([existing, ctx.signal])
-            : ctx.signal;
-    return { ...params, abortSignal: merged };
-}
-
 function wrapWithLimiter(
     c: Candidate,
     ctx?: IRunnerContext,
@@ -71,7 +49,7 @@ function wrapWithLimiter(
     const mw: LanguageModelV4Middleware = {
         specificationVersion: 'v4',
 
-        transformParams: async ({ params }) => withAbortSignal(params, ctx),
+        transformParams: async ({ params }) => mergeAbortSignal(params, ctx),
 
         // 非流式:Promise settle 即自动释放
         wrapGenerate: async ({ doGenerate }) => {
@@ -79,8 +57,10 @@ function wrapWithLimiter(
                 throw new DOMException('Aborted by context', 'AbortError');
             }
             return c.limiter.run(() => {
-                Logger.debug(`[smart llm balancer]:dequeue and call with ${c.provider.id}::${c.model.id}`)
-                return doGenerate()
+                Logger.debug(
+                    `[smart llm balancer]:dequeue and call with ${c.provider.id}::${c.model.id}`,
+                );
+                return doGenerate();
             });
         },
 
@@ -138,11 +118,6 @@ function wrapWithLimiter(
                 }),
             );
 
-            // 兜底:如果下游消费者中途断开/抛错(例如迭代器被 break),
-            // stream 会触发 error 事件;虽然 flush 在 cancel 时通常会调用,
-            // 但 TransformStream 的 cancel() 路径不一定都走 flush,
-            // 因此再加一层 try/catch 包住 monitored 流的消费结果不太现实,
-            // 这里依赖 acquire 内部的 holdTimeoutMs 兜底,以及 abort 监听器。
             return { stream: monitored, ...rest };
         },
     };
@@ -235,29 +210,15 @@ export function getSmartModel(
 ): LanguageModelV4 {
     const holdTimeout = opts.streamHoldTimeoutMs ?? DEFAULT_HOLD_TIMEOUT_MS;
 
-    // ===== 分支 1:精确指定,不 fallback,只占并发通道 =====
+    // ===== 分支 1:精确指定 =====
+    // modelNotFound: throw(默认) / continue(转负载均衡) / force(伪造 model 继续)
     if (opts.exact) {
-        const { providerId, modelId } = opts.exact;
-        const providers = syncAndGetProviders();
-        const pv = providers.find((p) => p.id === providerId);
-        if (!pv) {
-            throwNotfound(
-                `[getSmartModel] 精确指定失败:找不到 provider "${providerId}"(可能已禁用或移除)`,
-            );
+        const attempt = attemptExact(opts.exact, 'getSmartModel', ctx);
+        if (attempt.action === 'throw') throwNotfound(attempt.message);
+        if (attempt.action === 'use') {
+            return wrapWithLimiter(attempt.candidate, ctx, holdTimeout);
         }
-        const model = pv.models.find((m) => m.id === modelId);
-        if (!model) {
-            throwNotfound(
-                `[getSmartModel] 精确指定失败:provider "${providerId}" 下无模型 "${modelId}"`,
-            );
-        }
-        const limiter = getLimiter(providerId);
-        if (!limiter) {
-            throwNotfound(
-                `[getSmartModel] 精确指定失败:provider "${providerId}" 无并发通道`,
-            );
-        }
-        return wrapWithLimiter({ provider: pv, model, limiter }, ctx, holdTimeout);
+        // action === 'continue': 落到下方普通候选流程
     }
 
     // ===== 分支 2:能力筛选 + 正则 + fallback =====

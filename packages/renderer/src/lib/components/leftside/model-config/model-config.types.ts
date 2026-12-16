@@ -3,7 +3,7 @@
 import type { ReasoningLevel } from '@app/main/types';
 import { IconBrain, IconRobot, IconTemperature, IconTool, type Icon } from '@tabler/icons-svelte';
 
-/** 每个可覆盖设置的值：null 表示“不覆盖”——不向 RunnerParam.settings 传该字段 */
+/** 每个可覆盖设置的值：null 表示"不覆盖"——不向 RunnerParam.settings 传该字段 */
 export type Auto<T> = T | null;
 
 /** 设置分组 id；与 NAV_SECTIONS 及 store 的 overrideCountBySection 必须同步 */
@@ -35,6 +35,14 @@ export const REASONING_LABELS: Record<ReasoningLevel, string> = {
     xhigh: '极限推理',
     max: '最大推理',
 };
+
+/**
+ * 温度默认值（打开"创意度"覆盖时的初值；与 TemperatureSlider 的初始草稿共用）。
+ * 语义：0 稳定 · 0.7 平衡 · 1.0+ 创意。
+ * 修改此处即可同时影响「覆盖开关打开时写入 store 的初值」与「滑块内部 draft 的兜底值」，
+ * 避免两处魔数漂移。
+ */
+export const DEFAULT_TEMPERATURE = 0.7;
 
 /** 温度 → 语义化标签 */
 export function temperatureLabel(t: number): string {

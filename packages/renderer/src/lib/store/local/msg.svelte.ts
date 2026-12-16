@@ -14,6 +14,7 @@ import { toast } from "svelte-sonner";
 import { getErrorMessage } from "radashi";
 import { configStore } from "../config.svelte";
 import type { ChatMessage, ChatStreamEvent } from "./chat.types";
+import { modelConfigStore } from "./model-config.store.svelte";
 import {
     appendPassivePrompt,
     buildAutoRuntime,
@@ -622,6 +623,11 @@ class MessageStore {
         sessionStore.setSessionRunning(sid, true);
         this.isAborting = false;
         this.setLoading(true);
+
+        // 如果model-config尚未保存，立即保存之。
+        if (modelConfigStore.isSchedule()) {
+            await modelConfigStore.flush();
+        }
 
         const run = this.#run(runState, userMessage, mode, tools, skills);
         runState.promise = run;

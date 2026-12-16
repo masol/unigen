@@ -14,7 +14,7 @@
 <Select.Root
   type="single"
   value={modelConfigStore.reasoning ?? "provider-default"}
-  onValueChange={(v) => (modelConfigStore.reasoning = v as ReasoningLevel)}
+  onValueChange={(v) => modelConfigStore.setReasoning(v as ReasoningLevel)}
 >
   <Select.Trigger class="w-full rounded-xl">
     {REASONING_LABELS[modelConfigStore.reasoning ?? "provider-default"]}

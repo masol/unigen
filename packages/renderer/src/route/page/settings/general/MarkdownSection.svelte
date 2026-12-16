@@ -4,8 +4,13 @@
   import { Separator } from "$lib/components/ui/separator";
   import { Switch } from "$lib/components/ui/switch";
   import { configStore } from "$lib/store/config.svelte";
-  import type { MarkdownFontFamily, TitleMethod } from "@app/main/types";
+  import type {
+    MarkdownFontFamily,
+    ModelNotFound,
+    TitleMethod,
+  } from "@app/main/types";
   import {
+    IconAlertTriangle,
     IconBaselineDensityMedium,
     IconCode,
     IconColumnInsertRight,
@@ -53,6 +58,15 @@
     { value: "truncate", label: "字符串截断" },
   ];
 
+  const MODEL_NOT_FOUND: ReadonlyArray<{
+    value: ModelNotFound;
+    label: string;
+  }> = [
+    { value: "throw", label: "抛出异常" },
+    { value: "continue", label: "转为负载均衡（尝试下一个有效模型）" },
+    { value: "force", label: "强制传递（假装模型存在）" },
+  ];
+
   // ── 写入辅助（失败时 configStore 统一 toast） ───────────
   function setNumeric(
     key:
@@ -87,6 +101,15 @@
 
   function getTitleMethodLabel(method: TitleMethod) {
     return TITLE_METHODS.find((opt) => opt.value === method)?.label ?? method;
+  }
+
+  function setModelNotFound(method: string) {
+    if (!MODEL_NOT_FOUND.some((opt) => opt.value === method)) return;
+    void configStore.setConfig("modelNotFound", method as ModelNotFound);
+  }
+
+  function getModelNotFoundLabel(method: ModelNotFound) {
+    return MODEL_NOT_FOUND.find((opt) => opt.value === method)?.label ?? method;
   }
 
   // 硬件加速:读写定向
@@ -368,7 +391,7 @@
         <div class="min-w-0">
           <p class="text-sm font-medium text-foreground">自动标题方式</p>
           <p class="text-xs text-muted-foreground mt-0.5">
-            控制对话时自动构建会话标题的方式；手动修改标题会覆盖自动标题
+            在对话时，自动维护会话标题的方式
           </p>
         </div>
       </div>
@@ -384,6 +407,49 @@
         </Select.Trigger>
         <Select.Content class="rounded-xl">
           {#each TITLE_METHODS as opt (opt.value)}
+            <Select.Item value={opt.value} class="rounded-lg">
+              {opt.label}
+            </Select.Item>
+          {/each}
+        </Select.Content>
+      </Select.Root>
+    </div>
+
+    <Separator class="bg-border/30" />
+
+    <!-- ── Row: 未找到模型时 ── -->
+    <div
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 p-6"
+    >
+      <div class="flex items-center gap-4 min-w-0">
+        <div
+          class="flex items-center justify-center size-9 rounded-lg bg-muted shrink-0"
+        >
+          <IconAlertTriangle
+            size={20}
+            stroke={1.5}
+            class="text-muted-foreground"
+          />
+        </div>
+        <div class="min-w-0">
+          <p class="text-sm font-medium text-foreground">未找到模型时</p>
+          <p class="text-xs text-muted-foreground mt-0.5">
+            请求模型不存在时的处理策略
+          </p>
+        </div>
+      </div>
+      <Select.Root
+        type="single"
+        value={configStore.modelNotFound}
+        onValueChange={(v) => setModelNotFound(v)}
+      >
+        <Select.Trigger class="w-full sm:w-72 rounded-xl">
+          <span class="truncate">
+            {getModelNotFoundLabel(configStore.modelNotFound)}
+          </span>
+        </Select.Trigger>
+        <Select.Content class="rounded-xl">
+          {#each MODEL_NOT_FOUND as opt (opt.value)}
             <Select.Item value={opt.value} class="rounded-lg">
               {opt.label}
             </Select.Item>

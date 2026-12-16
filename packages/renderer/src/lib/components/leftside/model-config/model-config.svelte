@@ -5,7 +5,7 @@
   import { location, push } from "@keenmate/svelte-spa-router";
   import { onMount } from "svelte";
   import DebouncedNumberInput from "./DebouncedNumberInput.svelte";
-  import { NAV_SECTIONS } from "./model-config.types";
+  import { DEFAULT_TEMPERATURE, NAV_SECTIONS } from "./model-config.types";
   import ModelConfigSection from "./ModelConfigSection.svelte";
   import ModelSelector from "./ModelSelector.svelte";
   import ReasoningLevelSelect from "./ReasoningLevelSelect.svelte";
@@ -29,7 +29,7 @@
   }
 
   function toggleModelOverride(enabled: boolean) {
-    modelConfigStore.userSelModelEnabled = enabled;
+    modelConfigStore.setUserSelModelEnabled(enabled);
   }
 
   onMount(() => {
@@ -40,12 +40,14 @@
 
   let lastDispatched = "";
 
+  // 只负责通知父组件 payload 变化，不再承担落盘责任。
+  // 落盘由 store 内所有 public setter 统一通过 this.scheduleSave() 承担，
+  // 并由 ESLint no-restricted-syntax 规则（见 store 顶部注释）保证不遗漏。
   $effect(() => {
     const serialized = JSON.stringify(modelConfigStore.payload);
     if (serialized === lastDispatched) return;
     lastDispatched = serialized;
     onsettingschange?.(modelConfigStore.payload);
-    modelConfigStore.scheduleSave();
   });
 </script>
 
@@ -80,7 +82,7 @@
             label="思考深度"
             overridden={modelConfigStore.reasoning !== null}
             ontoggle={(v) =>
-              (modelConfigStore.reasoning = v ? "provider-default" : null)}
+              modelConfigStore.setReasoning(v ? "provider-default" : null)}
             help="并非所有模型都支持全部级别；不支持时就近降级。"
           >
             <ReasoningLevelSelect />
@@ -91,14 +93,14 @@
           <SettingRow
             label="最大步数"
             overridden={modelConfigStore.maxSteps !== null}
-            ontoggle={(v) => (modelConfigStore.maxSteps = v ? 30 : null)}
+            ontoggle={(v) => modelConfigStore.setMaxSteps(v ? 30 : null)}
             help="数值越大允许越复杂的任务。"
           >
             {#if modelConfigStore.maxSteps !== null}
               <DebouncedNumberInput
                 value={modelConfigStore.maxSteps}
                 min={1}
-                onchange={(v) => (modelConfigStore.maxSteps = v)}
+                onchange={(v) => modelConfigStore.setMaxSteps(v)}
                 class="rounded-xl"
               />
             {/if}
@@ -107,7 +109,7 @@
           <SettingRow
             label="流式输出"
             overridden={modelConfigStore.streaming !== null}
-            ontoggle={(v) => (modelConfigStore.streaming = v ? true : null)}
+            ontoggle={(v) => modelConfigStore.setStreaming(v ? true : null)}
             help="仅对根 Agent 生效。"
           >
             {#if modelConfigStore.streaming !== null}
@@ -117,7 +119,7 @@
                 <span class="text-sm">开启流式输出</span>
                 <Switch
                   checked={modelConfigStore.streaming}
-                  onCheckedChange={(v) => (modelConfigStore.streaming = v)}
+                  onCheckedChange={(v) => modelConfigStore.setStreaming(v)}
                 />
               </div>
             {/if}
@@ -126,14 +128,14 @@
           <SettingRow
             label="历史消息"
             overridden={modelConfigStore.history !== null}
-            ontoggle={(v) => (modelConfigStore.history = v ? -1 : null)}
+            ontoggle={(v) => modelConfigStore.setHistory(v ? -1 : null)}
             help="-1 全部历史 · 0 禁用 · 正整数 = 最近 N 条。"
           >
             {#if modelConfigStore.history !== null}
               <DebouncedNumberInput
                 value={modelConfigStore.history}
                 min={-1}
-                onchange={(v) => (modelConfigStore.history = v)}
+                onchange={(v) => modelConfigStore.setHistory(v)}
                 class="rounded-xl"
               />
             {/if}
@@ -144,7 +146,8 @@
           <SettingRow
             label="创意度"
             overridden={modelConfigStore.temperature !== null}
-            ontoggle={(v) => (modelConfigStore.temperature = v ? 0.7 : null)}
+            ontoggle={(v) =>
+              modelConfigStore.setTemperature(v ? DEFAULT_TEMPERATURE : null)}
             help="事实问答、代码生成建议 0.0–0.3；日常对话 0.5–0.8；创意写作 0.8 以上。"
           >
             <TemperatureSlider />
@@ -154,14 +157,14 @@
             label="输出长度上限"
             overridden={modelConfigStore.maxOutputTokens !== null}
             ontoggle={(v) =>
-              (modelConfigStore.maxOutputTokens = v ? 8192 : null)}
+              modelConfigStore.setMaxOutputTokens(v ? 8192 : null)}
             help="过小可能导致回答被截断，过大可能增加费用。"
           >
             {#if modelConfigStore.maxOutputTokens !== null}
               <DebouncedNumberInput
                 value={modelConfigStore.maxOutputTokens}
                 min={1}
-                onchange={(v) => (modelConfigStore.maxOutputTokens = v)}
+                onchange={(v) => modelConfigStore.setMaxOutputTokens(v)}
                 class="rounded-xl"
               />
             {/if}
@@ -173,14 +176,14 @@
             label="工具调用并发上限"
             overridden={modelConfigStore.toolCallConcurrency !== null}
             ontoggle={(v) =>
-              (modelConfigStore.toolCallConcurrency = v ? 4 : null)}
+              modelConfigStore.setToolCallConcurrency(v ? 4 : null)}
             help="并发过高可能触发 Provider 限流；过低会增加总耗时。"
           >
             {#if modelConfigStore.toolCallConcurrency !== null}
               <DebouncedNumberInput
                 value={modelConfigStore.toolCallConcurrency}
                 min={1}
-                onchange={(v) => (modelConfigStore.toolCallConcurrency = v)}
+                onchange={(v) => modelConfigStore.setToolCallConcurrency(v)}
                 class="rounded-xl"
               />
             {/if}
@@ -189,7 +192,7 @@
           <SettingRow
             label="严格工具调用"
             overridden={modelConfigStore.strict !== null}
-            ontoggle={(v) => (modelConfigStore.strict = v ? true : null)}
+            ontoggle={(v) => modelConfigStore.setStrict(v ? true : null)}
             help="并非所有模型/Provider 都支持 strict 模式。"
           >
             {#if modelConfigStore.strict !== null}
@@ -199,7 +202,7 @@
                 <span class="text-sm">启用 strict 模式</span>
                 <Switch
                   checked={modelConfigStore.strict}
-                  onCheckedChange={(v) => (modelConfigStore.strict = v)}
+                  onCheckedChange={(v) => modelConfigStore.setStrict(v)}
                 />
               </div>
             {/if}
@@ -209,7 +212,7 @@
             label="总超时"
             overridden={modelConfigStore.timeoutTotalMs !== null}
             ontoggle={(v) =>
-              (modelConfigStore.timeoutTotalMs = v ? 120000 : null)}
+              modelConfigStore.setTimeoutTotalMs(v ? 120000 : null)}
             help="复杂多步任务可能需要更长。"
           >
             {#if modelConfigStore.timeoutTotalMs !== null}
@@ -217,7 +220,7 @@
                 <DebouncedNumberInput
                   value={modelConfigStore.timeoutTotalMs}
                   min={1000}
-                  onchange={(v) => (modelConfigStore.timeoutTotalMs = v)}
+                  onchange={(v) => modelConfigStore.setTimeoutTotalMs(v)}
                   class="rounded-xl"
                 />
                 <span class="text-sm text-muted-foreground">ms</span>

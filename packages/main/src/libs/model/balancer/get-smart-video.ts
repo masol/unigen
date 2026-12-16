@@ -8,8 +8,13 @@ import type {
 } from '@ai-sdk/provider';
 import Logger from 'electron-log/main.js';
 import { createVideoModel } from '../factory/video/index.js';
+import {
+    isAbortError,
+    isRetryableError,
+    mergeAbortSignal,
+} from './abort-utils.js';
 import { selectCandidates, SortStrategy, type Candidate } from './candidate.js';
-import { getLimiter, syncAndGetProviders } from './pool-registry.js';
+import { attemptExact } from './exact.js';
 
 export interface GetSmartVideoOptions {
     requiredAbilities?: ModelTags[];
@@ -19,34 +24,6 @@ export interface GetSmartVideoOptions {
     exact?: { providerId: string; modelId: string };
     /** 候选排序策略,默认 VersionDesc */
     sort?: SortStrategy;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isRetryable(error: any): boolean {
-    const status = error?.statusCode ?? error?.status;
-    return status === 429 || status === 500 || status === 502 || status === 503;
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function isAbortError(error: any): boolean {
-    return (
-        error?.name === 'AbortError' ||
-        error?.name === 'TimeoutError' ||
-        error?.code === 'ABORT_ERR'
-    );
-}
-
-function mergeSignal(
-    options: VideoModelV4CallOptions,
-    ctx?: IRunnerContext,
-): VideoModelV4CallOptions {
-    if (!ctx?.signal) return options;
-    const existing = options.abortSignal;
-    const merged =
-        existing && typeof AbortSignal.any === 'function'
-            ? AbortSignal.any([existing, ctx.signal])
-            : ctx.signal;
-    return { ...options, abortSignal: merged };
 }
 
 function buildVideoProxy(
@@ -69,7 +46,7 @@ function buildVideoProxy(
             options: VideoModelV4CallOptions,
         ): Promise<VideoModelV4Result> {
             let lastErr: unknown;
-            const merged = mergeSignal(options, ctx);
+            const merged = mergeAbortSignal(options, ctx);
 
             for (let i = 0; i < models.length; i++) {
                 if (ctx?.isAborted) {
@@ -99,7 +76,7 @@ function buildVideoProxy(
                     (ctx?.warn ?? Logger.warn)(
                         `🚨 [video] 候选 [${c.provider.id}::${c.model.id}] 失败,尝试下一个...`,
                     );
-                    if (!isRetryable(e)) throw e;
+                    if (!isRetryableError(e)) throw e;
                 }
             }
             throw lastErr;
@@ -114,28 +91,12 @@ export function getSmartVideo(
     ctx?: IRunnerContext,
 ): VideoModelV4 {
     // ========== 分支 1:精确指定 ==========
+    // modelNotFound: throw(默认) / continue(转负载均衡) / force(伪造 model 继续)
     if (opts.exact) {
-        const { providerId, modelId } = opts.exact;
-        const providers = syncAndGetProviders();
-        const pv = providers.find((p) => p.id === providerId);
-        if (!pv) {
-            throwNotfound(
-                `[getSmartVideo] 精确指定失败:找不到 provider "${providerId}"`,
-            );
-        }
-        const model = pv.models.find((m) => m.id === modelId);
-        if (!model) {
-            throwNotfound(
-                `[getSmartVideo] 精确指定失败:provider "${providerId}" 下无模型 "${modelId}"`,
-            );
-        }
-        const limiter = getLimiter(providerId);
-        if (!limiter) {
-            throwNotfound(
-                `[getSmartVideo] 精确指定失败:provider "${providerId}" 无并发通道`,
-            );
-        }
-        return buildVideoProxy([{ provider: pv, model, limiter }], ctx);
+        const attempt = attemptExact(opts.exact, 'getSmartVideo', ctx);
+        if (attempt.action === 'throw') throwNotfound(attempt.message);
+        if (attempt.action === 'use') return buildVideoProxy([attempt.candidate], ctx);
+        // action === 'continue': 落到下方普通候选流程
     }
 
     // ========== 分支 2:能力筛选 + 正则 + fallback ==========
