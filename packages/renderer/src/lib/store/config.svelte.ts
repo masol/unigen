@@ -8,7 +8,8 @@ import type {
     MarkdownFontFamily,
     McpServerConfig,
     Model,
-    Provider
+    Provider,
+    TitleMethod
 } from '@app/main/types';
 import log from 'electron-log/renderer';
 import { setMode } from "mode-watcher";
@@ -51,6 +52,7 @@ class ConfigStore {
     #parallelRun = $state<boolean>(false)
     #telemetry = $state<string>("");
     #concurrency = $state<number>(12);
+    #titleMethod = $state<TitleMethod>("keyword");
 
     #itemsPerPage = $state(10);
     #fontSize = $state(14);
@@ -96,6 +98,8 @@ class ConfigStore {
     get parallelRun() { return this.#parallelRun }
     get telemetry() { return this.#telemetry }
     get concurrency() { return this.#concurrency }
+    get titleMethod() { return this.#titleMethod }
+
     get task_dir() { return this.#task_dir }
     get model_dir() { return this.#model_dir }
     get fts_tokenizer() { return this.#fts_tokenizer }
@@ -216,6 +220,9 @@ class ConfigStore {
                 break;
             case 'concurrency':
                 this.#concurrency = value as AppConfig['concurrency'];
+                break;
+            case 'titleMethod':
+                this.#titleMethod = value as AppConfig['titleMethod'];
                 break;
             case 'showDevUI':
                 this.#showDevUI = value as AppConfig['showDevUI'];
@@ -339,6 +346,7 @@ class ConfigStore {
         this.#parallelRun = config.parallelRun
         this.#telemetry = config.telemetry
         this.#concurrency = config.concurrency
+        this.#titleMethod = config.titleMethod
         this.#task_dir = config.task_dir
         this.#model_dir = config.model_dir
         this.#fts_tokenizer = config.fts_tokenizer

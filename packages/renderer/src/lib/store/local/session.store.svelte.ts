@@ -260,12 +260,18 @@ class SessionStore {
         }
     }
 
-    // 自动更新title，不调用主进程，而是采用相同算法。
-    autoTitle(newTitle: string): void {
-        if (!this.#activeSessionId) {
-            return;
+    // 指示给定sid的标题是否已经手动修改过了。
+    titleManual(sid: string): boolean {
+        const session = this.#sessions.find((s) => s.id === sid)
+        if (session?.titleManual) {
+            return true;
         }
-        const session = this.#sessions.find((s) => s.id === this.#activeSessionId)
+        return false;
+    }
+
+    // 自动更新title，不调用主进程，而是采用相同算法。
+    autoTitle(sid: string, newTitle: string): void {
+        const session = this.#sessions.find((s) => s.id === sid)
         // Logger.debug(newTitle, " session autoTitle session=", session)
         if (session && !session.titleManual) {
             session.title = newTitle

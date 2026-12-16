@@ -4,7 +4,7 @@
   import { Separator } from "$lib/components/ui/separator";
   import { Switch } from "$lib/components/ui/switch";
   import { configStore } from "$lib/store/config.svelte";
-  import type { MarkdownFontFamily } from "@app/main/types";
+  import type { MarkdownFontFamily, TitleMethod } from "@app/main/types";
   import {
     IconBaselineDensityMedium,
     IconCode,
@@ -12,6 +12,7 @@
     IconFoldDown,
     IconLetterCase,
     IconNotification,
+    IconTag,
     IconTypography,
   } from "@tabler/icons-svelte";
   import SectionCard from "./SectionCard.svelte";
@@ -47,6 +48,11 @@
     { value: 50, label: "超过 50 行" },
   ];
 
+  const TITLE_METHODS: ReadonlyArray<{ value: TitleMethod; label: string }> = [
+    { value: "keyword", label: "关键词提取" },
+    { value: "truncate", label: "字符串截断" },
+  ];
+
   // ── 写入辅助（失败时 configStore 统一 toast） ───────────
   function setNumeric(
     key:
@@ -74,13 +80,22 @@
     );
   }
 
+  function setTitleMethod(method: string) {
+    if (!TITLE_METHODS.some((opt) => opt.value === method)) return;
+    void configStore.setConfig("titleMethod", method as TitleMethod);
+  }
+
+  function getTitleMethodLabel(method: TitleMethod) {
+    return TITLE_METHODS.find((opt) => opt.value === method)?.label ?? method;
+  }
+
   // 硬件加速:读写定向
   const disableAutoNoty = {
     get value() {
       return configStore.noAutoNoty;
     },
     set value(newValue: boolean) {
-      configStore.setConfig("noAutoNoty", newValue);
+      void configStore.setConfig("noAutoNoty", newValue);
     },
   };
 </script>
@@ -340,6 +355,46 @@
 
     <Separator class="bg-border/30" />
 
+    <!-- ── Row: 自动标题方式 ── -->
+    <div
+      class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 p-6"
+    >
+      <div class="flex items-center gap-4 min-w-0">
+        <div
+          class="flex items-center justify-center size-9 rounded-lg bg-muted shrink-0"
+        >
+          <IconTag size={20} stroke={1.5} class="text-muted-foreground" />
+        </div>
+        <div class="min-w-0">
+          <p class="text-sm font-medium text-foreground">自动标题方式</p>
+          <p class="text-xs text-muted-foreground mt-0.5">
+            控制对话时自动构建会话标题的方式；手动修改标题会覆盖自动标题
+          </p>
+        </div>
+      </div>
+      <Select.Root
+        type="single"
+        value={configStore.titleMethod}
+        onValueChange={(v) => setTitleMethod(v)}
+      >
+        <Select.Trigger class="w-full sm:w-52 rounded-xl">
+          <span class="truncate">
+            {getTitleMethodLabel(configStore.titleMethod)}
+          </span>
+        </Select.Trigger>
+        <Select.Content class="rounded-xl">
+          {#each TITLE_METHODS as opt (opt.value)}
+            <Select.Item value={opt.value} class="rounded-lg">
+              {opt.label}
+            </Select.Item>
+          {/each}
+        </Select.Content>
+      </Select.Root>
+    </div>
+
+    <Separator class="bg-border/30" />
+
+    <!-- ── Row: 禁用结束通知 ── -->
     <div
       class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-8 p-6"
     >

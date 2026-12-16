@@ -71,6 +71,11 @@ export const configSchema: Schema<AppConfig> = {
         enum: ['jieba', 'icu', 'simple'],
         default: 'jieba',
     },
+    titleMethod: {
+        type: 'string',
+        enum: ['keyword', 'truncate'],
+        default: 'keyword',
+    },
     autoupdate: {
         type: "boolean",
         default: true,

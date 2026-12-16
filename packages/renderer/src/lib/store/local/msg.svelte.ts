@@ -5,7 +5,6 @@ import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
-import { truncate } from '$lib/utils/str';
 import type { BuiltinTool } from "@app/main/types";
 import log from 'electron-log/renderer';
 import Logger from "electron-log/renderer.js";
@@ -33,6 +32,7 @@ import {
     restoreRunningMessages,
 } from "./msg/recovery";
 import { applyStreamEvent } from "./msg/stream";
+import { buildSessionTitle } from "./msg/title";
 import type {
     RunState,
     SelectedItem,
@@ -470,6 +470,24 @@ class MessageStore {
         this.isAborting = state?.aborting ?? false;
     }
 
+    async #updateSessionTitle(
+        sessionId: string,
+        userMessage: ChatMessage,
+    ): Promise<void> {
+        try {
+            const title = await buildSessionTitle(this.messages, userMessage);
+            if (!title) return;
+
+            // autoTitle 只能作用于当前 active session。
+            // 如果标题生成期间用户已切换会话，则避免把标题写到错误的会话上。
+            if (sessionStore.activeSessionId !== sessionId) return;
+
+            sessionStore.autoTitle(sessionId, title);
+        } catch (err) {
+            Logger.error("[MessageStore] update session title failed", err);
+        }
+    }
+
     #buildUnpersistedErrorContent(detail: string): string {
         const normalized = detail.trim() || "未知错误";
         const head = normalized.startsWith("处理失败：")
@@ -605,12 +623,13 @@ class MessageStore {
         this.isAborting = false;
         this.setLoading(true);
 
-        if (userMessage.content) {
-            sessionStore.autoTitle(truncate(userMessage.content))
-        }
-
         const run = this.#run(runState, userMessage, mode, tools, skills);
         runState.promise = run;
+
+        if (userMessage.content && !sessionStore.titleManual(sid)) {
+            void this.#updateSessionTitle(sid, userMessage);
+        }
+
         try {
             await run;
         } finally {

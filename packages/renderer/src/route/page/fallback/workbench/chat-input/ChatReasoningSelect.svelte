@@ -24,7 +24,7 @@
   function shortReasoning(v: string): string {
     switch (v) {
       case "provider-default":
-        return "供应商默认";
+        return "默认";
       case "none":
         return "关闭";
       case "minimal":
