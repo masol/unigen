@@ -5,10 +5,34 @@ import {
 import { resolveFtsTokenizer } from "$libs/searchsrv/schema.js";
 import Logger from "electron-log/main.js";
 import { extractKeywords } from "yake-ts";
+import { STOPWORDS as EN_STOPWORDS } from "yake-ts/stopwords/en";
+import { STOPWORDS as ZH_STOPWORDS } from "yake-ts/stopwords/zh";
 
 const DEFAULT_TITLE_KEYWORD_LIMIT = 20;
 const DEFAULT_MAX_NGRAM_SIZE = 3;
 const DEFAULT_TITLE_TARGET_LENGTH = 100;
+
+/**
+ * 合并中英文两套 stopwords 作为 YAKE 的停止词表。
+ *
+ * 为什么不引入语言探测库（franc / cld3 / tinyld 等）而是直接合并：
+ * - 我们真正需要区分的只是“中文 vs 英文”这一个二值问题，字符判据或合并都够用，
+ *   语言探测会引入不必要依赖；
+ * - 中英混排是常态（中文描述里夹英文标识符 / 代码块），单套 stopword 只对
+ *   一种语言生效，另一边的虚词仍会污染候选池；合并后两边都能过滤；
+ * - 合并成 Set 后查询是 O(1)，误伤概率低：英文里真正会命中中文变量名的只有
+ *   `a` / `i` / `in` 这类极短词，它们本身信息量也低。
+ *
+ * 特别提醒：YAKE 里 stopwords 不只影响最终的 top-K —— 它也参与
+ *   1) 候选短语的边界修剪（`文件 的 内容` 被剪成 `文件 内容`）；
+ *   2) relatedness 打分（虚词密集的候选被压低）。
+ * 缺了中文 stopwords 时，`的` / `了` / `是` 不只是作为垃圾关键词出现，
+ * 还会污染整个候选池和排序。
+ *
+ * 注：`yake-ts` 的默认 stopwords 是 bundled English，所以合并时必须保留
+ * EN_STOPWORDS，否则英文侧会退化。
+ */
+const STOPWORDS = new Set<string>([...EN_STOPWORDS, ...ZH_STOPWORDS]);
 
 export interface GetTitleOptions {
     /**
@@ -169,7 +193,10 @@ function buildTitle(
  * 通过 LanceDB 的 FTS tokenizer 预处理文本，再用 YAKE 提取关键词并拼成标题。
  *
  * 先分词再交给 YAKE，是为了兼容中文等没有空格分隔的语言：yake-ts 本身不做
- * CJK 分词，而 LanceDB 的 jieba / icu tokenizer 已经具备该能力。
+ * CJK 分词，而 LanceDB 的 jieba / icu tokenizer 已经具备该能力。分词解决的是
+ * “怎么切”，但不解决“虚词过滤”；所以这里把中英文两套 stopwords 合并后传给
+ * YAKE，让中文的 `的` / `了` / `是` 与英文的 `the` / `of` 一并被边界修剪和
+ * 降权（见文件顶部 `STOPWORDS` 的注释）。
  *
  * 返回的 title 目标长度默认 >= 100 个字符（可传 `maxLength` 覆盖；
  * 语义见 `GetTitleOptions.maxLength` —— 是“最少字符数”，达到即停止，
@@ -207,6 +234,7 @@ export async function getTitle(
                 options.maxNgramSize,
                 DEFAULT_MAX_NGRAM_SIZE,
             ),
+            stopwords: STOPWORDS,
         });
 
         const keywordList = keywords

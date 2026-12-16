@@ -13,6 +13,74 @@ const SHORT_SOURCE_TITLE_LENGTH = 60;
 const HISTORY_INDEX_CUTOFF = 10;
 const HISTORY_TAIL_MIN_LENGTH = 50;
 
+// CJK 统一表意文字（扩展 A / 基本区 / 兼容区）
+const CJK_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
+// 从尾部反向扫描自然语言区段时，允许夹带的“非空、无 CJK”行数；
+// 超过后视为离开自然语言区段（例如 repomix 的正文/代码区）。
+const TRAILING_CJK_MAX_GAP_LINES = 3;
+// 整个尾部窗口至少需要的 CJK 字符数，低于此值认为不是有意义的自然语言区段，
+// 回退到原始尾部截取（保证纯英文场景行为不变）。
+const TRAILING_CJK_MIN_CHARS = 10;
+
+function countCjkChars(text: string): number {
+    const matches = text.match(CJK_CHAR_RE);
+    return matches ? matches.length : 0;
+}
+
+/**
+ * 从尾部窗口中提取“以 CJK 自然语言为主的尾部区段”。
+ *
+ * 背景：用户经常把大段打包文本（repomix / 代码 / 结构化数据，通常为英文）
+ * 与自然语言需求一起粘贴，且自然语言位于末尾。当前仅用 `slice(-N)` 会把
+ * 末尾的英文噪音与自然语言一起交给 YAKE，导致提取的关键词偏英文。
+ *
+ * 策略：
+ * 1. 从尾部按行反向扫描，记录包含 CJK 的行；
+ * 2. 允许中间夹带至多 `TRAILING_CJK_MAX_GAP_LINES` 个“非空、无 CJK”行
+ *    （中文描述里夹带的英文标识符/短代码片段）；
+ * 3. 一旦连续超过该阈值，判定已离开自然语言区段，停止扫描；
+ * 4. 若最终区段内的 CJK 字符不足 `TRAILING_CJK_MIN_CHARS`，返回 null，
+ *    调用方回退到原始尾部截取（不回归纯英文场景）。
+ */
+function extractTrailingCjkRegion(text: string): string | null {
+    if (countCjkChars(text) < TRAILING_CJK_MIN_CHARS) {
+        return null;
+    }
+
+    const lines = text.split("\n");
+    let startIndex = -1;
+    let gap = 0;
+    let cjkCharsInRegion = 0;
+
+    for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        const lineCjk = countCjkChars(line);
+
+        if (lineCjk > 0) {
+            startIndex = i;
+            gap = 0;
+            cjkCharsInRegion += lineCjk;
+            continue;
+        }
+
+        // 空行不算“内容间隔”，允许自然语言段落之间有很多空行。
+        if (line.trim().length === 0) {
+            continue;
+        }
+
+        gap += 1;
+        if (gap > TRAILING_CJK_MAX_GAP_LINES) {
+            break;
+        }
+    }
+
+    if (startIndex < 0 || cjkCharsInRegion < TRAILING_CJK_MIN_CHARS) {
+        return null;
+    }
+
+    return lines.slice(startIndex).join("\n");
+}
+
 function fallbackTitle(content: string): string {
     return truncate(content);
 }
@@ -63,7 +131,10 @@ function buildKeywordSource(
     return contents
         .map((content, index) => {
             const tailLength = tailLengthForHistoryIndex(index);
-            return content.slice(-tailLength);
+            // 先按窗口从尾部截取（保持原方向），再从窗口内分离出
+            // CJK 自然语言区段；若窗口内 CJK 含量不足则回退到原始尾部截取。
+            const tail = content.slice(-tailLength);
+            return extractTrailingCjkRegion(tail) ?? tail;
         })
         .join("\n");
 }
