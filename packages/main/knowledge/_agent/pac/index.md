@@ -18,6 +18,12 @@ tools:
   - type: builtin
     id: "builtin::query_all_knowledge"
     alias: query_all_knowledge
+  - type: builtin
+    id: "builtin::search_mcp"
+    alias: search_mcp
+  - type: builtin
+    id: "builtin::ensure_mcp"
+    alias: ensure_mcp
 ---
 
 # IDENTITY
