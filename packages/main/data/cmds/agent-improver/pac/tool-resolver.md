@@ -25,6 +25,8 @@ outputs:
       description: 匹配到的工具 id 列表，每条附一句话用途与一句话匹配理由；无匹配、任务描述不足或检索失败时为明确的结论文本。
 tools:
   - { type: builtin, id: "builtin::search_tools", alias: search_tools }
+  - { type: builtin, id: "builtin::search_mcp", alias: search_mcp }
+  - { type: builtin, id: "builtin::search_mcp", alias: ensure_mcp }
 ---
 
 # 角色
