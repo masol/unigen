@@ -4,7 +4,12 @@
   import { configStore } from "$lib/store/config.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { pacStore } from "$lib/store/ui/pac.svelte";
-  import { mcpCatalog, type McpCatalogItem } from "$lib/utils/mcp-catalog";
+  import {
+    buildMcpItemDescription,
+    mcpCatalog,
+    readMcpServerDescription,
+    type McpCatalogItem,
+  } from "$lib/utils/mcp-catalog";
   import type { PacFrontMatter, PacToolConfig } from "@app/main/types";
   import { onMount } from "svelte";
   import {
@@ -104,12 +109,6 @@
   let activeTab = $state<TabId>("agents");
   let catalogItems = $state<McpCatalogItem[]>([]);
 
-  function joinDescription(parts: Array<string | undefined>): string {
-    return parts
-      .filter((part): part is string => Boolean(part?.trim()))
-      .join(" · ");
-  }
-
   /**
    * MCP 服务器全量列表。
    *
@@ -118,8 +117,17 @@
    *   - catalog 中存在但尚未配置的 MCP 也展示，使用时自动配置；
    *   - 选中后以 `mcp:<serverId>:*` 参与状态管理，写入文件即
    *     `{ type: "builtin", id: "mcp:<serverId>:*" }`。
+   *
+   * 描述文本优先展示介绍，其次才回退到 transport 信息。
    */
   let mcpServerItems = $derived.by<PickerItem[]>(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const catalogById = new Map<string, McpCatalogItem>();
+    for (const entry of catalogItems) {
+      const id = entry.id?.trim();
+      if (id) catalogById.set(id, entry);
+    }
+
     // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const byId = new Map<string, PickerItem>();
 
@@ -130,25 +138,18 @@
       if (!serverId) continue;
 
       const id = `mcp:${serverId}:*`;
-      const enabled = server.enabled !== false;
-      const transport = server.transport;
-      const transportText =
-        transport.type === "stdio"
-          ? transport.command
-            ? `stdio · ${transport.command}`
-            : "stdio"
-          : transport.url
-            ? `${transport.type.toUpperCase()} · ${transport.url}`
-            : transport.type.toUpperCase();
+      const catalogEntry = catalogById.get(serverId);
+      const description = buildMcpItemDescription({
+        description:
+          readMcpServerDescription(server) ?? catalogEntry?.description,
+        enabled: server.enabled,
+        transport: server.transport,
+      });
 
       byId.set(id, {
         id,
         name: server.name?.trim() || serverId,
-        description: joinDescription([
-          "MCP 全量工具",
-          enabled ? undefined : "已禁用（使用时将自动启用）",
-          transportText,
-        ]),
+        description,
       });
     }
 
@@ -162,11 +163,10 @@
       byId.set(id, {
         id,
         name: entry.name?.trim() || serverId,
-        description: joinDescription([
-          "MCP 全量工具",
-          entry.description,
-          "预置服务（使用时自动配置）",
-        ]),
+        description: buildMcpItemDescription({
+          description: entry.description,
+          preset: true,
+        }),
       });
     }
 

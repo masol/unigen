@@ -78,23 +78,23 @@
     </span>
   {/if}
 
-  <!-- 会话操作组：只看任务中的会话 + 新建会话 -->
+  <!-- 会话操作组：「只看进行中」+ 新建会话 -->
   <div
     class="flex h-7 shrink-0 items-center overflow-hidden rounded-lg border border-border/50 bg-background"
   >
     <Button
       variant="ghost"
       size="icon"
-      title={sessionStore.runningOnly ? "显示全部会话" : "只看任务中的会话"}
-      aria-label="只看任务中的会话"
-      aria-pressed={sessionStore.runningOnly}
+      title={sessionStore.attentionOnly ? "显示全部会话" : "只看进行中"}
+      aria-label="只看进行中"
+      aria-pressed={sessionStore.attentionOnly}
       class={[
         "h-6 w-7 rounded-none transition-all duration-200",
-        sessionStore.runningOnly
+        sessionStore.attentionOnly
           ? "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
           : "text-muted-foreground hover:bg-accent hover:text-foreground",
       ].join(" ")}
-      onclick={() => sessionStore.toggleRunningOnly()}
+      onclick={() => sessionStore.toggleAttentionOnly()}
     >
       <IconActivity class="size-4" stroke={1.5} />
     </Button>

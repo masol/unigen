@@ -47,6 +47,11 @@
   const isActive = $derived(sessionStore.activeSessionId === session.id);
   // 运行状态与 active/switching 正交，作为独立派生读取
   const isRunning = $derived(sessionStore.isRunning(session.id));
+  // 「已完成但未查看」：运行退出且非当前激活会话时为 true，用于在标题左侧显示绿色圆点。
+  // 与 isRunning 互斥（进入运行态时 store 会清掉未读标记），故渲染时二选一。
+  const isUnreadCompleted = $derived(
+    sessionStore.isUnreadCompleted(session.id),
+  );
 
   // 自动任务配置（派生自 session.extra，随会话更新自动重算）
   const autoTaskConfig = $derived(readAutoTaskConfig(session.extra));
@@ -55,10 +60,18 @@
     autoTaskConfig.completion?.enabled === true,
   );
 
+  /**
+   * 标题字重/颜色的选择：
+   *   - running  → 更醒目的 primary（与背景 bg-primary/6 呼应）；
+   *   - active 或 unread → font-medium text-foreground（两者共用同一强调档；
+   *     active 靠 bg-primary/10 背景区分、unread 靠绿色圆点与无背景区分，
+   *     「呼应而非混同」——用户扫一眼就能感到"这条有状态"）；
+   *   - 其余 → 常规 text-foreground/80。
+   */
   const titleToneClass = $derived(
     isRunning
       ? "font-medium text-primary"
-      : isActive
+      : isActive || isUnreadCompleted
         ? "font-medium text-foreground"
         : "text-foreground/80",
   );
@@ -255,6 +268,17 @@
             class="size-3.5 shrink-0 animate-spin text-primary"
             stroke={2}
           />
+        {:else if isUnreadCompleted && !isActive}
+          <!-- 已完成但用户尚未查看：标题左侧绿色圆点。
+               - 加 `!isActive` 作为「非激活」双保险：store 侧在激活时会清空未读
+                 标记（onSessionChange），理论上不会 co-occur；此处再挡一道防止
+                 日后 store 演化出未清除路径时误渲染到激活项上。
+               - aria-hidden 容器内的 aria-label 对读屏无效，故只保留 title
+                 提供鼠标提示。 -->
+          <span
+            class="size-2 shrink-0 rounded-full bg-green-500"
+            title="任务已完成，点击查看"
+          ></span>
         {/if}
 
         <div

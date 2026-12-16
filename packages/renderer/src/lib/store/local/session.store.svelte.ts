@@ -52,7 +52,33 @@ class SessionStore {
      * running 数量通常为 0~数个，includes 的 O(n) 开销可忽略。
      */
     #runningSessionIds = $state<string[]>([])
-    #runningOnly = $state(false)
+
+    /**
+     * 「只看进行中」过滤开关（瞬态、不持久化）。
+     *
+     * 语义（attentionOnly === true）：只显示「需要用户关注的会话」——
+     *   running ∪ unreadCompleted ∪ activeSession
+     *
+     * 前两者是主体（正在跑 / 刚跑完但用户还没切过去）。active 的加入是
+     * 交互闭环所必需的：用户点击一个 unread 会话后会触发 onSessionChange，
+     * 该会话的 unread 标记随即被清除；若不加 active 保底，会话会在点击的
+     * 同一瞬间从列表里消失，表现为「点了它反而它不见了」。同理，从 URL 或
+     * 其它入口切到非 running/unread 的会话时，也该能看到自己正在交互的那一项。
+     */
+    #attentionOnly = $state(false)
+
+    /**
+     * 「已完成但未查看」的会话 id 列表（瞬态、仅内存）。
+     *
+     * 语义：某会话从运行态退出（`setSessionRunning(id, false)`）且**不是**
+     * 当前激活会话时记入；切换该会话（`onSessionChange`）或重新进入运行态
+     * （`setSessionRunning(id, true)`）时清除。用于在左侧列表提示「这个任务
+     * 已经跑完了但用户还没看」，弥补「多个并行运行时找不到哪个没收尾」的盲区。
+     *
+     * 与 `#runningSessionIds` 同构，采用「数组 + 整体替换」以确保派生重算可靠。
+     * 刷新/项目切换会按 `validIds` 兜底清理，不会持久化。
+     */
+    #unreadCompletedIds = $state<string[]>([])
 
     /**
      * 折叠中的分组 id 列表。
@@ -87,7 +113,8 @@ class SessionStore {
     get sessions() { return this.#sessions }
     get activeSessionId() { return this.#activeSessionId }
     get searchQuery() { return this.#searchQuery }
-    get runningOnly() { return this.#runningOnly }
+    /** 「只看进行中」过滤是否开启（语义见 `#attentionOnly`） */
+    get attentionOnly() { return this.#attentionOnly }
 
     get isLoadingInit() { return this.#isLoadingInit }
     get errorInit() { return this.#errorInit }
@@ -115,8 +142,11 @@ class SessionStore {
     )
 
     /**
-     * 过滤结果：搜索词（Fuse）与「只看执行中」可组合。
+     * 过滤结果：搜索词（Fuse）与「只看进行中」可组合。
      * 无搜索词时不构建/读取 Fuse 索引。
+     *
+     * 「只看进行中」（attentionOnly）时保留：running ∪ unread ∪ active。
+     * 三个依赖数组均在此处被读取，任一变化都会触发本派生重算。
      */
     readonly filteredSessions = $derived.by((): ChatSession[] => {
         let result = this.#sessions
@@ -127,10 +157,20 @@ class SessionStore {
             result = result.filter((s) => matchedIds.has(s.id))
         }
 
-        if (this.#runningOnly) {
-            // 读取 #runningSessionIds（数组）以建立依赖，运行集合变化时本派生会重算
+        if (this.#attentionOnly) {
             const runningIds = this.#runningSessionIds
-            result = result.filter((s) => runningIds.includes(s.id))
+            const unreadIds = this.#unreadCompletedIds
+            const activeId = this.#activeSessionId
+            // active 保底：
+            //   - 用户点 unread 会话 → onSessionChange 会清 unread → 若不加此保底，
+            //     该会话会在点击同一瞬间从列表消失（"点了它反而看不到了"）；
+            //   - 从 URL 等入口切到非 running/unread 会话时，也应能看到正在交互的项。
+            result = result.filter(
+                (s) =>
+                    runningIds.includes(s.id) ||
+                    unreadIds.includes(s.id) ||
+                    s.id === activeId,
+            )
         }
 
         return result
@@ -186,6 +226,8 @@ class SessionStore {
             // 丢弃已不存在的会话的运行标记（刷新可能发生在项目切换后）
             const validIds = new Set(sessInfo.sesses.map((s) => s.id))
             this.#runningSessionIds = this.#runningSessionIds.filter((id) => validIds.has(id))
+            // 同理，清理悬空的「已完成未读」标记，防止指向已删除/旧项目的会话
+            this.#unreadCompletedIds = this.#unreadCompletedIds.filter((id) => validIds.has(id))
             // 项目切换后折叠状态回到默认：只保留近期分组展开
             this.#collapsedGroupIds = [...DEFAULT_COLLAPSED_GROUP_IDS]
             this.#lastUpdatedInit = Date.now()
@@ -201,6 +243,16 @@ class SessionStore {
 
     private async onSessionChange(newId: string): Promise<void> {
         this.#activeSessionId = newId;
+
+        // 切换到某会话即视为已查看：清除其「已完成未读」标记。
+        // 放在 activeSessionId 赋值之后、hook 触发之前，
+        // 保证 hook 中读取 sessionStore 状态时已是最新快照。
+        if (this.#unreadCompletedIds.includes(newId)) {
+            this.#unreadCompletedIds = this.#unreadCompletedIds.filter(
+                (x) => x !== newId,
+            )
+        }
+
         await hooks.callHookParallel("session:changed");
         // log.debug("session:changed hook over")
     }
@@ -233,6 +285,8 @@ class SessionStore {
 
             this.#sessions = this.#sessions.filter((s) => s.id !== id)
             this.#runningSessionIds = this.#runningSessionIds.filter((x) => x !== id)
+            // 一并清理「已完成未读」标记，避免 id 泄漏到已删除会话上
+            this.#unreadCompletedIds = this.#unreadCompletedIds.filter((x) => x !== id)
             if (this.#sessions.length === 0) {
                 await this.reload();
             } else if (this.#activeSessionId === id) {
@@ -380,6 +434,12 @@ class SessionStore {
      *
      * 用数组整体替换（而非 Set.add/delete），确保写入一定触发
      * filteredSessions 与 session.item 中 isRunning 的派生重算。
+     *
+     * 副作用（`#unreadCompletedIds`）：
+     *   - 进入运行态（false → true）：若之前残留「已完成未读」标记，
+     *     则清除——用户主动触发了新的运行，视为已关注。
+     *   - 退出运行态（true → false）：若此会话不是当前激活会话，
+     *     记入「已完成未读」，让左侧显示绿色圆点提示用户。
      */
     setSessionRunning(id: string, running: boolean): void {
         const current = this.#runningSessionIds
@@ -389,6 +449,21 @@ class SessionStore {
         this.#runningSessionIds = running
             ? [...current, id]
             : current.filter((x) => x !== id)
+
+        if (running) {
+            // 进入运行态：清除可能残留的「已完成未读」标记
+            if (this.#unreadCompletedIds.includes(id)) {
+                this.#unreadCompletedIds = this.#unreadCompletedIds.filter(
+                    (x) => x !== id,
+                )
+            }
+        } else if (
+            id !== this.#activeSessionId &&
+            !this.#unreadCompletedIds.includes(id)
+        ) {
+            // 退出运行态且非当前激活会话 → 标记为「已完成未读」
+            this.#unreadCompletedIds = [...this.#unreadCompletedIds, id]
+        }
     }
 
     /** 供条目组件在 $derived 中读取；includes 遍历数组会建立依赖 */
@@ -397,24 +472,53 @@ class SessionStore {
     }
 
     /**
-     * 运行中会话数。
+     * 某会话是否处于「已完成但未查看」状态。
      *
-     * 供左侧 activity「会话管理」入口的 badge 使用，与「对话设置」的
-     * `modelConfigStore.overrideCount` badge 风格一致（数字由 UI 层负责
-     * 0 隐藏与 99+ 折叠）。读取 `#runningSessionIds.length` 会追踪数组引用
-     * （`setSessionRunning` 每次整体替换），因此在响应式上下文（如 `$derived`
-     * 或模板内）中调用可自动响应会话运行状态切换。
+     * 供条目组件在 `$derived` 中读取，与 `isRunning` 同构：
+     * 读取 `#unreadCompletedIds` 会建立响应式依赖，任意 toggle 均会触发重算。
+     */
+    isUnreadCompleted(id: string): boolean {
+        return this.#unreadCompletedIds.includes(id)
+    }
+
+    /**
+     * 需要用户关注的会话数：运行中 + 「已完成但未查看」的合计。
+     *
+     * 供左侧 activity「会话管理」入口的 badge 使用（与「对话设置」的
+     * `modelConfigStore.overrideCount` badge 风格一致，数字由 UI 层负责
+     * 0 隐藏与 99+ 折叠）。
+     *
+     * ⚠️ 语义已由「仅运行中」扩展为包含「已完成未查看」的会话：让 badge 同时
+     * 提示两类需要用户关注的状态。两类集合互斥（进入运行态时会清除未读标记），
+     * 合计无重复计数。若需单独获取某一类，请使用 `runningOnlyCount` 或
+     * `unreadCompletedCount`。
+     *
+     * 读取 `#runningSessionIds.length` 与 `#unreadCompletedIds.length` 均会
+     * 追踪数组引用（每次 toggle 整体替换），因此在响应式上下文（如 `$derived`
+     * 或模板内）中调用可自动响应状态切换。
      */
     get runningSessionCount(): number {
+        return this.#runningSessionIds.length + this.#unreadCompletedIds.length
+    }
+
+    /** 仅「运行中」的会话数（不含「已完成未查看」）。 */
+    get runningOnlyCount(): number {
         return this.#runningSessionIds.length
     }
 
-    setRunningOnly(value: boolean): void {
-        this.#runningOnly = value
+    /** 「已完成但未查看」的会话数。 */
+    get unreadCompletedCount(): number {
+        return this.#unreadCompletedIds.length
     }
 
-    toggleRunningOnly(): void {
-        this.#runningOnly = !this.#runningOnly
+    /** 设置「只看进行中」过滤开关（语义见 `#attentionOnly`）。 */
+    setAttentionOnly(value: boolean): void {
+        this.#attentionOnly = value
+    }
+
+    /** 切换「只看进行中」过滤开关。 */
+    toggleAttentionOnly(): void {
+        this.#attentionOnly = !this.#attentionOnly
     }
 
     // ── 分组折叠状态（瞬态、本地）──
