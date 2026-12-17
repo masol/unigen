@@ -179,7 +179,7 @@
     } satisfies HtmlRenderers,
   });
 
-  let extensions = [markedKatex()];
+  let extensions = [markedKatex({ singleDollarInline: true })];
 
   // ── Markdown 外观（来自 configStore） ─────────────────────
   // 字体栈集中在此处映射：schema 仅存语义 key，方便将来切换
