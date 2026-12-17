@@ -305,6 +305,8 @@ export class PACFunctor implements ICapaFunctor {
         } catch (e) {
             if (!this.isRootAgent) throw e;
 
+            Logger.debug(e);
+
             const msg = `运行失败: ${getErrorMessage(e)}`;
             ctx.prj.notify("toast", {
                 type: "error",
