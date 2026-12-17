@@ -1,13 +1,13 @@
 {
     "id": "sequential-thinking",
-    "name": "Sequential Thinking",
-    "description": "结构化思维链工具，帮助模型进行分步推理（官方参考服务器）。",
+    "name": "结构化思维链(Sequential Thinking)",
+    "description": "提供 sequentialthinking 工具，用于复杂问题的分步推理，支持修订与分支。适合：复杂多步推理、规划/设计、调试与根因分析、方案比较、假设验证、初始范围不清的探索、需跨步保持上下文。简单事实查询或单步任务不需要。",
     "kind": "local",
     "install": {
         "via": "manager",
         "manager": "npm",
         "package": "@modelcontextprotocol/server-sequential-thinking",
-        "executable": "mcp-server-sequential-thinking"
+        "executable": "bin/mcp-server-sequential-thinking"
     },
     "argvTemplate": []
 }

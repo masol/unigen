@@ -282,7 +282,7 @@ const saveBinaryFile = os
  * 使用系统默认程序打开外部 URL(浏览器打开网址)
  */
 const openExternal = os
-    .input(z.object({ url: z.string().url() }))
+    .input(z.object({ url: z.url() }))
     .output(z.boolean())
     .handler(async ({ input }) => {
         await shell.openExternal(input.url)

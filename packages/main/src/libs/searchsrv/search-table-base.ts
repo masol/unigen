@@ -48,6 +48,15 @@ const GAP_REL_RATIO = 0.2;
  */
 const OPTIMIZE_DELAY_MS = 500;
 
+/**
+ * 单条 SQL `WHERE id IN (...)` 的最大 id 数量。
+ *
+ * 用于 `#findMissingIds` 的存在性批量查询：过长的 IN 列表容易触达
+ * SQL 解析 / 参数节点上限。取值与 `ToolTable.DELETE_CHUNK_SIZE`
+ * 保持一致，便于排障与调优。
+ */
+const METADATA_UPDATE_CHUNK_SIZE = 100;
+
 const RENAME_UNSUPPORTED_KEY = Symbol.for(
     "unigen.singleton.renameTableUnsupported",
 );
@@ -83,6 +92,18 @@ function isDebugEnabled(): boolean {
         (Logger as unknown as { level?: unknown }).level ?? "",
     ).toLowerCase();
     return level === "debug" || level === "silly";
+}
+
+/**
+ * 单个 metadata 更新项。
+ *
+ * `id` 必须已存在于表中；`metadata` 应是一个 JSON 字符串（与库里
+ * `metadata` 列的存储形态一致），本方法**不做序列化 / 反序列化**，
+ * 由调用方保证形态，避免在批量路径上重复 `JSON.parse` / `stringify`。
+ */
+export interface MetadataUpdate {
+    id: string;
+    metadata: string;
 }
 
 export abstract class SearchTableBase<
@@ -506,6 +527,153 @@ export abstract class SearchTableBase<
                 status.setStatus(statusId, null);
             }
         }
+    }
+
+    /**
+     * 仅更新已存在行的 `metadata` 列（+ `updated_at`），**不重算向量**。
+     *
+     * 适用场景：
+     * - `mcp_catalog` 的 `payload`（transport / auth / install / argvTemplate
+     *   等）变化、但 `name` / `description`（embedding 与 FTS 输入）不变；
+     * - `tool` 的 `llmName` 等辅助字段修正；
+     * - `skill` / `kb_*` 的附加标签、灰度字段等。
+     *
+     * 语义契约（刻意保守，避免把调用方 bug 藏成数据 bug）：
+     * - **要求行已存在**：任一 id 不存在则整批抛错，不会静默新建。
+     *   静默 upsert 会造出零向量占位记录，污染检索结果。
+     * - 不改 `text` / `name` / `description` / `vector`，因此不进
+     *   `doEmbedding`、不发 `table-add:*` 状态、也不占用 `queue`。
+     * - `metadata` 是"已序列化好的 JSON 字符串"，本方法**不做**
+     *   `JSON.parse` / `stringify`。理由：批量路径上每条都 parse 再
+     *   stringify 是纯浪费；且基类无法得知各表的 metadata 规约
+     *   （有的表 metadata 可能是对象、有的可能已经预处理过）。
+     *   调用方（如 `McpCatalogTable.updatePayloadOnly`）本就必须
+     *   知道 metadata 结构才能构造入参，多一步 stringify 微不足道。
+     * - `updated_at` 刷新为当前时间（`created_at` 不动）。
+     *
+     * 实现：
+     * - normalize 阶段对 id 去重、trim，并校验 metadata 是 string；
+     * - 预检"全部 id 存在"（只 select id 列，避免拉大字段），任一
+     *   缺失即抛错，把调用方 bug 显式暴露、不落半成品；
+     * - 逐条 `table.update({ where, values })`，跳过 `buildRecords`，
+     *   不走 embedding / FTS 索引重建；
+     * - 逐条失败打 warn 继续下一条——调用方按 id 幂等，可重试，
+     *   不必维护补偿事务；返回值反映实际影响行数；
+     * - 结束后 `scheduleOptimize`：LanceDB 的 update 会重写行（旧行标删、
+     *   新行写入），FTS 列虽未变，但合并标记仍需 optimize 推进。
+     *
+     * @returns 实际更新的行数（不含失败行）。
+     */
+    async updateMetadataOnly(updates: MetadataUpdate[]): Promise<number> {
+        if (updates.length === 0) return 0;
+
+        // normalize + 校验：去重、trim id、确认 metadata 是 JSON 字符串。
+        // 把类型检查放在这里而非 update 时，是为了"早失败"：调用方
+        // 绕过 TS 传入对象时立刻抛错，而不是让 LanceDB 静默写坏数据。
+        const normalized: MetadataUpdate[] = [];
+        const seen = new Set<string>();
+        for (const item of updates) {
+            const id = String(item.id ?? "").trim();
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+
+            if (typeof item.metadata !== "string") {
+                throwPrecondition(
+                    `[Search] 表 [${this.name}] updateMetadataOnly: ` +
+                    `id=${id} 的 metadata 必须是 JSON 字符串。`,
+                );
+            }
+
+            normalized.push({ id, metadata: item.metadata });
+        }
+        if (normalized.length === 0) return 0;
+
+        const table = this.ensureTable();
+        const now = new Date().toISOString();
+
+        // 先校验"全部存在"，再执行更新，避免批量场景下的部分成功。
+        // 该检查只 select id 列（走 btree 索引），成本与 updates 长度
+        // 线性，远小于一次 `doEmbedding`。
+        const missing = await this.#findMissingIds(
+            normalized.map((u) => u.id),
+        );
+        if (missing.length > 0) {
+            const preview = missing.slice(0, 10).join(", ");
+            throwPrecondition(
+                `[Search] 表 [${this.name}] updateMetadataOnly: ` +
+                `以下 id 不存在: ${preview}${missing.length > 10 ? " ..." : ""}。`,
+            );
+        }
+
+        let affected = 0;
+
+        // 逐条 update：同一批次内不同 id 的 metadata 必须不同，
+        // SQL 无"逐值 CASE WHEN"的高效等价；且 metadata-only 更新一般
+        // 行数少，逐条成本可接受。失败时打 warn 继续下一条——调用方
+        // 按 id 幂等，可重试。
+        for (const item of normalized) {
+            const escaped = escapeSqlLiteral(item.id);
+            try {
+                await table.update({
+                    where: `id = '${escaped}'`,
+                    values: {
+                        metadata: item.metadata,
+                        updated_at: now,
+                    },
+                });
+                affected++;
+            } catch (error) {
+                Logger.warn(
+                    `[Search] 表 [${this.name}] 更新 id=${item.id} 的 metadata 失败。`,
+                    error,
+                );
+            }
+        }
+
+        if (isDebugEnabled()) {
+            Logger.debug(
+                `[Search] 表 [${this.name}] updateMetadataOnly 完成: ` +
+                `输入=${normalized.length}，影响=${affected}，` +
+                `缺失=${missing.length}。`,
+            );
+        }
+
+        if (affected > 0) {
+            this.scheduleOptimize();
+        }
+
+        return affected;
+    }
+
+    /**
+     * 批量查询给定 id 中哪些在表里不存在。
+     *
+     * 用 `WHERE id IN (...)` 走 btree 索引一次查完（分块避免 SQL 过长）；
+     * 只 select `id` 列，避免拉取 vector / metadata 大字段。
+     */
+    async #findMissingIds(ids: string[]): Promise<string[]> {
+        const missing: string[] = [];
+        if (ids.length === 0) return missing;
+
+        for (let i = 0; i < ids.length; i += METADATA_UPDATE_CHUNK_SIZE) {
+            const chunk = ids.slice(i, i + METADATA_UPDATE_CHUNK_SIZE);
+            const escaped = chunk
+                .map((id) => `'${escapeSqlLiteral(id)}'`)
+                .join(",");
+
+            const rows = (await this.ensureTable()
+                .query()
+                .where(`id IN (${escaped})`)
+                .select(["id"])
+                .toArray()) as Array<{ id: string }>;
+
+            const found = new Set(rows.map((r) => String(r.id)));
+            for (const id of chunk) {
+                if (!found.has(id)) missing.push(id);
+            }
+        }
+
+        return missing;
     }
 
     /**
@@ -1086,4 +1254,15 @@ function isRenameTableUnsupportedError(error: unknown): boolean {
     return /rename_table.*not supported|renameTable.*not supported/i.test(
         message,
     );
+}
+
+/**
+ * SQL 单引号字符串字面量转义。
+ *
+ * 单引号在 SQL 字面量中必须双写。`ToolTable` / `McpCatalogTable` 各自
+ * 有同名私有函数，语义与此完全一致；此处为基类 `#findMissingIds` /
+ * `updateMetadataOnly` 提供模块内版本，不侵入子类既有实现。
+ */
+function escapeSqlLiteral(value: string): string {
+    return value.replace(/'/g, "''");
 }

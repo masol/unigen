@@ -6,6 +6,13 @@
 
 **合并规则**：同 `id` 时，userData 覆盖 resources。**文件名不参与 id 解析**。
 
+**同步是增量的**（三层优化）：
+
+1. 未变的 JSON 文件不读盘（靠 `mtime + size` 指纹判断）；
+2. 只改 `transport` / `auth` / `install` / `argvTemplate` / `headers` /
+   `env` 等字段时，**只更新元数据**（`name` / `description` 未变，不重算向量）；
+3. 新增 / 删除 ID，或 `name` / `description` 变更时才触发 embedding 重算。
+
 ---
 
 ## 一、基础字段
@@ -13,7 +20,7 @@
 | 字段          | 必填   | 说明                                            |
 | ------------- | ------ | ----------------------------------------------- |
 | `id`          | ✅     | 全局唯一，`ensureServer` 使用的 key             |
-| `name`        | ⬜     | 展示名；缺省回退 `id`                           |
+| `name`        | ⬜     | 展示名；缺省回退 `id`；空串 / 纯空白也回退 `id` |
 | `description` | ⬜     | 展示描述                                        |
 | `kind`        | ✅     | `"web"` 或 `"local"`                            |
 | `platforms`   | ⬜     | Node.js 平台白名单；缺失 = 全平台               |
@@ -58,6 +65,10 @@ web transport 支持静态 `headers`，用于附加客户端标识、租户信�
 ```
 
 **合并顺序**：先 `transport.headers`，后 auth 注入；同名 header 时 **auth 覆盖静态值**。
+
+> `headers` / `env` / `authorizationParams` 的值类型宽容：
+> 数字与布尔会按 `String(v)` 归一化为字符串
+> （`"PORT": 7788`、`"enabled": true` 均合法）。
 
 ### 2. 远程 web + 凭证
 
@@ -125,7 +136,7 @@ resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
 > UI 侧使用已接入的 OAuth 库完成浏览器授权 + 回调 + token 交换，
 > 并在结果中返回 `oauth.accessToken`。
 > `ensure` 只把 access token 注入 header，不再写 `transport.issuerUrl`。
-> 同时保留“手动粘贴 access token”作为高级兜底。
+> 同时保留"手动粘贴 access token"作为高级兜底。
 
 ### 3. 本地二进制 + stdio（旧行为）
 
@@ -143,6 +154,12 @@ resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
   "argvTemplate": ["--verbose"],
 }
 ```
+
+**`executable` 路径规则**（适用于 `executable` 与 `executableMap` 的值）：
+
+- ✅ 允许相对路径，如 `bin/mcp-server-foo`、`node_modules/.bin/foo.cmd`
+- ✅ 每段仅含字母 / 数字 / `.` / `_` / `+` / `-`，用 `/` 或 `\` 分隔
+- ❌ 拒绝绝对路径（`/...`、`C:\...`、`~`）与 `.` / `..` 段（防路径穿越）
 
 **`install` 三形态**：
 
@@ -235,7 +252,7 @@ interface AskSecretsOptions {
 设计约定：
 
 - **URL + API Key**：一个对话框内显示 1~2 个输入框；
-- **OAuth**：同一个对话框内显示“授权登录”按钮；
+- **OAuth**：同一个对话框内显示"授权登录"按钮；
 - **手动 token**：OAuth 场景下作为高级折叠项，不强迫普通用户使用；
 - **打开浏览器图标**：字段级 `help` 或全局 `links` 渲染为外链图标；
 - **三态返回**：
@@ -261,6 +278,7 @@ OAuth 成功时，ensure 优先使用 `result.oauth.accessToken`；
 
 用 `install.executableMap`：`{ "win32": "foo.cmd", "linux": "foo" }`。
 整个条目只支持某平台用 `platforms`。
+值同样遵循上面"`executable` 路径规则"（允许 `bin/foo` 这类相对路径）。
 
 **Q: 用户拒绝填凭证会怎样？**
 

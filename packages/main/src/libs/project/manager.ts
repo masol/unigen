@@ -8,10 +8,9 @@ import { ProjectContainer } from './project.js';
 class ProjectManager {
     private prjId = 0;
     private projects: ProjectContainer[] = [];
-    private unregisterBeforeQuit: (() => void) | null = null;
 
     constructor() {
-        this.unregisterBeforeQuit = appLife.beforeQuit.tapPromise('ProjectManager', async () => {
+        appLife.beforeQuit.tapPromise('ProjectManager', async () => {
             Logger.debug('[ProjectManager] 正在清理资源...');
             await pMap(
                 this.projects,

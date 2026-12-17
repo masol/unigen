@@ -18,7 +18,7 @@
 //   - **不**发**额外** UI 通知：`packages` 的 task-progress 通道负责进度；
 //     MCP 的连接状态由连接池通过 `mcp-service` / `mcp-process` 广播。
 //
-// ── 自愈（诉求 3）────────────────────────────────────────────
+// ── 自愈 ─────────────────────────────────────────────────────
 //
 //   已配置且启用的 server，如果 catalog 中声明了本地 install，
 //   会检查依赖是否仍然就绪；缺失则自动重新安装。
@@ -59,27 +59,17 @@
 //   若调用方未注入且最终需要弹窗，将在 `resolveRemoteTransport` 内
 //   明确抛错，而不是静默失败。
 //
-// ── 授权失败时的交互顺序（本次修订）──────────────────────────
+// ── 授权失败时的交互顺序 ──────────────────────────────────────
 //
-//   旧实现：`discoverTools` 在**任何**连接失败时通过连接池先 emit
-//           warning toast；`discoverToolsWithAuthRetry` 随后才 askSecrets。
-//           用户看到"警告先弹、确认框后弹"，方向是反的。
-//
-//   新实现：
-//     1. **首次尝试**用 `silent: true`——失败时不弹 toast；
-//     2. 若为鉴权类错误 → reprompt（弹窗）；用户提交后 `silent: true`
-//        重试；仍鉴权失败则**继续弹窗**，直到用户取消 / 禁止 / 连接成功；
-//     3. 只有**真正放弃**（用户取消 / 禁止 / 非鉴权错误 / 到达上限）
-//        时才 `notifyMcpWarning` 报警（log + toast）。
-//
-//   也就是说：用户在凭证对话框里输对了，就一次通过、无 toast 干预；
-//   输错了继续重试；直到放弃才报警 —— 不再出现"错误 toast 抢先弹出"。
+//   1. **首次尝试**用 `silent: true`——失败时不弹 toast；
+//   2. 若为鉴权类错误 → reprompt（弹窗）；用户提交后 `silent: true`
+//      重试；仍鉴权失败则**继续弹窗**，直到用户取消 / 禁止 / 连接成功；
+//   3. 只有**真正放弃**时才 `notifyMcpWarning` 报警（log + toast）。
 //
 // ── 授权失败自动重收集（lazy-only）─────────────────────────────
 //
-//   `discoverToolsWithAuthRetry` 只在 lazy 加载路径（用户主动触发
-//   工具 / 连接池自愈）调用；boot 阶段（`syncMcpToolsToToolDB` /
-//   `applyMcpChanges`）不触发。
+//   `discoverToolsWithAuthRetry` 只在 lazy 加载路径调用；boot 阶段
+//   （`syncMcpToolsToToolDB` / `applyMcpChanges`）不触发。
 //
 // ── forbidden 语义 ──────────────────────────────────────────
 //
@@ -149,7 +139,7 @@ function requireProjectContext(
  *     网络抖动时弹窗重收凭证是无意义的；
  *   - **不**包括 404 / 5xx —— 这些通常是服务端 / 端点本身问题，
  *     重收凭证也没用；
- *   - `authenticat` 有意放宽（兼容 modelscope 的错拼 `authenticaton`）。
+ *   - `authenticat` 有意放宽（兼容常见错拼）。
  */
 const AUTH_ERROR_PATTERNS: readonly RegExp[] = [
     /\b401\b/,
@@ -414,6 +404,10 @@ export async function ensureMcpServer(
     configService().setMcpServer(cfg);
     await appLife.mcpRoute.upsertServer(cfg);
 
+    // 后台落地到 tooldb（best-effort）。走 `syncServerToToolDb` 的 inflight
+    // 去重锁，与 `bootMcpTools` 在同一时刻做同一件事时合并为一次
+    // discover + replace；避免重复 IO（日志里原本连续出现多次
+    // "[ToolDB] MCP [...] 已替换元数据：upsert 1"）。
     void syncToToolDB(serverId).catch((e) => {
         Logger.warn(
             `[MCP-Ensure] tooldb 同步失败: ${serverId}: ${getErrorMessage(e)}`,
@@ -502,17 +496,12 @@ async function resolveInstallFreshness(
 /**
  * 以「先尝试 → 再收集凭证 → 再重试」的顺序发现工具。
  *
- * ── 交互顺序（本次修订的核心点）────────────────────────────
+ * ── 交互顺序 ────────────────────────────────────────────────
  *
- *   旧实现：`#connectEntry` 在"任何失败"时**先** emit warning toast；
- *           `discoverToolsWithAuthRetry` 随后才走 `askSecrets`。
- *           用户先看到"警告"再看到"确认弹窗"，方向反了。
- *
- *   新实现：
- *     1. 首次尝试 silent（失败不弹 toast）；
- *     2. auth-like 错误 → reprompt 弹窗；用户提交后 silent 重试；
- *        仍 auth-like → **继续弹窗**……直到用户取消 / 禁止 / 成功；
- *     3. 只有最终放弃时才 notifyMcpWarning 报警（log + toast）。
+ *   1. 首次尝试 silent（失败不弹 toast）；
+ *   2. auth-like 错误 → reprompt 弹窗；用户提交后 silent 重试；
+ *      仍 auth-like → **继续弹窗**……直到用户取消 / 禁止 / 成功；
+ *   3. 只有最终放弃时才 notifyMcpWarning 报警（log + toast）。
  *
  *   这样用户"输对了就一次成功"，在正常路径下**不会**先看到一个错误的
  *   toast；只有在彻底失败时才报警。
@@ -1417,7 +1406,25 @@ async function requirePermission(
 
 // ── tooldb 同步（best-effort） ───────────────────────────────
 
+/**
+ * 后台落地到 tooldb。
+ *
+ * 通过 `sync.ts` 的 `syncServerToToolDb` 走 **inflight 去重锁**：
+ *   - `ensureMcpServer` 场景 3 的 fire-and-forget sync 与
+ *     `bootMcpTools` 的 missing 补齐在同一时刻发起时，
+ *     只执行一次 discover + replace；
+ *   - 若某条 `syncServerToToolDb` 已在 run，本次调用只是 `await`
+ *     同一个 Promise，不重复 IO（对应日志里原本连续出现的多次
+ *     "[ToolDB] MCP [...] 已替换元数据：upsert 1"）。
+ *
+ * 为什么用动态 import：与 ensure.ts 其它动态 import 保持风格一致，
+ * 同时避免未来 sync.ts 若引入重量级依赖时影响本模块加载。
+ */
 async function syncToToolDB(serverId: string): Promise<void> {
-    const descriptors = await appLife.mcpRoute.discoverTools(serverId);
-    await appLife.globalToolDB.replaceMcpServerTools(serverId, descriptors);
+    const { syncServerToToolDb } = await import("./sync.js");
+    await syncServerToToolDb(
+        appLife.mcpRoute,
+        appLife.globalToolDB,
+        serverId,
+    );
 }
