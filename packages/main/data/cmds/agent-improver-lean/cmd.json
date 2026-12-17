@@ -1,0 +1,7 @@
+{
+    "id": "agent-improver-lean",
+    "label": "/agent-improver-lean",
+    "icon": "IconTrendingUp",
+    "desc": "改进团队手册并热加载（无批判者版：比 /agent-improver 更省 token，但可能需多轮；重时间用前者，重费用用本工具；最终质量趋同）。使用前请自行备份。\n\n本工具与 /agent-improver 参数相同，唯一区别是讨论中不设批判者：单轮产出可能不如带批判者版本稳定，可能需要多轮迭代；最终质量趋同。选择建议：更在意少轮次/等待时间，用 /agent-improver；更在意 token/费用，用本工具。\n\n支持改进外援，使用如下参数：\n\t--target-helper=目标外援名\t使用此参数将改进目标设置为指定外援，例如 /agent-improver-lean --target-helper=agent-improver ...\n\t--nofullhist\t\t\t\t\t\t\t\t禁用模板中的全量历史，当目标为外援时，打开此项。\n\t--nohist\t\t\t\t\t\t\t\t\t禁用模板中的历史变量，当目标为外援时，打开此项。\n\n示例： /agent-improver-lean 自然语言描述的要求——可以是问题或目标描述；动作描述会让团队更快更准地成型。",
+    "dev": false
+}

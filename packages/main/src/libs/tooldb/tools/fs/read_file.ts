@@ -1,5 +1,6 @@
 // packages/main/src/libs/tooldb/tools/read_file.ts
 import { loadTextFileStrict } from "$libs/searchsrv/file-text-loader.js";
+import Logger from "electron-log/main.js";
 import { fileTypeFromFile } from "file-type";
 import { isText } from "istextorbinary";
 import mime from "mime";
@@ -11,7 +12,16 @@ import { toProjectRelative } from "../path-utils.js";
 import { resolveReadPathVfs } from "./target-cmd-vfs.js";
 
 /** 内联给模型的单文件体积上限。超过只返回文本说明，避免撑爆请求体/上下文。 */
-const MAX_INLINE_BYTES = 20 * 1024 * 1024;
+const MAX_INLINE_BYTES = 900_000; // 20 * 1024 * 1024;
+
+/**
+ * 内联 media（图片/音频/视频）给模型时的 Base64 长度上限。
+ *
+ * 报错 `Range of input length should be [1, 1048576]` 来自 Provider/SDK 的输入长度校验层，
+ * 针对的是**最终 Base64 字符串的字符数**，而非原始字节数。1048576 即 1 MiB 字符。
+ * 阈值可按实际 Provider 限制调整（更保守可降为 900_000）。
+ */
+const MAX_INLINE_BASE64_LENGTH = 900_000; // 1024 * 1024;
 
 /** 少数扩展名会探测出非标准 IANA 类型，provider 往往只认规范值。 */
 const MEDIA_TYPE_ALIASES: Record<string, string> = {
@@ -260,6 +270,40 @@ export const fileMarkdownToolDef: ToolDefinition<
                 ],
             };
         }
+
+        // 内联 media 时，最终发送给 Provider 的 Base64 长度才是真正瓶颈。
+        // 用文件大小估算 base64 长度（N 字节 → ceil(N / 3) * 4 字符，与 toString("base64") 精确一致），
+        // 超限则不读入内存、直接返回文本说明，避免触发 Provider 的
+        // `Range of input length should be [1, 1048576]`。
+        const estimatedBase64Length = Math.ceil(size / 3) * 4;
+
+        if (estimatedBase64Length > MAX_INLINE_BASE64_LENGTH) {
+            Logger.warn(
+                `[read_file] toModelOutput media skipped (over limit): ` +
+                `filename=${filename}, mediaType=${mediaType}, ` +
+                `bytes=${size}, base64Length=${estimatedBase64Length}, ` +
+                `limit=${MAX_INLINE_BASE64_LENGTH}`,
+            );
+            return {
+                type: "content",
+                value: [
+                    {
+                        type: "text",
+                        text:
+                            `${textHeader}文件 Base64 长度 (${estimatedBase64Length}) 超过 ` +
+                            `内联上限 ${MAX_INLINE_BASE64_LENGTH}（原始大小 ${formatBytes(size)}），` +
+                            `未将内容注入模型上下文。请压缩/缩小文件后重试，或改用其他专业工具处理。`,
+                    },
+                ],
+            };
+        }
+
+        Logger.debug(
+            `[read_file] toModelOutput media: ` +
+            `filename=${filename}, mediaType=${mediaType}, ` +
+            `bytes=${size}, base64Length=${estimatedBase64Length}, ` +
+            `limit=${MAX_INLINE_BASE64_LENGTH}`,
+        );
 
         const bytes = await fs.readFile(effectivePath);
 
