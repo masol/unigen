@@ -1,0 +1,15 @@
+{
+    "id": "excel-mcp-server",
+    "name": "excel-mcp-server",
+    "description": "读写 Excel 工作簿，支持图表、数据透视表、公式等，无需安装 Microsoft Excel。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "excel-mcp-server",
+        "executable": "excel-mcp-server"
+    },
+    "argvTemplate": [
+        "stdio"
+    ]
+}

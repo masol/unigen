@@ -25,6 +25,14 @@
 //   注意：类型收窄用显式块（`if (t.type === "http" || t.type === "sse")`）
 //   而不是复用 `needsInlinePrereq` 布尔变量——后者是 `boolean`，不会
 //   让 TS 把 `t` 收窄到 http/sse，从而无法访问 `t.env`。
+//
+//   stdio 分支在 createMCPClient 之前新增一条 debug 日志，输出最终
+//   的 `command` + `args`（必要时附 env keys，不打值）。用途：
+//   - excel-mcp-server 等需要 argv（如 `stdio` 子命令）的 server 若
+//     catalog 里缺 argvTemplate，`@ai-sdk/mcp` 只抛 "Connection closed"，
+//     看不到 stderr；有了这条日志，就能直接从"args 是空的"定位问题。
+//   - 与 `prerequisite.ts` 里对前置进程的 spawn 命令一致地暴露
+//     "实际启动用的命令行"，保持两边观感对称。
 
 import type {
     McpConnectionTestResult,
@@ -106,7 +114,28 @@ async function createMCPClientForConfig(
             return await createMCPClient({
                 transport: { type: "sse", url: t.url, headers: t.headers },
             });
-        case "stdio":
+        case "stdio": {
+            // 在 true spawn 之前打一条 debug 日志：便于排查
+            // excel-mcp-server 这类"缺必需 argv 就立刻打印 usage 退出"的
+            // 场景 —— `@ai-sdk/mcp` 的子进程退出被折叠为 "Connection closed"，
+            // 没有 stderr 尾部。args 是空的话，日志里立刻能看出来。
+            //
+            // env：只打 key（不打值，避免敏感信息泄漏）；env 未传时
+            // StdioMCPTransport 会继承父进程 env，也一并注明以便排查。
+            const argsPreview =
+                t.args && t.args.length > 0
+                    ? JSON.stringify(t.args)
+                    : "(无)";
+            const envNote = t.env
+                ? Object.keys(t.env).length > 0
+                    ? ` envKeys=[${Object.keys(t.env).join(",")}]`
+                    : " envKeys=(空对象，将继承父进程 env)"
+                : " envKeys=(未传，继承父进程 env)";
+            Logger.debug(
+                `[MCP] [${cfg.id}] stdio 启动: ` +
+                `command=${t.command} args=${argsPreview}${envNote}` +
+                (t.cwd ? ` cwd=${t.cwd}` : ""),
+            );
             return await createMCPClient({
                 transport: new StdioMCPTransport({
                     command: t.command,
@@ -115,6 +144,7 @@ async function createMCPClientForConfig(
                     cwd: t.cwd,
                 }),
             });
+        }
     }
 }
 

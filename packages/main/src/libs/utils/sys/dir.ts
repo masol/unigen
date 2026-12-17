@@ -116,20 +116,65 @@ export const codeRuntimePackageRoot = (
 };
 
 /**
- * 允许的 id 字符集：`[a-z0-9][a-z0-9._-]*`；不允许大写 / 空格 / 路径分隔符。
- *
- * 校验在 loader 层做的，这里是**最后一道防线**：任何拼路径的地方都过一遍，
- * 防止 `..` / 绝对路径穿透。
+ * 包 id 会被当作目录名使用，允许任意合法文件系统目录名（含中文等 Unicode）。
+ * 只拒绝会破坏路径语义或文件系统不接受的情况，详见下方 reason 链。
+ * 校验失败直接抛错：这是最后一道防线，不能"报错了还放行"。
  */
-const sanitizePkgId = (raw: string): string => {
-    if (!/^[a-z0-9][a-z0-9._-]*$/.test(raw)) {
-        Logger.error(
-            `[packages] 非法包 id "${raw}"：必须匹配 /^[a-z0-9][a-z0-9._-]*$/`,
-        );
+const PKG_ID_MAX_LEN = 200;
+
+const hasPathSeparator = (s: string) => s.includes('/') || s.includes('\\');
+const hasNul = (s: string) => s.includes('\0');
+
+// 用 charCode 代替 /[\x00-\x1f\x7f]/，避免触发 ESLint no-control-regex
+const hasControlChar = (s: string): boolean => {
+    for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code < 0x20 || code === 0x7f) return true;
     }
-    return raw;
+    return false;
 };
 
+// 注意：下面两个正则不含 C0 控制字符，不会触发 no-control-regex
+//  - WINDOWS_FORBIDDEN 只含可见 ASCII
+//  - BIDI_CONTROLS 是 Unicode Cf（格式字符，\u202A 起），不是 Cc（控制字符）
+const WINDOWS_FORBIDDEN = /[<>:"|?*]/;
+const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/;
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const sanitizePkgId = (raw: string): string => {
+    const id = raw;
+    const reason =
+        id.length === 0
+            ? 'id 不能为空'
+            : id !== id.trim()
+                ? 'id 不能包含首尾空白'
+                : id.length > PKG_ID_MAX_LEN
+                    ? `id 长度不能超过 ${PKG_ID_MAX_LEN}`
+                    : id === '.' || id === '..'
+                        ? 'id 不能是 "." 或 ".."'
+                        : hasNul(id)
+                            ? 'id 不能包含 NUL'
+                            : hasPathSeparator(id)
+                                ? 'id 不能包含路径分隔符'
+                                : hasControlChar(id)
+                                    ? 'id 不能包含控制字符'
+                                    : WINDOWS_FORBIDDEN.test(id)
+                                        ? 'id 包含 Windows 禁止的字符 <>:"|?*'
+                                        : /^[a-zA-Z]:/.test(id)
+                                            ? 'id 不能带盘符前缀'
+                                            : WINDOWS_RESERVED.test(id)
+                                                ? 'id 是 Windows 保留设备名'
+                                                : id.endsWith('.')
+                                                    ? 'id 不能以 "." 结尾'
+                                                    : BIDI_CONTROLS.test(id)
+                                                        ? 'id 不能包含 Unicode 方向控制字符'
+                                                        : null;
+
+    if (reason) {
+        Logger.error(`[packages] 非法包 id ${JSON.stringify(raw)}：${reason}`);
+        throw new Error(`[packages] 非法包 id ${JSON.stringify(raw)}：${reason}`);
+    }
+    return id;
+};
 /**
  * uv 缓存目录（`UV_CACHE_DIR`）。
  * 限制在应用数据目录下，避免写入 `~/.cache/uv`。

@@ -1,0 +1,15 @@
+{
+    "id": "word_mcp_server",
+    "name": "word_mcp_server",
+    "description": "创建、读取、格式化、合并、保护及转换 Microsoft Word 文档。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "office-word-mcp-server",
+        "executable": "word_mcp_server"
+    },
+    "argvTemplate": [
+        "stdio"
+    ]
+}

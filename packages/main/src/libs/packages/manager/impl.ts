@@ -38,6 +38,25 @@
 //
 // `uvEnv(binDir?)` / `npmEnv(binDir?)` 会把 `dirname(uv)` / `dirname(npm)`
 // 前置到 PATH，保证包安装 / 脚本执行优先看到本地 runtime。
+//
+// ── uv tool 的目录约定（本轮改动） ────────────────────────────
+//
+// `uv tool install` 有专门的**工具入口脚本**目录与**工具存储**目录：
+//   - `UV_TOOL_BIN_DIR` → 可执行脚本（shim）落点；
+//   - `UV_TOOL_DIR`     → tool 的元数据 / 包内容存储。
+//
+// 上一版实现误把 `UV_INSTALL_DIR`（uv 自身二进制的安装位）当成了 tool
+// 的落点，导致 `uv tool install` 用默认位置（`~/.local/bin`），而
+// probe / isInstalled / executablePath 去 `codeRuntimeDir("python","bin")`
+// 找，两头不一致 —— 表现为"install exit 0 但探测不到入口"。
+//
+// 现在统一到：
+//   - `<runtime>/code/packages/uv/bin/`   —— UV_TOOL_BIN_DIR（共享，所有 tool 入口在此）
+//   - `<runtime>/code/packages/uv/tools/` —— UV_TOOL_DIR（共享，tool 存储根）
+//
+// 两个目录都在 `codeRuntimePackageRoot("uv", …)` 之下。`uvImpl.rootFor`
+// 返回 `tools` 目录 —— 比上一版返回 per-spec 空目录更合理，作为 `exec`
+// 的默认 cwd 也有实际内容。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { stableConfig } from "$libs/store/stable.js";
@@ -629,11 +648,52 @@ function prependPath(env: NodeJS.ProcessEnv, binDir: string): void {
     env.PATH = prev ? `${binDir}${delimiter}${prev}` : binDir;
 }
 
+/**
+ * uv tool 的**入口脚本**落点（共享目录，所有 uv tool 放一起）。
+ *
+ * 与 `UV_INSTALL_DIR` 的差异 —— **这是核心修复点**：
+ *   - `UV_INSTALL_DIR` 是 `uv` 自身二进制的安装位置（`uv self update` 用），
+ *     `uv tool install` 完全不读它；
+ *   - `uv tool install` 真正读取的是 `UV_TOOL_BIN_DIR`（脚本落点）与
+ *     `UV_TOOL_DIR`（tool 元数据 / 源数据存储）；
+ *   - 因为老实现只设了 `UV_INSTALL_DIR`，`uv tool install` 用了 uv 默认
+ *     位置（Linux/macOS 为 `~/.local/bin`，Windows 为 `%APPDATA%\uv\...`），
+ *     而 `probe / isInstalled / executablePath` 都去 `codeRuntimeDir("python", "bin")`
+ *     找，两头不一致 → 报"安装完成但探测不到入口"。
+ *
+ * 目录约定（都在 `codeRuntimePackageRoot("uv", …)` 之下）：
+ *   - `<runtime>/code/packages/uv/bin/`   —— UV_TOOL_BIN_DIR（所有 tool 入口）
+ *   - `<runtime>/code/packages/uv/tools/` —— UV_TOOL_DIR（tool 存储根）
+ *
+ * 说明：这两个 id 段（`bin` / `tools`）是**约定俗成的保留名**。
+ * `codeRuntimePackageRoot("uv", id)` 允许通用 id（`ID_PATTERN` 为
+ * `^[a-z0-9][a-z0-9._-]*$`，两者都匹配）。理论上与用户 `spec.id`
+ * = `bin` / `tools` 有极小概率冲突 —— 冲突后果仅是那个 spec 的
+ * `rootFor` cwd 与共享目录重合，不影响安装/探测（因为安装/探测都
+ * 只看 `UV_TOOL_BIN_DIR`）。
+ */
+function uvToolBinDir(): string {
+    return codeRuntimePackageRoot("uv", "bin");
+}
+
+function uvToolStoreDir(): string {
+    return codeRuntimePackageRoot("uv", "tools");
+}
+
 function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
 
+    // uv 自身位置：portable uv 不需要 self-manage，保留以兼容旧有路径 /
+    // 其它 uv 子命令（例如 `uv python pin` 之类的边角场景）。
     env.UV_INSTALL_DIR = codeRuntimeDir("python", "bin");
+
+    // ⚠️ 关键：`uv tool install` 读这两个变量，不读 `UV_INSTALL_DIR`。
+    // 两者必须与 probe / isInstalled / executablePath 使用同一路径，
+    // 否则会出现"install exit 0，但 probe 找不到入口"。
+    env.UV_TOOL_BIN_DIR = uvToolBinDir();
+    env.UV_TOOL_DIR = uvToolStoreDir();
+
     env.UV_PYTHON_INSTALL_DIR = codeRuntimePythonInterpretersDir();
     env.UV_CACHE_DIR = codeRuntimeUvCacheDir();
 
@@ -667,6 +727,23 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 // uv 专用辅助
 // ─────────────────────────────────────────────────────────────
 
+/**
+ * 解析 `uv tool list` 的输出。
+ *
+ * 主包行形如（各版本一致）：
+ *   `<name> v<semver>[ optional-tail]`
+ * 之后缩进的 `- <executable>` 是入口清单 —— 我们**不**需要它。
+ *
+ * 正则设计：
+ *   - `^(\S+)\s+`           —— 捕获包名；
+ *   - `v?(\S+)`             —— 版本号；容忍有/无 `v` 前缀；
+ *   - `(?:\s+.*)?$`         —— **容忍尾随注解**（未来 uv 可能输出
+ *                              `(from git+https://...)` 之类，不破坏现有
+ *                              版本号提取）。
+ *
+ * 跳过条件：空行、以 `-`（入口清单）或 ` `（缩进块）开头。
+ * 这类行的语义都是"附属信息"，不承载"包名 + 版本"主数据。
+ */
 function parseUvToolList(
     stdout: string,
 ): Map<string, { version?: string }> {
@@ -674,7 +751,7 @@ function parseUvToolList(
     for (const line of stdout.split(/\r?\n/)) {
         if (!line) continue;
         if (line.startsWith("-") || line.startsWith(" ")) continue;
-        const m = line.match(/^(\S+)\s+v?(\S+)\s*$/);
+        const m = line.match(/^(\S+)\s+v?(\S+)(?:\s+.*)?$/);
         if (!m) continue;
         out.set(m[1]!, { version: m[2] });
     }
@@ -695,11 +772,15 @@ function uvTransformName(rel: string): string {
 /**
  * 用 uv 的候选栈探测一个 spec。
  *
- * 与旧实现的差异：
- *   - 旧实现固定 `join(codeRuntimeDir("python", "bin"), executable + .exe)`；
- *   - 新实现走 `resolveExecutableAcrossRootAndBin`：
- *       候选（含用户显式目录） → root 根 → bin → fast-glob。
- *   - 命中后返回 `via` 与（若是扫描）`scanRelPath`，供上层区分来源。
+ * 关键路径来源：
+ *   - `root` = `uvToolBinDir()`，即 `uvEnv` 里传给 `UV_TOOL_BIN_DIR` 的
+ *     同一个目录 —— 保证"装哪里就探哪里"，不再有位置漂移。
+ *
+ * 候选顺序（越明确越优先）：
+ *   1. `spec.executableMap[platform]`
+ *   2. `spec.executable`
+ *   3. Windows 后缀补齐（`.cmd/.ps1/.bat`，仅在未显式声明时）
+ * 及物理路径（根 → bin）；都 miss 走 fast-glob 兜底。
  */
 async function probeUvForSpec(
     spec: PackageSpec,
@@ -709,13 +790,8 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
-    // uv 的安装根就是 `codeRuntimeDir("python", "bin")` 本身
-    // —— 它的"根"和"bin"是同一目录；为了统一逻辑，把 `root` 当作那个 bin 目录。
-    //
-    // ⚠️ 但 `executable: "bin/foo"` 这种声明在 uv 下不应再追加一层 bin；
-    // 因此 uv 的 root **不**是 `codeRuntimePackageRoot`，而是
-    // `codeRuntimeDir("python", "bin")` —— 与旧实现一致。
-    const root = codeRuntimeDir("python", "bin");
+    // uv tool 的 bin 目录 —— 与 `uvEnv` 里的 `UV_TOOL_BIN_DIR` 严格一致。
+    const root = uvToolBinDir();
 
     const result = await resolveExecutableAcrossRootAndBin(
         spec,
@@ -737,18 +813,30 @@ async function probeUvForSpec(
 }
 
 const uvImpl: PackageImpl = {
-    rootFor: (spec) => codeRuntimePackageRoot("uv", spec.id),
+    /**
+     * `exec` 的默认 `cwd`：共享的 `UV_TOOL_DIR`（tool 存储根）。
+     *
+     * 上一版返回 per-spec 目录（`codeRuntimePackageRoot("uv", spec.id)`），
+     * 但 uv 从不往那里写东西 → 空目录，作为子进程 cwd 毫无意义。
+     * 改为共享存储目录：既有真实内容、又对所有 uv spec 一致，也便于
+     * 用户通过日志定位。
+     *
+     * 需要特定 cwd 的调用方请使用 `exec(id, { cwd })`。
+     */
+    rootFor: () => uvToolStoreDir(),
 
     /**
      * 仅用于展示 / 日志；判定成功请用 `probe`。
      * 保守返回"基础入口"（Windows 补 `.exe`），不代表实际存在的路径。
+     *
+     * base 目录必须是 `uvToolBinDir()` —— 与 `UV_TOOL_BIN_DIR` 保持一致。
      */
     executablePath(spec) {
         const name =
             spec.executableMap?.[process.platform]?.trim() ||
             spec.executable;
         const fileName = uvTransformName(name.replace(/\\/g, "/"));
-        return join(codeRuntimeDir("python", "bin"), fileName);
+        return join(uvToolBinDir(), fileName);
     },
 
     /**
@@ -756,10 +844,15 @@ const uvImpl: PackageImpl = {
      * 与 `probe` 的候选枚举保持一致（根 / bin 两条路径），
      * **不**跑 `uv tool list`（runtime 未就绪时它只会失败），
      * **不**做 fast-glob（启动期代价太大）。
+     *
+     * base 目录必须是 `uvToolBinDir()` —— 与 `UV_TOOL_BIN_DIR` 保持一致。
      */
     async isInstalled(spec) {
-        const root = codeRuntimeDir("python", "bin");
-        return checkInstalledAcrossRootAndBin(spec, root, uvTransformName);
+        return checkInstalledAcrossRootAndBin(
+            spec,
+            uvToolBinDir(),
+            uvTransformName,
+        );
     },
 
     async resolveManagerPath(spec) {
@@ -840,14 +933,25 @@ const uvImpl: PackageImpl = {
 
     async install(spec, signal, onProgress) {
         const uv = await this.resolveManagerPath(spec);
+        // 预创建 `UV_TOOL_BIN_DIR` 与 `UV_TOOL_DIR`。
+        // `uv tool install` 通常自己会创建，但显式 mkdir 覆盖"bin 目录
+        // 尚不存在"的边缘场景；幂等、无副作用。
+        await fs.mkdir(uvToolBinDir(), { recursive: true });
+        await fs.mkdir(uvToolStoreDir(), { recursive: true });
         onProgress?.({
             phase: "installing",
             message: `正在执行 uv tool install ${spec.package}…`,
             progress: 25,
         });
+        // `--force`：遇到"uv 记录里说装了，但入口丢了" / "换 spec（version
+        // 变化）" 等场景时能覆盖重装。
+        //
+        // 注：这一步只在 `probe` 未命中（确实需要装）时执行；正常已就绪
+        // 的路径在 `manager.ts` 的 `probe` 短路就返回了，不会进入 install。
+        // 所以 `--force` 不引入"每次 ensure 都重新下载"的副作用。
         const result = await runCommand({
             executable: uv,
-            args: ["tool", "install", spec.package],
+            args: ["tool", "install", "--force", spec.package],
             cwd: process.cwd(),
             env: uvEnv(dirname(uv)),
             timeoutMs: DEFAULT_TIMEOUT_MS,

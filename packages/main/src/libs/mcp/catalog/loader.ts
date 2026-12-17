@@ -15,6 +15,23 @@
 //   5. 增量加载 API (上一轮已改)。
 //
 //   新增 `StringCoerceRecord` 集中在一处；三个字段共用，避免规则分散。
+//
+//   6. ✨ 新增 `checkMisplacedInInstall`：在 zod strip 之前，检测
+//      `install` 内出现"本应放在 server 顶层"的字段
+//      （argvTemplate / env / cwd / transport / platforms / name /
+//      description）并打一条**带文件路径**的 warning。
+//
+//      背景（真实踩坑）：用户把 `argvTemplate: ["stdio"]` 写进
+//      `install` 里，`LocalInstallSchemaInner` 的 manager 分支里没有这个
+//      字段 → zod 默认 strip 静默吞掉 → `buildLocalConfig` 里 args 变成
+//      `[]` → stdio 子进程 `excel-mcp-server` 缺少必填子命令，立即
+//      打印 usage 退出 → `@ai-sdk/mcp` 只抛 "Connection closed"，
+//      看不到 stderr 也看不到 argv 缺失。整个链路**没有任何日志**说
+//      "字段放错了"。
+//
+//      本函数就是这个缺口的补丁：在 safeParse **之前**扫描原始对象，
+//      命中误放字段即 warn（不拒绝 —— 保持向后兼容），并给出修复指引。
+//      不动 zod 语义（不用 `.strict()`）—— 全局收紧风险太大。
 
 import { configService } from "$libs/store/index.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
@@ -226,6 +243,84 @@ const LocalInstallSchema = LocalInstallSchemaInner
         return { ...value, executable: platformExecutable };
     });
 
+/**
+ * `install` 内常见的"误放字段"名。
+ *
+ * 这些字段在 {@link LocalServerSchema} 的 **顶层** 是合法的（与 id /
+ * kind 同级），但放在 `install` 内不合理。用户心智上常以为"安装相关
+ * 的都塞进 install"，结果：
+ *
+ *   1. `LocalInstallSchemaInner` 未声明这些字段；
+ *   2. zod `.object()` 默认 strip 语义 → 字段被**静默丢弃**；
+ *   3. 下游 `buildLocalConfig` 里 `entry.argvTemplate` 变成 undefined →
+ *      `args = []` → stdio 子进程因为缺子命令（`stdio` / `streamable-http`）
+ *      直接打印 usage 退出；
+ *   4. `@ai-sdk/mcp` 只抛一个笼统的 `Connection closed`。
+ *
+ * ── 真实踩坑案例 ──
+ *   `excel-mcp-server` 的 catalog 写了
+ *   `install: { ..., "argvTemplate": ["stdio"] }` → argvTemplate 被 strip →
+ *   stdio 启动无参数 → "error: the following arguments are required:
+ *   transport" 打印到子进程 stderr（logger 看不到）→ Connection closed。
+ *   没有任何日志指向"字段放错位置"。
+ *
+ * 本常量用于 {@link checkMisplacedInInstall} 在 safeParse **之前**拦截
+ * 这类误放并打 warn —— **不拒绝**（保持向后兼容），让用户知道问题所在。
+ */
+const MISPLACED_IN_INSTALL_KEYS = [
+    "argvTemplate",
+    "args",
+    "argTemplate",
+    "env",
+    "cwd",
+    "transport",
+    "platforms",
+    "name",
+    "description",
+] as const;
+
+/**
+ * 在 zod 校验前扫描原始 `install` 对象，若发现本应放在 server 顶层的字段
+ * 出现在内部，打一条**带文件路径**的 warning。
+ *
+ * 之所以放在 safeParse 之前（而不是 schema 的 superRefine 里）：
+ *   - superRefine 拿到的对象已经过 strip，误放字段已丢失，无法检测；
+ *   - 放在这层能拿到原始 parsed 对象，可用 `in` 精确判断"是否误放"；
+ *   - 同时附上 `filePath`，让用户立刻能打开对应文件改。
+ *
+ * 语义：
+ *   - **不**抛出 / **不**拒绝 —— 保持与既有 catalog 的向后兼容；
+ *   - 只 warn，提示"这些字段会被忽略、请移到 server 顶层"；
+ *   - 若 original 本身不是 object（例如 undefined / null / array），
+ *     直接跳过（让后续 schema 层报告根对象类型错误）。
+ */
+function checkMisplacedInInstall(
+    rawEntry: unknown,
+    filePath: string,
+): void {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+        return;
+    }
+    const entryObj = rawEntry as Record<string, unknown>;
+    const install = entryObj["install"];
+    if (!install || typeof install !== "object" || Array.isArray(install)) {
+        return;
+    }
+    const installObj = install as Record<string, unknown>;
+    const misplaced = MISPLACED_IN_INSTALL_KEYS.filter((k) => k in installObj);
+    if (misplaced.length === 0) return;
+
+    Logger.warn(
+        `[MCP][catalog] ${filePath}: install 内出现非法的顶层字段 ` +
+        `[${misplaced.join(", ")}]。这些字段应放在 server 顶层` +
+        `（与 id / kind 同级）而非 install 内。` +
+        `当前会被忽略 —— 可能直接导致 stdio 启动时缺 argv / env / cwd，` +
+        `进而表现为 "Connection closed"（例如 excel-mcp-server 缺少 ` +
+        `"stdio" 子命令时会打印 usage 并退出）。` +
+        `请把这些字段移到 server 顶层后重试。`,
+    );
+}
+
 // ── Transport / Server schemas ────────────────────────────────
 
 const WebTransportSchema = z.object({
@@ -357,7 +452,7 @@ async function scanJsonFiles(
 
         let files: FastGlobFileWithStats[];
         try {
-            files = (await fg("*.json", {
+            files = (await fg("**/*.json", {
                 cwd: dir,
                 onlyFiles: true,
                 absolute: true,
@@ -407,6 +502,10 @@ async function loadEntryFromFile(
         Logger.warn(`[MCP][catalog] JSON 解析失败，已跳过: ${src.path}`, error);
         return undefined;
     }
+
+    // ✨ 在 zod strip 之前提示"字段放错位置" —— 否则 install.argvTemplate
+    // 会被 zod 默认 strip 吞掉，下游连"args 为空"的现象都看不到原因。
+    checkMisplacedInInstall(parsed, src.path);
 
     const result = CatalogEntrySchema.safeParse(parsed);
     if (!result.success) {

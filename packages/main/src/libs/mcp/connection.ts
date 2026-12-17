@@ -202,6 +202,30 @@ function isLocalServer(cfg: McpServerConfig): boolean {
     return !!t.prerequisiteCommand?.trim();
 }
 
+/**
+ * 判断错误是否由"stdio 子进程启动后立即退出"引起。
+ *
+ * 背景：
+ *   `@ai-sdk/mcp` 的 `StdioMCPTransport` 在子进程退出时抛出的错误
+ *   通常只是 "Connection closed" —— 它**不**捕获 stderr 尾部（有别于
+ *   `prerequisite.ts` 对前置进程做的那种 stderrTail + 诊断）。
+ *   结果就是：像 excel-mcp-server 这种"缺少必需 argv 而直接打印 usage
+ *   退出"的场景，用户从日志里只能看到抽象的 "Connection closed"，
+ *   完全无从下手。
+ *
+ * 命中该模式时，我们不再给"该服务暂时不可用"这类含糊 hint，
+ * 而是直接指向"请检查 command / args / argvTemplate"，让用户一眼
+ * 定位问题所在。
+ */
+function isLikelySubprocessClosed(text: string): boolean {
+    if (!text) return false;
+    return (
+        /connection closed/i.test(text) ||
+        /process exited/i.test(text) ||
+        /stdio.*(?:closed|exit)/i.test(text)
+    );
+}
+
 // ── Pool 主体 ────────────────────────────────────────────────
 
 export class McpConnectionPool {
@@ -469,6 +493,27 @@ export class McpConnectionPool {
                             `请在「代码运行时」中启用对应运行时后重试。` +
                             `（原始错误：${detail}）`,
                         canHeal: true,
+                    };
+                }
+                // stdio 子进程启动后立即退出 —— 典型如"缺少必需 argv"。
+                // `@ai-sdk/mcp` 只抛 "Connection closed"，看不到 stderr；
+                // 这里明确指向"检查 command / args / argvTemplate"，
+                // 让用户一眼就能定位到参数问题（而不是怀疑连接层）。
+                if (
+                    cfg.transport.type === "stdio" &&
+                    isLikelySubprocessClosed(detail)
+                ) {
+                    return {
+                        message:
+                            `MCP 服务「${name}」连接失败：本地子进程启动后立即退出。` +
+                            `常见原因：catalog / 配置里缺少必需的 argv` +
+                            `（例如 server 要求子命令 / transport 类型）；` +
+                            `command 与可执行文件不匹配；或环境变量缺失。` +
+                            `请检查 command 与 args（argvTemplate）；` +
+                            `可在 debug 日志中查看本 server 的 stdio 完整启动参数` +
+                            `（"[MCP] [${name}] stdio 启动: ..."）。` +
+                            `（原始错误：${detail}）`,
+                        canHeal: false,
                     };
                 }
                 return {

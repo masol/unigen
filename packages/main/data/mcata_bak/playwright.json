@@ -7,7 +7,7 @@
         "via": "manager",
         "manager": "npm",
         "package": "@playwright/mcp",
-        "executable": "mcp-server-playwright"
+        "executable": "bin/playwright-mcp"
     },
     "argvTemplate": [
         "--headless"
