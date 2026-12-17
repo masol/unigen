@@ -274,6 +274,7 @@ export class WindowService {
         sandbox: true,
         webviewTag: false,
         disableBlinkFeatures: "PrefersReducedMotion",
+        backgroundThrottling: false, // 关闭节流，主进程可能需要渲染进程做出诸如图标是否有效等判断。
         preload: this.#preload.path,
       },
     });
