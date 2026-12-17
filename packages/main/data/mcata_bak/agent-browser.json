@@ -1,0 +1,15 @@
+{
+    "id": "agent-browser",
+    "name": "agent-browser",
+    "description": "AI Agent 浏览器自动化：导航、点击、填写、截图、快照、Cookie/会话持久化，支持人机协作与有头模式。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "agent-browser",
+        "executable": "agent-browser"
+    },
+    "argvTemplate": [
+        "mcp"
+    ]
+}
