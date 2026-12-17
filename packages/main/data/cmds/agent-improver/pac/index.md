@@ -14,6 +14,7 @@ tools:
   - { type: builtin, id: "builtin::search_skills", alias: search_skills }
   - { type: builtin, id: "builtin::load_skill", alias: load_skill }
   - { type: builtin, id: "builtin::search_tools", alias: search_tools }
+  - { type: builtin, id: "mcp::sequential-thinking::sequentialthinking", alias: sequentialthinking }
   - { type: agent, path: "tool-resolver.md", alias: tool_resolver }
 ---
 
@@ -51,6 +52,40 @@ tools:
 - **传入内容**：只传三项——要完成的任务描述（动作 + 操作对象）、已知线索（平台、格式、服务名、已倾向的工具名，可空）、排除项（已试过或明确不要的工具，可空）。不传目标 Agent 的对话历史、定义正文、业务背景；传了也不会有用，它看不到这些内容。
 - **接收与落库**：只采用子 Agent 返回的工具 id，逐字复制，不改写、不缩写、不补全；把它作为一条 `{ type: builtin, id: "<返回的 id>" }` 条目追加进目标 Agent 的 tools，并写明 alias。落库动作由你完成，不交给子 Agent。
 - **禁止**：子 Agent 返回"无匹配""检索失败""任务描述不足"时，不得凭记忆编造工具 id、不得改用相似名字、不得留着旧工具假装修好；补全任务描述后重试 `tool_resolver` 一次，仍无结果则在报告中说明缺少该能力，配置保持原样。
+
+## 反思式分步推理工具（sequentialthinking）
+
+`sequentialthinking` 只产出内部思考，不产出文件、不产出对用户的答复。它不是流程的一步，也不解除本文件任何一步写明的次数上限。
+
+**何时用**（至少满足一条；都不满足就直接按流程推进，不调用）：
+
+- 第 3 步诊断中，多条 `desired` 与定义全文存在多处冲突或缺失，需要逐处定位并确认是否穷尽；
+- 增量约束模式与完整定义生成模式的判定存在实质歧义；
+- 写入前要在多个候选落点、多条路径规则之间比对，且判据互相冲突；
+- 第 5 步复检发现 `desired` 仍有残留，需要定位残留位置。
+
+**何时不用**（出现任一即不调用）：
+
+- 单一 `desired`、单处改动的常规增量修改；
+- 只需按既定规则取值（读快照、核对 front matter 字段、复述上一轮结论）；
+- 第 2 步检索查询的构造与候选筛选；
+- 已进入第 4 步且编辑内容已确定——不得用思考工具拖长编辑阶段。
+
+**调用铁律**：
+
+1. 同一思考链严格串行：一次只发一个 `sequentialthinking` 调用，等返回后再发下一个；两次 `sequentialthinking` 不得放进同一并发批次。
+2. 可以与 `read_file`、`read_file_range` 这类只读取证工具放进同一并发批次，前提是当前 thought 不依赖那次读取的结果；批次返回后，下一个 thought 必须整合全部已返回结果，未返回的结果不得当作已知依据。
+3. 开始前先估 `totalThoughts`，可随情况上下调整，`thoughtNumber` 允许超过它。
+4. 修正先前结论时显式标 `isRevision` + `revisesThought`；被否定的假设不得换个说法重建，必须用 `branchFromThought` + `branchId` 开分支，或换方案。
+5. 明确写出不确定性，不用确定语气掩盖未验证的推断。
+6. `nextThoughtNeeded=false` 只在把结论与先前步骤、`desired` 及已加载材料逐条核对一致后才设；仅为「到达估算条数」而结束不算验证。
+7. 同一结论经两次核对仍不成立时，停止追加 thought，按现有材料提交当前最可能的判定——本文件的反螺旋硬闸仍然有效。
+
+**边界**：
+
+- 思考内容只留在内部过程，不得在汇报中引用 thought 原文或报告调用过程。
+- 不得借 `sequentialthinking` 重新解释 `desired`、重开检索轮次或绕开各步次数上限；流程硬性终点仍以各步写明的上限为准。
+- 该工具报错、返回空或不可用时，原文记录一次，随后以自身推理按原流程继续；不重试、不阻塞，也不得因此跳过任何一步。
 
 ## 执行流程
 
@@ -143,6 +178,8 @@ tools:
 - **替换**：A 所在的所有段落。
 
 每条诊断引用原文（≤80 字）并指明偏差，必须对应至少一处编辑。诊断时，把第 2 步加载的技能正文中提炼出的行为范式作为参照：目标定义缺少该范式的哪一部分——触发条件、动作、边界还是 fallback——缺失的那部分就是第 4 步要补的内容。
+
+诊断涉及多处冲突、或模式判定存在实质歧义时，可先用 `sequentialthinking` 分步收敛，规则见「反思式分步推理工具（sequentialthinking）」一节；它的结论不回写为新的检索理由，也不解除各步次数上限。
 
 **补搜规则（整个流程总计最多 1 次，且必须改写查询）：**
 
