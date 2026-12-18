@@ -100,19 +100,33 @@ function promiseWithTimeout<T>(
 async function createMCPClientForConfig(
     cfg: McpServerConfig,
     cwdOverride?: string,
+    protocolVersionDiscovery?: boolean,
 ): Promise<McpClient> {
     const t = cfg.transport;
+    const discoveryOpt: { protocolVersionDiscovery?: boolean } =
+        protocolVersionDiscovery === undefined
+            ? {}
+            : { protocolVersionDiscovery };
     switch (t.type) {
         case "http":
             return await createMCPClient({
                 transport: { type: "http", url: t.url, headers: t.headers },
+                ...discoveryOpt,
             });
         case "sse":
             return await createMCPClient({
                 transport: { type: "sse", url: t.url, headers: t.headers },
+                ...discoveryOpt,
             });
         case "stdio": {
             const effectiveCwd = cwdOverride ?? t.cwd;
+            // Fix: FastMCP 4.x / 大多数 Python MCP server 只支持 legacy protocol
+            // (2025-11-25 等)。v7 SDK 默认 protocolVersionDiscovery=true 会先发
+            // server/discover 探针；FastMCP 返回 -32022 等 modern-protocol error，
+            // 按 SDK 文档「-32022 不触发回退 initialize」，于是被兜成
+            // "connection is serving 2026-07-28; the initialize handshake is
+            // not accepted"。显式关闭 discovery → 直接走 legacy initialize。
+            const pvd = protocolVersionDiscovery ?? false;
             const argsPreview =
                 t.args && t.args.length > 0
                     ? JSON.stringify(t.args)
@@ -125,7 +139,8 @@ async function createMCPClientForConfig(
             Logger.debug(
                 `[MCP] [${cfg.id}] stdio 启动: ` +
                 `command=${t.command} args=${argsPreview}${envNote}` +
-                (effectiveCwd ? ` cwd=${effectiveCwd}` : ""),
+                (effectiveCwd ? ` cwd=${effectiveCwd}` : "") +
+                ` protocolVersionDiscovery=${pvd}`,
             );
             return await createMCPClient({
                 transport: new StdioMCPTransport({
@@ -136,6 +151,7 @@ async function createMCPClientForConfig(
                         ? { cwd: effectiveCwd }
                         : {}),
                 }),
+                protocolVersionDiscovery: pvd,
             });
         }
     }
@@ -152,6 +168,7 @@ async function createClientWithPrerequisiteRetry(
     cfg: McpServerConfig,
     prereq: PrerequisiteProcess,
     cwdOverride?: string,
+    protocolVersionDiscovery?: boolean,
 ): Promise<McpClient> {
     await Promise.race([
         sleepMs(PREREQ_INITIAL_DELAY_MS),
@@ -171,14 +188,15 @@ async function createClientWithPrerequisiteRetry(
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
 
-        const attemptTimeout = Math.min(
-            remaining,
-            PREREQ_ATTEMPT_TIMEOUT_MS,
-        );
+        const attemptTimeout = Math.min(remaining, PREREQ_ATTEMPT_TIMEOUT_MS);
 
         try {
             return await promiseWithTimeout(
-                createMCPClientForConfig(cfg, cwdOverride),
+                createMCPClientForConfig(
+                    cfg,
+                    cwdOverride,
+                    protocolVersionDiscovery,
+                ),
                 attemptTimeout,
                 `MCP 连接尝试（第 ${attempts} 次）`,
             );
@@ -190,9 +208,7 @@ async function createClientWithPrerequisiteRetry(
 
         const remainingForSleep = deadline - Date.now();
         if (remainingForSleep <= 0) break;
-        await sleepMs(
-            Math.min(PREREQ_RETRY_INTERVAL_MS, remainingForSleep),
-        );
+        await sleepMs(Math.min(PREREQ_RETRY_INTERVAL_MS, remainingForSleep));
     }
 
     throw new Error(
@@ -223,6 +239,7 @@ export async function connectMcpServer(
     cfg: McpServerConfig,
     prerequisiteProcess?: PrerequisiteProcess,
     cwdOverride?: string,
+    protocolVersionDiscovery?: boolean,
 ): Promise<McpConnection> {
     const t = cfg.transport;
 
@@ -259,8 +276,13 @@ export async function connectMcpServer(
                 cfg,
                 effectivePrereq,
                 cwdOverride,
+                protocolVersionDiscovery,
             )
-            : await createMCPClientForConfig(cfg, cwdOverride);
+            : await createMCPClientForConfig(
+                cfg,
+                cwdOverride,
+                protocolVersionDiscovery,
+            );
 
         if (inlinePrereq) prerequisitesByClient.set(client, inlinePrereq);
 

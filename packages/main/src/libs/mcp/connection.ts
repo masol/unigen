@@ -221,6 +221,31 @@ function isTransientStdioError(err: unknown): boolean {
     );
 }
 
+/**
+ * 判断是否属于「legacy initialize 被拒 / 服务器声明使用现代协议」类错误。
+ *
+ * 命中特征（v7 官方文档描述）：
+ *   - "connection is serving the 2026-07-28 protocol; the initialize handshake
+ *      is not accepted"；
+ *   - JSON-RPC 错误码 -32022（unsupported protocol version）；
+ *   - 服务对 initialize 返回 "not accepted / not supported" 类语义错误。
+ *
+ * 之所以要独立于 `isTransientStdioError`：
+ *   - 该类错误在 `#connectEntry` 里触发**协议版本切换**（legacy → discovery），
+ *     而不是单纯重试同一份配置；
+ *   - 该错误同时也会命中 `isTransientStdioError` 的 `initialize handshake` 模式，
+ *     所以判定顺序必须前置。
+ */
+function isProtocolVersionMismatchError(err: unknown): boolean {
+    const text = err instanceof Error ? err.message : String(err ?? "");
+    if (!text) return false;
+    return (
+        /initialize handshake.*not accepted/i.test(text) ||
+        /connection is serving.*protocol/i.test(text) ||
+        /-32022/.test(text)
+    );
+}
+
 // ── cwd 相关的内部工具 ──────────────────────────────────────
 
 function computeEffectiveKey(
@@ -552,20 +577,29 @@ export class McpConnectionPool {
                 !effectivePrereqCmd;
             const maxAttempts = canRetryStdio ? STDIO_MAX_ATTEMPTS : 1;
 
+            // For stdio: 默认走 legacy initialize（protocolVersionDiscovery=false）。
+            // 若探测到 server 是「modern-only」，flip 到 protocolVersionDiscovery=true 重试。
+            let useDiscovery = false;
+
             let lastError: unknown;
             for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                const protocolVersionDiscovery = canRetryStdio
+                    ? useDiscovery
+                    : undefined;
                 try {
                     const { client, tools } = await this.#connect(
                         effectiveCfg,
                         prerequisiteLease?.process,
                         effectiveCwd,
+                        protocolVersionDiscovery,
                     );
 
                     // 成功：若此前重试过至少一次 → 打一条 info，留痕但不吵
                     if (attempt > 1) {
                         Logger.info(
                             `[MCP] [${cfg.id}] stdio 重试成功` +
-                            `（第 ${attempt}/${maxAttempts} 次）：` +
+                            `（第 ${attempt}/${maxAttempts} 次，` +
+                            `protocolVersionDiscovery=${protocolVersionDiscovery}）：` +
                             `瞬态失败已恢复，无需告警。`,
                         );
                     }
@@ -604,6 +638,23 @@ export class McpConnectionPool {
                     if (attempt >= maxAttempts) {
                         throw e;
                     }
+
+                    // Protocol mismatch：server 拒绝 legacy initialize → flip discovery 重试。
+                    if (
+                        canRetryStdio &&
+                        !useDiscovery &&
+                        isProtocolVersionMismatchError(e)
+                    ) {
+                        useDiscovery = true;
+                        Logger.debug(
+                            `[MCP] [${cfg.id}] attempt ${attempt}/${maxAttempts}: ` +
+                            `检测到 legacy initialize 被拒（protocol mismatch），` +
+                            `切换到 protocolVersionDiscovery=true 重试。` +
+                            `error=${e instanceof Error ? e.message : String(e)}`,
+                        );
+                        continue;
+                    }
+
                     if (!isTransientStdioError(e)) {
                         // 永久错误 → 立即放弃重试，走常规 error 路径
                         throw e;
@@ -614,7 +665,8 @@ export class McpConnectionPool {
                         e instanceof Error ? e.message : String(e ?? "未知错误");
                     Logger.debug(
                         `[MCP] [${cfg.id}] stdio 瞬态失败` +
-                        `（第 ${attempt}/${maxAttempts} 次）：` +
+                        `（第 ${attempt}/${maxAttempts} 次，` +
+                        `protocolVersionDiscovery=${protocolVersionDiscovery}）：` +
                         `${detail} → ${delayMs}ms 后重试`,
                     );
                     if (effectiveCwd) {

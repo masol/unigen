@@ -1,0 +1,13 @@
+{
+    "id": "akshare-one-mcp",
+    "name": "中国股票数据MCP",
+    "description": "提供中国股市实时行情、历史K线、财务与新闻，适用于投资分析、金融研究和交易策略开发。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "akshare-one-mcp",
+        "executable": "akshare-one-mcp"
+    },
+    "argvTemplate": []
+}
