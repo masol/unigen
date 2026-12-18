@@ -3,6 +3,7 @@
     "name": "Office-PowerPoint-MCP",
     "description": "创建、编辑和检查 PowerPoint 演示文稿，支持幻灯片、图表、图片、主题等。",
     "kind": "local",
+    "projectScoped": true,
     "install": {
         "via": "manager",
         "manager": "uv",

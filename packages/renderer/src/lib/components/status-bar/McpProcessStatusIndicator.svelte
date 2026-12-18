@@ -56,7 +56,7 @@
 
   const triggerTitle = $derived.by(() => {
     if (!hasActive) {
-      return "本地 MCP 进程未运行";
+      return "本地 Web MCP 进程未运行";
     }
 
     const names = runningCommands
@@ -67,13 +67,13 @@
     const more =
       runningCommands.length > 3 ? ` 等 ${runningCommands.length} 个` : "";
 
-    return `本地 MCP 进程运行中：${names}${more}`;
+    return `本地 Web MCP 进程运行中：${names}${more}`;
   });
 
   const ariaLabel = $derived(
     hasActive
-      ? `本地 MCP 进程运行中，${runningCommands.length} 个`
-      : "本地 MCP 进程未运行",
+      ? `本地 Web MCP 进程运行中，${runningCommands.length} 个`
+      : "本地 Web MCP 进程未运行",
   );
 
   function compactCommand(command: string): string {
@@ -156,7 +156,7 @@
   >
     <div class="border-b border-border/50 px-3 py-2">
       <div class="flex items-center justify-between gap-2">
-        <span class="text-xs font-medium text-foreground">本地 MCP 进程</span>
+        <span class="text-xs font-medium text-foreground">本地 Web MCP 进程</span>
         <span class="text-[11px] text-muted-foreground">
           {hasActive
             ? `${runningCommands.length} 运行 / ${stats.referencedProcesses} 引用`
@@ -167,7 +167,7 @@
 
     {#if !hasActive}
       <div class="px-3 py-4 text-xs text-muted-foreground">
-        当前没有运行中的本地 MCP 进程。
+        当前没有运行中的本地 Web MCP 进程。
       </div>
     {:else}
       <div class="max-h-64 overflow-y-auto p-2">

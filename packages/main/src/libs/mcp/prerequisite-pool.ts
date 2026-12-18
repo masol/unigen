@@ -1,37 +1,26 @@
 // packages/main/src/libs/mcp/prerequisite-pool.ts
 //
-// 前置进程池：以「前置命令 + env 指纹」为 key 复用进程。
+// 前置进程池：以「前置命令 + env 指纹 + cwd」为 key 复用进程。
 //
-// 解决的问题：
-//   - 同一前置命令被多个 MCP server 共享（例如两个本地服务共用一个
-//     `npm start` 代理）——原实现会重复 spawn 多个进程；
-//   - 不同 server 使用**同一命令但不同 env**（如 api key / port 不同）
-//     时，必须视为**两个独立进程**；不能误共享。
-//   - 前置进程与 MCP 连接一一绑定后，idle 超时 / 配置变更时无法统一回收
-//     与统计；
-//   - UI 拿不到"当前有几个前置进程 / 谁在占用"。
+// ── 本轮改动 ────────────────────────────────────────────────
 //
-// 设计（与 `McpConnectionPool` 对齐）：
-//   - **懒加载**：`acquire` 时才 spawn；
-//   - **引用计数**：acquire 后 refCount++，release 时 refCount--；
-//   - **idle 关闭**：引用归零后启动 idle 计时器（默认 5 分钟），
-//     超时 `terminate()` 进程；再次 acquire 会取消计时器并复用；
-//   - **状态查询**：`getStats()` 返回全量快照（命令 / PID / 运行 /
-//     refCount / 聚合计数），不走 SerializedQueue（与连接池一致）；
-//   - **事件**：通过 `notify.ts` 广播 `mcp-process`。
+//   1. ✨ `acquire(command, env?, cwd?)` —— 新增第三参数 `cwd`。
+//      key 计算规则扩为 `command` + （env 非空时）`\0<stableStringify(env)>`
+//      + （cwd 非空时）`\0<cwd>`。旧调用方（不传 cwd）保持相同 key。
+//   2. ✨ Entry 增加 `cwd?: string` 字段；`#ensureEntry` 将 cwd 透传给
+//      `#launch(command, env, cwd)`，从而在 `spawn` 时生效。
+//   3. PrerequisiteLease 增加 `cwd?: string` 字段；调用方（连接层）可用
+//      它识别哪个前置进程属于哪个 cwd 实例。
+//   4. 其它逻辑（refCount、idle 关闭、warning 去重、事件广播）不变。
 //
-// 生命周期：
-//   - 进程 **退出**（自然退出 / 崩溃）：从索引剔除；
-//     若仍有引用 → 通过 `notifyMcpWarning` 通知用户；随后广播 `exited`；
-//   - 进程 **idle 超时**：`terminate()` 后由退出回调统一广播 `exited`；
-//   - `close()`：终止所有剩余进程（无论 refCount），广播最终快照；
-//     应用退出前必须调用。
+// ── 为什么 key 要加 cwd ────────────────────────────────────
 //
-// 与 `McpConnectionPool` 的边界：
-//   - 本池只管"进程"；连接池在 `#connectEntry` 中 acquire，
-//     并把 lease 存到 Entry 上，`#closeEntry` 时 release。
-//   - 本池不感知 MCP 协议；不感知 `McpServerConfig`。
-//   - 并发：所有状态变更走 `SerializedQueue` 串行化。
+//   同一个 `prerequisiteCommand` 在不同 project cwd 下运行时，其内部
+//   行为（读写文件、创建目录、日志落盘）会不同。当前实现下需要视为
+//   **多个独立进程**，不能误共享。与 env 指纹同理。
+//
+//   注：触发此分支的前提是连接层把 projectScoped 的 cwd 传过来；
+//   非 projectScoped 场景下 cwd 通常为 undefined，key 与旧版完全一致。
 
 import { SerializedQueue } from "$libs/utils/async-queue.js";
 import type { McpProcessPoolStats } from "$types/shared/mcp.js";
@@ -45,7 +34,6 @@ import {
 } from "./prerequisite.js";
 import { stableStringify } from "./stable.js";
 
-/** 引用归零后的默认 idle 超时。 */
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const CLOSE_CONCURRENCY = 4;
 
@@ -56,17 +44,13 @@ const CLOSE_CONCURRENCY = 4;
 /**
  * 进程租约。
  *
- * - `acquire` 后引用计数 +1；
- * - 调用方必须在 `finally` 中 `release()`；
- * - `process` 在租约有效期内是同一对象；`exited` 可能因外部原因变为 true，
- *   调用方需通过 `process.exitPromise` / `process.exited` 自行感知；
- * - 多次 `release()` 调用是幂等的；
- * - `key` 是 `command + env` 复合指纹，用于同 command 不同 env 场景下
- *   的稳定区分；上层若只关心命令，可用 `command`。
+ * 本轮新增 `cwd?: string`：由调用方（连接层）决定是否传入，供上层判断
+ * 此 leasе 对应哪个项目目录；不传时保持旧行为。
  */
 export interface PrerequisiteLease {
     readonly command: string;
     readonly key: string;
+    readonly cwd?: string;
     readonly process: PrerequisiteProcess;
     release(): void;
 }
@@ -76,28 +60,14 @@ export type PrerequisitePoolEventKind = "started" | "exited";
 export interface PrerequisitePoolEvent {
     kind: PrerequisitePoolEventKind;
     command: string;
-    /** 复合 key（`command + env 指纹`）。 */
+    /** 复合 key（command + env 指纹 + cwd）。 */
     key: string;
     pid?: number;
 }
 
 export interface PrerequisitePoolOptions {
-    /** 测试注入点，默认走真实 spawn。 */
     launch?: typeof launchPrerequisite;
-    /**
-     * 引用归零后的空闲超时（毫秒）。默认 5 分钟。
-     * 设为 0 或负数表示不超时（不推荐；仅调试 / 特殊场景）。
-     */
     idleTimeoutMs?: number;
-    /**
-     * 状态变化回调（覆盖默认 `notify.ts` 消费）。
-     *
-     * 契约与 `McpConnectionPoolOptions.onEvent` 一致：
-     *   - 同步调用；回调异常不得影响池状态机；
-     *   - 不保证顺序；可能在任何时点触发；
-     *   - **生产环境应留空**（默认走 `notify.ts`）；
-     *   - 测试场景注入以替代真实广播。
-     */
     onEvent?: (event: PrerequisitePoolEvent) => void;
 }
 
@@ -106,47 +76,49 @@ export interface PrerequisitePoolOptions {
 // ─────────────────────────────────────────────────────────────
 
 interface Entry {
-    /** 复合 key（command + env 指纹）；用于区分同 command 不同 env。 */
     key: string;
-    /** 原始命令字符串；人类可读、供 UI 展示。 */
     command: string;
-    /** 该命令声明的自定义 env；仅在首次 spawn 时使用。 */
     env?: Readonly<Record<string, string>>;
+    /** ✨ 本轮新增：前置进程的工作目录（未指定时为 undefined，主体保持父进程 cwd）。 */
+    cwd?: string;
     process: PrerequisiteProcess;
     refCount: number;
     state: "ready" | "closed";
-    /** 引用归零后启动的 idle 计时器；再次 acquire 会清除。 */
     idleTimer?: ReturnType<typeof setTimeout>;
 }
 
 /**
  * 组合出池内 key。
  *
- * - `env` 为空 / 未声明 → 直接返回 `command`（与旧版行为完全等价）；
- * - 否则 `command + "\0" + stableStringify(env)`。
- *   `\0` 是任务分隔符，正常命令行中不可能出现；用来防止
- *   "command 末尾 + env 内容" 边界歧义（例如 command="a" + env 空 vs
- *   command="" + env={a: ...} 的歧义）。
+ * 语义：
+ *   - 只有 command（旧）→ 返回 `command`（保持向后兼容）；
+ *   - env 非空 → 追加 `\0<stableStringify(env)>`；
+ *   - cwd 非空 → 追加 `\0<cwd>`。
+ *
+ * 说明：
+ *   - `\0` 是字段分隔符，正常命令行不可能含此字符；
+ *   - 本函数是本池"哪些进程可以共享"的唯一真相源。
  */
 function makeEntryKey(
     command: string,
     env?: Readonly<Record<string, string>>,
+    cwd?: string,
 ): string {
-    if (!env || Object.keys(env).length === 0) return command;
-    return `${command}\u0000${stableStringify(env)}`;
+    const parts: string[] = [command];
+    if (env && Object.keys(env).length > 0) {
+        parts.push(stableStringify(env));
+    }
+    if (cwd) {
+        parts.push(cwd);
+    }
+    if (parts.length === 1) return command;
+    return parts.join("\u0000");
 }
 
 // ─────────────────────────────────────────────────────────────
 // Pool
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 以「命令 + env 指纹」为 key 的前置进程池。
- *
- * 并发：所有状态变更（acquire / release / ensure / close）经
- * `SerializedQueue` 串行化，避免同一命令被并发 spawn 两次；
- * `getStats` 是只读快照，不排队（与 `McpConnectionPool.getStats` 一致）。
- */
 export class PrerequisitePool {
     readonly #queue = new SerializedQueue();
     readonly #entries = new Map<string, Entry>();
@@ -176,7 +148,6 @@ export class PrerequisitePool {
         }
     }
 
-    /** 默认事件消费：通过 `notify.ts` 广播 `mcp-process`。 */
     #defaultNotify(event: PrerequisitePoolEvent): void {
         broadcastMcpProcess({
             kind: event.kind,
@@ -191,29 +162,32 @@ export class PrerequisitePool {
     // ---------- 公共 API ----------
 
     /**
-     * 取一个前置进程的租约。
+     * 取一个前置进程租约。
      *
-     * - 若同一 `command + env` 已有运行中的进程 → 复用，refCount++；
-     * - 否则 → spawn 新进程，启动成功后 refCount = 1；
-     * - 同 `command` 但 `env` 不同 → **视为不同进程**（各自独立）；
-     * - **不等待进程"就绪"**：就绪由连接层在 `connectMcpServer` 中判定；
-     *   如果进程在连接层判定前退出，连接层会自行检测并报错；
-     * - 调用方必须在 `finally` 中 `release()`。
+     * ✨ 本轮新增第三参 `cwd`：
+     *   - 传入 → 该前置进程运行在指定目录下；
+     *   - 未传入 → 沿用父进程 cwd（旧行为）。
+     *
+     * 语义（不传 cwd 时完全等价旧版）：
+     *   - key = command（+ env，如非空）+（cwd，如非空）；
+     *   - 命中则复用，未命中则 spawn；
+     *   - 同 command 同 env 但不同 cwd → **视为不同进程**（各自独立）；
+     *   - 不等待"就绪"。
      */
     async acquire(
         command: string,
         env?: Readonly<Record<string, string>>,
+        cwd?: string,
     ): Promise<PrerequisiteLease> {
         const trimmed = command.trim();
         if (!trimmed) {
             throw new Error("[MCP] 前置命令不能为空。");
         }
-        const key = makeEntryKey(trimmed, env);
+        const key = makeEntryKey(trimmed, env, cwd);
 
         return this.#queue.add(async () => {
             if (this.#closed) throw new McpPrerequisitePoolClosedError();
-            const entry = await this.#ensureEntry(key, trimmed, env);
-            // 即将被引用，取消 idle 计时。
+            const entry = await this.#ensureEntry(key, trimmed, env, cwd);
             this.#clearIdleTimer(entry);
             entry.refCount++;
 
@@ -221,6 +195,7 @@ export class PrerequisitePool {
             return {
                 command: trimmed,
                 key,
+                ...(cwd ? { cwd } : {}),
                 process: entry.process,
                 release: () => {
                     if (released) return;
@@ -238,15 +213,6 @@ export class PrerequisitePool {
         });
     }
 
-    /**
-     * 当前池的运行时快照（供 renderer 主动拉取初始基线）。
-     *
-     * 不走 SerializedQueue：状态只读，允许瞬时不一致
-     * （"正 spawn 中"的条目最多晚一拍进入快照，下一次广播即可纠正）。
-     *
-     * 每个条目都带 `key`（`command + env 指纹`）—— 同 command 不同 env 的
-     * 场景下客户端用 `key` 才能唯一定位；纯展示用 `command` 即可。
-     */
     getStats(): McpProcessPoolStats {
         const commands: McpProcessPoolStats["commands"] = [];
         let running = 0;
@@ -273,12 +239,6 @@ export class PrerequisitePool {
         };
     }
 
-    /**
-     * 关闭池：终止所有剩余进程（无论 refCount）。
-     *
-     * 应用退出前必须调用；之后再 `acquire` 会抛
-     * `McpPrerequisitePoolClosedError`。
-     */
     async close(): Promise<void> {
         return this.#queue.add(async () => {
             if (this.#closed) return;
@@ -312,6 +272,7 @@ export class PrerequisitePool {
         key: string,
         command: string,
         env?: Readonly<Record<string, string>>,
+        cwd?: string,
     ): Promise<Entry> {
         const existing = this.#entries.get(key);
         if (
@@ -323,23 +284,23 @@ export class PrerequisitePool {
         }
 
         if (existing) {
-            // 进程已退出 / 已被替换：让旧的租约自然终止，不再复用。
             this.#entries.delete(key);
             this.#clearIdleTimer(existing);
             existing.state = "closed";
         }
 
-        const process = this.#launch(command, env);
+        // ✨ 本轮：把 cwd 透传给 launch（不传则保持旧行为）
+        const process = this.#launch(command, env, cwd);
         const entry: Entry = {
             key,
             command,
             ...(env ? { env } : {}),
+            ...(cwd ? { cwd } : {}),
             process,
             refCount: 0,
             state: "ready",
         };
 
-        // 监听进程退出：统一在队列中处理（避免在 getter 上做副作用）。
         void process.exitPromise.then(() => {
             void this.#queue
                 .add(() => this.#handleProcessExit(entry))
@@ -369,8 +330,6 @@ export class PrerequisitePool {
             this.#entries.delete(entry.key);
         }
 
-        // 若仍有引用：用户正在使用这个进程，必须明确告知"已坏"。
-        // 这里用 `notifyMcpWarning` 走与连接池一致的 toast / 日志通道。
         if (isCurrent && entry.refCount > 0) {
             const detail = [
                 `前置应用进程「${entry.command}」意外退出` +
@@ -397,7 +356,6 @@ export class PrerequisitePool {
         entry.refCount--;
         if (entry.refCount > 0) return;
 
-        // 已被替换 / 已从索引移除：无需再管。
         if (this.#entries.get(entry.key) !== entry) return;
 
         if (entry.process.exited) {
@@ -433,13 +391,11 @@ export class PrerequisitePool {
                     );
                 });
         }, this.#idleTimeoutMs);
-        // 让计时器不阻塞进程退出。
         timer.unref?.();
         entry.idleTimer = timer;
     }
 
     async #maybeCloseIdle(entry: Entry): Promise<void> {
-        // 期间可能被 acquire / 替换 / 已关闭，重新校验。
         if (entry.state !== "ready") return;
         if (entry.refCount !== 0) return;
         if (this.#entries.get(entry.key) !== entry) return;

@@ -3,6 +3,7 @@
     "name": "动态反思式分步推理（Sequential Thinking）",
     "description": "本 MCP 仅暴露 sequentialthinking 工具，用于动态、可反思的分步问题解决：每一步思考可基于、质疑或修订先前结论，并支持修订（isRevision/revisesThought）、分支（branchFromThought/branchId）、表达不确定性以及过滤无关信息。适用场合：复杂多步推理；需要边探索边调整的规划/设计；可能需要纠偏的分析；初始范围不清的探索；需跨多步保持上下文的调试/根因分析、方案比较与假设验证。使用时应先估算 totalThoughts 并随进展调整（thoughtNumber 可超过 totalThoughts）；必要时修订或分支；提出假设并用先前步骤验证；仅在真正完成且答案满意时设 nextThoughtNeeded=false。不适用于简单事实查询或单步任务。",
     "kind": "local",
+    "projectScoped": true,
     "install": {
         "via": "manager",
         "manager": "npm",

@@ -36,6 +36,13 @@
 // `PLACEHOLDER_ENV_RE` 改成全局扫描（g 标志）+ 把 `hasPlaceholderEnvValue`
 // 的 `.test()` 语义改为"任一位置出现即命中"。**改动会同时影响两端**——
 // 这正是集中到本文件的目的。
+//
+// ── 本轮新增：`||cwd||` 占位符替换 ─────────────────────────────
+//
+// MCP 的 `argvTemplate` 支持 `||cwd||`，启动前按当前项目 cwd 替换。
+// 与 env 占位符一样，token 与替换函数必须只有一份真相源，因此集中在本文件。
+// 注意：这里替换的是字符串中**所有**出现的 `||cwd||`（argv 允许嵌入式，如
+// `--root=||cwd||`）；env 占位符目前仍只支持整值匹配，两者不要混淆。
 
 /**
  * env 占位符语法（**整值**匹配）。
@@ -59,4 +66,43 @@ export function hasPlaceholderEnvValue(
         if (PLACEHOLDER_ENV_RE.test(value)) return true;
     }
     return false;
+}
+
+/**
+ * MCP argv 中表示「当前项目工作目录」的占位符 token。
+ *
+ * 唯一真相源：所有替换逻辑都必须经过本文件，禁止在调用点手写
+ * `"||cwd||"` 字符串。
+ */
+export const CWD_PLACEHOLDER_TOKEN = "||cwd||";
+
+/**
+ * 将字符串中的 `||cwd||` 替换为给定 cwd。
+ *
+ * 语义：
+ *   - `cwd` 未解析（undefined / 空串）→ 原样返回，不破坏原命令；
+ *   - 字符串中不包含 token → 原样返回；
+ *   - 使用 split/join 而不是 `replace`，避免 cwd 内含 `$&` 等特殊字符
+ *     被当作替换模板；
+ *   - 支持嵌入式（`--root=||cwd||`）与整值（`||cwd||`）两种形态。
+ */
+export function replaceCwdPlaceholder(
+    value: string,
+    cwd?: string,
+): string {
+    if (!cwd || !value.includes(CWD_PLACEHOLDER_TOKEN)) return value;
+    return value.split(CWD_PLACEHOLDER_TOKEN).join(cwd);
+}
+
+/**
+ * 批量替换 argv 中的 `||cwd||`。
+ *
+ * 总是返回新数组，避免调用方意外共享 / 修改原数组；
+ * 未解析 cwd 时等价于浅拷贝。
+ */
+export function replaceCwdPlaceholders(
+    values: readonly string[],
+    cwd?: string,
+): string[] {
+    return values.map((value) => replaceCwdPlaceholder(value, cwd));
 }

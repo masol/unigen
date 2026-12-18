@@ -1,26 +1,47 @@
 // packages/main/src/libs/mcp/connection.ts
 //
-// MCP 连接池：以 serverId 为键管理配置与连接。
+// MCP 连接池：以 serverId（或 serverId@cwd）为实例键管理连接。
 //
-// 懒加载 + idle 超时、前置进程池化、warning 去重 —— 语义与旧实现一致。
+// ── 本轮改动 ────────────────────────────────────────────────
 //
-// ── 自愈语义（诉求 3 连接层落地，不变） ─────────────────────
+//   1. ✨ **`projectScoped` 实例隔离**：
+//      - 注入 `projectScopedResolver`（由 McpRoute 提供），按 catalog 判定
+//        该 server 是否启用项目级隔离；
+//      - 启用时实例 key = `serverId@cwd`（cwd 缺失时 `serverId@(no-cwd)`），
+//        让同一 server 在不同项目下各自独立启动实例，不混用；
+//      - 未启用（默认）时 key = serverId，向后兼容；
+//      - `cwd` 来自 `resolveMcpProjectCwd()`（`acquireProjectWithNull().path
+//        ?? task_dir`）；缺失时不打断执行，只 warn via `#emitWarning`（toast）；
+//      - `transport.args`（stdio）与 `transport.prerequisiteCommand`
+//        （http/sse）里的 `||cwd||` 会被替换为解析到的 cwd；
+//      - `connectMcpServer(cfg, prereq, cwdOverride)` / `PrerequisitePool.acquire(cmd, env, cwd)`
+//        都收到 cwd，作为子进程 spawn 的 cwd；
+//      - `#entries` map 以 `entry.key` 为键；`entry.serverId` 仍记录 config id；
+//      - 配置变更 / 删除时，遍历 `#entries` 中所有匹配 serverId 的实例
+//        一并 retire（跨 cwd 全部清理）；
+//      - 广播 / 统计使用 `entry.key`（对非 projectScoped 等同于 serverId，
+//        UI 无感；对 projectScoped 含 cwd，前端可据此识别实例）。
+//
+//   2. ✨ **`#resolveProjectScoped` + 缓存**：只在「本地启动进程型」server
+//      上生效（stdio 或带 prerequisiteCommand 的 http/sse）；非本地不调用
+//      注入的 resolver。per-serverId 缓存；配置变更 / 删除时清缓存。
+//
+//   3. ✨ **`substituteStdioArgsCwd` / `replaceCwdPlaceholder`**：仅对
+//      `||cwd||` 占位符生效；占位符定义在 `$libs/packages/env-placeholder.js`
+//      （唯一真相源）。
+//
+//   4. 其它逻辑（包含错误分类、warning 去重、auto-heal、idle 计时器、
+//      SerializedQueue 串行化、租约生命周期）保持完全不变。
+//
+// ── 自愈语义（不变）─────────────────────────────────────────
 //
 //   连接失败时会按错误分类给出提示，并可选地触发 `ensureServer` 自愈。
-//   详见 `McpConnectionPoolOptions.autoHealOnConnectFailure` 与
-//   `#connectEntry` 的注释。
 //
-// ── 本次改动 ───────────────────────────────────────────────
+// ── silent 语义（不变）──────────────────────────────────────
 //
-//   - `discoverTools(serverId, options?)` 支持 `options.silent`：
-//       连接失败时**不**触发 warning toast（供 ensure 侧在
-//       "尝试 → 收集凭证 → 重试"链路中调用，避免"错误先弹、
-//       对话框后弹"的交互错位）；
-//   - silent 模式下失败仍会 throw（调用方需要感知结果），
-//     只是不向外 emit warning；
-//   - silent 只影响"失败 warning"，**不影响** `connected` 广播、
-//     不影响自愈（自愈本身无用户可见噪音）。
+//   `discoverTools(serverId, { silent: true })` 抑制 warning toast；失败仍 throw。
 
+import { replaceCwdPlaceholder, replaceCwdPlaceholders } from "$libs/packages/env-placeholder.js";
 import { SerializedQueue } from "$libs/utils/async-queue.js";
 import type {
     McpServiceInfo,
@@ -49,6 +70,7 @@ import {
     PrerequisitePool,
     type PrerequisiteLease,
 } from "./prerequisite-pool.js";
+import { resolveMcpProjectCwd } from "./project-cwd.js";
 import { stableStringify } from "./stable.js";
 import type {
     McpConnectionLease,
@@ -63,7 +85,6 @@ import { wrapMcpTool } from "./wrap.js";
 
 const CLOSE_CONCURRENCY = 4;
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-/** 同一 (serverId, message) 的 warning 在这一时间窗内不重复 emit。 */
 const WARNING_DEDUPE_WINDOW_MS = 60_000;
 
 interface ConfigRecord {
@@ -72,7 +93,19 @@ interface ConfigRecord {
 }
 
 interface Entry {
+    /** config id（即 serverId），用于日志 / 错误。 */
     serverId: string;
+    /**
+     * ✨ 本轮新增：实例键。
+     * - 非 projectScoped：`serverId`；
+     * - projectScoped：`serverId@cwd`（cwd 缺失时 `serverId@(no-cwd)`）。
+     * 用于 `#entries` map 的 key、广播 / 统计的 serverId 字段。
+     */
+    key: string;
+    /** ✨ 本轮新增：本实例解析到的 cwd（projectScoped 时才有值）。 */
+    cwd?: string;
+    /** ✨ 本轮新增：是否 projectScoped。 */
+    projectScoped: boolean;
     cfgKey: string;
     generation: number;
     client: McpClient;
@@ -103,22 +136,20 @@ export interface McpConnectionPoolOptions {
     idleTimeoutMs?: number;
     prerequisitePool?: PrerequisitePool;
     onEvent?: (event: McpConnectionPoolEvent) => void;
+    autoHealOnConnectFailure?: boolean;
 
     /**
-     * 连接失败时是否尝试一次自愈（`mcpRoute.ensureServer`）。
+     * ✨ 本轮新增：判定某个 server 是否按当前项目 cwd 隔离实例。
+     *
+     * 由 `McpRoute` 注入（从 catalog 读取 `projectScoped`）。
      *
      * 语义：
-     *   - 仅对**本地 stdio** server 或**带 prerequisiteCommand** 的
-     *     server 生效（远端纯网络 server 失败无意义重装本地包）；
-     *   - 只在错误分类为 "entry-missing" / "runtime-missing" 时触发；
-     *   - **异步** fire-and-forget，不阻塞本次调用，本次仍抛原始错误；
-     *   - 同一 serverId 同时最多一次自愈尝试（`#autoHealInflight` 去重）；
-     *   - 自愈成功后，用户**下次**调用时能连上；本次调用依旧失败。
-     *
-     * 默认 `false` —— 生产默认应与旧行为一致（不悄悄重装）。
-     * 若启用，建议在 `McpRoute` 构造时注入，而非全局打开。
+     *   - 只有「本地启动进程型」server 才会调用此 resolver（stdio 或带
+     *     `prerequisiteCommand` 的 http/sse）；非本地直接返回 false，不调用；
+     *   - 同 serverId 结果缓存，配置变更 / 删除时清理缓存；
+     *   - 缺省：`() => Promise.resolve(false)`（**完全向后兼容**旧行为）。
      */
-    autoHealOnConnectFailure?: boolean;
+    projectScopedResolver?: (serverId: string) => Promise<boolean>;
 }
 
 /**
@@ -132,18 +163,6 @@ type ConnectErrorKind = "entry-missing" | "runtime-missing" | "other";
 
 // ── 错误分类 ─────────────────────────────────────────────────
 
-/**
- * 常见的"入口丢失"错误特征（大小写不敏感）。
- *
- * 选词理由：
- *   - 均为 Node.js `child_process.spawn` / `StdioMCPTransport` 抛的
- *     **典型**错误字符串；不误伤"超时" / "connection refused" 这类
- *     远程错误；
- *   - `cannot find the file` 是 Windows 上 `spawn(cmd, ...)` 的典型提示；
- *   - `command not found` 是 POSIX shell 场景下的典型提示（如
- *     `prerequisiteCommand` 内部的 `npx` 消失）；
- *   - `no such file or directory` 是 POSIX spawn ENOENT 的提示。
- */
 const ENTRY_MISSING_PATTERNS: readonly RegExp[] = [
     /\bENOENT\b/,
     /\bnot found\b/i,
@@ -154,13 +173,6 @@ const ENTRY_MISSING_PATTERNS: readonly RegExp[] = [
     /permission denied/i,
 ];
 
-/**
- * "运行时丢失"特征：与 entry-missing 有重叠，靠额外关键词优先判定。
- *
- * 之所以单列，是因为 runtime-missing 的**根因**通常不是"某个文件丢了"，
- * 而是"用户禁用了 python / nodejs 引擎"。二者自愈语义相同（都走
- * `ensureServer`），但给用户看的提示文案应该不同。
- */
 const RUNTIME_MISSING_PATTERNS: readonly RegExp[] = [
     /\buv:?\s*command not found\b/i,
     /\bnpm:?\s*command not found\b/i,
@@ -182,41 +194,16 @@ function classifyConnectError(err: unknown): ConnectErrorKind {
     return "other";
 }
 
-// /**
-//  * 该错误分类是否值得自愈（触发 `ensureServer`）。
-//  */
 function isHealableKind(kind: ConnectErrorKind): boolean {
     return kind === "entry-missing" || kind === "runtime-missing";
 }
 
-/**
- * 该 server 配置是否**本地**（自愈才有意义）。
- *
- * - stdio：依赖本地进程，可自愈；
- * - http/sse + prerequisiteCommand：依赖本地前置进程，可自愈；
- * - http/sse 无前置：纯网络，自愈无意义。
- */
 function isLocalServer(cfg: McpServerConfig): boolean {
     const t = cfg.transport;
     if (t.type === "stdio") return true;
     return !!t.prerequisiteCommand?.trim();
 }
 
-/**
- * 判断错误是否由"stdio 子进程启动后立即退出"引起。
- *
- * 背景：
- *   `@ai-sdk/mcp` 的 `StdioMCPTransport` 在子进程退出时抛出的错误
- *   通常只是 "Connection closed" —— 它**不**捕获 stderr 尾部（有别于
- *   `prerequisite.ts` 对前置进程做的那种 stderrTail + 诊断）。
- *   结果就是：像 excel-mcp-server 这种"缺少必需 argv 而直接打印 usage
- *   退出"的场景，用户从日志里只能看到抽象的 "Connection closed"，
- *   完全无从下手。
- *
- * 命中该模式时，我们不再给"该服务暂时不可用"这类含糊 hint，
- * 而是直接指向"请检查 command / args / argvTemplate"，让用户一眼
- * 定位问题所在。
- */
 function isLikelySubprocessClosed(text: string): boolean {
     if (!text) return false;
     return (
@@ -226,11 +213,69 @@ function isLikelySubprocessClosed(text: string): boolean {
     );
 }
 
-// ── Pool 主体 ────────────────────────────────────────────────
+// ── 本轮新增：cwd 相关的内部工具 ────────────────────────────
+
+/** 本轮新增：解析 `projectScoped` 后的实例键计算。 */
+function computeEffectiveKey(
+    serverId: string,
+    projectScoped: boolean,
+    cwd?: string,
+): string {
+    if (!projectScoped) return serverId;
+    if (!cwd) return `${serverId}@(no-cwd)`;
+    return `${serverId}@${cwd}`;
+}
+
+/** 本轮新增：是否需要在 argv / 命令中替换 `||cwd||`（仅在 projectScoped 且 cwd 存在时替换）。 */
+function hasCwdSubstitutionContext(
+    projectScoped: boolean,
+    cwd?: string,
+): cwd is string {
+    return projectScoped && typeof cwd === "string" && cwd.length > 0;
+}
+
+/**
+ * 本轮新增：对 stdio transport 的 args 数组做 `||cwd||` 替换。
+ *
+ * 返回新对象（不修改入参）。当无需替换（未启用 projectScoped 或 cwd 为空）
+ * 时返回入参引用（调用方**不得**依赖"返回新对象"这一事实）。
+ */
+function substituteStdioArgsCwd(
+    cfg: McpServerConfig,
+    projectScoped: boolean,
+    cwd?: string,
+): McpServerConfig {
+    if (cfg.transport.type !== "stdio") return cfg;
+    if (!hasCwdSubstitutionContext(projectScoped, cwd)) return cfg;
+    const args = cfg.transport.args;
+    if (!args || args.length === 0) return cfg;
+
+    const nextArgs = replaceCwdPlaceholders(args, cwd);
+    // 检查是否真有变化 —— 若原 args 不含占位符，不必拷贝对象
+    let changed = false;
+    for (let i = 0; i < args.length; i++) {
+        if (args[i] !== nextArgs[i]) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return cfg;
+
+    return {
+        ...cfg,
+        transport: {
+            ...cfg.transport,
+            args: nextArgs,
+        },
+    } as McpServerConfig;
+}
+
+// ── Pool 主体 ────────────────────────────────────────────
 
 export class McpConnectionPool {
     readonly #queue = new SerializedQueue();
     readonly #configs = new Map<string, ConfigRecord>();
+    /** 本轮：以 `entry.key` 为键（兼容非 projectScoped 场景 = serverId）。 */
     readonly #entries = new Map<string, Entry>();
     readonly #connect: typeof connectMcpServer;
     readonly #close: typeof closeMcpClient;
@@ -239,9 +284,12 @@ export class McpConnectionPool {
     readonly #prerequisitePool: PrerequisitePool;
     readonly #ownsPrerequisitePool: boolean;
     readonly #autoHealOnConnectFailure: boolean;
-    /** 进行中的自愈 serverId 集合；防止同一 server 并发多次 ensureServer。 */
     readonly #autoHealInflight = new Set<string>();
     readonly #warningAt = new Map<string, number>();
+    /** 本轮新增：projectScopedResolver 传入（默认恒 false）。 */
+    readonly #projectScopedResolver: (serverId: string) => Promise<boolean>;
+    /** 本轮新增：per-serverId 缓存，配置变更 / 删除 / close 时清理。 */
+    readonly #projectScopedCache = new Map<string, boolean>();
     #closed = false;
     #generation = 0;
 
@@ -255,6 +303,9 @@ export class McpConnectionPool {
         this.#prerequisitePool =
             opts.prerequisitePool ?? new PrerequisitePool();
         this.#autoHealOnConnectFailure = opts.autoHealOnConnectFailure === true;
+        this.#projectScopedResolver =
+            opts.projectScopedResolver ??
+            (() => Promise.resolve(false));
     }
 
     // ---------- 事件 ----------
@@ -371,28 +422,84 @@ export class McpConnectionPool {
         });
     }
 
+    /** 本轮：改为遍历 `#entries` 中所有 `serverId === cfg.id` 的实例（跨 cwd）。 */
     async #upsertNow(cfg: McpServerConfig): Promise<boolean> {
         const key = stableStringify(cfg);
         const prevCfg = this.#configs.get(cfg.id);
-        const prevEntry = this.#entries.get(cfg.id);
         const unchanged = prevCfg?.key === key;
 
+        // 本轮：collect all entries for this serverId (projectScoped may have multiple)
+        const matchingEntries: Entry[] = [];
+        for (const entry of this.#entries.values()) {
+            if (entry.serverId === cfg.id) matchingEntries.push(entry);
+        }
+
         if (unchanged) {
-            if (cfg.enabled === false && prevEntry) {
-                await this.#retireEntry(prevEntry);
+            if (cfg.enabled === false) {
+                for (const entry of matchingEntries) {
+                    await this.#retireEntry(entry);
+                }
             }
+            // 配置没变但 cache 可能已过期（如 catalog 变更）？-> 保持缓存，跳过。
+            // 若需要强制刷新：调用方在配置变化路径会走 `#upsertNow` 的 changed 分支。
             return false;
         }
 
-        if (prevEntry) await this.#retireEntry(prevEntry);
+        for (const entry of matchingEntries) {
+            await this.#retireEntry(entry);
+        }
         this.#configs.set(cfg.id, { cfg, key });
+        // 本轮：清 projectScoped 缓存，以便下次走 resolver 重查 catalog
+        this.#projectScopedCache.delete(cfg.id);
         return true;
     }
 
+    /** 本轮：同 `#upsertNow`，跨 cwd 全部清理。 */
     async #removeNow(serverId: string): Promise<void> {
-        const entry = this.#entries.get(serverId);
-        if (entry) await this.#retireEntry(entry);
+        const matching: Entry[] = [];
+        for (const entry of this.#entries.values()) {
+            if (entry.serverId === serverId) matching.push(entry);
+        }
+        for (const entry of matching) {
+            await this.#retireEntry(entry);
+        }
         this.#configs.delete(serverId);
+        this.#projectScopedCache.delete(serverId);
+    }
+
+    // ---------- 本轮新增：projectScoped 判定（带缓存） ----------
+
+    /**
+     * 判定该 server 当前是否按 projectScoped 启用。
+     *
+     * 语义：
+     *   - 非本地（纯 http/sse 无 prerequisiteCommand）→ 直接 false，不查 cache / resolver；
+     *   - 命中 cache → 直接返回；
+     *   - 否则调 resolver；resolve 失败按 false 处理（不影响主流程）；
+     *   - 结果写入 cache。
+     */
+    async #resolveProjectScoped(
+        serverId: string,
+        cfg: McpServerConfig,
+    ): Promise<boolean> {
+        if (!isLocalServer(cfg)) return false;
+
+        const cached = this.#projectScopedCache.get(serverId);
+        if (cached !== undefined) return cached;
+
+        try {
+            const result = await this.#projectScopedResolver(serverId);
+            const normalized = result === true;
+            this.#projectScopedCache.set(serverId, normalized);
+            return normalized;
+        } catch (e) {
+            Logger.warn(
+                `[MCP] [${serverId}] projectScopedResolver 失败:`,
+                e,
+            );
+            // 按 false 处理，且不缓存（留给下次尝试）
+            return false;
+        }
     }
 
     // ---------- 惰性连接 ----------
@@ -409,34 +516,72 @@ export class McpConnectionPool {
         });
     }
 
+    /**
+     * 本轮重写：`#connectEntry(cfg, cfgKey, effectiveKey, ctx)`
+     *
+     * ctx：
+     *   - cwd            ：projectScoped 解析到的项目 cwd（无则 undefined）；
+     *   - projectScoped  ：是否 projectScoped；
+     *   - options        ：供 caller 传递 `silent`；
+     *
+     * 行为：
+     *   - **`||cwd||` 替换**：仅当 `projectScoped=true` 且 `cwd` 有效时；
+     *   - **PrerequisitePool.acquire**：注入 `cwd`（仅 projectScoped 且 cwd 有效）；
+     *   - **connectMcpServer**：注入 `cwdOverride=cwd`（仅 projectScoped 且 cwd 有效）；
+     *     其余场景传 undefined（让 connect 用自己的 `t.cwd`，保持旧行为）。
+     */
     async #connectEntry(
         cfg: McpServerConfig,
-        key: string,
-        options?: McpDiscoverToolsOptions,
+        cfgKey: string,
+        effectiveKey: string,
+        ctx: {
+            cwd?: string;
+            projectScoped: boolean;
+            options?: McpDiscoverToolsOptions;
+        },
     ): Promise<Entry> {
+        const { cwd, projectScoped, options } = ctx;
+
         const prereqCmd = extractPrerequisiteCommand(cfg);
         const prereqEnv = extractPrerequisiteEnv(cfg);
+
+        // 本轮：为 prerequisiteCommand 做 `||cwd||` 替换（仅 projectScoped）
+        const effectivePrereqCmd = (() => {
+            if (!prereqCmd) return undefined;
+            if (!hasCwdSubstitutionContext(projectScoped, cwd)) return prereqCmd;
+            return replaceCwdPlaceholder(prereqCmd, cwd);
+        })();
+
+        // 本轮：为 stdio args 做 `||cwd||` 替换（仅 projectScoped）
+        const effectiveCfg = substituteStdioArgsCwd(cfg, projectScoped, cwd);
+
+        // 本轮：cwd 传给 prerequisite pool 与 connect 时统一条件
+        const effectiveCwd =
+            hasCwdSubstitutionContext(projectScoped, cwd) ? cwd : undefined;
+
         let prerequisiteLease: PrerequisiteLease | undefined;
 
         try {
-            if (prereqCmd) {
-                prerequisiteLease =
-                    await this.#prerequisitePool.acquire(
-                        prereqCmd,
-                        prereqEnv,
-                    );
+            if (effectivePrereqCmd) {
+                prerequisiteLease = await this.#prerequisitePool.acquire(
+                    effectivePrereqCmd,
+                    prereqEnv,
+                    effectiveCwd,
+                );
             }
 
             const { client, tools } = await this.#connect(
-                cfg,
+                effectiveCfg,
                 prerequisiteLease?.process,
+                effectiveCwd,
             );
+
             const descriptors: McpToolDescriptor[] = Object.entries(tools).map(
                 ([name, raw]) => ({
                     serverId: cfg.id,
                     name,
                     description: resolveMcpToolDescription(raw),
-                    configFingerprint: key,
+                    configFingerprint: cfgKey,
                     tool: wrapMcpTool({
                         serverId: cfg.id,
                         name,
@@ -447,7 +592,10 @@ export class McpConnectionPool {
             );
             return {
                 serverId: cfg.id,
-                cfgKey: key,
+                key: effectiveKey,
+                ...(cwd ? { cwd } : {}),
+                projectScoped,
+                cfgKey,
                 generation: ++this.#generation,
                 client,
                 tools,
@@ -459,7 +607,7 @@ export class McpConnectionPool {
         } catch (e) {
             prerequisiteLease?.release();
 
-            // ── 错误分类 + 提示 + 可选自愈 ──
+            // ── 错误分类 + 提示 + 可选自愈（与上一版一致）──
             const kind = classifyConnectError(e);
             const name = cfg.name?.trim() || cfg.id;
             const detail =
@@ -495,10 +643,6 @@ export class McpConnectionPool {
                         canHeal: true,
                     };
                 }
-                // stdio 子进程启动后立即退出 —— 典型如"缺少必需 argv"。
-                // `@ai-sdk/mcp` 只抛 "Connection closed"，看不到 stderr；
-                // 这里明确指向"检查 command / args / argvTemplate"，
-                // 让用户一眼就能定位到参数问题（而不是怀疑连接层）。
                 if (
                     cfg.transport.type === "stdio" &&
                     isLikelySubprocessClosed(detail)
@@ -524,10 +668,6 @@ export class McpConnectionPool {
                 };
             })();
 
-            // silent：由 ensure 的"尝试 → 收集凭证 → 重试"链路触发，
-            // 失败时不应立即弹 warning toast，避免"错误 toast 先于
-            // 凭证对话框弹出"的交互错位。用户能看到凭证对话框（弹窗），
-            // 若最终放弃，由 ensure 显式 notifyMcpWarning 报警。
             if (options?.silent === true) {
                 Logger.debug(
                     `[MCP] [${cfg.id}] 连接失败（silent，抑制 warning toast）: ${hint.message}`,
@@ -536,35 +676,22 @@ export class McpConnectionPool {
                 this.#emitWarning(cfg.id, hint.message);
             }
 
-            // 可选自愈（默认关闭）。silent 不抑制自愈——
-            // 自愈是后台异步、无用户可见噪音。
             if (
                 this.#autoHealOnConnectFailure &&
                 hint.canHeal
             ) {
                 void this.#maybeTriggerEnsureServer(cfg.id);
             }
-
             throw e;
         }
     }
 
-    /**
-     * 触发一次 `ensureServer(serverId)`（**异步**、fire-and-forget）。
-     *
-     * 语义：
-     *   - 同一 serverId 同时只允许一次（`#autoHealInflight`）；
-     *   - 失败只 warn，不抛；
-     *   - 成功后**不**主动重连本次调用 —— 让用户下次调用触发懒加载，
-     *     保证幂等且不会在失败现场反复打转。
-     */
     async #maybeTriggerEnsureServer(serverId: string): Promise<void> {
         if (this.#closed) return;
         if (this.#autoHealInflight.has(serverId)) return;
         this.#autoHealInflight.add(serverId);
 
         try {
-            // 动态 import：连接池不静态依赖 ensure.ts（保持层间单向）。
             const { ensureMcpServer } = await import("./ensure.js");
             await ensureMcpServer(serverId, { reason: "auto-heal" });
             Logger.info(
@@ -580,33 +707,88 @@ export class McpConnectionPool {
         }
     }
 
+    /**
+     * 本轮重写：以 `effectiveKey` 定位 / 创建实例。
+     *
+     * 逻辑顺序：
+     *   1. config 存在 / enabled；
+     *   2. `#resolveProjectScoped` → isProjectScoped；
+     *   3. 若 projectScoped → `resolveMcpProjectCwd()` 得 cwd；
+     *      - 无 cwd → `#emitWarning`（toast），并继续（用 `@(no-cwd)`）；
+     *   4. 计算 effectiveKey；
+     *   5. 若 `#entries.get(effectiveKey)` 命中且 cfgKey 相同且 ready → 复用；
+     *   6. 否则 → retire 旧同 key，`#connectEntry` 创建新实例。
+     */
     async #ensureEntry(
         serverId: string,
         options?: McpDiscoverToolsOptions,
     ): Promise<Entry> {
-        const cfg = this.#configs.get(serverId);
-        if (!cfg) throw new McpServerNotConfiguredError(serverId);
-        if (cfg.cfg.enabled === false) {
+        const cfgRec = this.#configs.get(serverId);
+        if (!cfgRec) throw new McpServerNotConfiguredError(serverId);
+        if (cfgRec.cfg.enabled === false) {
             throw new McpServerDisabledError(serverId);
         }
-        const existing = this.#entries.get(serverId);
+
+        // 1) projectScoped
+        const isProjectScoped = await this.#resolveProjectScoped(
+            serverId,
+            cfgRec.cfg,
+        );
+
+        // 2) cwd（仅 projectScoped 时解析）
+        const cwdInfo = isProjectScoped
+            ? await resolveMcpProjectCwd()
+            : ({ cwd: undefined, source: "none" } as const);
+        const cwd = cwdInfo.cwd;
+
+        // 3) 无 cwd → warn（仅 projectScoped 且解析失败）
+        if (isProjectScoped && !cwd) {
+            const nm = cfgRec.cfg.name?.trim() || serverId;
+            const src = cwdInfo.source === "task_dir" ? "task_dir" : "";
+            this.#emitWarning(
+                serverId,
+                `MCP 服务「${nm}」已启用 projectScoped（按项目隔离实例），` +
+                `但当前无法解析到项目的工作目录` +
+                `（project.path 与 task_dir 均为空${src ? `；当前来源=${src}` : ""}）。` +
+                `本次将继续以「无 cwd」模式启动；` +
+                `不同项目之间将不会按 cwd 隔离实例，` +
+                `且 argvTemplate 中的 \`||cwd||\` 占位符不会被替换。` +
+                `请检查项目上下文 / task_dir 配置后重试。`,
+            );
+        }
+
+        // 4) effectiveKey
+        const effectiveKey = computeEffectiveKey(
+            serverId,
+            isProjectScoped,
+            cwd,
+        );
+
+        // 5) 命中 cache → 复用
+        const existing = this.#entries.get(effectiveKey);
         if (
             existing &&
-            existing.cfgKey === cfg.key &&
+            existing.cfgKey === cfgRec.key &&
             existing.state === "ready"
         ) {
             return existing;
         }
         if (existing) await this.#retireEntry(existing);
 
+        // 6) 新建
         const entry = await this.#connectEntry(
-            cfg.cfg,
-            cfg.key,
-            options,
+            cfgRec.cfg,
+            cfgRec.key,
+            effectiveKey,
+            { cwd, projectScoped: isProjectScoped, options },
         );
-        this.#entries.set(serverId, entry);
-        Logger.debug(`[MCP] [${serverId}] 已连接（懒加载）。`);
-        this.#emit({ kind: "connected", serverId });
+        this.#entries.set(effectiveKey, entry);
+        Logger.debug(
+            `[MCP] [${serverId}] 已连接（懒加载；key=${effectiveKey}` +
+            (cwd ? `, cwd=${cwd}` : "") +
+            `）。`,
+        );
+        this.#emit({ kind: "connected", serverId: effectiveKey });
         return entry;
     }
 
@@ -629,7 +811,7 @@ export class McpConnectionPool {
                 .add(() => this.#maybeCloseIdle(entry))
                 .catch((e) => {
                     Logger.warn(
-                        `[MCP] [${entry.serverId}] idle 关闭失败:`,
+                        `[MCP] [${entry.key}] idle 关闭失败:`,
                         e,
                     );
                 });
@@ -641,10 +823,11 @@ export class McpConnectionPool {
     async #maybeCloseIdle(entry: Entry): Promise<void> {
         if (entry.state !== "ready") return;
         if (entry.refCount !== 0) return;
-        if (this.#entries.get(entry.serverId) !== entry) return;
+        // 本轮：按 key 匹配（非 projectScoped 时等同 serverId）
+        if (this.#entries.get(entry.key) !== entry) return;
 
         Logger.debug(
-            `[MCP] [${entry.serverId}] idle 超时（${this.#idleTimeoutMs}ms），关闭连接。`,
+            `[MCP] [${entry.key}] idle 超时（${this.#idleTimeoutMs}ms），关闭连接。`,
         );
         await this.#retireEntry(entry);
     }
@@ -660,7 +843,8 @@ export class McpConnectionPool {
 
             let released = false;
             return {
-                serverId,
+                // 本轮：lease.serverId 使用 effectiveKey（非 projectScoped 等同 serverId）
+                serverId: entry.key,
                 generation: entry.generation,
                 tools: entry.tools,
                 callTool: async (
@@ -668,7 +852,9 @@ export class McpConnectionPool {
                     args: unknown,
                     options?: McpToolCallOptions,
                 ) => {
-                    if (released) throw new McpLeaseReleasedError(serverId);
+                    if (released) {
+                        throw new McpLeaseReleasedError(entry.key);
+                    }
                     return this.#invoke(entry, toolName, args, options);
                 },
                 release: () => {
@@ -678,7 +864,7 @@ export class McpConnectionPool {
                         .add(() => this.#releaseEntry(entry))
                         .catch((e) => {
                             Logger.warn(
-                                `[MCP] [${serverId}] release 失败:`,
+                                `[MCP] [${entry.key}] release 失败:`,
                                 e,
                             );
                         });
@@ -699,11 +885,12 @@ export class McpConnectionPool {
         }
     }
 
+    /** 本轮：按 `entry.key` 移除（非 projectScoped 时等同 serverId）。 */
     async #retireEntry(entry: Entry): Promise<void> {
         if (entry.state === "closed") return;
         if (entry.state === "ready") entry.state = "draining";
-        if (this.#entries.get(entry.serverId) === entry) {
-            this.#entries.delete(entry.serverId);
+        if (this.#entries.get(entry.key) === entry) {
+            this.#entries.delete(entry.key);
         }
         if (entry.refCount === 0) {
             await this.#closeEntry(entry);
@@ -719,13 +906,14 @@ export class McpConnectionPool {
         entry.state = "closed";
         entry.closePromise = (async () => {
             try {
-                await this.#close(entry.serverId, entry.client);
+                // 本轮：传 entry.key 作为日志标识（非 projectScoped 时等同 serverId）
+                await this.#close(entry.key, entry.client);
             } finally {
                 entry.prerequisiteLease?.release();
             }
         })();
         await entry.closePromise;
-        this.#emit({ kind: "disconnected", serverId: entry.serverId });
+        this.#emit({ kind: "disconnected", serverId: entry.key });
     }
 
     // ---------- 调用 ----------
@@ -774,7 +962,6 @@ export class McpConnectionPool {
                 ) => Promise<unknown>
             )(args, execOptions);
         } catch (e) {
-            // ── 工具调用失败后的自愈（不阻塞本次调用） ────────────────
             if (this.#autoHealOnConnectFailure) {
                 const kind = classifyConnectError(e);
                 const rec = this.#configs.get(entry.serverId);
@@ -792,48 +979,111 @@ export class McpConnectionPool {
 
     // ---------- 查询 ----------
 
+    /**
+     * 本轮重写：以 `serverId` 为主键（tooldb 全局，不按 cwd 拆分）。
+     * 多 projectScoped 实例时，取**第一个**已连接 entry 的 tools 快照。
+     */
     async listServerTools(): Promise<McpServerToolSnapshot[]> {
         return this.#queue.add(async () => {
-            return [...this.#configs.keys()].map((serverId) => {
-                const entry = this.#entries.get(serverId);
-                return {
+            const snapshots: McpServerToolSnapshot[] = [];
+            for (const [serverId] of this.#configs) {
+                let connectedEntry: Entry | undefined;
+                for (const entry of this.#entries.values()) {
+                    if (entry.serverId === serverId && entry.state === "ready") {
+                        connectedEntry = entry;
+                        break;
+                    }
+                }
+                snapshots.push({
                     serverId,
-                    connected: entry?.state === "ready",
-                    tools: entry?.descriptors ?? [],
-                };
-            });
+                    connected: !!connectedEntry,
+                    tools: connectedEntry?.descriptors ?? [],
+                });
+            }
+            return snapshots;
         });
     }
 
+    /**
+     * 本轮重写：按**实例粒度**输出 `servers` 列表。
+     *
+     * - 对每个 connected entry，输出一条 `McpServiceInfo`，其 `serverId`
+     *   = `entry.key`（projectScoped 含 cwd；非 projectScoped = serverId）；
+     * - 对未连接的 config，输出一条 `McpServiceInfo`（`serverId` = 原 id，
+     *   `connected=false`）；
+     * - 统计字段口径：
+     *     - `totalServers` / `enabledServers`：按 `#configs`（不变，向后兼容）
+     *     - `connectedServers` / `localProcessCount`：按 connected entries
+     *       （projectScoped 多实例时按实例数计，反映真实运行状态）
+     */
     getStats(): McpServiceStats {
         const servers: McpServiceInfo[] = [];
-        let enabledServers = 0;
-        let connectedServers = 0;
-        let localProcessCount = 0;
+        const serverIdCovered = new Set<string>();
 
-        for (const [id, rec] of this.#configs) {
-            const cfg = rec.cfg;
+        // 1) 先输出 connected instances
+        for (const entry of this.#entries.values()) {
+            if (entry.state !== "ready") continue;
+            const cfgRec = this.#configs.get(entry.serverId);
+            if (!cfgRec) continue;
+
+            const cfg = cfgRec.cfg;
             const enabled = cfg.enabled !== false;
-            if (enabled) enabledServers++;
-
-            const entry = this.#entries.get(id);
-            const connected = entry?.state === "ready";
-            if (connected) connectedServers++;
-
             const transportType = cfg.transport.type;
             const usesLocalProcess =
                 transportType === "stdio" ||
                 !!cfg.transport.prerequisiteCommand?.trim();
-            if (connected && usesLocalProcess) localProcessCount++;
 
             servers.push({
-                serverId: id,
+                serverId: entry.key,
                 ...(cfg.name ? { name: cfg.name } : {}),
                 transport: transportType,
                 enabled,
-                connected,
+                connected: true,
                 usesLocalProcess,
             });
+            serverIdCovered.add(entry.serverId);
+        }
+
+        // 2) 再输出未连接的 configs（config 存在但没有 ready entry）
+        for (const [serverId, rec] of this.#configs) {
+            if (serverIdCovered.has(serverId)) continue;
+
+            const cfg = rec.cfg;
+            const enabled = cfg.enabled !== false;
+            const transportType = cfg.transport.type;
+            const usesLocalProcess =
+                transportType === "stdio" ||
+                !!cfg.transport.prerequisiteCommand?.trim();
+
+            servers.push({
+                serverId,
+                ...(cfg.name ? { name: cfg.name } : {}),
+                transport: transportType,
+                enabled,
+                connected: false,
+                usesLocalProcess,
+            });
+        }
+
+        // 3) 统计
+        let enabledServers = 0;
+        for (const rec of this.#configs.values()) {
+            if (rec.cfg.enabled !== false) enabledServers++;
+        }
+
+        let connectedServers = 0;
+        let localProcessCount = 0;
+        for (const entry of this.#entries.values()) {
+            if (entry.state !== "ready") continue;
+            connectedServers++;
+            const cfgRec = this.#configs.get(entry.serverId);
+            if (cfgRec) {
+                const transportType = cfgRec.cfg.transport.type;
+                const usesLocalProcess =
+                    transportType === "stdio" ||
+                    !!cfgRec.cfg.transport.prerequisiteCommand?.trim();
+                if (usesLocalProcess) localProcessCount++;
+            }
         }
 
         return {
@@ -855,6 +1105,7 @@ export class McpConnectionPool {
             const entries = [...this.#entries.values()];
             this.#entries.clear();
             this.#configs.clear();
+            this.#projectScopedCache.clear();
 
             await pMap(entries, (entry) => this.#retireEntry(entry), {
                 concurrency: CLOSE_CONCURRENCY,

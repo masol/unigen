@@ -2,65 +2,33 @@
 //
 // 前置进程（prerequisite process）的单进程生命周期封装。
 //
-// 从 `client.ts` 抽离：本文件只关心「进程如何 spawn / 如何终止 /
-// 如何诊断失败」，不关心 MCP 连接、不关心进程池化、不关心广播。
+// ── 本轮改动 ────────────────────────────────────────────────
 //
-// 设计要点（与原来 `client.ts` 中的实现完全一致，仅迁移）：
-//   - 语义：sse/http transport 可选声明 `prerequisiteCommand`；
-//     该进程必须在建立 MCP 连接之前启动并保持存活；
-//     连接成功前进程退出视为失败。
-//   - 生命周期：由调用方（ClientPool 或 `client.ts` 的向后兼容直连路径）
-//     负责 `terminate()`；本文件不持有全局状态。
-//   - 进程组语义（Unix）：`detached: true` 创建独立进程组，
-//     `process.kill(-pid)` 整树清理；Windows 用 `taskkill /T /F`。
-//   - 可观测性：保留 stderr/stdout 末尾 32 行；连接失败时拼进错误信息；
-//     对 PATH / 权限 / ENOENT 常见坑做启发式诊断。
-//
-// 【本次改动】
-//   `launchPrerequisite` 新增可选 `extraEnv` 参数（第三个位置来自
-//   `cfg.transport.env`）—— 支持把用户声明的自定义环境变量传入前置
-//   进程；`buildPrerequisiteEnv` 合并语义为"覆盖"（用户声明的变量
-//   覆盖父进程 / 最小透传清单中的同名变量），不改变原有行为。
-//
-// 不做的三件事（避免越界）：
-//   1. 不重试、不判断"就绪"——那是连接层的职责（`connectMcpServer`）；
-//   2. 不广播、不 toast——那是 `notify.ts` 的职责；
-//   3. 不决定"何时 start / stop"——那是 `PrerequisitePool` 的职责。
+//   1. ✨ `launchPrerequisite(command, extraEnv?, cwd?)` —— 新增第三
+//      参数 `cwd`，透传给 `spawn`，使前置进程在指定的工作目录中运行。
+//      调用方（`PrerequisitePool`）根据 `projectScoped` + 解析到的当前
+//      项目 cwd 决定是否传入；不传时保持原有行为（父进程 cwd）。
+//   2. 其它逻辑（进程组语义、stderr/stdout 环形缓冲、诊断等）保持不变。
 
 import Logger from "electron-log/main.js";
 import { spawn } from "node:child_process";
 
 // ─────────────────────────────────────────────────────────────
-// 常量（与原先 `client.ts` 保持一致）
+// 常量
 // ─────────────────────────────────────────────────────────────
 
-/** 启动后等待进程就绪的初始延迟。 */
 export const PREREQ_INITIAL_DELAY_MS = 1000;
-/** 从启动到连接成功的最长总时长（含初始延迟）。 */
 export const PREREQ_TOTAL_TIMEOUT_MS = 15000;
-/** 单次连接尝试的超时（防止某一次尝试无限挂起）。 */
 export const PREREQ_ATTEMPT_TIMEOUT_MS = 2000;
-/** 两次尝试之间的等待间隔。 */
 export const PREREQ_RETRY_INTERVAL_MS = 500;
-/** SIGTERM 后等待退出、再发 SIGKILL 的宽限期。 */
 export const PREREQ_TERMINATE_GRACE_MS = 3000;
-/** 诊断用环形缓冲：最多保留多少行。 */
 export const PREREQ_TAIL_MAX_LINES = 32;
-/** 诊断用环形缓冲：单行最多多少字符（超出截断）。 */
 export const PREREQ_TAIL_MAX_LINE_LEN = 1024;
 
 // ─────────────────────────────────────────────────────────────
 // 类型
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 单个前置进程的可观测句柄。
- *
- * - `exited` 一旦为 true 不会回滚；
- * - `exitPromise` 在进程「第一次退出」时 resolve；
- *   连接层的重试循环与 `PrerequisitePool` 的清理都依赖它；
- * - `stderrTail` / `stdoutTail` 为末尾环形缓冲，用于错误信息拼接。
- */
 export interface PrerequisiteProcess {
     readonly command: string;
     readonly pid: number;
@@ -115,26 +83,7 @@ function makeTailBuffer(
 /**
  * 构建受控的子进程环境变量。
  *
- * 背景：spawn 的 env 默认等于 process.env，会把父进程（Electron 主进程）
- * 中的任意变量（例如 MODE=development）一并传给子进程，导致命令行为异常。
- * 这里只透传运行命令所需的最小集合。
- *
- * 注意：PATH 必须保留 —— Node 文档明确说明，若设置了 env 但不包含 PATH，
- * Unix 下会回退到极简默认路径（/usr/bin:/bin），大概率导致 node / npx
- * 找不到。
- *
- * ── 本次改动：合并 `extraEnv` ───────────────────────────────
- *
- * 来自 `cfg.transport.env`（http / sse 传输的 env 字段）。合并语义为
- * **覆盖**：
- *   - 顺序在"最小透传清单"之后，因此用户声明的同名变量（例如 PATH）
- *     会覆盖默认值；
- *   - 用户未声明的变量（例如 LANG），沿用默认值（最小透传）。
- *
- * 为什么用覆盖而不是前置拼接：前置进程往往和 user 系统上的 PATH 不
- * 完全一致；`packages` 层用前置（典型场景是 npm install 时 node 必须
- * 就位），但前置进程通常**不希望**把某个目录前置到 PATH。因此"覆盖"
- * 语义更贴合直觉 —— 用户如果真想前置，就在 env.PATH 里自己拼出来。
+ * 来自 `cfg.transport.env`（http / sse 传输的 env 字段）。合并语义为**覆盖**。
  */
 export function buildPrerequisiteEnv(
     extraEnv?: Readonly<Record<string, string>>,
@@ -142,28 +91,21 @@ export function buildPrerequisiteEnv(
     const isWin = process.platform === "win32";
 
     const env: NodeJS.ProcessEnv = {
-        // 必须：定位 node / npx / npm 等可执行文件
         PATH: process.env.PATH,
-
-        // npx / npm 缓存目录依赖 HOME（Windows 为 USERPROFILE）
         ...(isWin
             ? { USERPROFILE: process.env.USERPROFILE }
             : { HOME: process.env.HOME }),
-
-        // 临时目录（三者按平台存在其一或全部）
         TMPDIR: process.env.TMPDIR,
         TEMP: process.env.TEMP,
         TMP: process.env.TMP,
     };
 
     if (!isWin) {
-        // 保证子进程输出编码与日志采集一致，并保留用户预期的 shell
         env.LANG = process.env.LANG;
         env.LC_ALL = process.env.LC_ALL;
         env.SHELL = process.env.SHELL;
     }
 
-    // 用户声明覆盖默认值（例如自定义 PATH / API_KEY / PORT）。
     if (extraEnv) {
         for (const [key, value] of Object.entries(extraEnv)) {
             if (value === undefined) continue;
@@ -171,7 +113,6 @@ export function buildPrerequisiteEnv(
         }
     }
 
-    // 清理 undefined（覆盖上面合并进来的可选字段）。
     for (const key of Object.keys(env)) {
         if (env[key] === undefined) delete env[key];
     }
@@ -182,19 +123,17 @@ export function buildPrerequisiteEnv(
 /**
  * 启动前置应用进程。
  *
- * 关键点：
- *   - `detached: !isWin`：Unix 下创建独立进程组，让 `bash -lc 'npx ...'`
- *     整棵子进程树都可以用 `process.kill(-pid)` 一次性清理。
- *     Windows 不 detached（会弹控制台），用 taskkill /T /F 杀树。
- *   - `stdio: ["ignore", "pipe", "pipe"]`：stdin 关闭防止交互卡死；
- *     stdout/stderr 必须消费，否则 64KB 管道满会阻塞子进程。
- *   - `shell: true`：保留 shell 解析（用户可写 `cd x && npm start`）。
- *   - `env: buildPrerequisiteEnv(extraEnv)`：不继承父进程全部环境变量；
- *     用户声明的自定义 env（`cfg.transport.env`）以**覆盖**语义并入。
+ * ✨ 本轮新增第三参 `cwd`：若传入，则作为 `spawn` 的 `cwd` 选项；
+ * 未传时沿用父进程工作目录（旧行为，完全向后兼容）。
+ *
+ * 注意：`spawn` 的 `cwd` 是**执行时的工作目录**（chdir 后 spawn），
+ * 与 `command` 字符串是否包含绝对路径无关。项目路径可能被用于
+ * 让前置进程读写"当前项目"的数据文件。
  */
 export function launchPrerequisite(
     command: string,
     extraEnv?: Readonly<Record<string, string>>,
+    cwd?: string,
 ): PrerequisiteProcess {
     const isWin = process.platform === "win32";
     const stderrTail = makeTailBuffer(PREREQ_TAIL_MAX_LINES);
@@ -206,6 +145,7 @@ export function launchPrerequisite(
         stdio: ["ignore", "pipe", "pipe"],
         detached: !isWin,
         env: buildPrerequisiteEnv(extraEnv),
+        ...(cwd ? { cwd } : {}),
     });
 
     proc.stdout?.setEncoding("utf8");
@@ -237,11 +177,10 @@ export function launchPrerequisite(
     void exitPromise.then(() => {
         Logger.debug(
             `[MCP] 前置应用已退出` +
-            `（code=${exitCode ?? "?"}, signal=${exitSignal ?? "-"}）：${command}`,
+            `（code=${exitCode ?? "?"}, signal=${exitSignal ?? "-"}, cwd=${cwd ?? "(default)"}）：${command}`,
         );
     });
 
-    /** 向整棵子进程树发送信号；Unix 用 -pid 打进程组，回退到单进程。 */
     const trySignal = (sig: NodeJS.Signals): void => {
         if (isWin) return;
         try {
@@ -309,7 +248,7 @@ export function launchPrerequisite(
 }
 
 // ─────────────────────────────────────────────────────────────
-// 诊断（供连接层在失败时组装错误信息）
+// 诊断
 // ─────────────────────────────────────────────────────────────
 
 export function buildPrerequisiteDiagnosis(
@@ -344,12 +283,6 @@ export function buildPrerequisiteDiagnosis(
     return "";
 }
 
-/**
- * 把"前置进程已退出"组装成带诊断与末尾 stderr/stdout 的错误对象。
- *
- * 连接层（`client.ts`）的连接重试循环与池层（`PrerequisitePool`）在
- * 观测到进程已退出时都会复用这个函数，保证错误信息一致、可排障。
- */
 export function prerequisiteExitedError(
     prereq: PrerequisiteProcess,
 ): Error {

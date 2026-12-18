@@ -3,49 +3,14 @@
 // ── 本次改动 ────────────────────────────────────────────────
 //
 //   1. **`env` / `headers` / `authorizationParams` 值类型宽容**。
-//      用户常写 `"PORT": 7788`、`"enabled": true`，
-//      `z.record(z.string(), z.string())` 会直接把整个条目拒掉。
-//      改为 `string | number | boolean`，写入前统一 `String(v)` 归一化。
-//      运行时值类型仍是 `string`（types.ts 不动），
-//      只放宽"配置源"侧的输入形态，下游不受影响。
-//
-//   2. `executable` 支持安全相对路径（上一轮已改，这里保留并注明）。
-//   3. `LocalInstallSchema` 用 discriminatedUnion (上一轮已改)。
-//   4. `name` 宽容 (上一轮已改)。
-//   5. 增量加载 API (上一轮已改)。
-//
-//   新增 `StringCoerceRecord` 集中在一处；三个字段共用，避免规则分散。
-//
-//   6. ✨ 新增 `checkMisplacedInInstall`：在 zod strip 之前，检测
-//      `install` 内出现"本应放在 server 顶层"的字段
-//      （argvTemplate / env / cwd / transport / platforms / name /
-//      description / envMode）并打一条**带文件路径**的 warning。
-//
-//      背景（真实踩坑）：用户把 `argvTemplate: ["stdio"]` 写进
-//      `install` 里，`LocalInstallSchemaInner` 的 manager 分支里没有这个
-//      字段 → zod 默认 strip 静默吞掉 → `buildLocalConfig` 里 args 变成
-//      `[]` → stdio 子进程 `excel-mcp-server` 缺少必填子命令，立即
-//      打印 usage 退出 → `@ai-sdk/mcp` 只抛 "Connection closed"，
-//      看不到 stderr 也看不到 argv 缺失。整个链路**没有任何日志**说
-//      "字段放错了"。
-//
-//      本函数就是这个缺口的补丁：在 safeParse **之前**扫描原始对象，
-//      命中误放字段即 warn（不拒绝 —— 保持向后兼容），并给出修复指引。
-//      不动 zod 语义（不用 `.strict()`）—— 全局收紧风险太大。
-//
-//   7. ✨ `envMode: "replace" | "inherit"` 校验：
-//      - **默认 `"inherit"`**（本轮变更，之前是 `"replace"`）；
-//      - 用 zod `.default("inherit")` —— 缺失 / undefined 时补默认值；
-//        返回类型非 optional（至少对 LocalServerSchema 的输出）；
-//      - 加入 `MISPLACED_IN_INSTALL_KEYS`（防止误放进 install 内被静默 strip，
-//        与 env / argvTemplate 一致处理）；
-//      - 语义详见 `types.ts::CatalogLocalServer.envMode`：
-//        Node.js `spawn(cmd, args, { env })` 的 `env` 是**替换**语义 ——
-//        `@ai-sdk/mcp` / `StdioMCPTransport` 直接透传 `transport.env`，
-//        一旦 catalog 里配了任意 env 键，`DISPLAY / PATH / HOME /
-//        XDG_RUNTIME_DIR / LD_LIBRARY_PATH / LANG` 都会丢失。默认
-//        `"inherit"` 让用户"只想给子进程加一个 env 键"时不会误丢整份
-//        父进程环境；`"replace"` 留给故意要干净 env 的场景（显式 opt-in）。
+//   2. `executable` 支持安全相对路径。
+//   3. `LocalInstallSchema` 用 discriminatedUnion。
+//   4. `name` 宽容。
+//   5. 增量加载 API。
+//   6. `checkMisplacedInInstall` 检测误放字段。
+//   7. `envMode: "replace" | "inherit"` 校验（默认 "inherit"）。
+//   8. ✨ **本轮新增**：`projectScoped: z.boolean().optional().default(false)`。
+//      加入 `MISPLACED_IN_INSTALL_KEYS`（防止误放进 install 内被静默 strip）。
 
 import { configService } from "$libs/store/index.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
@@ -76,19 +41,7 @@ const NODE_PLATFORMS = [
 const NODE_PLATFORM_SET = new Set<string>(NODE_PLATFORMS);
 
 /**
- * ✨ 值类型宽容的 string 记录。
- *
- * 用于 `env` / `headers` / `authorizationParams` —— 用户凭直觉写
- * `"PORT": 7788` / `"enabled": true` 是高频场景，硬要求在 JSON 里
- * 手写 `"7788"` / `"true"` 是纯粹的心智摩擦。
- *
- * 归一化规则：
- *   - `string`：原样保留（不 trim，env 值里的空格可能是语义）；
- *   - `number`：`String(n)` —— `7788` → `"7788"`；`1.5` → `"1.5"`；
- *   - `boolean`：`String(b)` —— `true` → `"true"`；`false` → `"false"`。
- *
- * 输出类型是 `Record<string, string>`，与 `types.ts` 的声明严格对齐。
- * 下游（headers 合并、env 注入、OAuth 授权参数）拿到的仍是纯字符串。
+ * 值类型宽容的 string 记录（用于 env / headers / authorizationParams）。
  */
 const StringCoerceValueSchema = z.union([
     z.string(),
@@ -144,18 +97,16 @@ const OAuthAuthSchema = z
         clientId: z.string().trim().min(1).optional(),
         scopes: z.array(z.string().trim().min(1)).optional(),
         resource: z.string().trim().min(1).optional(),
-        // ✨ 宽容值类型：`{ "prompt": "consent", "max_age": 3600, "offline": true }`
         authorizationParams: StringCoerceRecord.optional(),
     })
     .transform((value) => ({
         ...value,
-        // 归一化：缺少 acquireUrl 时用 issuer 填充（UI 上统一"去授权"按钮）。
         acquireUrl: value.acquireUrl ?? value.issuer,
     }));
 
 const AuthSchema = z.union([ApiKeyAuthSchema, OAuthAuthSchema]);
 
-// ── executable 路径校验（保留上一轮改动） ──────────────────────
+// ── executable 路径校验 ────────────────────────────────────
 
 const EXECUTABLE_SEGMENT_PATTERN = /^[A-Za-z0-9._+-]+$/;
 
@@ -210,7 +161,7 @@ const ExecutableMapSchema = z
         return Object.keys(out).length === 0 ? undefined : out;
     });
 
-// ── LocalInstallSchema（保留上一轮 discriminatedUnion） ────────
+// ── LocalInstallSchema ────────────────────────────────────
 
 const LocalInstallSchemaInner = z.discriminatedUnion("via", [
     z.object({
@@ -258,31 +209,7 @@ const LocalInstallSchema = LocalInstallSchemaInner
     });
 
 /**
- * `install` 内常见的"误放字段"名。
- *
- * 这些字段在 {@link LocalServerSchema} 的 **顶层** 是合法的（与 id /
- * kind 同级），但放在 `install` 内不合理。用户心智上常以为"安装相关
- * 的都塞进 install"，结果：
- *
- *   1. `LocalInstallSchemaInner` 未声明这些字段；
- *   2. zod `.object()` 默认 strip 语义 → 字段被**静默丢弃**；
- *   3. 下游 `buildLocalConfig` 里 `entry.argvTemplate` 变成 undefined →
- *      `args = []` → stdio 子进程因为缺子命令（`stdio` / `streamable-http`）
- *      直接打印 usage 退出；
- *   4. `@ai-sdk/mcp` 只抛一个笼统的 `Connection closed`。
- *
- * ── 真实踩坑案例 ──
- *   `excel-mcp-server` 的 catalog 写了
- *   `install: { ..., "argvTemplate": ["stdio"] }` → argvTemplate 被 strip →
- *   stdio 启动无参数 → "error: the following arguments are required:
- *   transport" 打印到子进程 stderr（logger 看不到）→ Connection closed。
- *   没有任何日志指向"字段放错位置"。
- *
- * 本常量用于 {@link checkMisplacedInInstall} 在 safeParse **之前**拦截
- * 这类误放并打 warn —— **不拒绝**（保持向后兼容），让用户知道问题所在。
- *
- * ✨ `"envMode"` —— 与 `env` 一致处理：它属于 server 顶层，误放进
- *    `install` 内一样会被 strip，形成"环境继承模式没生效"的静默 bug。
+ * `install` 内常见的"误放字段"名（含本轮新增 `projectScoped`）。
  */
 const MISPLACED_IN_INSTALL_KEYS = [
     "argvTemplate",
@@ -290,6 +217,7 @@ const MISPLACED_IN_INSTALL_KEYS = [
     "argTemplate",
     "env",
     "envMode",
+    "projectScoped",
     "cwd",
     "transport",
     "platforms",
@@ -299,18 +227,7 @@ const MISPLACED_IN_INSTALL_KEYS = [
 
 /**
  * 在 zod 校验前扫描原始 `install` 对象，若发现本应放在 server 顶层的字段
- * 出现在内部，打一条**带文件路径**的 warning。
- *
- * 之所以放在 safeParse 之前（而不是 schema 的 superRefine 里）：
- *   - superRefine 拿到的对象已经过 strip，误放字段已丢失，无法检测；
- *   - 放在这层能拿到原始 parsed 对象，可用 `in` 精确判断"是否误放"；
- *   - 同时附上 `filePath`，让用户立刻能打开对应文件改。
- *
- * 语义：
- *   - **不**抛出 / **不**拒绝 —— 保持与既有 catalog 的向后兼容；
- *   - 只 warn，提示"这些字段会被忽略、请移到 server 顶层"；
- *   - 若 original 本身不是 object（例如 undefined / null / array），
- *     直接跳过（让后续 schema 层报告根对象类型错误）。
+ * 出现在内部，打一条带文件路径的 warning。
  */
 function checkMisplacedInInstall(
     rawEntry: unknown,
@@ -339,12 +256,11 @@ function checkMisplacedInInstall(
     );
 }
 
-// ── Transport / Server schemas ────────────────────────────────
+// ── Transport / Server schemas ─────────────────────────────
 
 const WebTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
     url: z.string().min(1).optional(),
-    // ✨ 宽容值类型：`{ "X-Api-Version": 2, "X-Debug": true }`
     headers: StringCoerceRecord.optional(),
 });
 
@@ -361,7 +277,6 @@ const WebServerSchema = z.object({
 const LocalHttpTransportSchema = z.object({
     type: z.enum(["http", "sse"]),
     url: z.string().min(1).optional(),
-    // ✨ 宽容值类型
     headers: StringCoerceRecord.optional(),
     auth: AuthSchema.optional(),
 });
@@ -375,19 +290,13 @@ const LocalServerSchema = z
         platforms: PlatformsSchema,
         install: LocalInstallSchema.optional(),
         argvTemplate: z.array(z.string()).optional(),
-        // ✨ 宽容值类型：`{ "PORT": 7788, "DEBUG": true, "LOG": "info" }`
         env: StringCoerceRecord.optional(),
-        // ✨ 环境变量继承模式（**默认 inherit**）：
-        //   - "inherit"（缺省）：merge process.env + env；env 为空时返回
-        //     undefined 走 spawn 默认继承；
-        //   - "replace"：显式 opt-in，只用 env 字段（旧行为）。
-        //   详见 `types.ts::CatalogLocalServer.envMode`。
-        //
-        //   使用 zod `.default("inherit")`：用户 JSON 里不写 → 输出是
-        //   `"inherit"`（必填、非 optional）。因此从 catalog 读出的 entry
-        //   运行时一定有值；但类型声明仍 `envMode?:` 以兼容旧数据（如从
-        //   LanceDB 恢复的行），下游用 `?? "inherit"` 兜底。
         envMode: z.enum(["replace", "inherit"]).default("inherit"),
+        /**
+         * ✨ 本轮新增：是否按项目 cwd 隔离实例（默认 false，向后兼容）。
+         * 详见 types.ts::CatalogLocalServer.projectScoped。
+         */
+        projectScoped: z.boolean().optional().default(false),
         cwd: z.string().optional(),
         transport: LocalHttpTransportSchema.optional(),
     })
@@ -428,7 +337,7 @@ const CatalogEntrySchema = z
         } as CatalogEntry;
     });
 
-// ── 增量加载相关类型 ──────────────────────────────────────────
+// ── 增量加载相关类型 ────────────────────────────────────────
 
 export interface CatalogSourceMeta {
     path: string;
@@ -460,7 +369,7 @@ function isPlatformSupported(entry: CatalogEntry): boolean {
     return list.includes(process.platform);
 }
 
-// ── fast-glob + stats 扫描 ────────────────────────────────────
+// ── fast-glob + stats 扫描 ──────────────────────────────────
 
 type FastGlobFileWithStats = {
     path: string;
@@ -511,7 +420,7 @@ async function scanJsonFiles(
     return out;
 }
 
-// ── 单文件读取 + 校验 ─────────────────────────────────────────
+// ── 单文件读取 + 校验 ───────────────────────────────────────
 
 async function loadEntryFromFile(
     src: CatalogSourceMeta,
@@ -532,8 +441,6 @@ async function loadEntryFromFile(
         return undefined;
     }
 
-    // ✨ 在 zod strip 之前提示"字段放错位置" —— 否则 install.argvTemplate
-    // 会被 zod 默认 strip 吞掉，下游连"args 为空"的现象都看不到原因。
     checkMisplacedInInstall(parsed, src.path);
 
     const result = CatalogEntrySchema.safeParse(parsed);
@@ -557,7 +464,7 @@ async function loadEntryFromFile(
     return attachSource(result.data, src);
 }
 
-// ── 增量加载（主入口） ────────────────────────────────────────
+// ── 增量加载（主入口） ──────────────────────────────────────
 
 export interface CatalogIncrementalLoadOptions {
     knownByPath?: ReadonlyMap<
@@ -657,7 +564,7 @@ export async function loadCatalogEntriesIncremental(
     return { entries: [...merged.values()], stats };
 }
 
-// ── 兼容层（外部 API 保持原样，返回纯 CatalogEntry[]） ────────
+// ── 兼容层 ──────────────────────────────────────────────────
 
 export async function loadCatalogEntriesFromDirs(
     dirs: readonly string[],

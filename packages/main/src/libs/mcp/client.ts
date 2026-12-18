@@ -2,70 +2,31 @@
 //
 // MCP 客户端层。
 //
-// 相对于旧版本的关键改动：
-//   1. 前置进程的**生命周期管理**（spawn / 诊断 / 环形缓冲 / terminate）
-//      整体迁移到 `prerequisite.ts`；本文件不再直接 spawn。
-//   2. `connectMcpServer(cfg, prerequisiteProcess?)`：
-//      - 由连接池（ClientPool）预先 `acquire` 好前置进程并传入；
-//      - 向后兼容：不传 `prerequisiteProcess` 且 `cfg.transport.prerequisiteCommand`
-//        存在时，本函数会临时 `launchPrerequisite` 一次，并把进程句柄绑定到
-//        返回的 client（`WeakMap`），由 `closeMcpClient` 负责 terminate；
-//      - 这条兼容路径**不做池化**（测试用它隔离进程池）；
-//        生产流中连接池会显式传 `process`。
-//   3. `prerequisitesByClient` 的语义收窄：仅记录**兼容路径**下的进程；
-//      池化路径下前置进程的生命周期归 `PrerequisitePool` 所有。
+// ── 本轮改动 ────────────────────────────────────────────────
 //
-// ── 本次改动 ───────────────────────────────────────────────
+//   1. ✨ `connectMcpServer(cfg, prerequisiteProcess?, cwdOverride?)` —— 新增
+//      第三参数 `cwdOverride`。用于**覆盖** cfg.transport.cwd（stdio 场景）。
+//      优先级：`cwdOverride ?? cfg.transport.cwd ?? undefined`。
+//      由连接层在 projectScoped 且解析到项目 cwd 时传入。
+//   2. `createMCPClientForConfig(cfg, cwdOverride?)`：stdio 分支用
+//      `effectiveCwd = cwdOverride ?? t.cwd`，其它分支忽略该参数。
+//   3. `createClientWithPrerequisiteRetry(cfg, prereq, cwdOverride?)`：
+//      retry 循环单次尝试也接受 cwdOverride（虽然 http/sse 分支不使用它；
+//      保持签名对齐，未来扩展用）。
+//   4. 不传递之处（http/sse + 无 prerequisite）：HTTP/SSE 没有进程，
+//      cwd 无意义，`cwdOverride` 只影响 stdio 分支。
+//   5. 其它行为（重试循环、诊断、测试连接）保持完全不变。
 //
-//   兼容路径下 `launchPrerequisite` 现在**也**把 `cfg.transport.env`
-//   透传给内联进程。原因：`testMcpServerConnection` 走的就是兼容路径；
-//   用户在 UI 里"新增前测试"时填写的 env（端口 / API base / token 等）
-//   必须生效，否则测出的结果与生产连接不一致。
+// ── 相对上一轮"envMode/日志订正"的变更 ─────────────────────
 //
-//   注意：类型收窄用显式块（`if (t.type === "http" || t.type === "sse")`）
-//   而不是复用 `needsInlinePrereq` 布尔变量——后者是 `boolean`，不会
-//   让 TS 把 `t` 收窄到 http/sse，从而无法访问 `t.env`。
+//   - 原有 envMode 相关注释和日志保留不动；
+//   - 新增关于 cwdOverride 的最小说明；不改动 stdio 日志格式，
+//     仅确保 `command / args / envKeys / cwd` 全部可见（方便排查）。
 //
-//   stdio 分支在 createMCPClient 之前新增一条 debug 日志，输出最终
-//   的 `command` + `args`（必要时附 env keys，不打值）。用途：
-//   - excel-mcp-server 等需要 argv（如 `stdio` 子命令）的 server 若
-//     catalog 里缺 argvTemplate，`@ai-sdk/mcp` 只抛 "Connection closed"，
-//     看不到 stderr；有了这条日志，就能直接从"args 是空的"定位问题。
-//   - 与 `prerequisite.ts` 里对前置进程的 spawn 命令一致地暴露
-//     "实际启动用的命令行"，保持两边观感对称。
+// ── 一些既有约束 ────────────────────────────────────────────
 //
-// ── 本轮改动（envMode 联动的接口微调 + 日志订正）────────────
-//
-//   1. **`StdioMCPTransport` 与 `env` 空对象**：
-//      由 ensure 侧 `applyEnvMode` 决定是否继承 `process.env`（详见
-//      `ensure.ts::applyEnvMode`）。若用户未声明 env 且 `envMode` 为
-//      "replace"（默认），最终 `transport.env` 为 undefined；此时应
-//      **保持**传 `undefined` 给 `StdioMCPTransport`（走 spawn 默认继承），
-//      而不是为空对象 `{}`（`{}` 是**替换**语义 —— `spawn(..., {env:{}})`
-//      会把 process.env 清掉，这正是我们刚刚在 ensure 层修掉的 bug）。
-//
-//      修复方式：`env: undefined` → 让 StdioMCPTransport 走其内部
-//      `env ?? process.env` 的默认路径；这里用 spread 而非三元表达式，
-//      是为了不引入 `env: undefined` 这种不显式的字段（保持字段可读性）。
-//
-//      ⚠️ 特别说明（review 时需注意）：`StdioMCPTransport` 内部实现
-//      (`@ai-sdk/mcp`) 对 `env` 使用了 `env ?? process.env` 的 default，
-//      因此传 `env: undefined` 才等价于"继承父进程 env"；**传 `env: {}`
-//      会被当作空对象** 而不走 default 分支（JS 的 `??` 对 `{}` 不触发）。
-//      这是一条隐式契约，值得在注释中锁死。
-//
-//   2. **stdio 日志注释订正**：
-//      原注释 "envKeys=(空对象，将继承父进程 env)" 是错的 —— 空对象是
-//      **替换**语义（`spawn(..., {env:{}})`），与"继承"相反。改为：
-//      "envKeys=(空对象 → 清空父进程环境，这是替换语义)"。
-//      不改变行为，只是让排查日志不再误导。
-//
-//   3. **不**在连接层做 env 二次 merge：
-//      merge 归 ensure 的 `applyEnvMode` 单点；连接层保持 raw 透传。
-//      理由：如果连接层也 merge，多路复用（stdio / prereq / 未来可能新增
-//      的 transport）会各写一份 merge 逻辑，语义漂移。单点真源放在
-//      ensure 侧，transport.env 就是"最终形态"，任何非 pool 调用路径
-//      （如 `testMcpServerConnection`）看到的行为与生产一致。
+//   - `connectMcpServer` 兼容旧签名：调用方式 `(cfg)` / `(cfg, prereq)`
+//     或 `(cfg, prereq, cwd)` 均合法。旧调用者无需改动。
 
 import type {
     McpConnectionTestResult,
@@ -100,16 +61,6 @@ export interface McpConnection {
     tools: Record<string, Tool>;
 }
 
-// ─────────────────────────────────────────────────────────────
-// 兼容路径：非池化前置进程句柄
-// ─────────────────────────────────────────────────────────────
-//
-// 仅当调用方直接 `connectMcpServer(cfg)` 且**没有**先走
-// `PrerequisitePool.acquire` 时才会在此登记内联进程。
-// `closeMcpClient` 负责 terminate。
-//
-// 使用 WeakMap 而非 Map：McpClient 一旦被 GC，句柄随之消失（防止泄漏）；
-// 池化路径不会写入此 Map —— 由 `PrerequisitePool` 统一管理。
 const prerequisitesByClient = new WeakMap<McpClient, PrerequisiteProcess>();
 
 function promiseWithTimeout<T>(
@@ -134,8 +85,21 @@ function promiseWithTimeout<T>(
     });
 }
 
+/**
+ * 根据 McpServerConfig 创建 MCP 客户端。
+ *
+ * ✨ 本轮新增 `cwdOverride`：仅用于 **stdio** 分支的 spawn cwd。
+ * 优先级：`cwdOverride ?? t.cwd ?? undefined`。
+ *
+ * 为什么不在 http/sse 分支也使用 cwdOverride：
+ *   - http/sse 连接的是 URL；不存在子进程，没有 cwd 概念；
+ *   - http/sse 的"前置进程"由调用方（连接层）通过 `PrerequisitePool` 单独管理，
+ *     cwd 由那里处理；
+ *   - 传了也无用，反而增加混淆。这里显式忽略。
+ */
 async function createMCPClientForConfig(
     cfg: McpServerConfig,
+    cwdOverride?: string,
 ): Promise<McpClient> {
     const t = cfg.transport;
     switch (t.type) {
@@ -148,20 +112,7 @@ async function createMCPClientForConfig(
                 transport: { type: "sse", url: t.url, headers: t.headers },
             });
         case "stdio": {
-            // 在 true spawn 之前打一条 debug 日志：便于排查
-            // excel-mcp-server 这类"缺必需 argv 就立刻打印 usage 退出"的
-            // 场景 —— `@ai-sdk/mcp` 的子进程退出被折叠为 "Connection closed"，
-            // 没有 stderr 尾部。args 是空的话，日志里立刻能看出来。
-            //
-            // env：只打 key（不打值，避免敏感信息泄漏）；env 未传时
-            // StdioMCPTransport 会继承父进程 env，也一并注明以便排查。
-            //
-            // ✨ 本轮注释订正：`Object.keys(t.env).length === 0` 与
-            //    `t.env === undefined` 语义**不同**（前者清空父进程环境，
-            //    后者继承），这与 `spawn(..., {env})` 的替换语义一致 ——
-            //    日志措辞已对应修正。生产路径下 `transport.env` 由 ensure
-            //    侧的 `applyEnvMode` 决定最终形态（`undefined` 或非空对象），
-            //    一般不会出现 `{}`。
+            const effectiveCwd = cwdOverride ?? t.cwd;
             const argsPreview =
                 t.args && t.args.length > 0
                     ? JSON.stringify(t.args)
@@ -174,23 +125,16 @@ async function createMCPClientForConfig(
             Logger.debug(
                 `[MCP] [${cfg.id}] stdio 启动: ` +
                 `command=${t.command} args=${argsPreview}${envNote}` +
-                (t.cwd ? ` cwd=${t.cwd}` : ""),
+                (effectiveCwd ? ` cwd=${effectiveCwd}` : ""),
             );
-            // ✨ env 透传：
-            //   - `t.env === undefined` → 让 StdioMCPTransport 走内部
-            //     `env ?? process.env` 的 default（继承父进程 env）。
-            //   - `t.env` 非空对象 → 直接 raw 透传（若需继承，由 ensure 的
-            //     `applyEnvMode("inherit")` 已在 ensure 期 merge 好
-            //     process.env 再写回 transport.env）。
-            //   - 为了保证"schema-level undefined 时不把 `env: undefined`
-            //     这个字段塞给 StdioMCPTransport"（避免某些版本在对象
-            //     存在判定上有差异），使用条件展开而非 `env: t.env` 写法。
             return await createMCPClient({
                 transport: new StdioMCPTransport({
                     command: t.command,
                     args: t.args,
                     ...(t.env !== undefined ? { env: t.env } : {}),
-                    ...(t.cwd !== undefined ? { cwd: t.cwd } : {}),
+                    ...(effectiveCwd !== undefined
+                        ? { cwd: effectiveCwd }
+                        : {}),
                 }),
             });
         }
@@ -200,17 +144,14 @@ async function createMCPClientForConfig(
 /**
  * 带前置进程就绪等待的连接重试循环。
  *
- * 语义（与旧实现一致）：
- *   - 先等 `PREREQ_INITIAL_DELAY_MS`；期间进程退出 → 立即抛
- *     `prerequisiteExitedError`；
- *   - 之后重试：单次 `PREREQ_ATTEMPT_TIMEOUT_MS`、间隔
- *     `PREREQ_RETRY_INTERVAL_MS`、总时长 `PREREQ_TOTAL_TIMEOUT_MS`；
- *   - 每次尝试前检查进程存活；
- *   - 全部失败 → 汇总最后一次错误后抛出。
+ * ✨ 本轮：签名再加 `cwdOverride` —— 虽然 http/sse 分支不用 cwd，但
+ * 为保持与 `connectMcpServer` 一致且以备将来改用 stdio + prerequisite
+ * （罕见组合）时也能生效。
  */
 async function createClientWithPrerequisiteRetry(
     cfg: McpServerConfig,
     prereq: PrerequisiteProcess,
+    cwdOverride?: string,
 ): Promise<McpClient> {
     await Promise.race([
         sleepMs(PREREQ_INITIAL_DELAY_MS),
@@ -237,7 +178,7 @@ async function createClientWithPrerequisiteRetry(
 
         try {
             return await promiseWithTimeout(
-                createMCPClientForConfig(cfg),
+                createMCPClientForConfig(cfg, cwdOverride),
                 attemptTimeout,
                 `MCP 连接尝试（第 ${attempts} 次）`,
             );
@@ -266,17 +207,22 @@ async function createClientWithPrerequisiteRetry(
 /**
  * 建立一次 MCP 连接。
  *
- * @param cfg 已通过 zod 校验的 server 配置
+ * @param cfg  已通过 zod 校验的 server 配置
  * @param prerequisiteProcess
- *   - **池化路径**（生产环境）：由 `PrerequisitePool.acquire` 传入；
- *     本函数只用它做就绪等待，退出 / 终止由池统一处理，本函数不重复清理；
- *   - **未传**（测试 / 兼容）：若 `cfg.transport.prerequisiteCommand` 存在，
- *     会临时 spawn 一个内联进程，绑定到 client；`closeMcpClient` 时终止。
- *     这条路径**不经过前置进程池**，避免测试污染池状态。
+ *   - 池化路径：由 `PrerequisitePool.acquire` 传入；退出 / 终止由池统一处理；
+ *   - 未传（测试 / 兼容）：若 `cfg.transport.prerequisiteCommand` 存在，会
+ *     临时 spawn 一个内联进程，绑定到 client。
+ * @param cwdOverride
+ *   ✨ 本轮新增：仅影响 **stdio** 分支的 spawn cwd；不改变兼容路径的
+ *   前置进程依赖（前置进程 cwd 由 `PrerequisitePool.acquire(..., cwd)` 处理）。
+ *
+ *   - `undefined` → 尝试 `cfg.transport.cwd`（若有）→ 都没有 → 走 spawn 默认
+ *   - 非 `undefined` → 直接覆盖；
  */
 export async function connectMcpServer(
     cfg: McpServerConfig,
     prerequisiteProcess?: PrerequisiteProcess,
+    cwdOverride?: string,
 ): Promise<McpConnection> {
     const t = cfg.transport;
 
@@ -309,8 +255,12 @@ export async function connectMcpServer(
 
     try {
         client = effectivePrereq
-            ? await createClientWithPrerequisiteRetry(cfg, effectivePrereq)
-            : await createMCPClientForConfig(cfg);
+            ? await createClientWithPrerequisiteRetry(
+                cfg,
+                effectivePrereq,
+                cwdOverride,
+            )
+            : await createMCPClientForConfig(cfg, cwdOverride);
 
         if (inlinePrereq) prerequisitesByClient.set(client, inlinePrereq);
 
@@ -336,14 +286,6 @@ export async function connectMcpServer(
     }
 }
 
-/**
- * 关闭一个 MCP 客户端。
- *
- * **职责边界**：
- *   - 池化路径下，前置进程句柄不在 WeakMap 中，本函数只关 MCP 客户端；
- *     前置进程由 `PrerequisitePool` 借还 + idle 关闭；
- *   - 兼容路径下，本函数负责 terminate 临时前置进程。
- */
 export async function closeMcpClient(
     serverId: string,
     client: McpClient,
@@ -366,7 +308,6 @@ export async function closeMcpClient(
     await Promise.all([clientClose, prereqClose]);
 }
 
-/** 从一个 AI SDK Tool 的 description 字段中静态化出字符串（可能是函数形式） */
 export function resolveMcpToolDescription(t: Tool): string {
     const d = (t as { description?: unknown }).description;
     if (typeof d === "string") return d;
@@ -415,16 +356,6 @@ function resolveProtocolVersion(client: McpClient): string | undefined {
     return readOptionalString(init?.protocolVersion);
 }
 
-/**
- * 一次性连接测试（面向 UI「新增前试连」）。
- *
- * 行为：
- *   - 若配置声明了 `prerequisiteCommand`，本次测试走**内置兼容路径**：
- *     临时 spawn、测试、terminate；**不进入 `PrerequisitePool`**
- *     （测试是短时、与生产连接解耦的动作，池化会让它反而受连接池空闲超时影响）；
- *   - 测试本身不阻塞、不写任何持久状态；
- *   - 全部资源（client + 前置进程）在 finally 中清理。
- */
 export async function testMcpServerConnection(
     cfg: McpTestServerConfig,
 ): Promise<McpConnectionTestResult> {
@@ -436,6 +367,7 @@ export async function testMcpServerConnection(
     let client: McpClient | undefined;
 
     try {
+        // 测试连接不传 cwdOverride，行为与旧版一致（catalog 的 cwd 生效）
         const connection: McpConnection = await connectMcpServer({
             ...cfg,
             id: serverId,
