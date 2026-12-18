@@ -535,6 +535,154 @@ async function buildRenderBundle(
     return { context: renderContext, createHelpers };
 }
 
+/* ------------------------------------------------------------------ *
+ * 缺失 helper / 变量：原样回吐的兜底（per-render，非全局注册）
+ * ------------------------------------------------------------------ *
+ *
+ * 背景：
+ *   Handlebars 在 `{{...}}` 找不到 helper、且不是一个存在性的 context 属性时，
+ *   会走它自己内置的 `helperMissing` / `blockHelperMissing`：
+ *     - 无参 `{{unknown}}`：默认 helperMissing 返回 undefined（静默丢失）；
+ *     - 带参 `{{unknown arg}}` / `{{unknown a=1}}`：默认 helperMissing **抛错**
+ *       `Missing helper: "unknown"`，整轮模板渲染直接中断，任务无法继续。
+ *
+ *   PAC 的模板从不假设作者一定写对 helper 名，且**不能修改源文件**（比如用户
+ *   在上游的下发里带错了名字），因此必须容错：把误写原文原样回吐给 LLM，
+ *   让它自己感知「这里有个未知 helper」并决定怎么处理。
+ *
+ * 实现约束：
+ *   1. **不做全局 `Handlebars.registerHelper`**：Handlebars 4.7 下通过
+ *      `delegate(context, { helpers })` 的**局部注入**（merged）才是靠得住
+ *      的覆盖方式；本次沿用同一机制，绝不写全局注册。
+ *   2. **绝不抛错**：所有重建过程都 try/catch；渲染块内容失败时走空字符串并
+ *      Logger.warn，把失败限制在「这一个误写」而不影响整轮渲染。
+ *   3. **近似还原**：Handlebars 不向 helper 暴露源码文本（无 `options.loc`
+ *      源码），参数只能从**求值后的值**近似重建；能保证同一个字面量写法
+ *      （字符串/数字/布尔/null/对象/数组）还原出语义等价的表达式。这是
+ *      可以接受的目标——让 LLM 看见自己写错了，而不是逐字节比对。
+ *   4. **`blockHelperMissing` 谨慎介入**：只拦截「命中了 context 里不存在的名字，
+ *      值 `undefined`」这一典型误写场景；其余情况（falsy / 数组 / 对象 /
+ *      字符串）一律委托 Handlebars 默认实现，避免破坏 `{{#each foo}}` 等语义。
+ *   5. **日志去重**：per-render 用 Set 去重，防止误写出现在 `{{#each}}` 里
+ *      被循环刷屏。
+ *
+ * 未处理（风险较高、留待后续评估）：
+ *   - unknown **partial**（`{{> foo}}`）：Handlebars 运行时抛
+ *     `The partial foo could not be found`，没有类似 `helperMissing` 的 hook。
+ *     需要用 `options.partials` 做 Proxy 才能拦截，与内部 `hasOwnProperty`
+ *     检查可能冲突，本次不改。
+ */
+
+interface MissingHelperOptions {
+    name?: string;
+    hash?: Record<string, unknown>;
+    fn?: (ctx: unknown, options?: unknown) => unknown;
+    inverse?: (ctx: unknown, options?: unknown) => unknown;
+}
+
+/** 把「求值后的实参」近似 λ 化为一个模板字面量。 */
+function serializeMissingArg(value: unknown): string {
+    if (typeof value === "string") return JSON.stringify(value);
+    if (
+        typeof value === "number" ||
+        typeof value === "boolean" ||
+        value === null
+    ) {
+        return String(value);
+    }
+    if (value === undefined) return "undefined";
+    // Handlebars.SafeString 等含 `.string` 的包装：取回内部原文
+    if (
+        typeof value === "object" &&
+        value !== null &&
+        "string" in value &&
+        typeof (value as { string?: unknown }).string === "string"
+    ) {
+        return JSON.stringify((value as { string: string }).string);
+    }
+    try {
+        const json = JSON.stringify(value);
+        return typeof json === "string" ? json : String(value);
+    } catch {
+        return String(value);
+    }
+}
+
+/** 组装 `name arg1 arg2 k=v …` 形式的表达式头部（不带外层花括号）。 */
+function buildMissingTagHead(
+    name: string,
+    params: readonly unknown[],
+    hash: Record<string, unknown> | undefined,
+): string {
+    const parts: string[] = [name];
+    for (const p of params) parts.push(serializeMissingArg(p));
+    if (hash) {
+        for (const [k, v] of Object.entries(hash)) {
+            parts.push(`${k}=${serializeMissingArg(v)}`);
+        }
+    }
+    return parts.join(" ");
+}
+
+/** 还原 `{{name arg k=v}}`。 */
+function renderMissingMustache(
+    name: string,
+    params: readonly unknown[],
+    options: MissingHelperOptions | undefined,
+): string {
+    const head = buildMissingTagHead(name, params, options?.hash);
+    return `{{${head}}}`;
+}
+
+/**
+ * 还原 `{{#name arg k=v}}…{{/name}}`。
+ *
+ * 块内容会被**递归渲染**：让块里的其他误写也能被 helperMissing 继续兜底，
+ * 同时正常的 `{{project}}` 之类的引用仍能取到值。**任何异常都吞掉**，
+ * 绝不把错误传播到外层。
+ */
+function renderMissingBlock(
+    name: string,
+    params: readonly unknown[],
+    options: MissingHelperOptions | undefined,
+    outerCtx: unknown,
+): string {
+    const head = buildMissingTagHead(name, params, options?.hash);
+    const open = `{{#${head}}}`;
+    const close = `{{/${name}}}`;
+
+    let inner = "";
+    if (typeof options?.fn === "function") {
+        try {
+            const r = options.fn(outerCtx);
+            inner = typeof r === "string" ? r : String(r ?? "");
+        } catch (e) {
+            Logger.warn(
+                `[PAC] 渲染误写块级 helper "${name}" 的内容失败，已用空内容替代:`,
+                e,
+            );
+        }
+    }
+
+    let inverse = "";
+    if (typeof options?.inverse === "function") {
+        try {
+            const r = options.inverse(outerCtx);
+            inverse = typeof r === "string" ? r : String(r ?? "");
+        } catch (e) {
+            Logger.warn(
+                `[PAC] 渲染误写块级 helper "${name}" 的 inverse 分支失败:`,
+                e,
+            );
+        }
+    }
+
+    // 有 inverse 内容（模板里出现过 `{{else}}`）就带出来，但 `{{else}}` 的语义
+    // 已经无法精确还原为「原来的 else 分支」——这里只保证把中间块塞回去。
+    const body = inverse ? `${inner}{{else}}${inverse}` : inner;
+    return `${open}${body}${close}`;
+}
+
 /**
  * 渲染单个模板为字符串。
  *
@@ -550,11 +698,15 @@ async function buildRenderBundle(
  *   因此这里**显式三层合并**（后者覆盖前者）：
  *     1. `Handlebars.helpers`：内置 helper 底座（if / each / with / lookup / ...）；
  *     2. `PAC_GLOBAL_HELPERS`：helpers.ts 中定义的纯函数 helper（isTruthyFlag）；
- *     3. `helpers`：本次渲染专属的业务 helper（storage / history / fileContent ...）。
+ *     3. `helpers`：本次渲染专属的业务 helper（storage / history / fileContent ...）；
+ *     4. **最后** 补充 `helperMissing` / `blockHelperMissing`：覆盖 Handlebars
+ *        自带默认实现，让「误写的 helper / 变量」原样回吐而不是抛错。
  *
  *   per-render 业务 helper 拥有最高优先级，同时内置 helper 与 PAC 全局 helper
  *   始终可见。PAC 全局 helper 通过显式合并而非 `registerHelper` 注入，避免
  *   模块加载期副作用与 tree-shake 下的重复注册。
+ *   本次的 `helperMissing` / `blockHelperMissing` 也**不写全局注册**，只进
+ *   本函数的局部 `merged`，与 `helpers.ts` 遵循同一原则。
  *
  * Handlebars 4.7 是同步模板引擎，因此这里只负责同步渲染；占位符替换由
  * `resolveAsyncPlaceholders` 在渲染完成后执行。
@@ -564,6 +716,96 @@ function renderTemplate(
     context: Record<string, unknown>,
     helpers: Record<string, HelperDelegate>,
 ): string {
+    // per-render 去重：同一个误写名在一次渲染里出现多次（典型 `{{#each}}` 循环
+    // 内部）时，只 warn 一次，避免日志刷屏。
+    const warnedMissingNames = new Set<string>();
+    const warnOnce = (name: string, rendered: string): void => {
+        if (warnedMissingNames.has(name)) return;
+        warnedMissingNames.add(name);
+        Logger.warn(
+            `[PAC] 模板中引用了不存在的 helper 或变量 "${name}"，已原样输出: ${rendered}`,
+        );
+    };
+
+    /**
+     * 缺失 helper 的兜底（替代 Handlebars 默认的 `helperMissing`）。
+     *
+     * 使用普通 function（非 arrow），因为块级分支要用 `this` 作为块外 context
+     * 去渲染 `options.fn` / `options.inverse`。
+     */
+    const helperMissingDelegate = function (
+        this: unknown,
+        ...args: unknown[]
+    ) {
+        const options = args[args.length - 1] as MissingHelperOptions | undefined;
+        const name = typeof options?.name === "string" ? options.name : "";
+        if (!name) {
+            // Handlebars 内部偶尔会以空名字来调用；给出空串，不抛错。
+            Logger.warn(`[PAC] helperMissing 被以空 name 触发，已跳过`);
+            return "";
+        }
+
+        const params = args.slice(0, -1);
+        const hasBlock = typeof options?.fn === "function";
+
+        const rendered = hasBlock
+            ? renderMissingBlock(name, params, options, this)
+            : renderMissingMustache(name, params, options);
+        warnOnce(name, rendered);
+
+        return new Handlebars.SafeString(rendered);
+    } as HelperDelegate;
+
+    // 先拿到 Handlebars 默认的 blockHelperMissing 实现（从全局 env 取，
+    // 不受 merged 覆盖影响），用于「context 值正常」的场景兜底。
+    const originalBlockHelperMissing = (
+        Handlebars as unknown as {
+            helpers?: Record<string, unknown>;
+        }
+    )?.helpers?.blockHelperMissing;
+
+    /**
+     * 块级 missing 的兜底。仅拦截「context 值为 `undefined`」这一典型误写场景；
+     * 其余场景（falsy / 数组 / 对象 / 字符串）走 Handlebars 默认实现，保证
+     * `{{#each foo}}`、`{{#foo}}`（with 简写）、`{{#if}}` 的标准语义不受影响。
+     */
+    const blockHelperMissingDelegate = function (
+        this: unknown,
+        ...args: unknown[]
+    ) {
+        const options = args[args.length - 1] as MissingHelperOptions | undefined;
+        const contextValue = args.length >= 2 ? args[0] : undefined;
+
+        if (
+            contextValue === undefined &&
+            options &&
+            typeof options.name === "string"
+        ) {
+            const name = options.name;
+            // 防御式切片：官方签名通常是 `(context, options)`，但不排除某些
+            // 版本会塞入额外实参；只有多于 2 个参数时才把它们当作 params。
+            const params = args.length > 2 ? args.slice(1, -1) : [];
+            const rendered = renderMissingBlock(name, params, options, this);
+            warnOnce(name, rendered);
+            return new Handlebars.SafeString(rendered);
+        }
+
+        if (typeof originalBlockHelperMissing === "function") {
+            return (originalBlockHelperMissing as (...a: unknown[]) => unknown).apply(
+                this,
+                args,
+            );
+        }
+        // 理论上 Handlebars 一定提供默认实现；走到这里时退化为最小语义。
+        if (options && typeof options.fn === "function" && contextValue) {
+            return options.fn(this);
+        }
+        if (options && typeof options.inverse === "function") {
+            return options.inverse(this);
+        }
+        return "";
+    } as HelperDelegate;
+
     const merged: Record<string, HelperDelegate> = {
         // 必须显式展开内置 helper，否则 block helper 在 options.helpers 存在时失效。
         ...(Handlebars.helpers as Record<string, HelperDelegate>),
@@ -571,6 +813,10 @@ function renderTemplate(
         ...PAC_GLOBAL_HELPERS,
         // per-render 业务 helper，拥有最高优先级。
         ...helpers,
+        // 放在最后：覆盖 Handlebars 自带的 helperMissing / blockHelperMissing 默认实现。
+        // 只进本次渲染的 merged，绝不写全局注册。
+        helperMissing: helperMissingDelegate,
+        blockHelperMissing: blockHelperMissingDelegate,
     };
     const rendered = delegate(context, { helpers: merged }) as unknown;
     return typeof rendered === "string" ? rendered : String(rendered ?? "");
@@ -687,6 +933,12 @@ export async function renderPrompts(
  *   全局 helper  : `{{isTruthyFlag value}}`（见 helpers.ts 的 PAC_GLOBAL_HELPERS，
  *                  随每次渲染合并，对所有 agent / 所有模板可见）
  *   Handlebars   : `if` / `unless` / `each` / `with` / `lookup` 等
+ *
+ * **缺失 helper / 变量**：
+ *   未注册的 helper 或路径（`{{unknown}}` / `{{unknown a=1}}` /
+ *   `{{#unknown}}…{{/unknown}}`）**不再抛错**：被本文件的局部 `helperMissing`
+ *   / `blockHelperMissing` 兜底，原样回吐文本并 `Logger.warn`（per-render 去重）。
+ *   详见文件内「缺失 helper / 变量：原样回吐的兜底」一节的说明。
  *
  * **history 服务拦截**：
  *   若 `ctx.services` 中注册了 history 服务，则：
