@@ -28,35 +28,37 @@
 //   3. Windows：`spec.executable + .cmd / .ps1 / .bat`
 //              （**仅在未显式声明时**；显式声明不再猜后缀）
 //
-// 上面所有物理路径都 miss 时，进入**fast-glob 兜底扫描**：
-//   - 从 `root` 起递归扫描（depth 有限）；
-//   - 跳过已知"不可能放入口"的目录（node_modules / src / lib / dist / test / .git …）；
-//   - 文件名必须与某个候选的 `basename` **完全相等**；
-//   - 结果只接受普通文件、且路径必须仍在 `root` 之下（防符号链接逃逸）。
+// 上面所有物理路径都 miss 时，进入**fast-glob 兜底扫描**。
 //
 // ── PATH 前置到 runtime bin ───────────────────────────────
 //
 // `uvEnv(binDir?)` / `npmEnv(binDir?)` 会把 `dirname(uv)` / `dirname(npm)`
 // 前置到 PATH，保证包安装 / 脚本执行优先看到本地 runtime。
 //
-// ── uv tool 的目录约定（本轮改动） ────────────────────────────
+// ── uv tool 的目录约定 ────────────────────────────────────────
 //
 // `uv tool install` 有专门的**工具入口脚本**目录与**工具存储**目录：
 //   - `UV_TOOL_BIN_DIR` → 可执行脚本（shim）落点；
 //   - `UV_TOOL_DIR`     → tool 的元数据 / 包内容存储。
 //
-// 上一版实现误把 `UV_INSTALL_DIR`（uv 自身二进制的安装位）当成了 tool
-// 的落点，导致 `uv tool install` 用默认位置（`~/.local/bin`），而
-// probe / isInstalled / executablePath 去 `codeRuntimeDir("python","bin")`
-// 找，两头不一致 —— 表现为"install exit 0 但探测不到入口"。
-//
 // 现在统一到：
-//   - `<runtime>/code/packages/uv/bin/`   —— UV_TOOL_BIN_DIR（共享，所有 tool 入口在此）
-//   - `<runtime>/code/packages/uv/tools/` —— UV_TOOL_DIR（共享，tool 存储根）
+//   - `<runtime>/code/packages/uv/bin/`   —— UV_TOOL_BIN_DIR
+//   - `<runtime>/code/packages/uv/tools/` —— UV_TOOL_DIR
 //
-// 两个目录都在 `codeRuntimePackageRoot("uv", …)` 之下。`uvImpl.rootFor`
-// 返回 `tools` 目录 —— 比上一版返回 per-spec 空目录更合理，作为 `exec`
-// 的默认 cwd 也有实际内容。
+// ── 镜像源（isChina）─────────────────────────────────────────
+//
+// - npm：通过 `npm_config_registry` 环境变量注入（**不是** `.npmrc`）。
+//   原因：本仓库调用的是 `npm install -g --prefix <root>`，`--prefix`
+//   会把 npm 的 `$PREFIX` 改成 `<root>`，从而改变 npm 的 globalconfig
+//   路径（`<nodeDir>/etc/npmrc` **不生效**）。`npm_config_registry` 优先级
+//   最高，且不受 `--prefix` 影响 —— 是唯一可靠的注入点。
+//   选择逻辑集中在 `$libs/toolspec/programmatic/npm-registry.js` 的
+//   `pickNpmRegistry()`（可扩展点：未来恢复测速只需改那一处）。
+//
+// - uv：通过 `UV_DEFAULT_INDEX` / `UV_INDEX_URL` / `UV_PYTHON_INSTALL_MIRROR`
+//   注入。用户显式设置优先。
+//
+// 语义统一为：**用户显式设置的环境变量优先；否则 isChina 时注入国内镜像**。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { stableConfig } from "$libs/store/stable.js";
@@ -64,6 +66,10 @@ import {
     PYPI_INDEX,
     PYTHON_BUILD_STANDALONE_MIRROR,
 } from "$libs/toolspec/programmatic/python.js";
+// ⬇️ 新增：npm registry 选择器（唯一真相源）。
+//    npm registry 镜像 URL 只在 `npm-registry.ts` 里出现一次；本文件与
+//    `tool-factory.ts` 都走 `pickNpmRegistry()`，保证两处行为一致。
+import { pickNpmRegistry } from "$libs/toolspec/programmatic/npm-registry.js";
 import {
     codeRuntimeDir,
     codeRuntimePackageRoot,
@@ -85,43 +91,16 @@ import type {
 /** 单次 probe 的返回值。`null` = 未装。 */
 export interface ProbeResult {
     version?: string;
-    /** 命中的可执行文件**绝对路径**。 */
     executablePath: string;
-    /**
-     * 命中的入口形态（供日志 / 上层提示）：
-     *   - "explicit" → `executableMap[platform]` 命中；
-     *   - "base"     → `spec.executable` 命中；
-     *   - "suffix"   → Windows 后缀自动补齐命中；
-     *   - "scan"     → 候选物理路径全 miss，通过 fast-glob 兜底命中；
-     *                 此时 `hint` 会带上扫描命中的相对路径，供提示 / 归档。
-     */
     via: "explicit" | "base" | "suffix" | "scan";
-    /** 当 `via === "scan"` 时，记录命中的相对 root 路径（POSIX 表达）。 */
     scanRelPath?: string;
 }
 
 export interface PackageImpl {
     rootFor(spec: PackageSpec): string;
 
-    /**
-     * 只供**展示 / 日志**使用；**不要**拿它来判定"是否装成功"。
-     * 判定必须走 `probe`（会按三级回退 + fast-glob）。
-     */
     executablePath(spec: PackageSpec): string;
 
-    /**
-     * 快速、只读检查安装产物是否存在。
-     *
-     * 用于启动时清理 `_state.json` 中的失效记录：
-     *   - **不**调用包管理器二进制；
-     *   - **不**触发授权；
-     *   - **不**做 fast-glob 全树扫描（启动阶段做这个代价太大）；
-     *   - 失败时不抛错（由调用方保守保留记录）。
-     *
-     * 命中判定只走"根 / bin 两条物理路径"，与 `probe` 的**候选枚举**
-     * 一致，从而保证"先 probe 后 isInstalled"之间不会出现"probe 死但
-     * isInstalled 活"的反向偏差。
-     */
     isInstalled(spec: PackageSpec): Promise<boolean>;
 
     resolveManagerPath(spec: PackageSpec): Promise<string>;
@@ -159,8 +138,6 @@ function bareUvPackageName(pkg: string): string {
 }
 
 function bareNpmPackageName(pkg: string): string {
-    // `@scope/name@4` → `@scope/name`；`tsx@4` → `tsx`；
-    // `@scope/name` → `@scope/name`；`tsx` → `tsx`。
     const at = pkg.lastIndexOf("@");
     return at > 0 ? pkg.slice(0, at) : pkg;
 }
@@ -169,38 +146,22 @@ function bareNpmPackageName(pkg: string): string {
 // 入口候选解析（uv / npm 共用）
 // ─────────────────────────────────────────────────────────────
 
-/** Windows 下按优先级尝试的后缀列表（仅当未显式覆盖时使用）。 */
 const WINDOWS_EXECUTABLE_SUFFIXES = [".cmd", ".ps1", ".bat"] as const;
 
 type ExecutableVia = "explicit" | "base" | "suffix";
 
 interface ExecutableCandidate {
-    /** 用户书写的入口名（可能是 `foo`，也可能是 `bin/foo` / `bin\foo.cmd`）。 */
     name: string;
     via: ExecutableVia;
-    /** `basename(name)`：用于 fast-glob 兜底时按文件名精确匹配。 */
     basename: string;
 }
 
-/**
- * 规范化用户声明的入口路径。
- *
- * 语义：
- *   - 输入被视为**相对 `root` 的 POSIX 路径**；
- *   - 反斜杠统一成 `/`（兼容 Windows 习惯写法）；
- *   - 去掉首尾空白与开头的 `/`；
- *   - 拒绝 `..` 段（路径穿越防御，与 schema 层保持双保险）；
- *   - 拒绝绝对路径（`C:\` / `\\\\server\\` / `/abs` 全部拒绝）。
- *
- * 返回 `null` = 非法，直接跳过。
- */
 function normalizeExecutableName(raw: string): string | null {
     const trimmed = raw.trim();
     if (!trimmed) return null;
 
     const unified = trimmed.replace(/\\/g, "/");
     if (unified.startsWith("/")) return null;
-    // Windows 盘符：`C:` / `C:\` / `C:/`
     if (/^[A-Za-z]:/.test(unified)) return null;
 
     const parts = unified.split("/").filter((s) => s.length > 0);
@@ -211,23 +172,6 @@ function normalizeExecutableName(raw: string): string | null {
     return parts.join("/");
 }
 
-/**
- * 生成某 spec 在**当前平台**下的入口候选列表，按优先级排序。
- *
- * 规则：
- *   1. explicit  ：`spec.executableMap?.[process.platform]`（若存在）
- *   2. base      ：`spec.executable`
- *   3. suffix    ：Windows 下 `spec.executable + .cmd / .ps1 / .bat`
- *                  （**仅当第 1 步未命中时**；显式覆盖意味着"用户要的
- *                  就是这个文件名"，不再做后缀猜测）
- *
- * 每条候选都经过 `normalizeExecutableName`，得到相对 root 的 POSIX 路径；
- * `basename` 单独导出，供 fast-glob 兜底按文件名匹配。
- *
- * Linux / macOS 不加后缀：POSIX 不会自动补后缀；即使 `foo.sh` 存在，
- * 直接调用 `foo` 才是正确入口。若确实要 `foo.sh`，用户必须在
- * `executableMap.linux` / `executableMap.darwin` 里显式声明。
- */
 function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
     const out: ExecutableCandidate[] = [];
     const seen = new Set<string>();
@@ -235,7 +179,6 @@ function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
     const push = (raw: string, via: ExecutableVia): void => {
         const normalized = normalizeExecutableName(raw);
         if (!normalized) return;
-        // 去重：同一 POSIX 规范化路径只保留优先级高的一次。
         if (seen.has(normalized)) return;
         seen.add(normalized);
         out.push({
@@ -253,8 +196,6 @@ function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
 
     const hasExplicit = explicit !== undefined;
     if (process.platform === "win32" && !hasExplicit && base) {
-        // 只在**未显式声明 Windows 入口**时猜后缀；
-        // 用户既然显式写了 `.cmd` / `.ps1` / `.bat`，就不要自作主张。
         const lowered = base.toLowerCase();
         const hasKnownSuffix = WINDOWS_EXECUTABLE_SUFFIXES.some((s) =>
             lowered.endsWith(s),
@@ -269,37 +210,12 @@ function executableCandidates(spec: PackageSpec): ExecutableCandidate[] {
     return out;
 }
 
-/**
- * 为一个候选生成**物理路径候选**（相对 root 的**相对**路径列表）。
- *
- * 语义（按顺序、优先 root 根、再退 `bin/`）：
- *
- *   - 候选名**含目录**（`bin/foo`）：
- *       只产出一条 `bin/foo`（不再强行补 `bin/`；用户已表达目录）。
- *
- *   - 候选名**不含目录**（`foo`）：
- *       ① `foo`             （root 根下）
- *       ② `bin/foo`         （历史 / uv-on-linux 落点）
- *
- * 这两条都不命中时，`probe` 会进入 fast-glob 兜底。
- *
- * 注：把"是否含目录"作为判断依据，正是"用户显式写了路径就尊重，
- * 没写就猜"的落地方式。这样：
- *   - 用户配置 `executable: "bin/my-websearch"` → 只查 `<root>/bin/my-websearch*`；
- *   - 用户配置 `executable: "my-websearch"`    → 先查 `<root>/my-websearch*`，
- *     再查 `<root>/bin/my-websearch*`；
- *   - 用户配置 `executableMap.win32: "bin\\my-websearch.cmd"` → 只查
- *     `<root>/bin/my-websearch.cmd`。
- */
 function physicalRelCandidates(candidate: ExecutableCandidate): string[] {
     const hasDir = candidate.name.includes("/");
     if (hasDir) return [candidate.name];
     return [candidate.name, `bin/${candidate.name}`];
 }
 
-/**
- * 校验路径仍在 root 之下（拒绝 symbol link 逃逸 / join 尾部 `../`）。
- */
 function isUnder(root: string, path: string): boolean {
     const rel = relative(root, path);
     if (!rel || rel.startsWith("..") || rel.includes(`..${sep}`)) return false;
@@ -310,17 +226,6 @@ function isUnder(root: string, path: string): boolean {
 // fast-glob 兜底扫描
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 兜底扫描时跳过的目录名集合。
- *
- * 目的：spawn 真实入口文件，而入口文件永远**不会**出现在这些目录里：
- *   - `node_modules` / `vendor`  —— 依赖树；
- *   - `src` / `lib` / `dist` / `build` / `out` / `out-tsc` —— 源码 / 构建产物；
- *   - `test` / `tests` / `__tests__` / `spec` / `__mocks__` —— 测试；
- *   - `.git` / `.svn` / `.hg` / `.github` / `.cache` / `.npm` —— 版本控制 / 缓存。
- *
- * 这些都是**广为人知**且低风险跳过项；不删任何可能承载入口的目录。
- */
 const SCAN_SKIP_DIR_NAMES: ReadonlySet<string> = new Set([
     "node_modules",
     "vendor",
@@ -344,23 +249,6 @@ const SCAN_SKIP_DIR_NAMES: ReadonlySet<string> = new Set([
     ".npm",
 ]);
 
-/**
- * 从 `root` 起 fast-glob 扫描，按 `basename` 精确定位候选。
- *
- * 关键点：
- *   - `depth` 限制为 4：入口文件一般在不深于 2–3 层的位置；过深的结果
- *     大概率是包内脚本（例如 cli 内部工具），误选风险高。命中多个时
- *     取**层数最浅**的那个。
- *   - `ignore` 走"任意深度"模式（`*\*\/foo/**`）；fast-glob 的 `ignore` 是
- *     相对于 `cwd=root` 的，所以 `**\/node_modules/**` 即可命中所有层级。
- *   - 候选文件名用 `names` 精确匹配（不区分大小写**不**启用：Windows
- *     filesystem 本身不区分，但 fast-glob 的 pattern 区分；故对每个候选
- *     的 `basename` 单独扫一遍，不依赖大小写折叠）。
- *   - 返回结果**只接受**：`isFile()` 为 true、且 `isUnder(root, path)` 通过。
- *   - `order` 无所谓（命中多个时我们自己按相对深度排序）。
- *
- * @returns 命中的绝对路径（按相对深度升序排列）；空数组表示未命中。
- */
 async function scanCandidatesUnder(
     root: string,
     candidates: readonly ExecutableCandidate[],
@@ -387,7 +275,6 @@ async function scanCandidatesUnder(
             deep: 4,
             caseSensitiveMatch:
                 process.platform === "win32" ? false : true,
-            // 不做 `supressErrors`：IO 异常需要被 try/catch 捕获并降级到 warn。
         });
     } catch (error) {
         Logger.warn(
@@ -397,7 +284,6 @@ async function scanCandidatesUnder(
         return [];
     }
 
-    // 二次防御：过滤掉 path 逃逸 / 非常规文件名。
     const safe: string[] = [];
     for (const path of matches) {
         if (!isUnder(root, path)) {
@@ -409,7 +295,6 @@ async function scanCandidatesUnder(
         if (await fileExists(path)) safe.push(path);
     }
 
-    // 按相对深度升序（层数越浅越可能是真入口）。
     safe.sort((a, b) => {
         const da = relative(root, a).split(sep).length;
         const db = relative(root, b).split(sep).length;
@@ -423,15 +308,6 @@ async function scanCandidatesUnder(
 // 统一的 probe 主逻辑
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 给定 spec 与 `root`，按"候选 → 根 → bin → fast-glob"顺序解析入口。
- *
- * 供 `uvImpl` / `npmImpl` 共用；`transformName` 用于给候选名补后缀
- * （uv 在 Windows 追加 `.exe`，npm 不追加）。
- *
- * `onWarn`：当候选 + 根 + bin 全部 miss、即将进入 fast-glob 前调用，
- * 由调用方打实例化的 warn（携带 manager 前缀）。
- */
 async function resolveExecutableAcrossRootAndBin(
     spec: PackageSpec,
     root: string,
@@ -446,7 +322,6 @@ async function resolveExecutableAcrossRootAndBin(
         return null;
     }
 
-    // 阶段 1：逐候选、逐物理路径（root → bin）。
     for (const candidate of candidates) {
         for (const rel of physicalRelCandidates(candidate)) {
             const fileName = transformName(rel);
@@ -466,7 +341,6 @@ async function resolveExecutableAcrossRootAndBin(
         }
     }
 
-    // 阶段 2：全部 miss → 打 warn（携带 root 与候选清单），进入 fast-glob。
     const tried = candidates
         .map((c) => `[${c.via}] ${c.name}`)
         .join(", ");
@@ -475,7 +349,6 @@ async function resolveExecutableAcrossRootAndBin(
         `(${tried})；进入 fast-glob 兜底扫描。`,
     );
 
-    // 阶段 3：fast-glob 兜底。
     const scanned = await scanCandidatesUnder(root, candidates);
     if (scanned.length === 0) {
         Logger.error(
@@ -501,9 +374,6 @@ async function resolveExecutableAcrossRootAndBin(
     };
 }
 
-/**
- * `isInstalled` 的共用实现：只走"根 → bin"两条物理路径，不做 fast-glob。
- */
 async function checkInstalledAcrossRootAndBin(
     spec: PackageSpec,
     root: string,
@@ -612,6 +482,15 @@ async function resolveManagerPathForRead(
     }
 }
 
+/**
+ * ✨ 给依赖解析器用的对外入口：拿到 npm 绝对路径（只读、不授权、不 spawn）。
+ */
+export async function resolveNpmPathForRead(
+    spec: PackageSpec,
+): Promise<string | null> {
+    return resolveManagerPathForRead(RUNTIME_DEPS.npm, spec);
+}
+
 function buildPurpose(
     dep: RuntimeDependency,
     operation: "安装" | "卸载",
@@ -648,30 +527,6 @@ function prependPath(env: NodeJS.ProcessEnv, binDir: string): void {
     env.PATH = prev ? `${binDir}${delimiter}${prev}` : binDir;
 }
 
-/**
- * uv tool 的**入口脚本**落点（共享目录，所有 uv tool 放一起）。
- *
- * 与 `UV_INSTALL_DIR` 的差异 —— **这是核心修复点**：
- *   - `UV_INSTALL_DIR` 是 `uv` 自身二进制的安装位置（`uv self update` 用），
- *     `uv tool install` 完全不读它；
- *   - `uv tool install` 真正读取的是 `UV_TOOL_BIN_DIR`（脚本落点）与
- *     `UV_TOOL_DIR`（tool 元数据 / 源数据存储）；
- *   - 因为老实现只设了 `UV_INSTALL_DIR`，`uv tool install` 用了 uv 默认
- *     位置（Linux/macOS 为 `~/.local/bin`，Windows 为 `%APPDATA%\uv\...`），
- *     而 `probe / isInstalled / executablePath` 都去 `codeRuntimeDir("python", "bin")`
- *     找，两头不一致 → 报"安装完成但探测不到入口"。
- *
- * 目录约定（都在 `codeRuntimePackageRoot("uv", …)` 之下）：
- *   - `<runtime>/code/packages/uv/bin/`   —— UV_TOOL_BIN_DIR（所有 tool 入口）
- *   - `<runtime>/code/packages/uv/tools/` —— UV_TOOL_DIR（tool 存储根）
- *
- * 说明：这两个 id 段（`bin` / `tools`）是**约定俗成的保留名**。
- * `codeRuntimePackageRoot("uv", id)` 允许通用 id（`ID_PATTERN` 为
- * `^[a-z0-9][a-z0-9._-]*$`，两者都匹配）。理论上与用户 `spec.id`
- * = `bin` / `tools` 有极小概率冲突 —— 冲突后果仅是那个 spec 的
- * `rootFor` cwd 与共享目录重合，不影响安装/探测（因为安装/探测都
- * 只看 `UV_TOOL_BIN_DIR`）。
- */
 function uvToolBinDir(): string {
     return codeRuntimePackageRoot("uv", "bin");
 }
@@ -684,31 +539,43 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
 
-    // uv 自身位置：portable uv 不需要 self-manage，保留以兼容旧有路径 /
-    // 其它 uv 子命令（例如 `uv python pin` 之类的边角场景）。
     env.UV_INSTALL_DIR = codeRuntimeDir("python", "bin");
 
-    // ⚠️ 关键：`uv tool install` 读这两个变量，不读 `UV_INSTALL_DIR`。
-    // 两者必须与 probe / isInstalled / executablePath 使用同一路径，
-    // 否则会出现"install exit 0，但 probe 找不到入口"。
+    // ⚠️ `uv tool install` 读这两个变量，不读 `UV_INSTALL_DIR`。
     env.UV_TOOL_BIN_DIR = uvToolBinDir();
     env.UV_TOOL_DIR = uvToolStoreDir();
 
     env.UV_PYTHON_INSTALL_DIR = codeRuntimePythonInterpretersDir();
     env.UV_CACHE_DIR = codeRuntimeUvCacheDir();
 
+    // ── isChina 时注入国内镜像（用户显式优先） ──
+    //
+    // 语义：仅当用户**未显式设置**时，才注入国内镜像；避免静默覆盖用户
+    // 显式设置（企业内网镜像 / 自定义源等）。
+    //
+    // `UV_INDEX_URL`：已废弃（新版 uv 会打印 deprecation warning）但保留
+    // 兼容旧版本；`python.ts` 里 `UV_VERSION = "0.13.9"` 已足够新，未来
+    // 可移除该行。
     if (stableConfig().get("isChina")) {
-        const mirror = firstNonEmpty(PYTHON_BUILD_STANDALONE_MIRROR.china);
-        if (mirror) env.UV_PYTHON_INSTALL_MIRROR = mirror;
-        const index = firstNonEmpty(PYPI_INDEX.china);
-        if (index) {
-            env.UV_DEFAULT_INDEX = index;
-            env.UV_INDEX_URL = index;
+        if (!env.UV_PYTHON_INSTALL_MIRROR?.trim()) {
+            const mirror = firstNonEmpty(PYTHON_BUILD_STANDALONE_MIRROR.china);
+            if (mirror) env.UV_PYTHON_INSTALL_MIRROR = mirror;
+        }
+        if (
+            !env.UV_DEFAULT_INDEX?.trim() &&
+            !env.UV_INDEX_URL?.trim()
+        ) {
+            const index = firstNonEmpty(PYPI_INDEX.china);
+            if (index) {
+                env.UV_DEFAULT_INDEX = index;
+                env.UV_INDEX_URL = index;
+            }
         }
     }
     return env;
 }
 
+// ⬇️ 改动：通过 `pickNpmRegistry()` 统一选择逻辑。
 function npmEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
@@ -716,8 +583,15 @@ function npmEnv(binDir?: string): NodeJS.ProcessEnv {
     env.npm_config_audit = "false";
     env.npm_config_fund = "false";
     env.npm_config_progress = "false";
-    const reg = process.env.npm_config_registry;
-    if (reg && reg.trim()) env.npm_config_registry = reg.trim();
+
+    // 镜像选择：用户显式（process.env.npm_config_registry）> isChina 第一个。
+    // 选择逻辑集中在 `pickNpmRegistry()`，与 `tool-factory.ts` 的
+    // `installNodeDependencies()` 共用一份 —— 保证"两处行为一致"。
+    const registry = pickNpmRegistry({
+        explicit: process.env.npm_config_registry,
+    });
+    if (registry) env.npm_config_registry = registry;
+
     return env;
 }
 
@@ -727,23 +601,6 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 // uv 专用辅助
 // ─────────────────────────────────────────────────────────────
 
-/**
- * 解析 `uv tool list` 的输出。
- *
- * 主包行形如（各版本一致）：
- *   `<name> v<semver>[ optional-tail]`
- * 之后缩进的 `- <executable>` 是入口清单 —— 我们**不**需要它。
- *
- * 正则设计：
- *   - `^(\S+)\s+`           —— 捕获包名；
- *   - `v?(\S+)`             —— 版本号；容忍有/无 `v` 前缀；
- *   - `(?:\s+.*)?$`         —— **容忍尾随注解**（未来 uv 可能输出
- *                              `(from git+https://...)` 之类，不破坏现有
- *                              版本号提取）。
- *
- * 跳过条件：空行、以 `-`（入口清单）或 ` `（缩进块）开头。
- * 这类行的语义都是"附属信息"，不承载"包名 + 版本"主数据。
- */
 function parseUvToolList(
     stdout: string,
 ): Map<string, { version?: string }> {
@@ -758,30 +615,11 @@ function parseUvToolList(
     return out;
 }
 
-/**
- * uv 的入口名字变换：在 Windows 上补 `.exe`（uv 安装的 CLI 在 Windows
- * 上永远是 `<name>.exe`）；其它平台不变。
- *
- * 作用对象是**已经规范化后的 POSIX 相对路径**（可能含 `bin/`）。
- */
 function uvTransformName(rel: string): string {
     if (process.platform !== "win32") return rel;
     return rel.toLowerCase().endsWith(".exe") ? rel : `${rel}.exe`;
 }
 
-/**
- * 用 uv 的候选栈探测一个 spec。
- *
- * 关键路径来源：
- *   - `root` = `uvToolBinDir()`，即 `uvEnv` 里传给 `UV_TOOL_BIN_DIR` 的
- *     同一个目录 —— 保证"装哪里就探哪里"，不再有位置漂移。
- *
- * 候选顺序（越明确越优先）：
- *   1. `spec.executableMap[platform]`
- *   2. `spec.executable`
- *   3. Windows 后缀补齐（`.cmd/.ps1/.bat`，仅在未显式声明时）
- * 及物理路径（根 → bin）；都 miss 走 fast-glob 兜底。
- */
 async function probeUvForSpec(
     spec: PackageSpec,
     entries: Map<string, { version?: string }>,
@@ -790,7 +628,6 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
-    // uv tool 的 bin 目录 —— 与 `uvEnv` 里的 `UV_TOOL_BIN_DIR` 严格一致。
     const root = uvToolBinDir();
 
     const result = await resolveExecutableAcrossRootAndBin(
@@ -813,24 +650,8 @@ async function probeUvForSpec(
 }
 
 const uvImpl: PackageImpl = {
-    /**
-     * `exec` 的默认 `cwd`：共享的 `UV_TOOL_DIR`（tool 存储根）。
-     *
-     * 上一版返回 per-spec 目录（`codeRuntimePackageRoot("uv", spec.id)`），
-     * 但 uv 从不往那里写东西 → 空目录，作为子进程 cwd 毫无意义。
-     * 改为共享存储目录：既有真实内容、又对所有 uv spec 一致，也便于
-     * 用户通过日志定位。
-     *
-     * 需要特定 cwd 的调用方请使用 `exec(id, { cwd })`。
-     */
     rootFor: () => uvToolStoreDir(),
 
-    /**
-     * 仅用于展示 / 日志；判定成功请用 `probe`。
-     * 保守返回"基础入口"（Windows 补 `.exe`），不代表实际存在的路径。
-     *
-     * base 目录必须是 `uvToolBinDir()` —— 与 `UV_TOOL_BIN_DIR` 保持一致。
-     */
     executablePath(spec) {
         const name =
             spec.executableMap?.[process.platform]?.trim() ||
@@ -839,14 +660,6 @@ const uvImpl: PackageImpl = {
         return join(uvToolBinDir(), fileName);
     },
 
-    /**
-     * 启动清理用：只看"候选链里是否有一个真实文件"。
-     * 与 `probe` 的候选枚举保持一致（根 / bin 两条路径），
-     * **不**跑 `uv tool list`（runtime 未就绪时它只会失败），
-     * **不**做 fast-glob（启动期代价太大）。
-     *
-     * base 目录必须是 `uvToolBinDir()` —— 与 `UV_TOOL_BIN_DIR` 保持一致。
-     */
     async isInstalled(spec) {
         return checkInstalledAcrossRootAndBin(
             spec,
@@ -933,9 +746,6 @@ const uvImpl: PackageImpl = {
 
     async install(spec, signal, onProgress) {
         const uv = await this.resolveManagerPath(spec);
-        // 预创建 `UV_TOOL_BIN_DIR` 与 `UV_TOOL_DIR`。
-        // `uv tool install` 通常自己会创建，但显式 mkdir 覆盖"bin 目录
-        // 尚不存在"的边缘场景；幂等、无副作用。
         await fs.mkdir(uvToolBinDir(), { recursive: true });
         await fs.mkdir(uvToolStoreDir(), { recursive: true });
         onProgress?.({
@@ -943,12 +753,6 @@ const uvImpl: PackageImpl = {
             message: `正在执行 uv tool install ${spec.package}…`,
             progress: 25,
         });
-        // `--force`：遇到"uv 记录里说装了，但入口丢了" / "换 spec（version
-        // 变化）" 等场景时能覆盖重装。
-        //
-        // 注：这一步只在 `probe` 未命中（确实需要装）时执行；正常已就绪
-        // 的路径在 `manager.ts` 的 `probe` 短路就返回了，不会进入 install。
-        // 所以 `--force` 不引入"每次 ensure 都重新下载"的副作用。
         const result = await runCommand({
             executable: uv,
             args: ["tool", "install", "--force", spec.package],
@@ -997,7 +801,6 @@ const uvImpl: PackageImpl = {
 // npm
 // ─────────────────────────────────────────────────────────────
 
-/** 保留给外部可能的使用方（`ensure.ts` 未使用，但语义仍是"npm 下的入口绝对路径"）。 */
 function npmExecutablePathFor(spec: PackageSpec, rel: string): string {
     const dir = codeRuntimePackageRoot("npm", spec.id);
     return join(dir, rel.replace(/\\/g, "/"));
@@ -1015,7 +818,6 @@ const npmImpl: PackageImpl = {
 
     async isInstalled(spec) {
         const root = codeRuntimePackageRoot("npm", spec.id);
-        // npm 侧的入口名不追加后缀（Windows 后缀由候选枚举里的 `.cmd` 等承担）。
         return checkInstalledAcrossRootAndBin(spec, root, (rel) => rel);
     },
 
@@ -1053,12 +855,10 @@ const npmImpl: PackageImpl = {
                 parsed.dependencies?.[bare];
             if (!entry) return null;
 
-            // 关键修复点：不再硬编码 `join(root, "bin")`。
-            // 统一走"候选根 → bin → fast-glob"的容错链。
             const hit = await resolveExecutableAcrossRootAndBin(
                 spec,
                 root,
-                (rel) => rel, // npm 侧入口名不追加后缀
+                (rel) => rel,
                 (message) =>
                     Logger.warn(
                         `[packages:npm] ${message}`,

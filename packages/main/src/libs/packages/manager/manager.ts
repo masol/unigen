@@ -3,34 +3,29 @@
 // 生命周期：探测 → 安装 → 启动 → 卸载。锁 / 节流 / 事件都在这一层；
 // 适配层（impl.ts）保持纯执行。
 //
-// ── ensure 的语义 ────────────────────────────────────────────
+// ── 关键约定（与 env 占位符相关）──────────────────────────────
 //
-// 【核心不变式】"包安装"与"入口可执行"是两个**独立**阶段：
+//   【安装 / ensure 期】**解析 + 校验**：`#finalizeEnv` 遍历 `spec.env`，
+//   识别 `||<key>||` 占位符 → 调 `DEPENDENCY_RESOLVERS[<key>]` 解析为真实
+//   路径（resolver 内部做 `fs.stat().isFile()` 检查）→ 回写 `spec.env` 并
+//   持久化到 `_state.json`。同时写 `spec.envDeps` 记录 key→placeholder。
 //
-//   阶段 A：包管理安装（uv tool install / npm install）
-//   阶段 B：入口探测（probe；按 executableMap → executable → 后缀 回退）
+//   【运行 / exec 期】**不做任何校验**：`exec()` 里 `env = { ...process.env,
+//   ...spec.env, ...options.env }` 是纯 raw spread；`spec.env` 已是 resolved
+//   的绝对路径，直接原样透传给子进程。
 //
-//   **阶段 A 成功就该立刻落盘**。阶段 B 失败**不**推翻 A 的结果。
-//
-// ── 进度心跳 ─────────────────────────────────────
-//
-//   问题：`uv tool install` / `npm install -g` / `uv tool list` / `npm ls`
-//   均由 `runCommand` 一次性阻塞执行（返回语料后才 resolve），期间无任何
-//   回调。若只依赖 impl 里两次 `onProgress`，客户端进度条会长时间定格。
-//
-//   方案：在 `manager.ts` 层做"阶段级心跳插值"（见 `ProgressTicker`）：
-//     - 每个 `emit(...)` 到达后，用真实值刷新 ticker 的当前值；
-//     - ticker 以 `intervalMs` 节拍向上限逼近，**永远不越界、不倒退**；
-//     - 心跳上报使用的 phase / message 由 manager 掌握（**最新值**），
-//       不用 ticker 创建时的闭包——避免阶段切换后"心跳仍上报旧阶段"。
-//
-//   `ProgressTicker` 只负责"数字的推进 + 上限 + 逼近"，不调 `report`；
-//   这样 phase / message 永远取最新、上报次数可控、不会双发。
+//   为什么这样分层：解析可能很慢（下载浏览器），必须只在 ensure 期做一次，
+//   之后持久化；反之 exec 是热路径，不能每次都 stat / 网络检查。
 
 import { runCommand } from "$libs/coderuntime/tools/utils/exec.js";
 import { expandArgvTemplate } from "$libs/toolspec/variables.js";
 import { complete, fail, report } from "$libs/utils/task-progress.js";
 import Logger from "electron-log/main.js";
+import { promises as fs } from "node:fs";
+// ✨ env 占位符的唯一真相源（mcp / packages 共用；详见该文件注释）。
+//   原先是 `from "./deps/types.js"`（deps/types 里的本地定义）——
+//   消灭「两处真相源」后统一走 canonical 文件。
+import { PLACEHOLDER_ENV_RE } from "../env-placeholder.js";
 import type { PackageStateRecord, PackageStateStore } from "../store.js";
 import {
     assertPackageSpec,
@@ -42,6 +37,7 @@ import {
     type PackageSpec,
     type PackageStatus,
 } from "../types.js";
+import { DEPENDENCY_RESOLVERS } from "./deps/index.js";
 import { PACKAGE_IMPLS, type ProbeResult } from "./impl.js";
 
 function errorMessage(error: unknown): string {
@@ -57,14 +53,27 @@ function clampPercent(n: number): number {
     return Math.min(100, Math.max(0, Math.round(n)));
 }
 
+async function isRegularFile(path: string): Promise<boolean> {
+    try {
+        const stat = await fs.stat(path);
+        return stat.isFile();
+    } catch {
+        return false;
+    }
+}
+
 /**
  * probe 缓存 key。
  *
  * **必须包含**会影响"入口是否存在"的所有字段（任一变化都必须让缓存失效）：
  *   - manager / package / executable / executableMap / managerPath。
  *
- * 不包含 name / description / argvTemplate / timeoutMs；
+ * 不包含 name / description / argvTemplate / timeoutMs / env / envDeps；
  * **不包含 spec.id**：id 是 Map 的 key，天然区分。
+ *
+ * `env` / `envDeps` 不参与 key —— env 变化**不**影响 probe（入口还在 /
+ * 不在由 executable 决定）；env 的变化由 `#finalizeEnv` 单独处理（缓存
+ * 命中时也会走一遍，见下游注释）。
  */
 function specProbeKey(spec: PackageSpec): string {
     return JSON.stringify([
@@ -76,9 +85,6 @@ function specProbeKey(spec: PackageSpec): string {
     ]);
 }
 
-/**
- * 判断两份 spec 的**安装相关部分**是否一致。
- */
 function installIdentical(
     prev: PackageSpec,
     next: PackageSpec,
@@ -99,18 +105,11 @@ interface ActiveInstallRecord {
     startedAt: number;
 }
 
-/**
- * 阶段上限的集中定义。
- *
- *   - `probing`   封顶 15（探测通常很快）；
- *   - `installing` 封顶 70（最慢一步，把 70% 留给它平滑爬）；
- *   - `verifying`  封顶 95（校验很快，剩 5% 留给完成跳满）。
- *
- * 未知 phase 回退到 `inited`（不会用到，只是保险）。
- */
 const PHASE_CEILING: Record<string, number> = {
     probing: 15,
     installing: 70,
+    /** 依赖解析阶段（`#finalizeEnv` 里 `emit("resolving-deps", ...)`）。 */
+    "resolving-deps": 85,
     verifying: 95,
     uninstalling: 90,
 };
@@ -119,20 +118,6 @@ function ceilingFor(phase: string): number {
     return PHASE_CEILING[phase] ?? 70;
 }
 
-/**
- * 进度心跳器（**只管数字**）。
- *
- * 契约：
- *   - `emit(progress)`：真实事件。若 `progress >= current` 则更新 current；
- *     若倒退则忽略（阶段内的真实值只单调不减；阶段切换由外层新建 / attach）。
- *   - `attach(ceiling)`：更新上限（阶段切换时）。
- *   - `tick()`：心跳步进一次。距上限越远步长越大（8%），越近越小，
- *     直到无限接近 / 等于上限。
- *   - `stop()`：清 interval，幂等。
- *
- * **不**回调上层——上层用 `whileRunning()` 里的 interval 自行拉取 `current`，
- * 从而永远拿到最新的 phase / message（避免闭包过期）。
- */
 class ProgressTicker {
     #current: number;
     #ceiling: number;
@@ -182,7 +167,6 @@ class ProgressTicker {
         else if (this.#timer === null) this.#start();
     }
 
-    /** 心跳推进一次。public 便于测试。 */
     step(): void {
         if (this.#current >= this.#ceiling) {
             this.stop();
@@ -206,20 +190,10 @@ class ProgressTicker {
         if (this.#timer) return;
         if (this.#current >= this.#ceiling) return;
         this.#timer = setInterval(() => this.step(), this.#intervalMs);
-        // 让 timer 不阻塞 Node 退出（Electron 主进程场景尤其重要）。
         this.#timer.unref?.();
     }
 }
 
-/**
- * 全局单例管理器。
- *
- * 关键保证：
- *   - **同一 id 的 `ensure` / `uninstall` 串行**（`#locks`）；
- *   - **不同 id 之间不排队**；
- *   - `resolve` / `exec` / `listStatus` 不加锁（只读或短暂读后启动进程）；
- *   - `#statusCache` 是**唯一**缓存层。
- */
 export class PackageManager {
     #locks = new Map<string, Promise<unknown>>();
 
@@ -231,11 +205,6 @@ export class PackageManager {
 
     // ── 公共入口：列表 / 快照 ────────────────────────────────
 
-    /**
-     * 返回全部已持久化的软件定义。
-     *
-     * 新机制下不存在内建 spec；来源只有 `ensureWithSpec` 成功过的记录。
-     */
     listSpecs(): PackageSpec[] {
         return this.state
             .listSpecs()
@@ -247,9 +216,6 @@ export class PackageManager {
         return this.state.getSpec(id);
     }
 
-    /**
-     * 当前**正在安装**的软件包快照。
-     */
     listActiveInstalls(): Array<{
         id: string;
         spec: PackageSpec;
@@ -310,7 +276,14 @@ export class PackageManager {
             });
 
         const cwd = options.cwd ?? impl.rootFor(spec);
-        const env = { ...process.env, ...(options.env ?? {}) };
+        // ✨ 运行期：**不做任何校验**，raw spread。
+        //    `spec.env` 在 ensure 期已经被 `#finalizeEnv` 替换为真实路径；
+        //    这里只是把最终形态透传给子进程。
+        const env: NodeJS.ProcessEnv = {
+            ...process.env,
+            ...(spec.env ?? {}),
+            ...(options.env ?? {}),
+        };
         const timeoutMs =
             options.timeoutMs !== undefined
                 ? options.timeoutMs
@@ -360,9 +333,6 @@ export class PackageManager {
         return this.#uninstallInternal(normalizePackageSpec(input));
     }
 
-    /**
-     * 探测全部已持久化软件状态。
-     */
     async listStatus(
         options: { installedOnly?: boolean; force?: boolean } = {},
     ): Promise<
@@ -441,7 +411,7 @@ export class PackageManager {
         }));
     }
 
-    // ── 内部：ensure ─────────────────────────────────────────
+    // ── 内部：ensure ──────────────────────────────────────────
 
     async #ensureInternal(
         spec: PackageSpec,
@@ -450,12 +420,6 @@ export class PackageManager {
         const taskId = taskIdFor(spec.id);
         const displayName = packageDisplayName(spec);
 
-        /**
-         * 统一上报通道（task-progress + activeInstalls）。
-         *
-         * 心跳和真实事件共享此函数；phase / message 由调用点的**最新值**
-         * 决定，不缓存闭包。
-         */
         const pipe = (
             phase: string,
             message: string,
@@ -473,10 +437,6 @@ export class PackageManager {
             });
         };
 
-        /**
-         * 当前阶段变量 —— 由 `emit()` 更新；心跳 tick 时读取最新值。
-         * 这样心跳永远上报**当前**的 phase / message。
-         */
         let currentPhase = "probing";
         let currentMessage = `正在检查 ${displayName}…`;
 
@@ -486,20 +446,6 @@ export class PackageManager {
             (value) => pipe(currentPhase, currentMessage, value),
         );
 
-        /**
-         * 真实事件：更新阶段变量 → 刷新 ticker（真实值优先）→ 单次上报。
-         *
-         * 注意：`ticker.emit()` 在进度**前进**时会触发 `onTick → pipe`，
-         * 此时 ticker 的 onTick 用的是最新的 currentPhase / currentMessage
-         * （因为 ticker 持的是闭包，读的是 `currentPhase` 变量而非值）。
-         * 我们随后再 `pipe()` 一次是为了在两件事上兜底：
-         *   1. 真实值等于或小于 ticker 当前值时（`emit` 被吞），也能上报；
-         *   2. 保证真实 message 一定送达——即使 tick 没触发。
-         * 双发是幂等的（task-progress 本身幂等），但为了减少事件量，
-         * 当 `ticker.emit` 内部触发过，可以跳过外层 pipe。这里选择
-         * **始终 pipe 一次**（正确性优先于事件量），并在 ticker.emit
-         * 时**允许**它触发（阶段切换时值通常会前进，双发也就两次）。
-         */
         const emit = (
             phase: string,
             message: string,
@@ -525,6 +471,10 @@ export class PackageManager {
             ) {
                 const found = cached.result;
                 this.#recordSuccess(spec, found.version);
+                // 缓存命中也要跑 `#finalizeEnv`：
+                //   - `spec.env` 可能是新的占位符（换 spec）；
+                //   - 或 `envDeps` 记录的路径已失效 → 自愈重解析。
+                await this.#finalizeEnv(spec, emit, signal);
                 ticker.stop();
                 return {
                     status: "ready" as const,
@@ -547,6 +497,7 @@ export class PackageManager {
                     if (found) {
                         this.#recordSuccess(spec, found.version);
                         this.#cachePut(spec, found);
+                        await this.#finalizeEnv(spec, emit, signal);
                         ticker.stop();
                         complete(taskId, `${displayName} 已就绪`);
                         return {
@@ -574,7 +525,6 @@ export class PackageManager {
                             `自动重装（原 lastEnsuredAt=${persisted?.lastEnsuredAt ?? "?"}）。`,
                         );
                         this.#cacheDelete(spec.id);
-                        // 落到下方完整流程。
                     } else {
                         const hint = buildEntryHint(spec);
                         const message =
@@ -595,6 +545,7 @@ export class PackageManager {
                 if (found) {
                     this.#recordSuccess(spec, found.version);
                     this.#cachePut(spec, found);
+                    await this.#finalizeEnv(spec, emit, signal);
                     ticker.stop();
                     complete(taskId, `${displayName} 已就绪`);
                     return {
@@ -636,6 +587,7 @@ export class PackageManager {
 
                 this.#recordSuccess(spec, after.version);
                 this.#cachePut(spec, after);
+                await this.#finalizeEnv(spec, emit, signal);
                 ticker.stop();
                 complete(taskId, `${displayName} 已就绪`);
                 return {
@@ -658,6 +610,115 @@ export class PackageManager {
                 this.#activeInstalls.delete(spec.id);
             }
         });
+    }
+
+    // ── 内部：依赖占位符解析 ──────────────────────────────────
+
+    /**
+     * ✨ 解析 `spec.env` 中的 `||<key>||` 占位符，并回填真实路径到 env。
+     *
+     * 三种场景：
+     *   1. `env[key]` 是占位符 `||browser||` → 调对应 resolver 解析；
+     *   2. `env[key]` 是已解析路径 + `envDeps[key]` 存在：
+     *      - 路径有效 → 跳过；无效 → 用 `envDeps[key]` 重解析（自愈）；
+     *   3. 其它（用户手写普通字符串）→ 不动。
+     *
+     * 解析成功的写入 **双份**：
+     *   - `spec.env[key]`     ← 真实路径（**持久化** → 下次同 key 直接用）；
+     *   - `spec.envDeps[key]` ← placeholder name（供下次失效检测 / 自愈）。
+     *
+     * 关键点：
+     *   - **只在 ensure 期执行**；运行期 `exec` / MCP spawn 直接透传
+     *     `spec.env`（不校验、不解析）。
+     *   - 进度心跳：调一次 `emit("resolving-deps", ..., 75)` → 现有
+     *     `ProgressTicker` 自动接管 75 → 85 平滑爬升；本方法不自起
+     *     interval（避免双重心跳）。
+     */
+    async #finalizeEnv(
+        spec: PackageSpec,
+        emit: (phase: string, message: string, progress: number) => void,
+        signal?: AbortSignal,
+    ): Promise<void> {
+        const env = spec.env;
+        const envDeps = spec.envDeps;
+        if (!env && !envDeps) return;
+
+        const envRecord = env ?? {};
+        const depRecord = envDeps ?? {};
+
+        type Pending = { key: string; placeholder: string };
+        const pending: Pending[] = [];
+
+        for (const [key, value] of Object.entries(envRecord)) {
+            const placeholder = PLACEHOLDER_ENV_RE.exec(value);
+            if (placeholder) {
+                pending.push({ key, placeholder: placeholder[1]! });
+                continue;
+            }
+            // 已解析过：若目标路径失效 → 重解析（自愈）。
+            const dep = depRecord[key];
+            if (dep) {
+                if (!(await isRegularFile(value))) {
+                    pending.push({ key, placeholder: dep });
+                }
+            }
+        }
+
+        if (pending.length === 0) return;
+
+        const uniquePlaceholders = [
+            ...new Set(pending.map((p) => p.placeholder)),
+        ];
+        emit(
+            "resolving-deps",
+            `正在解析依赖：${uniquePlaceholders.join(", ")}…`,
+            75,
+        );
+
+        const nextEnv: Record<string, string> = { ...envRecord };
+        const nextEnvDeps: Record<string, string> = { ...depRecord };
+        const resolvedCache = new Map<string, string>();
+
+        for (const { key, placeholder } of pending) {
+            let real = resolvedCache.get(placeholder);
+            if (!real) {
+                const resolver = DEPENDENCY_RESOLVERS[placeholder];
+                if (!resolver) {
+                    throw new Error(
+                        `env.${key} 使用了未知的依赖占位符 "${placeholder}"；` +
+                        `可用占位符：${Object.keys(DEPENDENCY_RESOLVERS).join(", ") || "（无）"}`,
+                    );
+                }
+                real = await resolver.resolve({
+                    spec,
+                    signal,
+                    onProgress: (progress) =>
+                        emit(
+                            progress.phase,
+                            progress.message,
+                            progress.progress,
+                        ),
+                });
+                resolvedCache.set(placeholder, real);
+            }
+            nextEnv[key] = real;
+            nextEnvDeps[key] = placeholder;
+        }
+
+        spec.env = nextEnv;
+        spec.envDeps = nextEnvDeps;
+
+        this.#touchStateSpec(spec);
+    }
+
+    /**
+     * `spec` 已就地更新（env / envDeps），需要触发 `PackageStateStore` 的
+     * `_dirty` 标记与 1.5s throttle flush。
+     */
+    #touchStateSpec(spec: PackageSpec): void {
+        const rec = this.state.get(spec.id);
+        if (!rec) return;
+        this.state.set(spec.id, { ...rec, spec });
     }
 
     async #resolveInternal(spec: PackageSpec): Promise<PackageStatus> {
@@ -814,11 +875,6 @@ export class PackageManager {
         return spec;
     }
 
-    /**
-     * 同一 id 串行；不同 id 并行。
-     *
-     * `#locks` 永不清理（避免"先设后删"竞态）；允许"固定集合 of business id"。
-     */
     #withLock<T>(id: string, job: () => Promise<T>): Promise<T> {
         const prev = this.#locks.get(id) ?? Promise.resolve();
         const next = prev.then(job, job);
@@ -848,7 +904,6 @@ export class PackageManager {
     #recordFailure(spec: PackageSpec, error: string): void {
         const prev = this.state.get(spec.id);
         if (!prev) {
-            // 未成功安装过的包不因一次失败进入"已安装清单"。
             return;
         }
         this.state.set(spec.id, {
@@ -858,11 +913,6 @@ export class PackageManager {
     }
 }
 
-/**
- * 入口不匹配时的提示。列出 spec 里配置的路径候选，帮助用户定位：
- *   - 若某平台的 `executableMap` 缺失，提示平台名；
- *   - 若 `executable` 与平台后缀同名的可能性，给出 Windows 常见情况。
- */
 function buildEntryHint(spec: PackageSpec): string {
     const parts: string[] = [];
     const explicit = spec.executableMap?.[process.platform];

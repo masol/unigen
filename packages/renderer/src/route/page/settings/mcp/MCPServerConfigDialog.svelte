@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/settings/mcp/MCPServerConfigDialog.svelte -->
 <!--
   MCP 服务配置对话框内容组件。
 
@@ -8,7 +9,7 @@
     });
 
   分步流程（Stepper）：
-    [0] 连接 —— 传输协议、URL/命令、鉴权、请求头、前置应用（仅 http/sse）
+    [0] 连接 —— 传输协议、URL/命令、鉴权、请求头、前置应用（仅 http/sse）、环境变量、工作目录（仅 stdio）
     [1] 测试 —— 从 Step 0 前进进入时自动测试；成功后方可继续
                 从 Step 2 回退进入时保留历史测试结果，不自动重测
     [2] 确认 —— 名称（可修改）、服务 ID（只读）、启用开关（均为持久化字段）
@@ -17,16 +18,22 @@
     id        —— 本地唯一标识；新建时由服务器握手返回的 name 派生，编辑时不可修改
     name      —— 名称；默认值为 `无名称[${id}]`，可修改
     enabled   —— 是否启用
-    transport —— 连接参数（含可选 `prerequisiteCommand` / `issuerUrl`）
+    transport —— 连接参数（含可选 env / cwd / prerequisiteCommand / issuerUrl）
 
   前置应用 UI 原则：
     - 默认折叠在 http/sse 分支的末尾，不抢视觉焦点；
     - 已有值时自动展开，便于编辑查看；
     - 输入框上不做"必须填写"等强制表达，纯可选。
 
-  OAuth 鉴权：
-    - 通过 McpAuthField 的 "OAuth" tab 输入 issuer URL，复用同一输入框；
-    - 当前版本尚未支持动态发现，仅存储；测试时会收到明确的报错。
+  Env / CWD UI 原则：
+    - 同样使用低调折叠入口，默认收起；
+    - 已有值时自动展开；
+    - stdio 的 env 作用于 MCP 服务端进程；http/sse 的 env 仅作用于前置应用进程。
+
+  字段保留原则：
+    - 编辑时以原始 server / transport 为基底再覆盖已知字段；
+    - 未在 UI 展示的字段（如未来新增字段、issuerUrl 等）在同类型编辑中不会被丢弃；
+    - http ↔ sse 共享远端字段，切换时也保留共享基底与未知字段。
 -->
 <script lang="ts">
   import * as Alert from "$lib/components/ui/alert";
@@ -54,9 +61,11 @@
     IconChevronDown,
     IconChevronLeft,
     IconChevronRight,
+    IconFolder,
     IconLoader2,
     IconRefresh,
     IconTerminal2,
+    IconVariable,
   } from "@tabler/icons-svelte";
   import McpAuthField, {
     buildAuth,
@@ -64,6 +73,11 @@
     type AuthMode,
   } from "./McpAuthField.svelte";
   import { testMcpConnection } from "./mcpConnection";
+  import McpEnvEditor, {
+    envPairsToRecord,
+    envRecordToPairs,
+    type EnvPair,
+  } from "./McpEnvEditor.svelte";
   import McpHeaderEditor, {
     pairsToRecord,
     recordToPairs,
@@ -141,9 +155,38 @@
     recordToPairs(parsed.remaining, () => crypto.randomUUID()),
   );
 
-  // 前置应用：默认折叠；已有值时自动展开（编辑场景）
+  // 环境变量：stdio 与 http/sse 语义不同，分开维护，避免切换协议时互相污染。
+  let stdioEnvPairs = $state<EnvPair[]>(
+    initialTransport?.type === "stdio"
+      ? envRecordToPairs(initialTransport.env, () => crypto.randomUUID())
+      : [],
+  );
+  let remoteEnvPairs = $state<EnvPair[]>(
+    initialTransport &&
+      (initialTransport.type === "http" || initialTransport.type === "sse")
+      ? envRecordToPairs(initialTransport.env, () => crypto.randomUUID())
+      : [],
+  );
+
+  // stdio 工作目录
+  let cwd = $state(
+    initialTransport?.type === "stdio" ? (initialTransport.cwd ?? "") : "",
+  );
+
+  // 折叠状态：已有值时自动展开（编辑场景）
   let prereqCommand = $state(initialPrereq);
   let prereqOpen = $state(!!initialPrereq);
+
+  let stdioEnvOpen = $state(stdioEnvPairs.length > 0);
+  let remoteEnvOpen = $state(remoteEnvPairs.length > 0);
+  let cwdOpen = $state(cwd.trim().length > 0);
+
+  const stdioEnvCount = $derived(
+    stdioEnvPairs.filter((pair) => pair.key.trim().length > 0).length,
+  );
+  const remoteEnvCount = $derived(
+    remoteEnvPairs.filter((pair) => pair.key.trim().length > 0).length,
+  );
 
   // ── 测试状态 ──
   let testing = $state(false);
@@ -235,19 +278,34 @@
     return slug;
   }
 
+  function currentEnvPairs(): EnvPair[] {
+    return transportType === "stdio" ? stdioEnvPairs : remoteEnvPairs;
+  }
+
+  function sortedRecord(
+    record: Record<string, string>,
+  ): Record<string, string> {
+    return Object.fromEntries(
+      Object.entries(record).sort(([a], [b]) => a.localeCompare(b)),
+    );
+  }
+
   function connectionSnapshot(): string {
+    const envRecord = sortedRecord(envPairsToRecord(currentEnvPairs()));
+    const headerRecord = sortedRecord(pairsToRecord(headerPairs));
+
     return JSON.stringify({
       transportType,
       url: url.trim(),
       command: command.trim(),
       argsText: argsText.trim(),
+      cwd: transportType === "stdio" ? cwd.trim() : "",
       authMode,
       authValue: authMode === "none" ? "" : authValue,
       prerequisiteCommand:
         transportType === "stdio" ? "" : prereqCommand.trim(),
-      headerPairs: headerPairs
-        .filter((p) => p.key.trim())
-        .map((p) => ({ k: p.key.trim(), v: p.value })),
+      env: envRecord,
+      headers: headerRecord,
     });
   }
 
@@ -284,13 +342,37 @@
   );
 
   function buildTransport(): McpTransport {
+    const isRemote = transportType === "http" || transportType === "sse";
+    const originalIsRemote =
+      initialTransport?.type === "http" || initialTransport?.type === "sse";
+
+    // 同类型编辑保留原始 transport 上所有未展示 / 未来字段；
+    // http ↔ sse 共享远端字段，切换时也继承同一基底。
+    const preserveBase =
+      (transportType === "stdio" && initialTransport?.type === "stdio") ||
+      (isRemote && originalIsRemote);
+
+    const next: Record<string, unknown> =
+      preserveBase && initialTransport ? { ...initialTransport } : {};
+
+    next.type = transportType;
+
     if (transportType === "stdio") {
-      return {
-        type: "stdio",
-        command: command.trim(),
-        args: parseArgs(),
-      };
+      next.command = command.trim();
+      next.args = parseArgs();
+
+      const env = envPairsToRecord(stdioEnvPairs);
+      if (Object.keys(env).length > 0) next.env = env;
+      else delete next.env;
+
+      const cwdValue = cwd.trim();
+      if (cwdValue) next.cwd = cwdValue;
+      else delete next.cwd;
+
+      return next as McpTransport;
     }
+
+    next.url = url.trim();
 
     const auth = buildAuth(authMode, authValue);
     const custom = pairsToRecord(headerPairs);
@@ -300,19 +382,26 @@
       headers[key] = value;
     }
 
-    const prereq = prereqCommand.trim();
+    if (Object.keys(headers).length > 0) next.headers = headers;
+    else delete next.headers;
 
-    return {
-      type: transportType,
-      url: url.trim(),
-      ...(Object.keys(headers).length > 0 ? { headers } : {}),
-      ...(prereq ? { prerequisiteCommand: prereq } : {}),
-      ...(auth.issuerUrl ? { issuerUrl: auth.issuerUrl } : {}),
-    };
+    const env = envPairsToRecord(remoteEnvPairs);
+    if (Object.keys(env).length > 0) next.env = env;
+    else delete next.env;
+
+    const prereq = prereqCommand.trim();
+    if (prereq) next.prerequisiteCommand = prereq;
+    else delete next.prerequisiteCommand;
+
+    if (auth.issuerUrl) next.issuerUrl = auth.issuerUrl;
+    else delete next.issuerUrl;
+
+    return next as McpTransport;
   }
 
   function buildDraft(): McpServerConfig {
     return {
+      ...(isEditMode && server ? server : {}),
       id: id.trim() || "__pending__",
       name: name.trim() || undefined,
       enabled,
@@ -435,6 +524,7 @@
 
     try {
       const result: McpServerConfig = {
+        ...(isEditMode && server ? server : {}),
         id: id.trim(),
         name: name.trim(),
         enabled,
@@ -528,6 +618,91 @@
             class="rounded-xl font-mono"
           />
         </div>
+
+        <!--
+          工作目录：低频配置，折叠且低调；已有值时自动展开。
+        -->
+        <Collapsible.Root bind:open={cwdOpen}>
+          <Collapsible.Trigger>
+            {#snippet child({ props })}
+              <button
+                {...props}
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-1 py-1 text-[11px] text-muted-foreground/80 transition-colors duration-200 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0"
+              >
+                <IconChevronDown
+                  size={12}
+                  stroke={1.5}
+                  class={`transition-transform duration-200 ${cwdOpen ? "rotate-180" : ""}`}
+                />
+                <IconFolder size={12} stroke={1.5} />
+                <span>{cwdOpen ? "隐藏工作目录" : "工作目录（可选）"}</span>
+                {#if !cwdOpen && cwd.trim()}
+                  <span class="ml-1 truncate font-mono opacity-70">
+                    · {cwd.trim()}
+                  </span>
+                {/if}
+              </button>
+            {/snippet}
+          </Collapsible.Trigger>
+
+          <Collapsible.Content>
+            <div
+              class="mt-2 space-y-1.5 rounded-xl border border-border/50 bg-muted/20 p-3"
+            >
+              <p class="text-[11px] text-muted-foreground">
+                stdio 进程启动时的工作目录。
+              </p>
+              <Input
+                id="mcp-cwd"
+                bind:value={cwd}
+                placeholder="/path/to/project"
+                class="rounded-lg font-mono text-xs"
+              />
+            </div>
+          </Collapsible.Content>
+        </Collapsible.Root>
+
+        <!--
+          stdio 环境变量：注入到 MCP server 进程自身。
+        -->
+        <Collapsible.Root bind:open={stdioEnvOpen}>
+          <Collapsible.Trigger>
+            {#snippet child({ props })}
+              <button
+                {...props}
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-1 py-1 text-[11px] text-muted-foreground/80 transition-colors duration-200 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0"
+              >
+                <IconChevronDown
+                  size={12}
+                  stroke={1.5}
+                  class={`transition-transform duration-200 ${stdioEnvOpen ? "rotate-180" : ""}`}
+                />
+                <IconVariable size={12} stroke={1.5} />
+                <span>
+                  {stdioEnvOpen ? "隐藏环境变量" : "环境变量（可选）"}
+                </span>
+                {#if !stdioEnvOpen && stdioEnvCount > 0}
+                  <span class="ml-1 font-mono opacity-70">
+                    · {stdioEnvCount} 项
+                  </span>
+                {/if}
+              </button>
+            {/snippet}
+          </Collapsible.Trigger>
+
+          <Collapsible.Content>
+            <div
+              class="mt-2 space-y-2 rounded-xl border border-border/50 bg-muted/20 p-3"
+            >
+              <p class="text-[11px] text-muted-foreground">
+                启动 stdio 进程时注入的环境变量。
+              </p>
+              <McpEnvEditor bind:envPairs={stdioEnvPairs} />
+            </div>
+          </Collapsible.Content>
+        </Collapsible.Root>
       {:else}
         <div class="space-y-2">
           <Label for="mcp-url">端点 URL</Label>
@@ -592,6 +767,50 @@
                   该配置将在本机启动额外进程，请确认命令来源可信。
                 </p>
               {/if}
+            </div>
+          </Collapsible.Content>
+        </Collapsible.Root>
+
+        <!--
+          http/sse 环境变量：仅作用于前置应用进程；HTTP/SSE 本身不读取 env。
+          独立折叠入口，保持与前置应用一致的低调层级。
+        -->
+        <Collapsible.Root bind:open={remoteEnvOpen}>
+          <Collapsible.Trigger>
+            {#snippet child({ props })}
+              <button
+                {...props}
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-1.5 rounded-lg px-1 py-1 text-[11px] text-muted-foreground/80 transition-colors duration-200 hover:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-0"
+              >
+                <IconChevronDown
+                  size={12}
+                  stroke={1.5}
+                  class={`transition-transform duration-200 ${remoteEnvOpen ? "rotate-180" : ""}`}
+                />
+                <IconVariable size={12} stroke={1.5} />
+                <span>
+                  {remoteEnvOpen
+                    ? "隐藏环境变量"
+                    : "环境变量（前置应用，可选）"}
+                </span>
+                {#if !remoteEnvOpen && remoteEnvCount > 0}
+                  <span class="ml-1 font-mono opacity-70">
+                    · {remoteEnvCount} 项
+                  </span>
+                {/if}
+              </button>
+            {/snippet}
+          </Collapsible.Trigger>
+
+          <Collapsible.Content>
+            <div
+              class="mt-2 space-y-2 rounded-xl border border-border/50 bg-muted/20 p-3"
+            >
+              <p class="text-[11px] text-muted-foreground">
+                仅作用于前置应用启动的本机进程；HTTP / SSE 本身不读取 env。
+              </p>
+              <McpEnvEditor bind:envPairs={remoteEnvPairs} />
             </div>
           </Collapsible.Content>
         </Collapsible.Root>

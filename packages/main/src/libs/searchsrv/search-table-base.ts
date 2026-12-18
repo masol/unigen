@@ -928,6 +928,34 @@ export abstract class SearchTableBase<
         return (await this.ensureTable().query().toArray()) as T[];
     }
 
+    /**
+ * 列出表中全部或分页后的 id。
+ *
+ * - 不传 options：返回全部 id。
+ * - 传入 limit / offset：走 LanceDB Query 原生分页。
+ * - 只 select id 列，不拉 vector / metadata，也不触发向量检索。
+ *
+ * LanceDB 0.41 的 Query 支持 limit() 与 offset()，
+ * 普通查询默认不设 limit 时返回全部行。
+ */
+    async listAllIds(options: {
+        limit?: number;
+        offset?: number;
+    } = {}): Promise<string[]> {
+        let query = this.ensureTable().query().select(["id"]);
+
+        if (typeof options.offset === "number" && options.offset > 0) {
+            query = query.offset(options.offset);
+        }
+
+        if (typeof options.limit === "number" && options.limit >= 0) {
+            query = query.limit(options.limit);
+        }
+
+        const rows = (await query.toArray()) as Array<{ id: string }>;
+        return rows.map((row) => String(row.id));
+    }
+
     protected async findById(id: string): Promise<T | null> {
         const trimmed = id.trim();
         if (!trimmed) return null;

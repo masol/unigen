@@ -11,5 +11,9 @@
     },
     "argvTemplate": [
         "mcp"
-    ]
+    ],
+    "envMode": "inherit",
+    "env": {
+        "AGENT_BROWSER_EXECUTABLE_PATH": "||browser||"
+    }
 }

@@ -13,6 +13,11 @@
 //        - Node.js（envProvider === "none" 且 stdin-temp）：通过同运行时
 //          的 npm 安装到 project 目录（npm install --save）；
 //        - 其它：暂不支持（显式抛错，避免静默丢失依赖）。
+//
+// 【npm 镜像（isChina）】
+//   `installNodeDependencies` 里通过 `pickNpmRegistry()` 注入
+//   `npm_config_registry`——与 `$libs/packages/manager/impl.ts` 的
+//   `npmEnv()` 共用同一份选择逻辑；避免两处各自 isChina 分支出现漂移。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
@@ -33,6 +38,8 @@ import {
 import type {
     ReadyRuntime,
 } from "../coderuntime/types.js";
+// ⬇️ 新增：npm registry 选择器（与 packages 层共用同一份）。
+import { pickNpmRegistry } from "./programmatic/npm-registry.js";
 import { jsonSchemaToZod } from "./schema.js";
 import type {
     ToolSpec,
@@ -73,14 +80,6 @@ export interface ToolExecContext {
      * **必须**同时满足两个条件：
      *   - `spec.install.postExtract === "msys2-mirror"`；
      *   - `process.platform === "win32"`。
-     *
-     * 缺任一条件时，hook 侧（`bashMsys2Rewrite`）就不应该进入 MSYS2
-     * 分支。之前这两个条件在 `SpecEngine.isMsys2()` 与
-     * `ToolExecContext.isMsys2` 两处**分别**判断且不一致：一处漏了平台
-     * 判定，在 macOS / Linux 上会触发一次多余的 `basename(...)` 后由
-     * `msys2BuildShellArgs` 内部 `process.platform !== "win32" → null`
-     * 兜底。行为虽正确但语义不一致，未来若在 hook 头部加副作用会更麻烦。
-     * 现在两处判定对齐。
      */
     isMsys2: boolean;
 }
@@ -155,18 +154,6 @@ function isAllowNoProject(exec: ToolSpecExec): boolean {
     return false;
 }
 
-/**
- * 校验“项目相关字段”是否合法。
- *
- * 语义：
- *   - 有项目（runner 上下文存在）：直接通过；
- *   - 无项目：
- *       · `allowNoProject === true`（或 `requiresProject === false`）：
- *         允许执行，但 `script_path` / `dependencies` 这类**必须依赖
- *         项目**的字段仍拒绝；
- *       · 否则：拒绝，明确提示“当前未打开项目”。
- *
- */
 function assertSandboxForProjectOnlyFields(
     exec: ToolSpecExec,
     input: unknown,
@@ -207,9 +194,6 @@ function cwdFromMode(exec: ToolSpecExec): string {
 
 /**
  * Python（uv）：在 `uv run` 之后插入 `--with <pkg>` 前缀。
- *
- * 语义：dependencies 只对**本次执行**生效，不落盘到项目；不与
- * `--no-project` 冲突（uv 会为 `--with` 建立临时环境）。
  */
 function injectUvWithDependencies(
     argv: string[],
@@ -243,11 +227,6 @@ async function pathExists(p: string): Promise<boolean> {
 
 /**
  * 解析 `npm` 可执行路径：优先在同运行时目录（与 node 同目录）。
- *
- * - Windows：`<dir>/npm.cmd`，回退 `<dir>/npm`；
- * - Unix   ：`<dir>/npm`；
- * 未找到时退到 PATH 里的 npm（由 execa 自行搜索，但这里显式返回
- * "npm" 字符串也够用）。
  */
 async function resolveNpmPath(
     runtime: ReadyRuntime,
@@ -268,6 +247,20 @@ async function resolveNpmPath(
  *
  * 依赖落盘到 cwd 的 package.json —— 与 spec 注释一致："运行前通过 npm
  * 安装并写入项目根 package.json 的依赖列表"。
+ *
+ * 【npm 镜像（isChina）】
+ *   - 之前**完全没有**传 `npm_config_registry`，isChina 时也会走官方源；
+ *   - 现在通过 `pickNpmRegistry()`（与 `packages/manager/impl.ts` 的
+ *     `npmEnv()` 同一份）注入；
+ *   - 用户显式（`env.npm_config_registry`，来自 exec.env / input.env）优先；
+ *     否则 isChina 时用候选第一个。
+ *
+ * 关于 `.npmrc`：不能靠"在 nodejs 目录写 .npmrc"——
+ *   - `npm install --save`（本项目目录）时，npm 读取的 globalconfig
+ *     是 `$PREFIX/etc/npmrc`，$PREFIX 就是 **cwd**（项目根），
+ *     而不是 nodejs 安装目录；
+ *   - 因此 nodejs 目录下的 .npmrc 在这条路径上**不生效**。
+ *   唯一可靠的注入点是 `npm_config_registry` 环境变量。
  */
 async function installNodeDependencies(
     runtime: ReadyRuntime,
@@ -277,16 +270,24 @@ async function installNodeDependencies(
     timeoutMs: number,
 ): Promise<void> {
     if (deps.length === 0) return;
+
+    const registry = pickNpmRegistry({
+        explicit: env.npm_config_registry
+    });
+    const npmEnvForRun: NodeJS.ProcessEnv = { ...env };
+    if (registry) npmEnvForRun.npm_config_registry = registry;
+
     const npmPath = await resolveNpmPath(runtime);
     Logger.log(
-        `[toolspec] npm install ${deps.join(", ")}（cwd=${cwd}）`,
+        `[toolspec] npm install ${deps.join(", ")}（cwd=${cwd}）` +
+        (registry ? `（registry=${registry}）` : ""),
     );
     await execa(
         npmPath,
         ["install", "--no-audit", "--no-fund", "--save", ...deps],
         {
             cwd,
-            env,
+            env: npmEnvForRun,
             timeout: timeoutMs,
             windowsHide: true,
         },
@@ -407,8 +408,6 @@ function makeExecute(
                 input: inputRecord,
             });
 
-            // 兼容旧写法：spec 在 argvTemplate 第一个元素写 `${exe}`。
-            // 只剥离**开头一个**元素；不做全局 filter。
             const argv =
                 expanded[0] === executable
                     ? expanded.slice(1)
@@ -416,8 +415,6 @@ function makeExecute(
 
             let finalArgv = argv;
 
-            // 依赖注入：必须在 hook.beforeExec 之前（因为插入位置依赖 argv
-            // 头部结构 `uv run ...`，而 hook 一般是尾部追加）。
             if (
                 dependencies.length > 0 &&
                 exec.mode === "stdin-temp"
@@ -447,10 +444,6 @@ function makeExecute(
                 if (appended) finalArgv = [...finalArgv, ...appended];
             }
 
-            // ⚠️ `isMsys2` 的第二项（`process.platform === "win32"`）是本次修正点：
-            //   之前只有 `postExtract === "msys2-mirror"`，在非 Windows 上会
-            //   让 hook 错误进入 MSYS2 分支（虽有内部兜底，但语义不一致，
-            //   也与 `SpecEngine.isMsys2()` 的行为出现漂移）。
             const execCtx: ToolExecContext = {
                 executable,
                 cwd,
@@ -493,7 +486,6 @@ function makeExecute(
                 if (extra) warnings.push(...extra);
             }
 
-            // utility 模式的输出文件探测。
             let outputPath: string | undefined;
             let outputSize: number | undefined;
             if (tool.output?.report === "utility") {

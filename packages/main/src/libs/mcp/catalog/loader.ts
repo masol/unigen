@@ -19,7 +19,7 @@
 //   6. ✨ 新增 `checkMisplacedInInstall`：在 zod strip 之前，检测
 //      `install` 内出现"本应放在 server 顶层"的字段
 //      （argvTemplate / env / cwd / transport / platforms / name /
-//      description）并打一条**带文件路径**的 warning。
+//      description / envMode）并打一条**带文件路径**的 warning。
 //
 //      背景（真实踩坑）：用户把 `argvTemplate: ["stdio"]` 写进
 //      `install` 里，`LocalInstallSchemaInner` 的 manager 分支里没有这个
@@ -32,6 +32,20 @@
 //      本函数就是这个缺口的补丁：在 safeParse **之前**扫描原始对象，
 //      命中误放字段即 warn（不拒绝 —— 保持向后兼容），并给出修复指引。
 //      不动 zod 语义（不用 `.strict()`）—— 全局收紧风险太大。
+//
+//   7. ✨ `envMode: "replace" | "inherit"` 校验：
+//      - **默认 `"inherit"`**（本轮变更，之前是 `"replace"`）；
+//      - 用 zod `.default("inherit")` —— 缺失 / undefined 时补默认值；
+//        返回类型非 optional（至少对 LocalServerSchema 的输出）；
+//      - 加入 `MISPLACED_IN_INSTALL_KEYS`（防止误放进 install 内被静默 strip，
+//        与 env / argvTemplate 一致处理）；
+//      - 语义详见 `types.ts::CatalogLocalServer.envMode`：
+//        Node.js `spawn(cmd, args, { env })` 的 `env` 是**替换**语义 ——
+//        `@ai-sdk/mcp` / `StdioMCPTransport` 直接透传 `transport.env`，
+//        一旦 catalog 里配了任意 env 键，`DISPLAY / PATH / HOME /
+//        XDG_RUNTIME_DIR / LD_LIBRARY_PATH / LANG` 都会丢失。默认
+//        `"inherit"` 让用户"只想给子进程加一个 env 键"时不会误丢整份
+//        父进程环境；`"replace"` 留给故意要干净 env 的场景（显式 opt-in）。
 
 import { configService } from "$libs/store/index.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
@@ -266,12 +280,16 @@ const LocalInstallSchema = LocalInstallSchemaInner
  *
  * 本常量用于 {@link checkMisplacedInInstall} 在 safeParse **之前**拦截
  * 这类误放并打 warn —— **不拒绝**（保持向后兼容），让用户知道问题所在。
+ *
+ * ✨ `"envMode"` —— 与 `env` 一致处理：它属于 server 顶层，误放进
+ *    `install` 内一样会被 strip，形成"环境继承模式没生效"的静默 bug。
  */
 const MISPLACED_IN_INSTALL_KEYS = [
     "argvTemplate",
     "args",
     "argTemplate",
     "env",
+    "envMode",
     "cwd",
     "transport",
     "platforms",
@@ -359,6 +377,17 @@ const LocalServerSchema = z
         argvTemplate: z.array(z.string()).optional(),
         // ✨ 宽容值类型：`{ "PORT": 7788, "DEBUG": true, "LOG": "info" }`
         env: StringCoerceRecord.optional(),
+        // ✨ 环境变量继承模式（**默认 inherit**）：
+        //   - "inherit"（缺省）：merge process.env + env；env 为空时返回
+        //     undefined 走 spawn 默认继承；
+        //   - "replace"：显式 opt-in，只用 env 字段（旧行为）。
+        //   详见 `types.ts::CatalogLocalServer.envMode`。
+        //
+        //   使用 zod `.default("inherit")`：用户 JSON 里不写 → 输出是
+        //   `"inherit"`（必填、非 optional）。因此从 catalog 读出的 entry
+        //   运行时一定有值；但类型声明仍 `envMode?:` 以兼容旧数据（如从
+        //   LanceDB 恢复的行），下游用 `?? "inherit"` 兜底。
+        envMode: z.enum(["replace", "inherit"]).default("inherit"),
         cwd: z.string().optional(),
         transport: LocalHttpTransportSchema.optional(),
     })

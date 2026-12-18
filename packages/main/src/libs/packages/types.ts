@@ -2,43 +2,18 @@
 //
 // 二级软件管理的纯类型 + 常量 + 轻量校验，不依赖 fs / electron / execa。
 //
-// 与 `libs/toolspec/types.ts` 的关系：
-//   - 不复用 `ToolSpec`，因为它强绑“安装引擎 → 解压 → verify”的路径，
-//     而这里的管理对象是“由 uv / npm 安装的软件”，其生命周期由目标包
-//     管理器自己决定（install / uninstall / upgrade），我们只做编排；
-//   - 只复用 `toolspec/variables.ts` 的 argv 展开与
-//     `coderuntime/tools/utils/exec.ts` 的 `runCommand`（执行层），因为
-//     “执行一次 argv 加 cwd + 超时”是两边的共同点。
+// ── 本轮新增 ──────────────────────────────────────────────
 //
-// ── 关于 `executable` 的语义 ─────────────────────────────────────
+//   `PackageSpec.env` / `PackageSpec.envDeps` —— 依赖占位符机制：
 //
-// `executable` / `executableMap[*]` 在语义上是**可执行文件引用**，可以是：
+//   - `env` 值可为占位符 `||<key>||`（如 `||browser||`）；`exec` 时会把它
+//     合并进 `process.env` 传给子进程；ensure 完成阶段由 `#finalizeEnv` 把
+//     占位符解析为真实路径并写回（**持久化**到 `_state.json`）。
+//   - `envDeps` 记录 env key → 依赖名（例如 `{ "BROWSER": "browser" }`），
+//     管理服务维护；用户通常不需填写。作用是让「占位符解析后丢失信息」的
+//     路径可以自愈：若目标路径已失效，可根据映射重新解析。
 //
-//   - 裸文件名（`sequential-thinking`、`foo.exe`）；
-//   - 相对于「包管理器安装根目录」的相对路径
-//     （`bin/mcp-server-sequential-thinking`、`./bin/foo`、`a/b/c`）。
-//
-// 它**不是**绝对路径。绝对路径会让 spec 逃逸出“由包管理器管理”这一
-// 契约（既无法 relocate，也无法在卸载时清理干净），因此被显式禁止。
-//
-// ── 关于 “文件名” 与 “转义” ─────────────────────────────────────
-//
-// 这些值最终会作为 argv 元素交给 `runCommand`（内部用 spawn / execFile
-// 的 argv 数组模式），**不经过 shell**。因此：
-//
-//   - 不需要 shell 级转义；
-//   - 空格、`$`、`*`、`!`、`@`、`~`、括号、Unicode 等字符都安全，
-//     不应出现在禁止名单里 —— 否则会误杀合法软件名；
-//   - 真正需要防的是：
-//       a) 空字符串 / 仅空白；
-//       b) 控制字符（U+0000–U+001F、U+007F）与 NUL；
-//       c) 绝对路径 / Windows 盘符（`C:`）；
-//       d) `..` 路径段（路径穿越）与 `.` / `..` 单独出现。
-//
-// 若将来确实存在“把 argv 拼成字符串再交给 shell”的场景，请**在
-// 执行层**按平台规则转义（Unix: 单引号包裹 + `'\''`；Windows cmd:
-// 双引号包裹 + `\"` + `%` → `%%`），而不是在本文件里通过收紧校验
-// 来“预防”。校验是给数据把关用的，不是给 shell 做安全边界用的。
+// 详见 `packages/manager/deps/types.ts` 的说明。
 
 /** 已支持的包管理器。新增一个需同时补 implementation（见 manager/*.impl.ts）。 */
 export const PACKAGE_MANAGER_IDS = ["uv", "npm"] as const;
@@ -49,10 +24,10 @@ export type FuturePackageManagerId = never;
 /**
  * 平台级入口覆盖（**可选**）。
  *
- * 语义与 `$libs/mcp/catalog/types.ts` 的 `CatalogLocalExecutableMap` 完全对齐：
- *   - 只覆盖“可执行文件引用”（裸文件名或相对路径，不带绝对路径）；
+ * 语义与 `$libs/mcp/catalog/types.ts` 的 `CatalogLocalExecutableMap` 对齐：
+ *   - 只覆盖「可执行文件引用」（裸文件名或相对路径，不带绝对路径）；
  *   - 未命中的平台回退到 `PackageSpec.executable`；
- *   - 再回退到“基础入口 + 平台后缀”启发式（见 `impl.ts`）。
+ *   - 再回退到「基础入口 + 平台后缀」启发式（见 `impl.ts`）。
  */
 export type PackageExecutableMap = Partial<Record<NodeJS.Platform, string>>;
 
@@ -64,28 +39,11 @@ export interface PackageSpec {
 
     /**
      * 基础可执行文件引用（裸文件名，或相对于包管理器安装根的相对路径）。
-     *
-     * 允许：`sequential-thinking`、`bin/mcp-server-sequential-thinking`、
-     *       `./bin/foo`、`a/b/c`、含空格 / 括号 / Unicode 的任意相对路径。
-     * 禁止：绝对路径（`/bin/foo`、`\\server\share\foo`）、Windows 盘符
-     *       （`C:\foo`）、`..` 路径段、`.` / `..` 单独出现、控制字符、
-     *       首尾空白、空串。
-     *
-     * 与 `executableMap` 共存时：
-     *   - `executableMap[process.platform]` 优先；
-     *   - 未命中时回退到本字段；
-     *   - 再回退到“基础 + 后缀”启发式（Windows 下）。
      */
     executable: string;
 
     /**
      * 平台级入口覆盖（**可选**）。
-     *
-     * 用途：某些 npm 包在 Windows 下会产出 `foo.ps1` 而不是 `foo.cmd`，
-     * 或某些 uv 包在 Windows 下入口名带 `.exe`（虽然 uv 会自动加后缀，
-     * 但极少数包会自定义）。**只写需要覆盖的平台**。
-     *
-     * 语义与 `PackageSpec.executable` 一致：裸文件名或相对路径。
      */
     executableMap?: PackageExecutableMap;
 
@@ -93,6 +51,28 @@ export interface PackageSpec {
     timeoutMs?: number;
     description?: string;
     managerPath?: string;
+
+    /**
+     * ✨ 传递给 `exec` 子进程的额外环境变量。
+     *
+     * 值可以是：
+     *   - 普通字符串（原样透传）；
+     *   - 占位符 `||<key>||`（例如 `||browser||`）：ensure 完成阶段会被
+     *     解析为真实路径并**持久化回本字段**。下次启动直接使用真实值。
+     *
+     * 合并顺序：`process.env` → `spec.env` → `exec(options.env)`，后者覆盖前者。
+     */
+    env?: Record<string, string>;
+
+    /**
+     * ✨ 占位符解析记录（`env` key → 依赖名，例如 `{ "BROWSER": "browser" }`）。
+     *
+     * 由 `PackageManager` 在 `#finalizeEnv` 时自动维护，用户通常**不需要**填写。
+     * 作用是「占位符 → 路径」解析后，若路径失效（浏览器被删 / 被移动），
+     * 能根据本映射触发重解析；没有本字段的绝对路径值被视为「用户手写」，
+     * 不做任何改动。
+     */
+    envDeps?: Record<string, string>;
 }
 
 export interface PackageStateRecord {
@@ -153,13 +133,6 @@ const ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 /**
  * 检查字符串是否包含控制字符（C0 控制字符 U+0000–U+001F 与 DEL U+007F）。
- *
- * 用字符码循环而不是正则是为了：
- *   - 避免 ESLint 的 `no-control-regex` 报警；
- *   - 语义更直白（不需要读者记忆 0x00–0x1F 与 0x7F 是什么）；
- *   - 提前返回，通常比正则更快。
- *
- * 注意：NUL（U+0000）也在其中 —— 它会被底层 syscall 截断，无法安全传递。
  */
 function hasControlChar(value: string): boolean {
     for (let i = 0; i < value.length; i++) {
@@ -170,21 +143,7 @@ function hasControlChar(value: string): boolean {
 }
 
 /**
- * 校验一个“可执行文件引用”。
- *
- * 语义：裸文件名（`foo`、`foo.exe`），或相对于「包管理器安装根目录」
- * 的相对路径（`bin/foo`、`./bin/foo`、`a/b/c`）。
- *
- * 采用**黑名单**而非**白名单**：
- *   - 白名单会误杀合法路径（空格、括号、Unicode、`@`、`+`、`~` 等）；
- *   - 这些值最终以 argv 元素形式交给 spawn / execFile，不经过 shell，
- *     因此不需要 shell 级转义；
- *   - 真正危险的是：
- *       a) 空串 / 仅空白；
- *       b) 控制字符 / NUL；
- *       c) 绝对路径（`/…`、`\\…`）与 Windows 盘符（`C:…`）——
- *          会让 spec 逃逸出“由包管理器管理”的契约；
- *       d) `..` 路径段与单独出现的 `.` / `..` —— 路径穿越。
+ * 校验一个「可执行文件引用」。
  */
 function assertExecutableRef(
     value: unknown,
@@ -211,26 +170,39 @@ function assertExecutableRef(
             `${origin}: ${fieldPath} 不能是 "." 或 ".."（避免路径穿越）`,
         );
     }
-    // 绝对路径：Unix（/ 开头）与 Windows UNC（\\ 开头）
     if (value.startsWith("/") || value.startsWith("\\")) {
         throw new Error(
             `${origin}: ${fieldPath} 不允许绝对路径（实际值: ${JSON.stringify(value)}）`,
         );
     }
-    // Windows 盘符：`C:…`、`c:/…` 等。注意 `C:foo` 是“盘符相对路径”，
-    // 语义含糊（依赖进程的当前目录），同样拒绝。
     if (/^[A-Za-z]:/.test(value)) {
         throw new Error(
             `${origin}: ${fieldPath} 不允许含盘符的路径（实际值: ${JSON.stringify(value)}）`,
         );
     }
-    // 任何位置出现 `..` 路径段都拒绝（路径穿越）。
-    // 用 `[\\/]+` 兼容混合分隔符、连续分隔符。
     const segments = value.split(/[\\/]+/);
     if (segments.includes("..")) {
         throw new Error(
             `${origin}: ${fieldPath} 不允许包含 ".." 路径段（实际值: ${JSON.stringify(value)}）`,
         );
+    }
+}
+
+/** 校验一个「string → string」的 map（`env` / `envDeps` 共用）。 */
+function assertStringMap(
+    raw: unknown,
+    origin: string,
+    fieldPath: string,
+): asserts raw is Record<string, string> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error(`${origin}: ${fieldPath} 必须是对象`);
+    }
+    for (const [key, value] of Object.entries(raw)) {
+        if (typeof value !== "string") {
+            throw new Error(
+                `${origin}: ${fieldPath}.${key} 必须是字符串（实际值: ${JSON.stringify(value)}）`,
+            );
+        }
     }
 }
 
@@ -303,5 +275,12 @@ export function assertPackageSpec(
         (typeof spec.managerPath !== "string" || !spec.managerPath.trim())
     ) {
         throw new Error(`${origin}: "managerPath" 必须是非空字符串`);
+    }
+    // ✨ env / envDeps
+    if (spec.env !== undefined) {
+        assertStringMap(spec.env, origin, `"env"`);
+    }
+    if (spec.envDeps !== undefined) {
+        assertStringMap(spec.envDeps, origin, `"envDeps"`);
     }
 }

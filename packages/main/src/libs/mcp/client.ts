@@ -33,6 +33,39 @@
 //     看不到 stderr；有了这条日志，就能直接从"args 是空的"定位问题。
 //   - 与 `prerequisite.ts` 里对前置进程的 spawn 命令一致地暴露
 //     "实际启动用的命令行"，保持两边观感对称。
+//
+// ── 本轮改动（envMode 联动的接口微调 + 日志订正）────────────
+//
+//   1. **`StdioMCPTransport` 与 `env` 空对象**：
+//      由 ensure 侧 `applyEnvMode` 决定是否继承 `process.env`（详见
+//      `ensure.ts::applyEnvMode`）。若用户未声明 env 且 `envMode` 为
+//      "replace"（默认），最终 `transport.env` 为 undefined；此时应
+//      **保持**传 `undefined` 给 `StdioMCPTransport`（走 spawn 默认继承），
+//      而不是为空对象 `{}`（`{}` 是**替换**语义 —— `spawn(..., {env:{}})`
+//      会把 process.env 清掉，这正是我们刚刚在 ensure 层修掉的 bug）。
+//
+//      修复方式：`env: undefined` → 让 StdioMCPTransport 走其内部
+//      `env ?? process.env` 的默认路径；这里用 spread 而非三元表达式，
+//      是为了不引入 `env: undefined` 这种不显式的字段（保持字段可读性）。
+//
+//      ⚠️ 特别说明（review 时需注意）：`StdioMCPTransport` 内部实现
+//      (`@ai-sdk/mcp`) 对 `env` 使用了 `env ?? process.env` 的 default，
+//      因此传 `env: undefined` 才等价于"继承父进程 env"；**传 `env: {}`
+//      会被当作空对象** 而不走 default 分支（JS 的 `??` 对 `{}` 不触发）。
+//      这是一条隐式契约，值得在注释中锁死。
+//
+//   2. **stdio 日志注释订正**：
+//      原注释 "envKeys=(空对象，将继承父进程 env)" 是错的 —— 空对象是
+//      **替换**语义（`spawn(..., {env:{}})`），与"继承"相反。改为：
+//      "envKeys=(空对象 → 清空父进程环境，这是替换语义)"。
+//      不改变行为，只是让排查日志不再误导。
+//
+//   3. **不**在连接层做 env 二次 merge：
+//      merge 归 ensure 的 `applyEnvMode` 单点；连接层保持 raw 透传。
+//      理由：如果连接层也 merge，多路复用（stdio / prereq / 未来可能新增
+//      的 transport）会各写一份 merge 逻辑，语义漂移。单点真源放在
+//      ensure 侧，transport.env 就是"最终形态"，任何非 pool 调用路径
+//      （如 `testMcpServerConnection`）看到的行为与生产一致。
 
 import type {
     McpConnectionTestResult,
@@ -122,6 +155,13 @@ async function createMCPClientForConfig(
             //
             // env：只打 key（不打值，避免敏感信息泄漏）；env 未传时
             // StdioMCPTransport 会继承父进程 env，也一并注明以便排查。
+            //
+            // ✨ 本轮注释订正：`Object.keys(t.env).length === 0` 与
+            //    `t.env === undefined` 语义**不同**（前者清空父进程环境，
+            //    后者继承），这与 `spawn(..., {env})` 的替换语义一致 ——
+            //    日志措辞已对应修正。生产路径下 `transport.env` 由 ensure
+            //    侧的 `applyEnvMode` 决定最终形态（`undefined` 或非空对象），
+            //    一般不会出现 `{}`。
             const argsPreview =
                 t.args && t.args.length > 0
                     ? JSON.stringify(t.args)
@@ -129,19 +169,28 @@ async function createMCPClientForConfig(
             const envNote = t.env
                 ? Object.keys(t.env).length > 0
                     ? ` envKeys=[${Object.keys(t.env).join(",")}]`
-                    : " envKeys=(空对象，将继承父进程 env)"
+                    : " envKeys=(空对象 → 替换语义，会清空父进程 env；通常不应出现)"
                 : " envKeys=(未传，继承父进程 env)";
             Logger.debug(
                 `[MCP] [${cfg.id}] stdio 启动: ` +
                 `command=${t.command} args=${argsPreview}${envNote}` +
                 (t.cwd ? ` cwd=${t.cwd}` : ""),
             );
+            // ✨ env 透传：
+            //   - `t.env === undefined` → 让 StdioMCPTransport 走内部
+            //     `env ?? process.env` 的 default（继承父进程 env）。
+            //   - `t.env` 非空对象 → 直接 raw 透传（若需继承，由 ensure 的
+            //     `applyEnvMode("inherit")` 已在 ensure 期 merge 好
+            //     process.env 再写回 transport.env）。
+            //   - 为了保证"schema-level undefined 时不把 `env: undefined`
+            //     这个字段塞给 StdioMCPTransport"（避免某些版本在对象
+            //     存在判定上有差异），使用条件展开而非 `env: t.env` 写法。
             return await createMCPClient({
                 transport: new StdioMCPTransport({
                     command: t.command,
                     args: t.args,
-                    env: t.env,
-                    cwd: t.cwd,
+                    ...(t.env !== undefined ? { env: t.env } : {}),
+                    ...(t.cwd !== undefined ? { cwd: t.cwd } : {}),
                 }),
             });
         }

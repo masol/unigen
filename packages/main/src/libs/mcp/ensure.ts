@@ -4,7 +4,92 @@
 // MCP 服务的"ensure"编排：从 catalog 到就绪。
 // ─────────────────────────────────────────────────────────────
 //
-// 职责：
+// ── 本轮改动 ────────────────────────────────────────────────
+//
+//   1. `PLACEHOLDER_ENV_RE` / `hasPlaceholderEnvValue` 不再本地 copy ——
+//      改为从 `$libs/packages/env-placeholder.js`（单一真相源）import。
+//      canonical 定义在 `$libs/packages/env-placeholder.ts`；`$libs/packages/
+//      manager/deps/types.ts` 那边也 re-export 同一份，消灭双真相源。
+//
+//   2. 文件头补「runtime 语义审计」段，明确：
+//        - 安装 / ensure 期：占位符解析 + 校验（`PackageManager.#finalizeEnv`
+//          调 resolver，resolver 内 `fs.stat().isFile()`）。
+//        - 运行期（exec / MCP spawn）：**不做任何校验**，raw 透传。
+//        - 本文件的 `migrateEnvIfPlaceholder` 属于「升级迁移」一次性路径，
+//          是 ensure 期行为，非运行期 env 校验。
+//
+//   3. ✨ **`envMode` 支持，默认 `"inherit"`**（本轮默认值反转）。
+//
+//      背景：Node.js `child_process.spawn(cmd, args, { env })` 的 `env`
+//      是**替换**语义（不是 merge）。`@ai-sdk/mcp` 的 `StdioMCPTransport`
+//      直接把 `transport.env` 作为 spawn 的 `env` —— 一旦 catalog 里配了
+//      任意一个 env 键（如 agent-browser 的 `AGENT_BROWSER_EXECUTABLE_PATH`），
+//      子进程的 `DISPLAY / WAYLAND_DISPLAY / XDG_RUNTIME_DIR / PATH /
+//      HOME / LD_LIBRARY_PATH / LANG` **全部丢失**。表现：
+//        - WSL / Linux：GUI / headful 起不来，只能 fallback headless；
+//        - Windows：可能直接 spawn 失败 / 找不到 node/npx/cmd；
+//        - macOS：PATH / HOME 缺失导致工具链失效。
+//
+//      ✨ 本轮变更：默认从 `"replace"` 反转为 `"inherit"`。
+//        - `"inherit"`（**默认**）：merge `process.env` + userEnv
+//          （userEnv 覆盖同名键）；**当 userEnv 为空 / 未声明时返回
+//          `undefined`**，让 StdioMCPTransport 走 spawn 默认继承（"继承
+//          且无覆盖" === "什么都不传" ⇒ 更优：子进程跟随父进程运行时 env，
+//          不需把整份 process.env 快照进 config + IPC + 序列化）。
+//        - `"replace"`：显式 opt-in，只用 userEnv（旧行为）。
+//
+//      修复位置：`buildLocalConfig` / `buildLocalWithHttpTransport` 用
+//      `applyEnvMode(entry, effectiveEnv)` 统一处理。
+//
+//      对 http/sse + prerequisite 同样生效 —— `buildPrerequisiteEnv` 把
+//      `transport.env` 当作 **override**（见 prerequisite.ts 中的合并语义），
+//      merge 结果整体塞进去之后，`DISPLAY` 等就自然透传到前置进程。
+//
+// ── env 占位符（runtime 语义审计）─────────────────────────────
+//
+// 【设计约定，非本轮新增、但需要一个显式的落款】：
+//
+//   ① 安装 / ensure 期（由 `$libs/packages/manager/manager.ts` 的
+//      `#finalizeEnv` 执行）：
+//        - 识别 `spec.env` 里整值形如 `||<key>||` 的占位符；
+//        - 查 `DEPENDENCY_RESOLVERS[<key>]` → `resolver.resolve(ctx)`；
+//        - resolver 内部做 `fs.stat().isFile()` **存在性检查**；
+//        - 成功 → 回写 `spec.env[key] = <真实绝对路径>`，并写
+//          `spec.envDeps[key] = <key>`（供后续自愈）；持久化到 `_state.json`。
+//        - 失败 → 抛错，占位符**保留**（下次 ensure 重试）；`spec.envDeps`
+//          与 `spec.env` 均保持原样。
+//
+//   ② 运行 / exec 期（`manager.exec` / MCP 子进程 spawn）：
+//        - `manager.exec` 里 `env = { ...process.env, ...spec.env, ...options.env }`
+//          是**纯 raw spread**；不校验、不做占位符替换；
+//        - 本文件 `buildLocalConfig` / `buildLocalWithHttpTransport` 写 MCP
+//          config 的 env 走 `resolveEffectiveEnv(entry)`：**取值**（state 里
+//          已 resolved 的 `spec.env`），**不是校验**；
+//        - ✨ **`applyEnvMode` 的空间**：它是"合并 process.env 作为兜底"，与
+//          "校验 / 解析占位符" 是不同职责（前者是 spawn 语义对齐，后者是
+//          env 值的正确性保证）。两者边界清晰：占位符解析仍只在
+//          `#finalizeEnv`；env 是否继承 process.env，由 `envMode` 决定。
+//        - 若 `spec.env` 里仍残留占位符（只可能出现在 ensure 失败路径上；
+//          此时 `ensureInlineManagedPackage` 已经在 `status !== "ready"` 处
+//          抛错，`buildLocalConfig` 不会执行到 `resolveEffectiveEnv`），
+//          **不**在此处补救 —— 运行期不做逻辑，职责归 ensure 期。
+//
+//   ③ 唯一的"运行时占位符检测"在 `migrateEnvIfPlaceholder`：
+//        - **调用点**：`ensureMcpServer` 的 `existing` 分支 → 是 **ensure**
+//          （来一次 ensure 调用时），不是运行期；
+//        - **目的**：给「升级前已落库、env 里还残留 `||browser||`」的旧
+//          MCP config 做**一次性迁移**；
+//        - **热路径**：`if (!hasPlaceholderEnvValue(currentEnv)) return null;`
+//          —— 占位符未出现时立即返回，无开销；
+//        - 与「运行期不做校验」不冲突。
+//
+// 【总结】：env 值的**检查与修正**都在安装 / ensure 期完成；运行期只做
+// raw 透传。`envMode` 决定 spawn 时 env 是否继承父进程环境 — 这是
+// **spawn 语义对齐**、不是占位符校验，逻辑单点放在 `applyEnvMode`。
+// **没有任何运行期 stat / 正则 / 替换动作。**
+//
+// ── 职责 ─────────────────────────────────────────────────────
+//
 //   - 用户调用 `mcp::<sid>::<tool>` 时，若 sid 尚未配置，或已配置但未启用，
 //     自动完成"添加配置 / 启用 → 安装依赖(或安装包) → 建立连接"。
 //   - 与 mcp/connection 层的连接池解耦：本文件只负责"配置就绪"，
@@ -13,6 +98,8 @@
 // 关键边界：
 //   - **不**静态 import `configService` / `coderuntime` / `packages` / `tooldb`：
 //     一律走动态 import（冷路径、无性能问题、避免层间循环）。
+//   - `$libs/packages/env-placeholder.js` 是**唯一**的静态 import，且它零
+//     运行时依赖（只含 1 个正则 + 1 个函数）；不形成任何层间循环。
 //   - **不**直接修改 `codeRuntime.engines[id].enabled`。
 //   - **不**直接操作 tooldb：best-effort，失败不影响 ensure 的成功性。
 //   - **不**发**额外** UI 通知：`packages` 的 task-progress 通道负责进度；
@@ -77,6 +164,7 @@
 //   读取凭证的**任何**入口必须先调用 `checkForbidden(id)`，避免把
 //   `##forbidden##` 当成真实值（历史 bug：当成合法 url 送进连接层）。
 
+import { hasPlaceholderEnvValue } from "$libs/packages/env-placeholder.js";
 import type { IProjectContext } from "$libs/project/type.js";
 import { TOKEN_KEY_PREFIX, tokenStore } from "$libs/store/tokenstore.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
@@ -99,6 +187,7 @@ import {
 } from "./catalog/index.js";
 import { getCatalogEntry } from "./catalog/store.js";
 import { notifyMcpWarning } from "./notify.js";
+import { stableStringify } from "./stable.js";
 import type {
     McpEnsureOptions,
     McpToolBinding,
@@ -147,7 +236,7 @@ const AUTH_ERROR_PATTERNS: readonly RegExp[] = [
     /unauthori[sz]ed/i,
     /forbidden/i,
     /invalid.{0,20}(?:token|key|credential|bearer)/i,
-    /authenticat/i, // authentication / authenticaton（含常见错拼）
+    /authenticat/i,
     /access[\s_-]?denied/i,
     /\bexpired\b/i,
 ];
@@ -175,12 +264,6 @@ function storageKeyForToken(catalogId: string): string {
     return `${storageKeyFor(catalogId)}:token`;
 }
 
-/**
- * 读取 tokenStore 里的字符串值；空串 / 非 string 一律返回 undefined。
- *
- * **不加 `##forbidden##` 过滤**：由调用方通过 `checkForbidden` 显式
- * 检查，避免"读到毒值当成正常值"的隐性 bug。
- */
 function readToken(key: string): string | undefined {
     const v = tokenStore().get(key);
     if (typeof v !== "string" || v.length === 0) return undefined;
@@ -191,12 +274,6 @@ function writeToken(key: string, value: string): void {
     tokenStore().setAtKey(key, value);
 }
 
-/**
- * 检查三个相关 key 是否被标记为"用户禁止自动获取"。
- *
- * - 命中任一 → **抛错**（用户上次选"永不再问"，本次 ensure 失败）；
- * - 未命中 → 返回，调用方继续走正常流程。
- */
 function checkForbidden(catalogId: string): void {
     const keys = [
         storageKeyFor(catalogId),
@@ -259,10 +336,6 @@ export async function ensureMcpToolByIdentifier(
         const serverId = bulk[1]!.trim();
         if (!serverId) return null;
         await ensureMcpServer(serverId, options);
-        // 主动校验一次（顺带触发疑似 401/403 的凭证重收集）。
-        // 批量路径无法表达"server 全部工具"，因此调用方随后会自行
-        // discoverTools；此处**尽早**暴露鉴权失败，避免调用方拿到 null
-        // 后再打一次哑枪。
         await discoverToolsWithAuthRetry(serverId, options, "bulk");
         return null;
     }
@@ -334,17 +407,24 @@ export async function ensureMcpServer(
     if (existing) {
         if (existing.enabled !== false) {
             await selfHealLocalPackage(serverId, options);
-            await appLife.mcpRoute.upsertServer({ ...existing, enabled: true });
 
-            // 只有当 tooldb 缺失该 server 的元数据时才尝试 discover。
-            // 若已存在，说明上次同步成功（指纹一致），懒加载即可；
-            // 真正的"发现错误"（如 401）会由 ensureMcpToolByIdentifier
-            // 中的 discoverToolsWithAuthRetry 兜底并触发凭证重收集。
-            //
-            // 注意：不再 try/catch 吞错——若此处的 discover 失败，
-            // 说明"连首启同步都无法完成"，属于必须让调用方感知的事故，
-            // 应原样向上抛（`#connectEntry` 已通过 notifyMcpWarning
-            // 给出 warn + toast）。
+            // ✨ env 占位符迁移（升级路径，非运行期校验）。
+            //   见 `migrateEnvIfPlaceholder` 注释。返回 null = 无需迁移
+            //   （热路径：env 无占位符 / 已 resolved / 迁移未成功留待下次）。
+            const migrated = await migrateEnvIfPlaceholder(serverId, existing);
+            if (migrated) {
+                configService().setMcpServer(migrated);
+                await appLife.mcpRoute.upsertServer(migrated);
+                Logger.info(
+                    `[MCP-Ensure] ${serverId} 已把 env 占位符迁移为解析后的真实路径。`,
+                );
+            } else {
+                await appLife.mcpRoute.upsertServer({
+                    ...existing,
+                    enabled: true,
+                });
+            }
+
             const states = await appLife.globalToolDB.listMcpServerStates();
             if (!states.has(serverId)) {
                 const descriptors = await discoverToolsWithAuthRetry(
@@ -404,10 +484,6 @@ export async function ensureMcpServer(
     configService().setMcpServer(cfg);
     await appLife.mcpRoute.upsertServer(cfg);
 
-    // 后台落地到 tooldb（best-effort）。走 `syncServerToToolDb` 的 inflight
-    // 去重锁，与 `bootMcpTools` 在同一时刻做同一件事时合并为一次
-    // discover + replace；避免重复 IO（日志里原本连续出现多次
-    // "[ToolDB] MCP [...] 已替换元数据：upsert 1"）。
     void syncToToolDB(serverId).catch((e) => {
         Logger.warn(
             `[MCP-Ensure] tooldb 同步失败: ${serverId}: ${getErrorMessage(e)}`,
@@ -420,9 +496,170 @@ export async function ensureMcpServer(
     );
 }
 
+// ── 关键修复：env 占位符解析后的「有效 env」 ───────────────────
+
+/**
+ * 取 server 的「有效 env」。
+ *
+ * 规则：
+ *   - `via: "manager"`：从 `appLife.packages.getSpec(id)` 读 `spec.env`
+ *     （**ensure 期 `#finalizeEnv` 解析后的**真实路径）；spec 无 env 时
+ *     回退 `entry.env`；
+ *   - 其它形态（package / toolspec / 无 install）：不存在 `#finalizeEnv`，
+ *     直接返回 `entry.env`。
+ *
+ * ⚠️ 调用点**必须**在 `resolveLocalCommand(entry)` **之后**——
+ *    `resolveLocalCommand` 触发 `ensureWithSpec` → `#finalizeEnv`，
+ *    解析结果写入 `state.spec.env`。
+ *
+ * 语义：**取值**（拿 resolved 值写 MCP config），**不是校验**。
+ *   本函数**不**检测 / 替换占位符 —— 那是 ensure 期 `#finalizeEnv` 的职责。
+ */
+async function resolveEffectiveEnv(
+    entry: CatalogLocalServer,
+): Promise<Record<string, string> | undefined> {
+    const install = entry.install;
+    if (!install || install.via !== "manager") {
+        return entry.env;
+    }
+
+    const spec = await appLife.packages.getSpec(entry.id);
+    if (!spec?.env) return entry.env;
+    return spec.env;
+}
+
+/**
+ * ✨ 应用 `envMode`：决定子进程 spawn 时是否继承 `process.env`。
+ *
+ * **默认 `"inherit"`** —— 不需要在 catalog 里显式声明。这是跨平台 bug 的
+ * 根治方案：
+ *   - 用户 JSON 里只写 1 个 env 键（比如 `PORT`）通常是"在默认环境上
+ *     加一项"，而不是"只保留 PORT，把 PATH / HOME / DISPLAY 全丢掉"；
+ *   - Node.js `spawn(cmd, args, { env })` 的 `env` 是**替换**语义 —— 一旦
+ *     catalog 里配了任意 env 键，`DISPLAY / PATH / HOME / LD_LIBRARY_PATH
+ *     / LANG / XDG_RUNTIME_DIR` 都丢；`@ai-sdk/mcp` 的 `StdioMCPTransport`
+ *     与 `PrerequisitePool` 都据此失效；
+ *   - 会让 WSL 上的 agent-browser 探测不到显示器、只能 fallback headless，
+ *     Windows 找不到 node/npx，macOS 工具链失效。
+ *
+ * 语义（详见 `types.ts::CatalogLocalServer.envMode`）：
+ *   - `"inherit"`（**默认**）：merge `process.env` + userEnv（userEnv 覆盖
+ *     同名键）；**userEnv 为空 / 未声明时返回 `undefined`** —— 让 spawn 走
+ *     默认继承（等价，且避免一份大 hash 的序列化开场；子进程跟随父进程
+ *     运行时 env 的变化也更好）；
+ *   - `"replace"`（**显式 opt-in**）：只用 userEnv，保持历史行为。
+ *
+ * 调用约定：
+ *   - 调用前必须已完成 `resolveLocalCommand` + `resolveEffectiveEnv`；
+ *   - 只影响写入 `ConfigService` 的 `transport.env`，不涉及占位符解析
+ *     （占位符归 `#finalizeEnv`）。
+ */
+function applyEnvMode(
+    entry: CatalogLocalServer,
+    userEnv: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+    // `?? "inherit"` 兼底：从 LanceDB 恢复的**旧行**可能没有 envMode 字段
+    //（本字段引入前写入的 payload）。loader 会给 JSON 新解析出的 entry
+    // 填 `"inherit"`（zod default），但摆一份 `??` 是无成本保险。
+    const mode = entry.envMode ?? "inherit";
+
+    if (mode === "replace") {
+        // 显式 opt-in 旧行为：只传 userEnv。
+        return userEnv;
+    }
+
+    // inherit（默认）
+    //   - userEnv 空 / 未声明 → 返回 undefined，**不**传 env 字段：
+    //     StdioMCPTransport / PrerequisitePool 走 spawn 默认继承。
+    //     "inherit 且无覆盖" === "什么都不传" —— 最简最好。
+    //   - 否则 merge process.env 铺底 + userEnv 覆盖同名键。
+    if (!userEnv || Object.keys(userEnv).length === 0) return undefined;
+    return {
+        ...(process.env as Record<string, string>),
+        ...userEnv,
+    };
+}
+
+/**
+ * env 占位符「迁移」：修复「旧 config 里 env 还是 `||browser||`」的场景。
+ *
+ * 触发：`ensureMcpServer` 的 `existing` 分支（**ensure 期**，非运行期）。
+ *
+ * ── 为什么需要它 ────────────────────────────────────────────
+ *   - 修复前 `buildLocalConfig` 把 raw 的 `entry.env`（含 `||browser||`）
+ *     写进 configService → 旧 MCP config 里的 env 是占位符；
+ *   - 修复后新 ensure 走 `buildLocalConfig` 能拿 resolved env，但已存在的
+ *     config 不会重走 buildLocalConfig（走 existing 分支）；
+ *   - 因此需要在 existing 分支里显式检测一次并刷新。
+ *
+ * ── 热路径开销 ──────────────────────────────────────────────
+ *   - `existing.transport.env` 无占位符 → 立即 `return null`（no-op）；
+ *     **常态** 下（升级后第一次 ensure 之后再走就不会触发）。
+ *
+ * ── 与「运行期不做校验」不冲突 ──────────────────────────────
+ *   - 本函数是 ensure 期迁移，不是运行期（exec / MCP spawn 的 raw 透传）；
+ *   - 本函数只在 `hasPlaceholderEnvValue(currentEnv)` 为真时执行。
+ *
+ * 返回：
+ *   - `null`：无需迁移 / 迁移失败（不阻断 ensure）；调用方按原路径 upsert；
+ *   - 非 `null`：调用方 `configService().setMcpServer(newCfg)` +
+ *     `upsertServer(newCfg)`。
+ */
+async function migrateEnvIfPlaceholder(
+    serverId: string,
+    existing: McpServerConfig,
+): Promise<McpServerConfig | null> {
+    const t = existing.transport;
+    const currentEnv = t.env;
+    if (!currentEnv) return null;
+    if (!hasPlaceholderEnvValue(currentEnv)) return null;
+
+    // 先看 state 里有没有已 resolved 的 env（避免无谓的 resolveLocalCommand）。
+    const specBefore = await appLife.packages.getSpec(serverId);
+    if (specBefore?.env && !hasPlaceholderEnvValue(specBefore.env)) {
+        return {
+            ...existing,
+            enabled: true,
+            transport: {
+                ...t,
+                env: specBefore.env,
+            } as McpServerConfig["transport"],
+        };
+    }
+
+    // 否则触发一次 resolveLocalCommand（幂等），让 `#finalizeEnv` 解析 spec.env。
+    const entry = await getCatalogEntry(serverId);
+    if (!entry || isCatalogWeb(entry)) return null;
+    const install = entry.install;
+    if (!install || install.via !== "manager") return null;
+
+    try {
+        await resolveLocalCommand(entry);
+    } catch (e) {
+        Logger.warn(
+            `[MCP-Ensure] ${serverId} env 迁移失败（resolveLocalCommand）: ` +
+            getErrorMessage(e),
+        );
+        return null;
+    }
+
+    const specAfter = await appLife.packages.getSpec(serverId);
+    const nextEnv = specAfter?.env;
+    if (!nextEnv) return null;
+    if (hasPlaceholderEnvValue(nextEnv)) return null;
+    if (stableStringify(nextEnv) === stableStringify(currentEnv)) return null;
+
+    return {
+        ...existing,
+        enabled: true,
+        transport: {
+            ...t,
+            env: nextEnv,
+        } as McpServerConfig["transport"],
+    };
+}
+
 // ── 自愈：本地包联动检查 ────────────────────────────────────
-//
-// 与 transport 模式无关。install 缺失（纯 web 形态）→ 无需自愈，直接返回。
 
 async function selfHealLocalPackage(
     serverId: string,
@@ -491,33 +728,13 @@ async function resolveInstallFreshness(
     }
 }
 
-// ── 授权失败自动重收集（lazy-only，按"尝试→收集→重试"循环）────
+// ── 授权失败自动重收集（lazy-only）─────────────────────────────
 
-/**
- * 以「先尝试 → 再收集凭证 → 再重试」的顺序发现工具。
- *
- * ── 交互顺序 ────────────────────────────────────────────────
- *
- *   1. 首次尝试 silent（失败不弹 toast）；
- *   2. auth-like 错误 → reprompt 弹窗；用户提交后 silent 重试；
- *      仍 auth-like → **继续弹窗**……直到用户取消 / 禁止 / 成功；
- *   3. 只有最终放弃时才 notifyMcpWarning 报警（log + toast）。
- *
- *   这样用户"输对了就一次成功"，在正常路径下**不会**先看到一个错误的
- *   toast；只有在彻底失败时才报警。
- *
- * ★ `MAX_AUTH_RETRY` 只在"用户反复输入错误但从不取消"时触发，属于
- *   安全阀，防止极端场景无限弹窗。正常路径远小于该上限。
- *
- * **只在 lazy 加载路径调用**：本函数可能触发 `askSecrets` 弹窗，
- * boot / applyMcpChanges 路径禁止使用。
- */
 async function discoverToolsWithAuthRetry(
     serverId: string,
     options: McpEnsureOptions,
     reason: string,
 ): Promise<McpToolDescriptor[]> {
-    // ── 1) 首次尝试（silent）：先尝试，暂不打扰用户 ──
     let lastError: unknown;
     try {
         return await appLife.mcpRoute.discoverTools(serverId, {
@@ -527,7 +744,6 @@ async function discoverToolsWithAuthRetry(
         lastError = e;
     }
 
-    // ── 2) 非鉴权类错误 → 没有凭证可重收，直接报警并抛出 ──
     if (!isAuthLikeError(lastError)) {
         await notifyMcpWarning(
             serverId,
@@ -537,7 +753,6 @@ async function discoverToolsWithAuthRetry(
         throw lastError;
     }
 
-    // ── 3) 校验 catalog + auth 声明：无法重收集 → 报警并抛出 ──
     const entry = await getCatalogEntry(serverId);
     if (!entry) {
         await notifyMcpWarning(
@@ -566,13 +781,6 @@ async function discoverToolsWithAuthRetry(
         throw lastError;
     }
 
-    // ── 4) reprompt ←→ retry 循环 ──
-    //
-    // 退出条件（都会先 notifyMcpWarning 再 throw）：
-    //   - 用户取消 / 禁止重收集（repromptAndUpdateConfig 抛错）；
-    //   - 更新后错误变成非鉴权类（凭证不是根因）；
-    //   - 达到 MAX_AUTH_RETRY（安全阀）。
-    // 唯一成功路径：重试一次就通过 → 直接 return。
     const MAX_AUTH_RETRY = 5;
     let attempt = 0;
 
@@ -600,8 +808,6 @@ async function discoverToolsWithAuthRetry(
                 lastError as Error,
             );
         } catch (repromptErr) {
-            // 用户取消 / 禁止 / 无法重新收集 —— **最终失败点**。
-            // 只有到这里，才"报警"（toast + log）。
             const finalMessage =
                 `[MCP-Ensure] [${reason}] 重新收集凭证失败: ` +
                 `${getErrorMessage(repromptErr)}。` +
@@ -616,8 +822,6 @@ async function discoverToolsWithAuthRetry(
             });
         } catch (retryErr) {
             if (!isAuthLikeError(retryErr)) {
-                // 凭证更新后错误变了（不再是鉴权问题）——
-                // 继续弹窗也无意义，报警并抛出。
                 const finalMessage =
                     `[MCP-Ensure] [${reason}] 更新凭证后连接仍失败: ` +
                     `${getErrorMessage(retryErr)}。` +
@@ -625,7 +829,6 @@ async function discoverToolsWithAuthRetry(
                 await notifyMcpWarning(serverId, finalMessage);
                 throw new Error(finalMessage, { cause: retryErr });
             }
-            // 仍是鉴权类错误 —— 用户可能填错，继续循环、再次弹窗。
             Logger.warn(
                 `[MCP-Ensure] [${reason}] 更新凭证后仍鉴权失败 ` +
                 `（第 ${attempt}/${MAX_AUTH_RETRY} 次）: ${serverId}。` +
@@ -636,16 +839,6 @@ async function discoverToolsWithAuthRetry(
     }
 }
 
-/**
- * 携带上次错误重新收集凭证，并更新 configService + tokenStore。
- *
- * - 仅支持 kind: web / kind: local 且 transport.type 为 http|sse 的条目
- *   （其余形态没有 auth 概念，调用方已通过 hasAuth 预检排除）。
- * - 保留 `existing.transport` 中除 url / headers 外的所有字段
- *   （如 `prerequisiteCommand` / `env` / `cwd`）。
- * - 写入 `tokenStore` 的 key 与 `resolveRemoteTransport` 的
- *   force 分支保持一致（`<id>:url` / `<id>:token`）。
- */
 async function repromptAndUpdateConfig(
     entry: CatalogEntry,
     options: McpEnsureOptions,
@@ -714,9 +907,6 @@ async function repromptAndUpdateConfig(
         },
     );
 
-    // 保留既有 transport 结构，只更新 url 和 headers；
-    // 移除 headers 时不写 `undefined` 字段，避免 stableStringify
-    // 把 undefined 序列化进指纹，导致配置"无谓变化"。
     const newTransport = {
         ...existing.transport,
     } as Record<string, unknown>;
@@ -781,35 +971,7 @@ async function buildWebConfig(
 }
 
 /**
- * 收集/复用远程 transport 的 url 与 headers。
- *
- * 输入：
- *   - `prj`：凭证弹窗所需的项目上下文（仅在需要弹窗时才强制要求）；
- *   - `catalogUrl`：catalog 声明的 url（可选）；
- *   - `staticHeaders`：catalog 声明的静态头（可选）；
- *   - `auth`：鉴权声明（可选）；
- *   - `opts.forceReprompt`：true 时忽略 tokenStore 缓存、强制重新收集；
- *     catalog 已声明的 url 仍沿用（canonical），token 一律重新收集。
- *   - `opts.errorContext`：上次失败的错误对象；作为独立 lastError 展示。
- *   - `opts.initialUrl` / `opts.initialToken`：上次配置中的旧值，
- *     仅用于本次弹窗预填，不参与真实填充决策。
- *
- * 输出：
- *   - `url`：**保证有值**——来自 catalog 或 askSecrets 收集；
- *   - `headers`：合并 auth 结果后的 headers。
- *
- * 收集策略：
- *   1. url：catalog 有 → 直接用（即使 `forceReprompt`）；
- *      否则读 tokenStore（非 force）；再否则进入 askSecrets。
- *   2. token：
- *        - 有 auth → 读 tokenStore（新 key → 旧 key 回退；force 时跳过）；
- *        - 已有 → 直接用；
- *        - 无 → askSecrets。
- *   3. **失败的组合**：
- *        - catalog 里 url 与 auth 都缺失 → 无法弹窗（无字段），**抛错**。
- *        - catalog 有 url 但 auth 缺失 → 无凭证可收集，直接返回。
- *
- * 【关键】始终调用多值 `askSecrets(prj, options)`，即使只需要一个字段。
+ * 收集 / 复用远程 transport 的 url 与 headers。
  */
 async function resolveRemoteTransport(
     prj: IProjectContext | undefined,
@@ -829,7 +991,6 @@ async function resolveRemoteTransport(
     url: string;
     headers: Record<string, string>;
 }> {
-    // 早期 forbidden 检查：用户上次选"永不再问"时，本次直接失败。
     checkForbidden(id);
 
     const force = opts.forceReprompt === true;
@@ -842,11 +1003,9 @@ async function resolveRemoteTransport(
     const cachedToken =
         opts.initialToken?.trim() ||
         readToken(storageKeyForToken(id)) ||
-        // 兼容旧 key：历史 catalog 把 token 存在不带后缀的 key 上。
         readToken(storageKeyFor(id)) ||
         "";
 
-    // ── 1) 尝试从 tokenStore 读回（force 时跳过，强制重新收集）──
     let url = trimmedCatalogUrl ?? "";
     let token = "";
 
@@ -854,13 +1013,10 @@ async function resolveRemoteTransport(
         url = url || cachedUrl;
         if (auth) token = cachedToken;
     }
-    // force 模式：只保留 catalog 声明的 url；token 一律清空，强制收集。
 
-    // ── 2) 若还缺值 → 走 askSecrets（一次弹窗）──
     const missingUrl = !url;
     const missingToken = !!auth && !token;
 
-    // 无任何缺失 → 直接返回。
     if (!missingUrl && !missingToken) {
         return {
             url,
@@ -868,7 +1024,6 @@ async function resolveRemoteTransport(
         };
     }
 
-    // 无值可收集的失败组合：url 缺失且无 auth（token 也无需）。
     if (missingUrl && !auth) {
         throw new Error(
             `[MCP-Ensure] "${id}" 的 catalog 未提供 url，且未声明 auth，` +
@@ -876,7 +1031,6 @@ async function resolveRemoteTransport(
         );
     }
 
-    // ── 3) 组装待收集字段 ──
     const fields: SecretField[] = [];
 
     if (missingUrl) {
@@ -927,8 +1081,6 @@ async function resolveRemoteTransport(
         }
     }
 
-    // 防御性：理论上 missingUrl || missingToken 已保证 fields 非空。
-    // 若走到这（极端组合）则直接返回当前推导值，不弹窗。
     if (fields.length === 0) {
         return {
             url,
@@ -979,7 +1131,6 @@ async function resolveRemoteTransport(
         };
     }
 
-    // 真正需要弹窗时才要求 prj —— 命中缓存 / catalog 直连不弹窗，因此不阻塞。
     const result = await askSecrets(requireProjectContext(prj), {
         id: `mcp:${id}`,
         title,
@@ -999,8 +1150,6 @@ async function resolveRemoteTransport(
         );
     }
     if (result.status === "forbidden") {
-        // 双字段场景下整体标记为 forbidden——避免"只填 url 不填 token"
-        // 或反之。下一次 ensure 直接报错，不再弹窗。
         writeToken(storageKeyForUrl(id), FORBIDDEN_SECRET);
         writeToken(storageKeyForToken(id), FORBIDDEN_SECRET);
         throw new Error(
@@ -1008,7 +1157,6 @@ async function resolveRemoteTransport(
         );
     }
 
-    // ── 4) 消费返回值 ──
     if (missingUrl) {
         const v = (result.values.url ?? "").trim();
         if (!v) {
@@ -1039,11 +1187,6 @@ async function resolveRemoteTransport(
     };
 }
 
-/**
- * 从已有 headers 中反解出认证 token，用于重新收集凭证时预填旧值。
- *
- * 仅作为 UI 预填，不参与真实鉴权判断。
- */
 function extractAuthTokenFromHeaders(
     headers: Record<string, string> | undefined,
     auth: CatalogWebAuth | undefined,
@@ -1069,16 +1212,6 @@ function extractAuthTokenFromHeaders(
     return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/**
- * 合并静态头与 auth 结果。
- *
- * 顺序：先 `staticHeaders`，后 auth 注入（后者覆盖前者）。
- *
- * 各 kind 的处理：
- *   - apiKey：`<headerName>: <headerPrefix ?? ""> + token`；
- *   - oauth：`<headerName ?? "Authorization">: <headerPrefix ?? "Bearer "> + token`；
- *   - 无 auth → 直接返回 staticHeaders。
- */
 function mergeAuthHeaders(
     staticHeaders: Record<string, string> | undefined,
     auth: CatalogWebAuth | undefined,
@@ -1105,7 +1238,6 @@ async function buildLocalConfig(
     prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
 ): Promise<McpServerConfig> {
-    // ── 分词 1：install 缺失 = 纯 web ──
     if (!entry.install) {
         if (!entry.transport) {
             throw new Error(
@@ -1117,7 +1249,6 @@ async function buildLocalConfig(
 
     const installTarget = describeInstallTarget(entry.install);
 
-    // ── 分词 2：install 存在 + http/sse transport ──
     if (isCatalogLocalHttp(entry)) {
         return buildLocalWithHttpTransport(
             prj,
@@ -1127,7 +1258,6 @@ async function buildLocalConfig(
         );
     }
 
-    // ── 分词 3：install 存在 + stdio（旧行为）──
     const ok = await requirePermission(
         "config",
         `安装并启用本地 MCP 服务器「${entry.name}」(${entry.id})；` +
@@ -1141,6 +1271,13 @@ async function buildLocalConfig(
     }
 
     const command = await resolveLocalCommand(entry);
+    // ✨ 写 MCP config 的 env 用 **resolved** 的 spec.env（非 catalog 原始
+    //   entry.env 里的占位符）。**取值**不是校验。
+    const effectiveEnv = await resolveEffectiveEnv(entry);
+    // ✨ `envMode`（本轮）= 默认 inherit → merge `process.env` + effectiveEnv
+    //   让子进程能见到 DISPLAY / PATH / HOME 等；effectiveEnv 为空时返回
+    //   undefined，走 spawn 默认继承。
+    const mergedEnv = applyEnvMode(entry, effectiveEnv);
     const args = entry.argvTemplate ?? [];
 
     const isPs1 = command.toLowerCase().endsWith(".ps1");
@@ -1163,7 +1300,7 @@ async function buildLocalConfig(
                     command,
                     ...args,
                 ],
-                ...(entry.env ? { env: entry.env } : {}),
+                ...(mergedEnv ? { env: mergedEnv } : {}),
                 ...(entry.cwd ? { cwd: entry.cwd } : {}),
             },
         };
@@ -1177,20 +1314,12 @@ async function buildLocalConfig(
             type: "stdio",
             command,
             ...(args.length > 0 ? { args } : {}),
-            ...(entry.env ? { env: entry.env } : {}),
+            ...(mergedEnv ? { env: mergedEnv } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
         },
     };
 }
 
-/**
- * 纯 web 形态（kind: local + 无 install + transport http/sse）。
- *
- * 行为与 `buildWebConfig` 大体一致，差异：
- *   - 权限提示文案仍是"本地 MCP 服务器"（因为 kind 还是 local）；
- *   - 不安装、不起前置进程；
- *   - 复用 `resolveRemoteTransport` 收集 url / token。
- */
 async function buildPureWebLocalConfig(
     prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
@@ -1229,16 +1358,6 @@ async function buildPureWebLocalConfig(
     };
 }
 
-/**
- * 本地 server 的"前置进程 + http/sse"构建路径。
- *
- * 与纯 web 的差异：
- *   - **先**安装依赖拿 executablePath；
- *   - **再**收集 url / auth；
- *   - **最后**组装 prerequisiteCommand。
- *
- * 这样"安装失败"不会走到凭证收集（避免让用户白填）。
- */
 async function buildLocalWithHttpTransport(
     prj: IProjectContext | undefined,
     entry: CatalogLocalServer,
@@ -1259,10 +1378,8 @@ async function buildLocalWithHttpTransport(
         );
     }
 
-    // 1. 安装依赖。
     const executablePath = await resolveLocalCommand(entry);
 
-    // 2. 收集 url / headers。
     const { url, headers } = await resolveRemoteTransport(
         prj,
         entry.id,
@@ -1273,14 +1390,21 @@ async function buildLocalWithHttpTransport(
         transport.auth,
     );
 
-    // 3. 组装前置命令。
     const argv = entry.argvTemplate ?? [];
     const prerequisiteCommand =
         argv.length > 0
             ? `${executablePath} ${argv.join(" ")}`
             : executablePath;
 
-    // 4. 组装 transport。
+    // ✨ 用 resolved env 替代 entry.env（写 config 不做校验）。
+    const effectiveEnv = await resolveEffectiveEnv(entry);
+    // ✨ `envMode`（本轮）= 默认 inherit：前置进程同样受 Node.js spawn
+    //   替换语义影响（`buildPrerequisiteEnv` 只透传最小集合：PATH / HOME /
+    //   TMPDIR / LANG / LC_ALL / SHELL，不含 DISPLAY / WAYLAND_DISPLAY /
+    //   XDG_RUNTIME_DIR）。merge 后作为 `transport.env` 传给
+    //   `PrerequisitePool.acquire`，由 `buildPrerequisiteEnv` 作为 override
+    //   二次合并（见 prerequisite.ts）。GUI 前置进程靠这条路拿显示环境。
+    const mergedEnv = applyEnvMode(entry, effectiveEnv);
     return {
         id: entry.id,
         name: entry.name,
@@ -1292,7 +1416,7 @@ async function buildLocalWithHttpTransport(
                 ? { headers }
                 : {}),
             prerequisiteCommand,
-            ...(entry.env ? { env: entry.env } : {}),
+            ...(mergedEnv ? { env: mergedEnv } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
         },
     };
@@ -1360,6 +1484,10 @@ async function ensureInlineManagedPackage(
             : {}),
         timeoutMs: 0,
         description: entry.description,
+        // ✨ 关键修复：把 `catalog.env`（可能含 `||browser||` 占位符）传进
+        //   `PackageSpec.env` → ensure 期 `#finalizeEnv` 会解析占位符、
+        //   做存在性检查、回写真实路径并持久化到 `_state.json`。
+        ...(entry.env ? { env: entry.env } : {}),
     });
     if (status.status !== "ready" || !status.executablePath) {
         const detail =
@@ -1376,8 +1504,8 @@ async function ensureToolspecInstalled(toolspecId: string): Promise<string> {
     if (status.state !== "ready" || !status.executablePath) {
         throw new Error(
             `[MCP-Ensure] toolspec "${toolspecId}" 未能就绪 ` +
-            `(state=${status.state}${status.lastError ? `, error=${status.lastError}` : ""
-            })。` +
+            `(state=${status.state}${status.lastError ? `, error=${status.lastError}` : ""}` +
+            `)。` +
             `若该工具在「代码运行时」中未启用，请先在对应设置中启用后重试。`,
         );
     }
@@ -1407,15 +1535,12 @@ async function requirePermission(
 // ── tooldb 同步（best-effort） ───────────────────────────────
 
 /**
- * 后台落地到 tooldb。
- *
  * 通过 `sync.ts` 的 `syncServerToToolDb` 走 **inflight 去重锁**：
  *   - `ensureMcpServer` 场景 3 的 fire-and-forget sync 与
- *     `bootMcpTools` 的 missing 补齐在同一时刻发起时，
- *     只执行一次 discover + replace；
+ *     `bootMcpTools` 的 missing 补齐在同一时刻发起时，只执行一次
+ *     discover + replace；
  *   - 若某条 `syncServerToToolDb` 已在 run，本次调用只是 `await`
- *     同一个 Promise，不重复 IO（对应日志里原本连续出现的多次
- *     "[ToolDB] MCP [...] 已替换元数据：upsert 1"）。
+ *     同一个 Promise，不重复 IO。
  *
  * 为什么用动态 import：与 ensure.ts 其它动态 import 保持风格一致，
  * 同时避免未来 sync.ts 若引入重量级依赖时影响本模块加载。

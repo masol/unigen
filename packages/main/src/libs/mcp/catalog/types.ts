@@ -40,6 +40,19 @@
 //        - UI 侧使用已接入的 OAuth 库完成授权，返回 access token；
 //        - ensure 只把 access token 注入 header，不再写
 //          `transport.issuerUrl`，避免旧 client 防护误判。
+//
+//   4. **新增 `envMode`**（本轮默认值反转）：
+//        - 控制 stdio / 前置进程 spawn 时是否继承 `process.env`；
+//        - **默认 `"inherit"`**（本轮变更，之前是 `"replace"`）；
+//        - `"inherit"`：merge `process.env` + `env`；`env` 为空 / 未声明时
+//          返回 undefined 走 spawn 默认继承；
+//        - `"replace"`：**显式 opt-in**，只用 `env` 字段（旧行为，
+//          Node.js spawn 替换语义）；
+//        - 涉及 GUI 场景（agent-browser 需要 head 模式起 Chrome），
+//          `inherit` 保证 `DISPLAY / WAYLAND_DISPLAY / PATH / HOME /
+//          XDG_RUNTIME_DIR / LD_LIBRARY_PATH` 在子进程里可见；
+//          默认值降级 `replace` 为 opt-in 后，**绝大多数 server
+//          不需要写 envMode**。
 
 export interface CatalogBase {
     id: string;
@@ -203,6 +216,55 @@ export interface CatalogLocalServer extends CatalogBase {
      * ✨ 非 stdio 连接声明。缺省 = stdio（仅当 `install` 存在时才合法）。
      */
     transport?: CatalogLocalHttpTransport;
+
+    /**
+     * ✨ 子进程环境变量继承模式（**默认 `"inherit"`**）。
+     *
+     * 语义：
+     *   - `"inherit"`（**默认**）：merge `process.env` + `env`（`env` 覆盖同名
+     *     键）；当 `env` 为空 / 未声明时返回 `undefined` 让 spawn 走默认
+     *     继承（避免快照一份大 hash 的额外序列化开销）；
+     *   - `"replace"`：**显式 opt-in**，只使用 `env` 字段（Node.js spawn 的
+     *     替换语义），不继承 `process.env`。
+     *
+     * ── 为什么默认是 `"inherit"` ────────────────────────────
+     *
+     * 用户 JSON 里只写 1 个 env 键（比如 `PORT`），通常是"在默认环境上
+     * 加一项" —— 而不是"只保留 `PORT`，把 `PATH / HOME / DISPLAY / ...`
+     * 全丢掉"。后者与直觉相反，也正是本 bug 的核心：
+     *
+     *   `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
+     *   （不是 merge）。`@ai-sdk/mcp` 的 `StdioMCPTransport` 把
+     *   `transport.env` 直接透给 spawn —— 一旦 catalog 里配了任意 env 键，
+     *   子进程的 `DISPLAY / WAYLAND_DISPLAY / XDG_RUNTIME_DIR / PATH /
+     *   HOME / LD_LIBRARY_PATH / LANG` **全部丢失**。表现：
+     *     - WSL / Linux：GUI / headful 起不来 → 只能 headless；
+     *     - Windows：可能直接 spawn 失败 / 找不到 node/npx；
+     *     - macOS：PATH / HOME 缺失导致工具链失效。
+     *
+     *   默认 `"inherit"` 让用户"只想加一项 env"时不会误丢整份父环境；
+     *   `"replace"` 留给**故意**要干净 env 的场景（安全隔离 / 复现问题
+     *   等），由用户显式声明。
+     *
+     *   同样的替换语义也影响前置进程（`buildPrerequisiteEnv` 只透传最小
+     *   集合：`PATH / HOME / USERPROFILE / TMPDIR / TEMP / TMP / LANG /
+     *   LC_ALL / SHELL`；**不含 `DISPLAY` / `WAYLAND_DISPLAY` /
+     *   `XDG_RUNTIME_DIR`**）。`buildLocalWithHttpTransport` 里也调
+     *   `applyEnvMode` —— `inherit` 时 merge 结果作为 override 塞进
+     *   `transport.env`，由 `PrerequisitePool` 二次合并到前置进程环境，
+     *   让 GUI 前置进程也能拿到显示环境变量。
+     *
+     * ── 类型层为何保留 `?` ──────────────────────────────────
+     *
+     *   `loader.ts` 的 zod schema 用 `.default("inherit")` 填充缺失值 ——
+     *   因此从 catalog 读出的 entry 运行时一定有值。
+     *   类型上保留 optional 是为了如实反映"**用户 JSON 里可以不写**"
+     *   这一事实，同时兼容**从 LanceDB 读出的旧行**（写于本字段引入之前，
+     *   不会带 `envMode`）。
+     *   下游必须用 `entry.envMode ?? "inherit"` 兜底（见
+     *   `ensure.ts::applyEnvMode`）。
+     */
+    envMode?: "replace" | "inherit";
 }
 
 export type CatalogEntry = CatalogWebServer | CatalogLocalServer;
