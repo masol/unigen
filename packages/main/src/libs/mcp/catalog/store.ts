@@ -4,22 +4,21 @@
 //
 // ── 本轮修改 ────────────────────────────────────────────────
 //
-//   1. 修复 `parsePayload` 的类型转换（`Record<string, unknown>` → `CatalogEntry`
-//      需要 `as unknown as`）；
-//   2. 修复 `toMetadataUpdate` 命名冲突：函数改名为 `buildMetadataUpdate`，
-//      数组改名为 `metadataOnlyUpdates`；
-//   3. **完善 metadata-only 更新触发的场景覆盖**（穷举 + 校验）：
-//        - touch（mtime/size/path 变、内容未变）→ metadata-only（零 embedding）
-//        - 升级前老行（无 `_catalogSource`）+ 内容未变 → metadata-only 补 source
-//          （零 embedding）——老行无需重算向量
-//        - 内容变、name/desc 不变（含老行）→ metadata-only
-//        - 内容变、name/desc 变了 → upsert（唯一必须重算 embedding 的路径）
+//   ✨ 修复"catalog 配置文件被删除后 LanceDB 中对应条目无法自动清理"的问题：
 //
-//   4. `sourceChanged` 比较涵盖 path / mtimeMs / size 三项；
-//      防 defense-in-depth：`prevSrc && nextSrc` 都存在才做字段比对。
+//       - toDelete 候选集不再依赖 `existingById.keys()`（只有 parsePayload
+//         成功的行才会进）。改用 `db.mcpCatalog.listAllIds()` —— id 列走
+//         btree 索引，`select(["id"])` 无任何 metadata 解析，是 LanceDB
+//         中的**权威 id 全集**；
+//       - 与 fg 加载结果（`incoming`）做差集，即可做到：
+//           · metadata 损坏的孤儿行能被清理；
+//           · listSummaries 若因任何原因（截断 / filter / 部分返回）漏
+//             掉整行，也不会导致删不干净；
+//       - `syncMcpCatalogEntries`（全量重建入口）存在同一漏洞，一并修复，
+//         保持两条路径行为一致。
 //
-//   5. 三个 bucket 互斥、执行顺序 delete → upsert → metadataOnly 均已核对：
-//      `updateMetadataOnly` 的"id 必须已存在"契约成立。
+//   （其它既有行为：parsePayload / metadata-only / touch 场景 / source 比较
+//     逻辑、bucket 互斥与执行顺序 delete → upsert → metadataOnly，均未变。）
 
 import {
     getGlobalSearchDB,
@@ -188,6 +187,16 @@ export async function listCatalogEntries(): Promise<CatalogEntry[]> {
  *      `updateMetadataOnly`，**完全跳过 doEmbedding**；
  *   3. 执行顺序：delete → upsert → metadataOnly（互斥保证
  *      `updateMetadataOnly` 的"全部 id 存在"契约成立）。
+ *
+ * ✨ 删除判定：
+ *   - 候选集来源为 `db.mcpCatalog.listAllIds()` —— id 列走 btree 索引、
+ *     只 `select(["id"])`、不依赖任何 metadata 解析，得到 LanceDB 中的
+ *     **权威 id 全集**；
+ *   - 与 fg 加载结果（`incoming`）做差集，`toDelete = allIds - incomingIds`；
+ *   - 这样能覆盖两类原本无法清理的孤儿行：
+ *       · `parsePayload` 失败的行（旧逻辑 `continue` 跳过，永不进
+ *         `existingById`）；
+ *       · `listSummaries` 因任何原因（截断 / filter / 部分返回）漏掉整行。
  */
 export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResult> {
     const db = getGlobalSearchDB();
@@ -197,7 +206,7 @@ export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResu
     }
 
     // 1) 读 LanceDB 现有行 → 两份索引
-    //    - existingById : 供 diff
+    //    - existingById : 供 diff（需要完整的 entry + source 才能做内容比较）
     //    - knownByPath  : 供 loader 增量跳过读盘
     const existingRows = await db.mcpCatalog.listSummaries();
     const existingById = new Map<string, CatalogEntryWithSource>();
@@ -228,6 +237,14 @@ export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResu
         }
     }
 
+    // ✨ 用 listAllIds 拉取 LanceDB 中**全部** id：
+    //    - 不依赖 metadata 解析成功（parsePayload 失败的行不进 existingById，
+    //      原逻辑会漏清理，文件删除后永久残留）；
+    //    - 若 listSummaries 存在任何形式的截断 / 过滤，也能兜底；
+    //    - 返回值可能重复（理论上 id 列是 unique 索引，但历史脏数据兜底），
+    //      下面会去重后过滤一次。
+    const allIds = await db.mcpCatalog.listAllIds();
+
     // 2) 增量加载（未变文件不读盘）
     const loaded = await loadCatalogEntriesFromDataCenterIncremental({
         knownByPath,
@@ -236,8 +253,12 @@ export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResu
 
     // 3) 三类 diff
     const incomingIds = new Set(incoming.map((e) => e.id));
+    // ✨ toDelete 基于 listAllIds（权威 id 全集）而非 existingById.keys()
+    //    —— 语义是"LanceDB 中存在、而当前目录扫描未加载到的 id"。
+    //    文件被删除 / 内容损坏都会落入这个差集，从而被清理。
+    const allIdSet = new Set(allIds);
     const toDelete: string[] = [];
-    for (const id of existingById.keys()) {
+    for (const id of allIdSet) {
         if (!incomingIds.has(id)) toDelete.push(id);
     }
 
@@ -363,6 +384,11 @@ export async function syncMcpCatalogFromDataCenter(): Promise<SyncMcpCatalogResu
  * - **不做增量判断**，只做 diff；
  * - 比较前剥掉 `_catalogSource` 避免被 source 差异误判为"内容变化"。
  *
+ * ✨ 删除判定同样基于 `listAllIds()`（权威 id 全集）：
+ *   与 `syncMcpCatalogFromDataCenter` 保持同一口径——`toDelete = allIds
+ *   - incomingIds`。避免此入口因 `listSummaries` 遗漏 / metadata 解析失败
+ *   而在表上留下孤儿行。
+ *
  * 注意：这是**全量重建**入口（不读 `_catalogSource` 做跳过读盘），
  * 保留给外部调用者（比如测试 / 显式重建场景）。日常同步请走
  * `syncMcpCatalogFromDataCenter`。
@@ -380,9 +406,13 @@ export async function syncMcpCatalogEntries(
     const existingById = new Map(existing.map((row) => [row.id, row]));
     const incomingIds = new Set(entries.map((entry) => entry.id));
 
+    // ✨ 使用 listAllIds 拿全集 id（不依赖 metadata 解析 / 摘要是否完整）
+    //    —— 覆盖 metadata 损坏行 & listSummaries 可能漏掉的行。
+    const allIds = await db.mcpCatalog.listAllIds();
+    const allIdSet = new Set(allIds);
     const toDelete: string[] = [];
-    for (const row of existing) {
-        if (!incomingIds.has(row.id)) toDelete.push(row.id);
+    for (const id of allIdSet) {
+        if (!incomingIds.has(id)) toDelete.push(id);
     }
 
     const toUpsert: McpCatalogInput[] = [];
