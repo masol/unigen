@@ -33,6 +33,16 @@
     };
   }
 
+  /**
+   * name 可能重复（同一个 MCP 被不同项目多次启动，尤其是 stdio 类）；
+   * 只有 serverId 唯一，因此 hover 提示必须以 serverId 作为区分。
+   */
+  function serverTitle(server: ServiceInfo): string {
+    return server.name
+      ? `${server.name} (${server.serverId})`
+      : server.serverId;
+  }
+
   let stats = $state<McpServiceStats>(emptyStats());
   let open = $state(false);
 
@@ -55,7 +65,10 @@
     [...activeServers].sort((a, b) => {
       const nameA = a.name ?? a.serverId;
       const nameB = b.name ?? b.serverId;
-      return nameA.localeCompare(nameB);
+      const nameDelta = nameA.localeCompare(nameB);
+      if (nameDelta !== 0) return nameDelta;
+      // 同名服务按 serverId 作为次级排序，保证顺序稳定。
+      return a.serverId.localeCompare(b.serverId);
     }),
   );
 
@@ -66,7 +79,7 @@
 
     const names = activeServers
       .slice(0, 3)
-      .map((server) => server.name ?? server.serverId)
+      .map((server) => serverTitle(server))
       .join("、");
 
     const more =
@@ -175,7 +188,7 @@
                 <div class="flex items-baseline gap-1.5 text-xs">
                   <span
                     class="min-w-0 truncate font-medium text-foreground"
-                    title={server.name ?? server.serverId}
+                    title={serverTitle(server)}
                   >
                     {server.name ?? server.serverId}
                   </span>
