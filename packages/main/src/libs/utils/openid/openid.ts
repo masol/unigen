@@ -12,8 +12,10 @@ import {
 } from 'openid-client';
 
 import type {
+    DiscoverOAuthEndpointsOptions,
     EnsureValidOpenIdTokensOptions,
     GetOpenIdTokensOptions,
+    OAuthEndpoints,
     OpenIdClientAuth,
     OpenIdClientOptions,
     OpenIdTokenGrantRequest,
@@ -21,6 +23,9 @@ import type {
 } from './types.js';
 
 const DEFAULT_CLOCK_SKEW_SECONDS = 30;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 10_000;
+const DEFAULT_ENDPOINT_CACHE_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_CLIENT_ID = 'unigen';
 
 /**
  * Acquire a token set for an arbitrary OIDC issuer URL.
@@ -242,4 +247,129 @@ function parseIssuerUrl(raw: string): URL {
 
 function assertNever(value: never): never {
     throw new Error(`Unsupported OIDC value: ${JSON.stringify(value)}`);
+}
+
+// ─────────────────────────────────────────────────────────────
+// OIDC Discovery —— issuer → authorization/token endpoints
+// ─────────────────────────────────────────────────────────────
+//
+// 使用场景：
+//   catalog 支持"只写 issuer"的 OAuth 配置。loader 端在同步 catalog 时
+//   调用 `discoverOAuthEndpoints(issuer)` 尝试做一次 discovery，把
+//   authorization_endpoint / token_endpoint 固写回 entry。
+//
+// 缓存策略：
+//   - 内存级别缓存（按归一化后的 issuer 做 key），TTL 默认 30 分钟；
+//   - `forceRefresh: true` 覆盖缓存；
+//   - 失败不缓存（下次重试）；
+//   - `cacheTtlMs === 0` 禁用缓存（测试 / 调试用）。
+//
+// 超时保护：
+//   - 默认 10 秒超时（由 `Promise.race` 包装）；
+//   - 网络异常时不会拖垮 catalog 加载流程。
+
+interface EndpointCacheEntry {
+    endpoints: OAuthEndpoints;
+    expiresAt: number;
+}
+
+const endpointCache = new Map<string, EndpointCacheEntry>();
+
+function normalizeIssuerCacheKey(issuerUrl: string): string {
+    // 统一小写 + 去尾斜杠；大小写 & 尾斜杠对 OIDC issuer 语义等价。
+    return issuerUrl.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    label: string,
+): Promise<T> {
+    if (timeoutMs <= 0) return promise;
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(
+            () => reject(new Error(`${label} 超时（${timeoutMs}ms）`)),
+            timeoutMs,
+        );
+        // 不让这个定时器阻断 Node.js 进程退出。
+        timer.unref?.();
+        promise.then(
+            (value) => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            },
+        );
+    });
+}
+
+/**
+ * 用 OIDC/OAuth Discovery 把 issuer URL 换算成 authorization / token 端点。
+ *
+ * 说明：
+ *   - 该方法只做 discovery，不签发 / 校验任何 token；
+ *   - 返回值按 **catalog 里的字符串形态**（原样字符串），不做额外 URL 归一化；
+ *   - 如果服务器不返回 `authorization_endpoint` / `token_endpoint`（例如某些
+ *     只提供 RFC 8414 的服务），抛错；
+ *   - 如果只是缺少一个端点，仍视为失败（缺一不能走完整流程）。
+ *
+ * @throws 当网络异常 / URL 无效 / 端点缺失时抛错。
+ */
+export async function discoverOAuthEndpoints(
+    issuerUrl: string,
+    options: DiscoverOAuthEndpointsOptions = {},
+): Promise<OAuthEndpoints> {
+    const trimmed = issuerUrl.trim();
+    if (!trimmed) {
+        throw new Error('OIDC issuer URL 不能为空');
+    }
+
+    const cacheKey = normalizeIssuerCacheKey(trimmed);
+    const ttlMs = options.cacheTtlMs ?? DEFAULT_ENDPOINT_CACHE_TTL_MS;
+
+    if (!options.forceRefresh && ttlMs > 0) {
+        const cached = endpointCache.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+            return cached.endpoints;
+        }
+    }
+
+    const url = parseIssuerUrl(trimmed);
+    const clientId = options.clientId?.trim() || DEFAULT_CLIENT_ID;
+    const timeoutMs = options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+
+    const config = await withTimeout(
+        discovery(url, clientId),
+        timeoutMs,
+        `OIDC discovery (${trimmed})`,
+    );
+    const md = config.serverMetadata();
+
+    const authorizationEndpoint = md.authorization_endpoint;
+    const tokenEndpoint = md.token_endpoint;
+
+    if (!authorizationEndpoint || !tokenEndpoint) {
+        throw new Error(
+            `OIDC Discovery (${trimmed}) 未返回 authorization_endpoint / token_endpoint。` +
+            `请检查 issuer 是否支持 OIDC Discovery / RFC 8414；` +
+            `若服务端不支持，请在 catalog 中直接提供 authorizationEndpoint 与 tokenEndpoint。`,
+        );
+    }
+
+    const endpoints: OAuthEndpoints = {
+        authorizationEndpoint,
+        tokenEndpoint,
+    };
+
+    if (ttlMs > 0) {
+        endpointCache.set(cacheKey, {
+            endpoints,
+            expiresAt: Date.now() + ttlMs,
+        });
+    }
+
+    return endpoints;
 }

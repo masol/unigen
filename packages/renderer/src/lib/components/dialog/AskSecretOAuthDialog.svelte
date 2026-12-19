@@ -6,7 +6,6 @@
     AskSecretOptions,
     OAuthTokenSet,
     SecretField,
-    SecretOAuthRequest,
   } from "$lib/evthandle/askSecret";
   import type { DialogComponentProps } from "$lib/types/dialog";
   import { safeApi } from "$lib/utils/api";
@@ -21,16 +20,21 @@
     IconEyeOff,
     IconLoader2,
   } from "@tabler/icons-svelte";
+  import { onDestroy } from "svelte";
   import type { FullAutoFill } from "svelte/elements";
 
   type Props = DialogComponentProps<AskSecretDialogResult> & {
     request?: AskSecretOptions | null;
     question?: string | null;
-    onOAuth?: (oauth: SecretOAuthRequest) => Promise<OAuthTokenSet | null>;
   };
 
   // 暂未启用“永不再问”，但保留回写 forbidden 的能力，后续打开开关即可恢复。
   const SHOW_FORBIDDEN_ACTION = false;
+
+  const DEFAULT_CLIENT_ID = "unigen";
+  const POLL_INTERVAL_MS = 1000;
+  // 5 分钟（与主进程 session 超时保持一致）。
+  const POLL_MAX_ATTEMPTS = 300;
 
   const MANUAL_TOKEN_FIELD: SecretField = {
     key: "token",
@@ -45,15 +49,6 @@
   async function openExternal(url: string) {
     if (typeof window === "undefined" || !url) return;
     await safeApi().system.openExternal({ url });
-    // window.open(url, "_blank", "noopener,noreferrer");
-  }
-
-  async function defaultOAuthHandler(
-    oauth: SecretOAuthRequest,
-  ): Promise<OAuthTokenSet | null> {
-    const target = oauth.acquireUrl || oauth.issuer;
-    if (target) openExternal(target);
-    return null;
   }
 
   function isManualTokenKey(key: string) {
@@ -89,13 +84,7 @@
     return (req.fields ?? []).some((field) => field.defaultValue !== undefined);
   }
 
-  let {
-    request = null,
-    question = "",
-    onClose,
-    onCancel,
-    onOAuth,
-  }: Props = $props();
+  let { request = null, question = "", onClose, onCancel }: Props = $props();
 
   const initialValues = createInitialValues(request);
   const hasInitialValues = hasProvidedInitialValues(request);
@@ -107,6 +96,10 @@
   let oauthLoading = $state(false);
   let oauthError = $state("");
   let oauthToken = $state<OAuthTokenSet | null>(null);
+
+  // 轮询: 保存当前进行中 session 的状态（用于卸载时清理）。
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  let currentSessionId: string | undefined;
 
   let effectiveTitle = $derived(
     request?.title?.trim() || question?.trim() || "填写连接信息",
@@ -143,10 +136,15 @@
       (key) => (values[key] ?? "") !== (initialValues[key] ?? ""),
     ),
   );
+  let manualTokenValue = $derived((values.token ?? "").trim());
   let canSubmit = $derived(
     Boolean(request) &&
       !hasMissingRequired &&
-      (!hasInitialValues || isDirty || Boolean(oauthToken)),
+      (oauth
+        ? // OAuth 场景：必须已授权成功或手动填了 token。
+          Boolean(oauthToken) || manualTokenValue.length > 0
+        : // 非 OAuth 场景：原逻辑（未提供初始值 或 有改动）。
+          !hasInitialValues || isDirty),
   );
 
   async function copyValue(key: string) {
@@ -173,37 +171,97 @@
     if (url) openExternal(url);
   }
 
+  function stopPolling(): void {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+    currentSessionId = undefined;
+  }
+
+  function startPolling(sessionId: string): void {
+    stopPolling();
+    currentSessionId = sessionId;
+
+    let attempts = 0;
+
+    pollTimer = setInterval(async () => {
+      // 若外部已经切换会话 / 停止轮询则立即结束。
+      if (currentSessionId !== sessionId) {
+        stopPolling();
+        return;
+      }
+
+      attempts++;
+      if (attempts > POLL_MAX_ATTEMPTS) {
+        stopPolling();
+        oauthLoading = false;
+        oauthError = "OAuth 授权超时。请关闭对话框并重试。";
+        return;
+      }
+
+      try {
+        const state = await safeApi().system.oauthPoll({ sessionId });
+        if (!state) return;
+
+        if (state.status === "success" && state.tokens) {
+          stopPolling();
+          oauthLoading = false;
+          oauthToken = state.tokens;
+          return;
+        }
+
+        if (state.status === "error") {
+          stopPolling();
+          oauthLoading = false;
+          oauthError = state.message || "OAuth 授权失败，请重试。";
+          return;
+        }
+        // pending：继续等下一次轮询。
+      } catch (e) {
+        console.warn("[AskSecretOAuth] poll 失败:", e);
+        // 单次 IPC 失败不中断，等下次。
+      }
+    }, POLL_INTERVAL_MS);
+  }
+
   async function startOAuth() {
     if (!oauth || oauthLoading || oauthToken) return;
 
     oauthLoading = true;
     oauthError = "";
 
-    // 关键：async 函数不能作为 $props() 解构里的默认值——
-    // 会让 svelte2tsx 推断退化，导致 Props 变为 Record<string, never>。
-    // 改在此处兜底，语义一致但编译稳定。
-    const handler = onOAuth ?? defaultOAuthHandler;
-
     try {
-      const token = await handler(oauth);
+      const clientId = oauth.clientId?.trim() || DEFAULT_CLIENT_ID;
 
-      if (token) {
-        oauthToken = token;
+      const started = await safeApi().system.oauthStart({
+        authorizationEndpoint: oauth.authorizationEndpoint,
+        tokenEndpoint: oauth.tokenEndpoint,
+        clientId,
+        ...(oauth.scopes && oauth.scopes.length > 0
+          ? { scopes: [...oauth.scopes] }
+          : {}),
+        ...(oauth.resource ? { resource: oauth.resource } : {}),
+        ...(oauth.authorizationParams
+          ? { authorizationParams: { ...oauth.authorizationParams } }
+          : {}),
+      });
+
+      if (!started) {
+        oauthLoading = false;
+        oauthError = "无法启动 OAuth 流程（主进程无响应或当前进程已退出）。";
         return;
       }
 
-      if (oauth.allowManualToken !== false) {
-        oauthError =
-          "已打开授权页面。如授权完成后未自动回填，请在高级配置中手动粘贴 Access Token。";
-        advancedOpen = true;
-      } else {
-        oauthError = "OAuth 授权尚未完成。请稍后重试。";
-      }
+      // 用系统浏览器打开授权页。
+      await openExternal(started.authUrl);
+
+      // 主进程已经在 loopback 监听；这里开始轮询。
+      startPolling(started.sessionId);
     } catch (error) {
+      oauthLoading = false;
       oauthError =
         error instanceof Error ? error.message : "OAuth 授权失败，请重试。";
-    } finally {
-      oauthLoading = false;
     }
   }
 
@@ -239,6 +297,17 @@
   function toAutocomplete(value: string | null | undefined): FullAutoFill {
     return (value ?? "off") as FullAutoFill;
   }
+
+  // 组件卸载（= 对话框关闭）时：停止轮询 + 通知主进程清理 loopback。
+  onDestroy(() => {
+    const sessionId = currentSessionId;
+    stopPolling();
+    if (sessionId) {
+      void safeApi()
+        .system.oauthCancel({ sessionId })
+        .catch((e) => console.warn("[AskSecretOAuth] cancel 失败:", e));
+    }
+  });
 </script>
 
 <div class="flex w-full flex-col gap-5">
@@ -418,7 +487,10 @@
               <p class="text-xs text-muted-foreground">{oauth.description}</p>
             {:else}
               <p class="text-xs text-muted-foreground">
-                使用 OAuth 授权登录，授权后无需手动填写 Access Token。
+                点击下方按钮打开系统浏览器完成授权。授权完成后浏览器页面
+                会提示成功 —— <strong class="text-foreground">
+                  请关闭该页面， 回到本对话框点击「提交」按钮
+                </strong>。
               </p>
             {/if}
           </div>
@@ -446,7 +518,7 @@
           >
             {#if oauthLoading}
               <IconLoader2 size={20} stroke={1.5} class="animate-spin" />
-              授权中…
+              授权中…（请在浏览器完成授权）
             {:else if oauthToken}
               <IconCheck size={20} stroke={1.5} />
               已授权
@@ -457,9 +529,16 @@
         </div>
 
         {#if oauthToken}
-          <div class="flex items-center gap-2 text-sm text-primary">
-            <IconCheck size={20} stroke={1.5} />
-            OAuth 授权成功
+          <div class="space-y-1">
+            <div class="flex items-center gap-2 text-sm text-primary">
+              <IconCheck size={20} stroke={1.5} />
+              OAuth 授权成功
+            </div>
+            <p class="text-xs text-muted-foreground">
+              <strong class="text-foreground">请注意</strong>：授权已成功，
+              请关闭浏览器中的授权结果页。然后点击本对话框右下角的 「{request.submitLabel ||
+                "提交"}」按钮完成提交。
+            </p>
           </div>
         {/if}
 

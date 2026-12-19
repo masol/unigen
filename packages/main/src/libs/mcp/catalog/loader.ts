@@ -9,10 +9,18 @@
 //   5. 增量加载 API。
 //   6. `checkMisplacedInInstall` 检测误放字段。
 //   7. `envMode: "replace" | "inherit"` 校验（默认 "inherit"）。
-//   8. ✨ **本轮新增**：`projectScoped: z.boolean().optional().default(false)`。
-//      加入 `MISPLACED_IN_INSTALL_KEYS`（防止误放进 install 内被静默 strip）。
+//   8. `projectScoped: z.boolean().optional().default(false)`。
+//   9. ✨ **本轮（OAuth）**：
+//      - `OAuthAuthSchema` 支持 `authorizationEndpoint` / `tokenEndpoint`
+//        作为"核心字段"，`issuer` 变为**可选**；
+//      - `clientId` 默认 `unigen`；
+//      - `acquireUrl` 兜底为 `issuer ?? authorizationEndpoint`；
+//      - loader 期间做一次 **OIDC Discovery**（只对"仅配置了 issuer 而
+//        无完整 endpoints"的条目）；成功后把 endpoints 固写回 entry；
+//        失败保留 issuer，由 ensure 阶段处理。
 
 import { configService } from "$libs/store/index.js";
+import { discoverOAuthEndpoints } from "$libs/utils/openid/index.js";
 import { dataCenter } from "$libs/utils/sys/data.js";
 import Logger from "electron-log/main.js";
 import fg from "fast-glob";
@@ -20,9 +28,14 @@ import { pathExists } from "fs-extra";
 import { readFile } from "node:fs/promises";
 import pMap from "p-map";
 import { z } from "zod";
-import type { CatalogEntry } from "./types.js";
+import type {
+    CatalogEntry,
+    CatalogWebOAuthAuth,
+} from "./types.js";
 
 export const MCP_CATALOG_DIR_NAME = "mcp_catalog";
+
+const DEFAULT_OAUTH_CLIENT_ID = "unigen";
 
 const NODE_PLATFORMS = [
     "aix",
@@ -86,10 +99,24 @@ const ApiKeyAuthSchema = z.object({
     placeholder: z.string().optional(),
 });
 
-const OAuthAuthSchema = z
+/**
+ * OAuth auth schema。
+ *
+ * 校验规则：
+ *   - 至少需要一组：`issuer` **或** `authorizationEndpoint + tokenEndpoint`；
+ *   - `authorizationEndpoint` 与 `tokenEndpoint` 必须成对出现（隔离"只填
+ *     其一"这种容易误配的场景）。
+ *
+ * 默认值：
+ *   - `clientId` 缺省 → `"unigen"`；
+ *   - `acquireUrl` 缺省 → `issuer ?? authorizationEndpoint`。
+ */
+const OAuthAuthSchemaInner = z
     .object({
         kind: z.literal("oauth"),
-        issuer: z.url(),
+        issuer: z.url().optional(),
+        authorizationEndpoint: z.url().optional(),
+        tokenEndpoint: z.url().optional(),
         acquireUrl: z.url().optional(),
         description: z.string().optional().default(""),
         headerName: z.string().trim().min(1).optional(),
@@ -98,10 +125,40 @@ const OAuthAuthSchema = z
         scopes: z.array(z.string().trim().min(1)).optional(),
         resource: z.string().trim().min(1).optional(),
         authorizationParams: StringCoerceRecord.optional(),
+    });
+
+const OAuthAuthSchema = OAuthAuthSchemaInner
+    .superRefine((value, ctx) => {
+        const hasIssuer = !!value.issuer;
+        const hasAuthEndpoint = !!value.authorizationEndpoint;
+        const hasTokenEndpoint = !!value.tokenEndpoint;
+        const hasBothEndpoints = hasAuthEndpoint && hasTokenEndpoint;
+
+        if (!hasIssuer && !hasBothEndpoints) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["issuer"],
+                message:
+                    "oauth 配置必须提供 issuer，或同时提供 authorizationEndpoint + tokenEndpoint",
+            });
+        }
+
+        if (hasAuthEndpoint !== hasTokenEndpoint) {
+            ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["authorizationEndpoint"],
+                message:
+                    "authorizationEndpoint 与 tokenEndpoint 必须同时提供（不能只提供其一）",
+            });
+        }
     })
     .transform((value) => ({
         ...value,
-        acquireUrl: value.acquireUrl ?? value.issuer,
+        // clientId 默认 unigen —— 未在 catalog 中指定时统一用该常量。
+        clientId: value.clientId ?? DEFAULT_OAUTH_CLIENT_ID,
+        // acquireUrl 兜底：优先使用显式配置 → issuer → authorizationEndpoint。
+        acquireUrl:
+            value.acquireUrl ?? value.issuer ?? value.authorizationEndpoint,
     }));
 
 const AuthSchema = z.union([ApiKeyAuthSchema, OAuthAuthSchema]);
@@ -209,7 +266,7 @@ const LocalInstallSchema = LocalInstallSchemaInner
     });
 
 /**
- * `install` 内常见的"误放字段"名（含本轮新增 `projectScoped`）。
+ * `install` 内常见的"误放字段"名。
  */
 const MISPLACED_IN_INSTALL_KEYS = [
     "argvTemplate",
@@ -293,7 +350,7 @@ const LocalServerSchema = z
         env: StringCoerceRecord.optional(),
         envMode: z.enum(["replace", "inherit"]).default("inherit"),
         /**
-         * ✨ 本轮新增：是否按项目 cwd 隔离实例（默认 false，向后兼容）。
+         * 是否按项目 cwd 隔离实例（默认 false，向后兼容）。
          * 详见 types.ts::CatalogLocalServer.projectScoped。
          */
         projectScoped: z.boolean().optional().default(false),
@@ -420,6 +477,87 @@ async function scanJsonFiles(
     return out;
 }
 
+// ── OAuth discovery（loader 期间的一次尝试） ──────────────────
+
+/**
+ * 对 entry 上的 oauth 配置做一次"endpoint 补全"：
+ *
+ *   - 已有 authorizationEndpoint + tokenEndpoint → no-op；
+ *   - 只给了 issuer → 做一次 OIDC discovery，把两个 endpoint 固写回 entry；
+ *   - discovery 失败 → 保留 issuer，等 ensure 阶段重试。
+ *
+ * 为什么不在此抛出：
+ *   loader 是"加载配置"的入口，discovery 是 network I/O。加载阶段失败
+ *   就阻断整个 catalog 加载是不合理的；让 ensure 阶段做最终裁决更好。
+ *
+ * 性能保护：
+ *   `discoverOAuthEndpoints` 内部做 30 分钟内存缓存 + 10 秒超时；
+ *   loader 的 pMap 已经是并行的 → 多个 oauth server 的 discovery 是
+ *   并发进行的。
+ */
+async function maybeResolveOAuthEndpoints(
+    entry: CatalogEntry,
+): Promise<CatalogEntry> {
+    if (entry.kind === "web") {
+        const auth = entry.auth;
+        if (!auth || auth.kind !== "oauth") return entry;
+        const resolved = await resolveOAuthAuthDiscovery(auth, entry.id);
+        if (resolved === auth) return entry;
+        return { ...entry, auth: resolved };
+    }
+
+    if (entry.kind === "local") {
+        const t = entry.transport;
+        if (!t) return entry;
+        const auth = t.auth;
+        if (!auth || auth.kind !== "oauth") return entry;
+        const resolved = await resolveOAuthAuthDiscovery(auth, entry.id);
+        if (resolved === auth) return entry;
+        return {
+            ...entry,
+            transport: {
+                ...t,
+                auth: resolved,
+            },
+        };
+    }
+
+    return entry;
+}
+
+async function resolveOAuthAuthDiscovery(
+    auth: CatalogWebOAuthAuth,
+    serverId: string,
+): Promise<CatalogWebOAuthAuth> {
+    // 已配置完整 endpoints → 跳过 discovery。
+    if (auth.authorizationEndpoint && auth.tokenEndpoint) {
+        return auth;
+    }
+
+    // schema 已拒绝"没有 issuer 且没有完整 endpoints"的组合；防御性返回。
+    if (!auth.issuer) return auth;
+
+    try {
+        const endpoints = await discoverOAuthEndpoints(auth.issuer, {
+            clientId: auth.clientId,
+        });
+        return {
+            ...auth,
+            authorizationEndpoint:
+                auth.authorizationEndpoint ?? endpoints.authorizationEndpoint,
+            tokenEndpoint:
+                auth.tokenEndpoint ?? endpoints.tokenEndpoint,
+        };
+    } catch (e) {
+        Logger.warn(
+            `[MCP][catalog] (${serverId}) OAuth issuer discovery 失败；` +
+            `保留 issuer 等待 ensure 阶段重试：` +
+            `${e instanceof Error ? e.message : String(e)}`,
+        );
+        return auth;
+    }
+}
+
 // ── 单文件读取 + 校验 ───────────────────────────────────────
 
 async function loadEntryFromFile(
@@ -461,7 +599,11 @@ async function loadEntryFromFile(
         return undefined;
     }
 
-    return attachSource(result.data, src);
+    // ✨ loader 期间尝试做 issuer → endpoints 的换算。
+    //   失败不阻断（保留 issuer，让 ensure 阶段重试）。
+    const withEndpoints = await maybeResolveOAuthEndpoints(result.data);
+
+    return attachSource(withEndpoints, src);
 }
 
 // ── 增量加载（主入口） ──────────────────────────────────────

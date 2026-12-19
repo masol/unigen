@@ -40,6 +40,15 @@
 //     项目 cwd 启动独立实例。
 //
 //     默认 `false` 保证完全向后兼容现有 catalog JSON。
+//
+// ── ✨ 本轮新增（OAuth）───────────────────────────────────
+//
+//   `CatalogWebOAuthAuth`：
+//     - `issuer` 变为**可选**；
+//     - `authorizationEndpoint` / `tokenEndpoint` 变为**核心字段**（可缺省，
+//       但至少要提供一组：issuer 或两个 endpoint）；
+//     - `clientId` 缺省时由 loader 填充为 `unigen`；
+//     - `acquireUrl` 缺省时由 loader 从 issuer / authorizationEndpoint 派生。
 
 export interface CatalogBase {
     id: string;
@@ -60,17 +69,67 @@ export interface CatalogWebApiKeyAuth {
 /**
  * ✨ OAuth 鉴权声明。
  *
- * 目标形态：**只提供 issuer**（如 `https://auth.example.com`），
- * 由 UI 侧 OAuth 库按 discovery 标准拿到 authorization / token endpoint。
+ * 三种合法配置组合：
+ *   1. **只提供 issuer**：loader 期间做 OIDC Discovery，把
+ *      authorization_endpoint / token_endpoint 换算并固写回 entry。
+ *   2. **直接提供 authorizationEndpoint + tokenEndpoint**：无 discovery，
+ *      用户直接指定两个端点（适用于不支持 OIDC Discovery 的服务）。
+ *   3. **两者都提供**：直接使用 endpoint，issuer 仅用于展示 / 记录。
+ *
+ * 设计动机：
+ *   现实中大量 OAuth 服务端不支持 OIDC Discovery（或只支持其中一部分），
+ *   强制 `issuer` 会让用户被迫手工猜端点。让 `authorizationEndpoint` +
+ *   `tokenEndpoint` 成为核心字段，把 `issuer` 降级为**可选便捷入口**。
+ *
+ * 与 `ensure.ts` 的对接：
+ *   `ensure` 侧只消费 `authorizationEndpoint` / `tokenEndpoint`；`issuer`
+ *   仅作为展示 / 二次 discovery 使用。
  */
 export interface CatalogWebOAuthAuth {
     kind: "oauth";
-    issuer: string;
-    acquireUrl: string;
+
+    /**
+     * OAuth authorization endpoint URL（授权页地址）。
+     *
+     * 与 `tokenEndpoint` 之一即可跳过 issuer discovery。
+     * 缺省时受 `issuer` 约束（必须提供 issuer，且 loader 期间做 discovery）。
+     */
+    authorizationEndpoint?: string;
+
+    /**
+     * OAuth token endpoint URL（用于 code ↔ token 交换）。
+     *
+     * 与 `authorizationEndpoint` 必须成对出现。
+     */
+    tokenEndpoint?: string;
+
+    /**
+     * OIDC/OAuth issuer URL。
+     *
+     * - 只提供 issuer 时：loader 期间做一次 OIDC Discovery；
+     * - 提供 issuer + 两个 endpoint 时：endpoints 生效，issuer 仅作展示；
+     * - 只提供两个 endpoint 时：issuer 可缺省。
+     */
+    issuer?: string;
+
+    /**
+     * 授权页 / 获取凭证页，供"打开浏览器"入口使用；
+     * 缺省时由 loader 从 `issuer` / `authorizationEndpoint` 派生。
+     */
+    acquireUrl?: string;
+
     description: string;
+
     headerName?: string;
     headerPrefix?: string;
+
+    /**
+     * OAuth client id。
+     *
+     * 缺省时由 loader 填充为 `unigen`（常量）；catalog 显式提供时以其为准。
+     */
     clientId?: string;
+
     scopes?: readonly string[];
     resource?: string;
     authorizationParams?: Readonly<Record<string, string>>;
@@ -226,4 +285,4 @@ export function isCatalogLocalPureWeb(
     entry: CatalogEntry,
 ): entry is CatalogLocalServer & { transport: CatalogLocalHttpTransport } {
     return isCatalogLocalHttp(entry) && entry.install === undefined;
-}    
+}

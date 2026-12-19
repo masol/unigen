@@ -8,6 +8,7 @@
     },
     "auth": {
         "kind": "oauth",
-        "issuer": "https://login.dingtalk.com/oauth2/auth"
+        "authorizationEndpoint": "https://login.dingtalk.com/oauth2/auth",
+        "tokenEndpoint": "https://api.dingtalk.com/v1.0/oauth2/userAccessToken"
     }
 }

@@ -70,11 +70,26 @@ export interface SecretField {
     autocomplete?: string;
 }
 
+/**
+ * OAuth 授权请求。
+ *
+ * 设计动机：
+ *   部分 OAuth 服务端不支持 OIDC Discovery，因此**不强制**提供 issuer。
+ *   - `authorizationEndpoint` + `tokenEndpoint` 是**核心字段**（必填）；
+ *   - `issuer` 仅作为展示 / 记录 / 二次 discovery 的**可选**信息；
+ *   - `clientId` 缺省时由客户端使用常量 `unigen`。
+ */
 export interface SecretOAuthRequest {
-    /** OAuth issuer，例如 `https://auth.example.com`。 */
-    issuer: string;
+    /** OAuth issuer URL（可选；仅用于展示 / 记录 / 二次 discovery）。 */
+    issuer?: string;
 
-    /** OAuth client id；缺省由客户端 / OAuth 库使用预注册客户端。 */
+    /** OAuth authorization endpoint URL（授权页地址）。 */
+    authorizationEndpoint: string;
+
+    /** OAuth token endpoint URL（用于 code ↔ token 交换）。 */
+    tokenEndpoint: string;
+
+    /** OAuth client id；缺省时客户端使用 `unigen`。 */
     clientId?: string;
 
     /** OAuth scopes。 */

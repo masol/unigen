@@ -1,4 +1,9 @@
 import { testMcpServerConnection } from '$libs/mcp/client.js'
+import {
+    cancelOAuthFlow,
+    pollOAuthFlow,
+    startOAuthFlow,
+} from '$libs/mcp/oauth-flow.js'
 import { listModels } from '$libs/model/list.js'
 import { throwCancel } from '$libs/utils/err.js'
 import { getBuildinPath } from '$libs/utils/sys/dir.js'
@@ -80,6 +85,45 @@ const saveResultSchema = z.object({
     success: z.boolean(),
     canceled: z.boolean().optional(),
     filePath: z.string().optional(),
+})
+
+// ─── OAuth（授权码 + PKCE 本地 loopback）──────────────────────
+
+const oauthTokenSetSchema = z.object({
+    accessToken: z.string(),
+    tokenType: z.string().optional(),
+    expiresAt: z.number().optional(),
+    refreshToken: z.string().optional(),
+    scope: z.string().optional(),
+})
+
+const oauthStartInputSchema = z.object({
+    authorizationEndpoint: z.string().url(),
+    tokenEndpoint: z.string().url(),
+    clientId: z.string().trim().min(1),
+    scopes: z.array(z.string()).optional(),
+    resource: z.string().optional(),
+    authorizationParams: z.record(z.string(), z.string()).optional(),
+})
+
+const oauthStartOutputSchema = z.object({
+    sessionId: z.string(),
+    authUrl: z.string().url(),
+})
+
+const oauthPollInputSchema = z.object({
+    sessionId: z.string(),
+})
+
+const oauthPollOutputSchema = z.object({
+    sessionId: z.string(),
+    status: z.enum(['pending', 'success', 'error']),
+    tokens: oauthTokenSetSchema.optional(),
+    message: z.string().optional(),
+})
+
+const oauthCancelInputSchema = z.object({
+    sessionId: z.string(),
 })
 
 // ─── 工具函数 ─────────────────────────────────────────────────
@@ -282,7 +326,7 @@ const saveBinaryFile = os
  * 使用系统默认程序打开外部 URL(浏览器打开网址)
  */
 const openExternal = os
-    .input(z.object({ url: z.url() }))
+    .input(z.object({ url: z.string().url() }))
     .output(z.boolean())
     .handler(async ({ input }) => {
         await shell.openExternal(input.url)
@@ -476,7 +520,58 @@ const idxStatus = os
         return getIndexStatusService().getStatus();
     })
 
+// ─── OAuth（授权码 + PKCE 本地 loopback）──────────────────────
 
+/**
+ * 启动一次 OAuth 授权码 + PKCE 流程。
+ *
+ * 主进程会起一个 127.0.0.1 的 loopback server；返回值包含：
+ *   - `sessionId`：后续用于 poll/cancel；
+ *   - `authUrl`  ：要打开的浏览器地址（renderer 用 `openExternal`）。
+ *
+ * 说明：本 API **不**负责打开浏览器，renderer 拿到 authUrl 后自行
+ * 调用 `system.openExternal`。
+ */
+const oauthStart = os
+    .input(oauthStartInputSchema)
+    .output(oauthStartOutputSchema)
+    .handler(async ({ input }) => {
+        return await startOAuthFlow({
+            authorizationEndpoint: input.authorizationEndpoint,
+            tokenEndpoint: input.tokenEndpoint,
+            clientId: input.clientId,
+            ...(input.scopes && input.scopes.length > 0 ? { scopes: input.scopes } : {}),
+            ...(input.resource ? { resource: input.resource } : {}),
+            ...(input.authorizationParams
+                ? { authorizationParams: input.authorizationParams }
+                : {}),
+        })
+    })
+
+/**
+ * 轮询某次 OAuth 流程的当前状态。
+ *
+ *   - `pending`：授权尚未完成；
+ *   - `success`：已拿到 tokens（含在 `tokens`）；
+ *   - `error`  ：授权失败 / 超时 / 会话不存在（`message` 说明原因）。
+ */
+const oauthPoll = os
+    .input(oauthPollInputSchema)
+    .output(oauthPollOutputSchema)
+    .handler(async ({ input }) => {
+        return pollOAuthFlow(input.sessionId)
+    })
+
+/**
+ * 主动取消某次 OAuth 流程（用户关闭对话框时调用）。
+ */
+const oauthCancel = os
+    .input(oauthCancelInputSchema)
+    .output(z.boolean())
+    .handler(async ({ input }) => {
+        await cancelOAuthFlow(input.sessionId)
+        return true
+    })
 
 export default {
     openFile,
@@ -495,4 +590,8 @@ export default {
     bootstrapped,
     getAllTS, // 获取全部任务缓冲，并停用缓存。
     idxStatus, // 获取当前searchsrv的索引状态。
+    // OAuth 授权码 + PKCE 流程
+    oauthStart,
+    oauthPoll,
+    oauthCancel,
 }

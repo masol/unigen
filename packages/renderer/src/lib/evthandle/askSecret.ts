@@ -152,16 +152,31 @@ function normalizeLastError(value: unknown): AskSecretError | undefined {
     return error;
 }
 
+/**
+ * 校验并归一化 OAuth 请求。
+ *
+ * ✨ 本轮：`authorizationEndpoint` 与 `tokenEndpoint` 成为**核心字段**
+ * （必填）；`issuer` 变为**可选**；`clientId` 缺省时保持 optional
+ * （主进程 / UI 层会用 `unigen` 兜底）。
+ */
 function normalizeOAuth(value: unknown): SecretOAuthRequest | undefined {
     if (!isRecord(value)) return undefined;
 
+    const authorizationEndpoint =
+        asString(value.authorizationEndpoint)?.trim();
+    const tokenEndpoint = asString(value.tokenEndpoint)?.trim();
+    if (!authorizationEndpoint || !tokenEndpoint) return undefined;
+
+    const oauth: SecretOAuthRequest = {
+        authorizationEndpoint,
+        tokenEndpoint,
+    };
+
     const issuer = asString(value.issuer)?.trim();
-    if (!issuer) return undefined;
+    if (issuer) oauth.issuer = issuer;
 
-    const oauth: SecretOAuthRequest = { issuer };
-
-    const clientId = asString(value.clientId);
-    if (clientId !== undefined) oauth.clientId = clientId;
+    const clientId = asString(value.clientId)?.trim();
+    if (clientId) oauth.clientId = clientId;
 
     if (Array.isArray(value.scopes)) {
         const scopes = value.scopes.filter(
@@ -171,7 +186,9 @@ function normalizeOAuth(value: unknown): SecretOAuthRequest | undefined {
     }
 
     const resource = asString(value.resource);
-    if (resource !== undefined) oauth.resource = resource;
+    if (resource !== undefined && resource.length > 0) {
+        oauth.resource = resource;
+    }
 
     if (isRecord(value.authorizationParams)) {
         const authorizationParams: Record<string, string> = {};
@@ -186,7 +203,9 @@ function normalizeOAuth(value: unknown): SecretOAuthRequest | undefined {
     }
 
     const acquireUrl = asString(value.acquireUrl);
-    if (acquireUrl !== undefined) oauth.acquireUrl = acquireUrl;
+    if (acquireUrl !== undefined && acquireUrl.length > 0) {
+        oauth.acquireUrl = acquireUrl;
+    }
 
     const label = asString(value.label);
     if (label !== undefined) oauth.label = label;

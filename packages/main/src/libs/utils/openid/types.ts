@@ -109,3 +109,43 @@ export interface EnsureValidOpenIdTokensOptions extends OpenIdClientOptions {
     /** Injectable for tests. Defaults to Date.now. */
     now?: () => number;
 }
+
+// ─────────────────────────────────────────────────────────────
+// OIDC Discovery: issuer → authorization/token endpoints
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 从 issuer URL 通过 discovery 换算得到的两个 OAuth 端点。
+ *
+ * 设计动机：
+ *   catalog 允许用户直接给出 `authorizationEndpoint` + `tokenEndpoint`
+ *   （绕过 discovery），也允许只给出 `issuer`。在只给出 issuer 时，
+ *   由 `discoverOAuthEndpoints` 换算成这两个字段；换算后，**后续流程
+ *   全部使用这两个 endpoint**，不再触碰 issuer。
+ */
+export interface OAuthEndpoints {
+    authorizationEndpoint: string;
+    tokenEndpoint: string;
+}
+
+export interface DiscoverOAuthEndpointsOptions {
+    /**
+     * 传给 openid-client 的 clientId（它用于 discovery 的 metadata 校验，
+     * 不参与网络鉴权）。缺省为常量 `unigen`。
+     */
+    clientId?: string;
+
+    /**
+     * discovery 超时时间（毫秒）。默认 10000ms。
+     * 避免网络异常时拖慢启动 / ensure。
+     */
+    timeoutMs?: number;
+
+    /**
+     * 强制刷新缓存（忽略 TTL）。默认 false —— 内存命中 30 分钟内的结果。
+     */
+    forceRefresh?: boolean;
+
+    /** 缓存 TTL（毫秒）。默认 30 分钟。0 表示禁用缓存。 */
+    cacheTtlMs?: number;
+}
