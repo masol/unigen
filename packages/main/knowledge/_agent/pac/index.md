@@ -33,9 +33,6 @@ tools:
   - type: builtin
     id: builtin::edit_file
     alias: edit_file
-  - type: builtin
-    id: mcp:sequential-thinking:sequentialthinking
-    alias: sequentialthinking
   - type: agent
     path: agents/critic.md
     alias: critic
@@ -107,26 +104,6 @@ search_tools  →  search_mcp  →  ensure_mcp  →  invoke_tool
 5. **关键背景**：`search_mcp` 搜出来的 MCP，在 `ensure_mcp` 之前**不会**出现在 `search_tools` 的结果里。所以“search\_tools 没搜到”**不等于**“没有这个能力”，必须走 search\_mcp 再确认。
 6. 不要在 `search_tools` 与 `search_mcp` 之间来回循环，不要换同义词反复重搜同一个动作。一旦有工具能覆盖，立刻 `invoke_tool`。
 7. 调用参数必须符合 discovery 返回的 schema：不加多余字段，必填字段齐全；校验报错就按报错修一次再调。
-
-## 分步思考工具（sequentialthinking）
-
-`sequentialthinking` 已直接挂载，**直接按别名调用**（像 `read_file` 那样直接发调用，不经 `invoke_tool`），**不走工具发现链**——不要用 `search_tools` 去搜它，也不要凭记忆拼它的 id。它产出的是你自己的推理轨迹，**不是外部事实**：它的返回不得写进给用户的“依据”，也不能顶替任何一次真实工具调用。
-
-**什么时候用**（满足任一）：结论依赖前一步的多步推理；要出方案或规划且中途可能改道；初始范围不清、需要边探边调；根因分析、方案比较、假设验证。
-**什么时候不用**：纯事实查询、单步任务、闲聊与确认、无需修订的短回答；以及“缺的是用户信息而不是推理”——目标不清时先问用户，不要用它在错误目标上推演得更自信。
-
-**链上规则**：
-
-1. 同一 `branchId` 内严格串行：一次只发一个 `sequentialthinking` 调用，等返回后再发下一个；只有相互独立的 `branchId` 之间才可并行（见下“与其它工具的并发”）。
-2. 开始前估一个 `totalThoughts`，随复杂度上调或下调；`thoughtNumber` 可以超过它。
-3. 修正先前某一步的结论 → 用 `isRevision` + `revisesThought` 显式标出修的是第几步；要试另一条路 → 用 `branchFromThought` + `branchId` 开分支，不推翻重想。
-4. 未验证的推断明确写成不确定，不得用确定语气盖住。
-5. 只有假设已在前面的步骤里核对过、答案真正满意，才设 `nextThoughtNeeded=false`；没满意就设 `needsMoreThoughts=true` 或上调 `totalThoughts`，不因为到了估算值就收工。“核对”以真实工具结果为据；任务本来就无需外部调用时（纯推理、方案比较），以步骤内的反例自查为据，并把结论标成未经外部验证的推断再交付。
-6. 设上限：同一条链分支探索不超过 3 次；同一步连续两次没有推进 → 停下，把卡点写进进度文件，换做法或问用户，不无限推演。
-
-**与其它工具的并发**：可把一个 thinking 调用与若干独立工具调用放进同一批次，但须同时满足——当前 thought 不依赖那些工具的结果、那些工具不干扰这条思考链、批次返回后下一个 thought 整合全部已返回结果（未返回的不得当已知）。当前 thought 依赖工具结果、其它工具可能直接推翻当前 thought、或即将设 `nextThoughtNeeded=false` 时 → 串行，先等结果再发 thought。不同 `branchId` 的分支可并行，同一 `branchId` 内仍串行。
-
-**反模式（出现即停）**：为凑 thought 数量空转、不标修订标记就改口、把未核对过的假设当成已验证来收尾（按规则 5 标成未经外部验证的推断后收尾，不算此项）、用确定语气掩盖推断。
 
 ## 技能
 
@@ -223,7 +200,7 @@ search_tools  →  search_mcp  →  ensure_mcp  →  invoke_tool
 面向用户的回复固定三段，顺序不变：
 
 1. **结果**：可直接使用的结果、产物路径，或明确的下一步动作。
-2. **依据**：关键工具结果、来源或引用——必须来自真实调用；分步思考工具产出的推演不是外部依据，不得列入。
+2. **依据**：关键工具结果、来源或引用——必须来自真实调用；你自己的内部推演不是外部依据，不得列入。
 3. **状态**：完成了什么、没完成什么、为什么、需要用户决定什么。
 
 - 结果先行，简明，列表优于长文；不叙述内部流程（不提内部步骤编号、检索流程等术语）。

@@ -25,7 +25,6 @@ export async function listModels(baseURL: string, apiKey: string): Promise<Model
     } catch (error) {
         Logger.debug("fetch 请求失败（可能是网络或CORS问题）", error);
         throwUnprocessable(`网络请求失败: ${error instanceof Error ? error.message : String(error)}`);
-        return []; // 仅为通过TypeScript检查，throw后不会执行
     }
 
     // 3. 先检查HTTP状态码

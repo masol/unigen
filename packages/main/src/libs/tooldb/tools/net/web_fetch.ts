@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/tools/net/web_fetch.ts
+import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import { webFetchResult } from "agent-webtool";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
@@ -58,18 +59,24 @@ export const webFetchTool: ToolDefinition<WebFetchInput, WebFetchOutput> = {
     description:
         "抓取网页并返回可读内容（默认 markdown，已抽取 article/main 等正文节点并去除导航/页脚噪声）。" +
         "内置 SSRF 防护、HTTP→HTTPS 升级、字符集识别（GBK/GB2312 不再乱码）、15 分钟 LRU 缓存；" +
-        "跨主机重定向不会被自动跟随，而是返回 redirect 字段，需要再调用一次以跟随。 " +
-        "适用于阅读网页、文章、在线文档；如需要任意 HTTP 方法（POST/PUT/PATCH/DELETE）、" +
-        "自定义请求头/请求体（调用 API），或把二进制文档（pdf/word）转 Markdown，请改用 fetch_url。",
+        "跨主机重定向不会被自动跟随，而是返回 redirect 字段，需要再调用一次以跟随。" +
+        "用于阅读网页、文章、在线文档。" +
+        "需要调用 API（POST/自定义头/请求体）请用 fetch；需要下载文件到本地请用 download。",
     inputSchema,
     outputSchema,
     execute: async ({ url, format, max_bytes, timeout_ms }) => {
-        const res = await webFetchResult({
-            url,
-            format,
-            maxBytes: max_bytes,
-            timeoutMs: timeout_ms,
-        });
+        const ctx = getRunnerContextWithNull();
+        const res = await webFetchResult(
+            {
+                url,
+                format,
+                maxBytes: max_bytes,
+                timeoutMs: timeout_ms,
+            },
+            {
+                signal: ctx?.signal,
+            },
+        );
 
         return {
             ok: true as const,

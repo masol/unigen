@@ -1,8 +1,7 @@
 // packages/main/src/libs/tooldb/tools/memory/kv.ts
 //
 // 对当前项目 KV store 的读写工具。
-// 只做「键值」层面的操作；结构化记录（session/message/metag/capa）走 data_store，
-// 文件内容走 fs 系列工具。
+// 只做「键值」层面的操作；文件内容走 fs 系列工具。
 
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { getRunnerContext } from "$libs/project/controllers/tls.js";
@@ -30,9 +29,7 @@ const inputSchema = z.discriminatedUnion("op", [
         pattern: z
             .string()
             .min(1)
-            .describe(
-                "GLOB 模式，例如 `glossary:*`、`cache:*`。只返回 key，不返回值。",
-            ),
+            .describe("GLOB 模式，例如 glossary:*、cache:*。只返回 key。"),
     }),
 ]);
 
@@ -51,15 +48,12 @@ export interface KvStoreOutput {
 export const kvStoreTool: ToolDefinition<KvStoreInput, KvStoreOutput> = {
     name: "kv_store",
     description:
-        "读写当前项目的键值库（KV store）。KV 用于存放小型、项目级、持久化的数据：" +
-        "术语表、计数器、feature flag、缓存中间态等。\n" +
-        "op 说明：\n" +
-        "- get：读取单个 key，返回 { value, found, updatedAt }；\n" +
-        "- set：写入单个 key，value 可为任意 JSON；\n" +
-        "- remove：删除单个 key；\n" +
-        "- list：按 GLOB 模式列出 key（只返回 key）。\n" +
-        "选择建议：KV 适合小结构化数据；文件内容请用 read_file / write_file；" +
-        "session/message/metag/capa 请用 data_store。",
+        "读写当前项目的键值库（KV store），适合小型、项目级、持久化的结构化数据。\n" +
+        "当需要跨工具调用或跨请求保留状态时使用：正在进行的计划、检查点、" +
+        "中间结果、工具输出缓存、会话级配置或 feature flag。\n" +
+        "不要用于：文件内容（用 read_file / write_file）。\n" +
+        "get 返回 { value, found, updatedAt }，判断是否存在看 found。\n" +
+        "list 按 GLOB 模式只返回 key。",
     inputSchema,
     execute: async (input) => {
         const ctx = getRunnerContext();
@@ -88,6 +82,11 @@ export const kvStoreTool: ToolDefinition<KvStoreInput, KvStoreOutput> = {
                 const keys = db.getByGlob(input.pattern);
                 return { op: input.op, keys };
             }
+            default: {
+                throw new Error(
+                    `Unsupported kv_store op: ${(input as { op: string }).op}`,
+                );
+            }
         }
-    },  
+    },
 };

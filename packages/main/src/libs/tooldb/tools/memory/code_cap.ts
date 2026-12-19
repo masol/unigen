@@ -5,6 +5,9 @@
 // 注意：下面 description 中关于 VM 运行时的说明（agent 签名、可用 model 解析器、
 // code cap 的命名约定）需要你确认后替换 —— 见回复末尾的「需要你确认的信息」。
 
+/** @deprecated AI自扩展能力的支持，需要重构，暂未支持。*/
+
+
 import { makeCodeName } from "$libs/blueprint/capability/is.js";
 import { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { getRunnerContext } from "$libs/project/controllers/tls.js";

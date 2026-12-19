@@ -3,7 +3,7 @@ import { builtinId } from "./naming.js";
 import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
 import { installAgentTool } from "./tools/context/index.js";
-import { contextInfoTool } from "./tools/context/info.js";
+import { selfContextTool } from "./tools/context/info.js";
 import { reloadAgentTool } from "./tools/context/reload.js";
 import { runAgentTool } from "./tools/context/run.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
@@ -22,8 +22,7 @@ import { clarifyTool } from "./tools/interaction/clarify.js";
 import { notifyTool } from "./tools/interaction/notify_user.js";
 import { confirmTool } from "./tools/interaction/user_confirm.js";
 import { renderImageTool } from "./tools/media/renderimage.js";
-import { createCodeCapTool } from "./tools/memory/code_cap.js";
-import { dataStoreTool } from "./tools/memory/data.js";
+import { selfHistoryTool } from "./tools/memory/data.js";
 import { kvStoreTool } from "./tools/memory/kv.js";
 import { createEnsureMcpToolDef } from "./tools/meta-tools/ensure-mcp.js";
 import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
@@ -36,7 +35,8 @@ import {
 } from "./tools/meta-tools/rag/index.js";
 import { SearchMcpToolDef } from "./tools/meta-tools/search-mcp.js";
 import { createSearchToolDef } from "./tools/meta-tools/search.js";
-import { fetchUrlTool } from "./tools/net/fetch_url.js";
+import { downloadTool } from "./tools/net/download.js";
+import { fetchTool } from "./tools/net/fetch.js";
 import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
@@ -68,10 +68,10 @@ export function getMetaTools(
         queryKnowledgeToolDef,
         queryAllKnowledgeToolDef,
         // 以下几个工具，暂不进入搜索。
-        dataStoreTool,
-        createCodeCapTool,
+        selfHistoryTool,
+        // createCodeCapTool,
         // 上下文（新增）
-        contextInfoTool,
+        selfContextTool,
         runAgentTool,
         installAgentTool,
         reloadAgentTool,
@@ -130,7 +130,8 @@ export function getBuiltinTools(
         // 网络
         webFetchTool,
         webSearchTool,
-        fetchUrlTool,
+        fetchTool,
+        downloadTool,
         // 进程
         execTool,
         ...buildBuiltinProcTools(),

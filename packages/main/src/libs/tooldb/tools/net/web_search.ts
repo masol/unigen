@@ -63,9 +63,9 @@ export const webSearchTool: ToolDefinition<WebSearchInput, WebSearchOutput> = {
     description:
         "多引擎并行网页搜索（百度 + 微信/搜狗 + 头条 + DuckDuckGo），自动去重、相关性过滤、RRF(k=60) 聚合排序；" +
         "返回 `text`（带 [n] 引用编号的可读列表）、`results`（结构化结果，含 title/url/snippet/score/meta）与 " +
-        "`engines`（每个引擎的成功/失败/空结果状态，部分成功不会整体失败）。 " +
-        "用于获取资料、发现文档、跟踪时效性信息。要读取某个具体页面正文，请用 web_fetch；" +
-        "需要进行带 POST / 自定义头的 HTTP 调用，请用 fetch_url。",
+        "`engines`（每个引擎的成功/失败/空结果状态，部分成功不会整体失败）。" +
+        "用于获取资料、发现文档、跟踪时效性信息。" +
+        "要读取某个具体页面正文请用 web_fetch；需要调用 API（POST/自定义头/请求体）请用 fetch；需要下载文件到本地请用 download。",
     inputSchema,
     outputSchema,
     execute: async ({ query, limit, timeout_ms, engines, time, site }) => {

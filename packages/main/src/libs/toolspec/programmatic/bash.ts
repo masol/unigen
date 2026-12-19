@@ -134,11 +134,10 @@ export const bashSpec: ToolSpec = {
         {
             name: "run_bash",
             description:
-                "在 bash shell 中执行命令。**这是 Agent 的通用本机命令执行工具**：" +
-                "可以运行构建、测试、文件操作、系统命令等。" +
-                "\n\n【路径约定】命令始终在项目根目录执行；相对路径基于项目解析。" +
-                "需要切换目录时，请在命令中使用 `cd <dir> && ...`。" +
-                "\n\n【超时建议】默认 5 分钟；强烈建议按任务规模显式传 timeout_ms。",
+                "在本机 bash 中执行命令。通用命令执行器，但**工具选择上作为兜底，不是首选**。\n\n" +
+                "**选择规则**：有专门工具能完成的任务（文件读写、搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）一律优先专门工具，不要用 bash 拼 `cat`/`sed`/`awk`/`find` 或临时脚本替代。只有无专门工具、或任务本身就是 shell 命令（构建、测试、安装依赖、系统诊断）时才用本工具。\n\n" +
+                "**脚本化**：复杂或多步逻辑应先写入脚本文件，再用本工具运行脚本，不要在 `command` 里拼长逻辑或内联脚本。\n\n" +
+                "**路径**：命令在项目根执行；需切换目录用 `cd <dir> && ...`。**超时**：默认 5 分钟，按任务显式传 `timeout_ms`。",
             inputSchema: {
                 type: "object",
                 required: ["command"],
@@ -146,7 +145,7 @@ export const bashSpec: ToolSpec = {
                     command: {
                         type: "string",
                         description:
-                            "要执行的 bash 命令。支持多行、管道、重定向等标准 bash 语法。",
+                            "要执行的 bash 命令。仅在本工具确为合适选择时使用；复杂逻辑先写脚本再运行，不要用 bash 替代专门工具。",
                     },
                     timeout_ms: {
                         type: "integer",
@@ -156,6 +155,7 @@ export const bashSpec: ToolSpec = {
                     env: {
                         type: "object",
                         additionalProperties: { type: "string" },
+                        description: "额外环境变量。不要传入密钥等敏感信息。",
                     },
                 },
                 additionalProperties: true,

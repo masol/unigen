@@ -1,12 +1,12 @@
 // packages/main/src/libs/tooldb/tools/context/info.ts
 //
-// 统一读取当前运行环境信息。
+// 读取当前运行环境的只读自省信息。
+// 只返回 LLM 无需额外解释即可理解的最小字段集。
 //
-// 用 category 选择视角，只返回该视角的少量字段；
-// 不把内部运行对象整体注入会话，也不在描述中暴露私有类型名。
+// 注意：tools / skills 类别返回的是「初始附加」快照，
+// 不包含运行中 LLM 自行追加的 tool / skill。
 
 import { getRunnerContext } from "$libs/project/controllers/tls.js";
-import { metaDirName } from "$libs/project/type.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 
@@ -20,12 +20,12 @@ const categorySchema = z
         "runtime",
     ])
     .describe(
-        "要读取的信息类别。只返回该类别少量字段：" +
-        "project=项目路径与元数据目录；" +
-        "session=会话 ID 与触发消息 ID；" +
-        "tools=本次额外指定的工具名；" +
-        "skills=本次额外指定的技能名；" +
-        "settings=影响本次生成的温度、历史、推理级别、步数上限等；" +
+        "信息类别：" +
+        "project=项目路径；" +
+        "session=当前会话 ID 与触发消息 ID；" +
+        "tools=初始附加的工具名（不含运行中自行追加的）；" +
+        "skills=初始附加的技能名（不含运行中自行追加的）；" +
+        "settings=温度、历史、推理级别、步数上限等生成设置；" +
         "runtime=执行模式与取消状态。",
     );
 
@@ -47,20 +47,19 @@ function compact(value: Record<string, unknown>): Record<string, unknown> {
     );
 }
 
-export const contextInfoTool: ToolDefinition<
+export const selfContextTool: ToolDefinition<
     ContextInfoInput,
     ContextInfoOutput
 > = {
-    name: "context_info",
+    name: "self_context",
     description:
-        "读取当前运行环境的只读信息。用 category 选择视角，只返回该视角的少量字段：" +
-        "project=项目路径与元数据目录；" +
-        "session=会话 ID 与触发消息 ID；" +
-        "tools=本次额外指定的工具名；" +
-        "skills=本次额外指定的技能名；" +
+        "读取当前任务的只读运行信息。用 category 选择视角：" +
+        "project=项目路径；session=当前会话 ID 与触发消息 ID；" +
+        "tools=初始附加的工具名（不含运行中自行追加的）；" +
+        "skills=初始附加的技能名（不含运行中自行追加的）；" +
         "settings=影响本次生成的温度、历史、推理级别、步数上限等；" +
         "runtime=执行模式与取消状态。" +
-        "需要能力信息请用 data_store(kind=capa)，需要项目文件请用 fs 系列工具。",
+        "当前实际可用的工具与技能，以系统提供的工具/技能列表为准。",
     inputSchema,
     execute: async ({ category }) => {
         const ctx = getRunnerContext();
@@ -71,7 +70,6 @@ export const contextInfoTool: ToolDefinition<
                     category,
                     info: compact({
                         path: ctx.prj?.path,
-                        metaDir: metaDirName,
                     }),
                 };
             case "session":
@@ -86,14 +84,14 @@ export const contextInfoTool: ToolDefinition<
                 return {
                     category,
                     info: {
-                        extraTools: ctx.tools,
+                        initialExtraTools: ctx.tools,
                     },
                 };
             case "skills":
                 return {
                     category,
                     info: {
-                        extraSkills: ctx.skills,
+                        initialExtraSkills: ctx.skills,
                     },
                 };
             case "settings": {

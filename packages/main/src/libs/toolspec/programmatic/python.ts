@@ -121,7 +121,7 @@ export const pythonSpec: ToolSpec = {
         isGithubArchive: true,
         locate: "none",
         postExtract: "uv-python-install",
-        postExtractParams: { pythonVersion: "3.15.2" },
+        postExtractParams: { pythonVersion: PYTHON_DEFAULT_VERSION },
     },
 
     detect: {
@@ -138,32 +138,29 @@ export const pythonSpec: ToolSpec = {
         {
             name: "run_python",
             description:
-                "在隔离的 Python 运行时（uv）中执行代码。" +
-                "**这是 Agent 核心执行步骤**：先把代码写入项目文件（或直接" +
-                "传 code），再调用本工具运行，根据 stdout / stderr / exit_code " +
-                "决定修复、重试或继续。",
+                "在隔离的 Python 运行时（uv）中执行 Python 代码。**最后兜底，不是首选**。\n\n" +
+                "**选择规则**：有专门工具能完成的任务（文件读写、搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）优先专门工具；能用现有工具组合完成，就不要写代码。只有找不到现成工具时，才用本工具自行编写代码。\n\n" +
+                "**脚本化**：优先用 `write_file` 把代码写入项目内脚本文件，再通过本工具运行；只有一次性短小片段才用 `code`。\n\n" +
+                "**依赖**：需要额外 Python 包时填 `dependencies`，不要自行执行 `pip install`。\n\n **超时**：默认 5 分钟，按任务显式传 `timeout_ms`。",
             inputSchema: {
                 type: "object",
                 properties: {
                     script_path: {
                         type: "string",
-                        description: "项目根下相对路径脚本文件；与 code 二选一。",
+                        description:
+                            "项目根下的相对路径脚本文件；与 `code` 二选一。推荐优先使用此方式，便于复用、调试和检查。",
                     },
                     code: {
                         type: "string",
-                        description: "内联 Python 代码；与 script_path 二选一。",
-                    },
-                    args: {
-                        type: "array",
-                        items: { type: "string" },
-                        default: [],
+                        description:
+                            "内联 Python 代码；与 `script_path` 二选一。仅用于一次性短小片段，较长代码请写入脚本文件。",
                     },
                     dependencies: {
                         type: "array",
                         items: { type: "string" },
                         default: [],
                         description:
-                            "运行前通过 `uv run --with <pkg>` 临时注入的依赖列表（不落盘）。",
+                            "运行前需要安装的 Python 依赖列表。需要额外依赖时填这里；不要自行执行 `pip install`。",
                     },
                     timeout_ms: {
                         type: "integer",
@@ -173,6 +170,7 @@ export const pythonSpec: ToolSpec = {
                     env: {
                         type: "object",
                         additionalProperties: { type: "string" },
+                        description: "额外环境变量。不要传入密钥等敏感信息。",
                     },
                 },
                 additionalProperties: true,
