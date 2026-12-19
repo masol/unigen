@@ -1,0 +1,16 @@
+{
+    "id": "weixin-search-mcp",
+    "name": "微信文章搜索",
+    "description": "搜索微信公众号文章并获取正文内容。支持关键词搜索、多页抓取和批量获取。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "weixin-search-mcp",
+        "executable": "weixin_search_mcp"
+    },
+    "argvTemplate": [
+        "--transport",
+        "stdio"
+    ]
+}
