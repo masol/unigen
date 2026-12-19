@@ -15,8 +15,8 @@ export interface ModelFeatures {
 }
 
 const T = ModelTags;
-const DEFAULT_INCTX = CTX.K256;
-const DEFAULT_OUT = OUT.K16;
+const DEFAULT_INCTX = CTX.M1;
+const DEFAULT_OUT = OUT.K32;
 const DEFAULT_REASON_OUT = OUT.K64;
 
 // ============================================================================
