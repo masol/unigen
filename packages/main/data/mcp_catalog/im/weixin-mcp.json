@@ -1,0 +1,13 @@
+{
+    "id": "weixin-mcp",
+    "name": "微信 iLink Bot MCP",
+    "description": "收发微信消息（文本/图片/语音/文件/视频），管理会话与媒体。当用户需要通过微信 ClawBot 接收或回复消息时拉起。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "weixin-mcp",
+        "executable": "weixin-mcp"
+    },
+    "argvTemplate": []
+}

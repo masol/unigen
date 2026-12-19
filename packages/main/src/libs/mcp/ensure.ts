@@ -199,6 +199,7 @@ import {
     isCatalogLocalHttp,
     type CatalogLocalHttpTransport,
 } from "./catalog/types.js";
+import { prepareMcpServer } from "./prepare/index.js";
 
 /**
  * 项目上下文（prj）需要注入到 MCP ensure 流程，以支持凭证弹窗。
@@ -402,6 +403,13 @@ export async function ensureMcpServer(
         `enabled=${existing ? existing.enabled !== false : "n/a"}, ` +
         `prj=${prj ? "present" : "absent"}`,
     );
+
+    // ✨ 前置操作：对“最终会使用的配置”（新增 / 已有）统一执行一次。
+    //   - 无命中策略 → no-op；
+    //   - 命中且失败（用户取消 / 超时 / 异常）→ 抛错终止 ensure；
+    //   - 这同时覆盖“已配置但账号/登录文件缺失”的自动扫码场景；
+    //   - 把当前 prj 透传下去，避免依赖 acquireProjectWithNull 全局兜底。
+    await prepareMcpServer(serverId, { prj });
 
     // ── 场景 1 & 2：配置已存在 ─────────────────────────────
     if (existing) {

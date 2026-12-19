@@ -30,6 +30,17 @@
 //
 // 上面所有物理路径都 miss 时，进入**fast-glob 兜底扫描**。
 //
+// ── uv 的 extras / PEP 508 说明（本轮修复） ─────────────────────
+//
+// `spec.package` 可能是完整的 PEP 508 requirement（如 `weilink[mcp]`、
+// `weilink[mcp]>=1.0`、`weilink[mcp] @ https://...`、`weilink; python>=3.10`）。
+// 但 `uv tool list` 输出的包名是**裸名**（`weilink`）—— PEP 508 的 extras
+// 只影响"额外依赖解析"，不影响目录名 / 模块名 / 入口名。
+//
+// 早期 `bareUvPackageName` 只剥了 `==` 与 `@`；对带 `[extras]` 的 spec 会原样
+// 返回 `weilink[mcp]` → `entries.get(bare)` 必然 miss → `probe` 判为未装。
+// 本轮完全重写裸名提取规则，覆盖 extras / 版本比较符 / marker / URL 四类。
+//
 // ── PATH 前置到 runtime bin ───────────────────────────────
 //
 // `uvEnv(binDir?)` / `npmEnv(binDir?)` 会把 `dirname(uv)` / `dirname(npm)`
@@ -133,8 +144,71 @@ async function fileExists(path: string): Promise<boolean> {
     }
 }
 
+/**
+ * 提取 PEP 508 requirement 的**裸包名**（去掉 extras / 版本 / marker / URL）。
+ *
+ * `uv tool list` 输出的包名是裸名（如 `weilink`），`spec.package` 则可能
+ * 是完整的 PEP 508 requirement（如 `weilink[mcp]`、`weilink[mcp]>=1.0;
+ * python_version>="3.10"`、`weilink[mcp] @ git+https://...`）。两者做
+ * 键查找前必须先提取裸名，否则 `entries.get(...)` 必然 miss。
+ *
+ * ── 为什么传 extras 是有意义的设计 ──
+ *
+ * `weilink[mcp]`：extras（`[mcp]`）只影响"安装时额外解析的依赖集合"
+ * （相当于可选依赖），**不改变**目录名 / 模块名 / 入口名 —— 三者都是
+ * `weilink`。因此 `executable: "weilink"` 与 catalog 写法都是对的，
+ * 问题只在探测环节。
+ *
+ * ── 剥离顺序（顺序敏感） ──
+ *   1. `;` 之后 → 环境 marker（PEP 508 `marker`），与包名无关；
+ *   2. `@` 之后 → direct URL reference（PEP 508 `url_req`）；
+ *   3. `[...]` → extras（PEP 508 `extras`）；
+ *   4. `>= <= == != ~= < > ===` → 版本约束（PEP 440 `version_specifier`）。
+ *
+ * 刻意**不**做 PEP 503 归一化（把 `_`/`.` 转 `-` + 小写）：`uv tool list`
+ * 输出的包名已经是归一化形式；若我们对 spec.package 做归一化会与"直接
+ * 传递的原始字符串"产生歧义。保持「原样提取裸名」。若未来遇到大小写 /
+ * 下划线差异导致 miss 的 case，可以在调用点两端归一化后再查表。
+ *
+ * 示例：
+ *   `weilink` → `weilink`
+ *   `weilink[mcp]` → `weilink`
+ *   `weilink[mcp]==0.1.0` → `weilink`
+ *   `weilink>=1.0,<2.0` → `weilink`
+ *   `weilink[mcp]; python_version>="3.10"` → `weilink`
+ *   `weilink[mcp] @ git+https://example.com/weilink` → `weilink`
+ *   `weilink[e1,e2] @ https://x/y; sys_platform == "linux"` → `weilink`
+ */
 function bareUvPackageName(pkg: string): string {
-    return pkg.split("==")[0]!.split("@")[0]!;
+    // 1) 剥 marker：`pkg[specreq]; marker` —— `;` 之后是 marker，与裸名无关。
+    let s = pkg.split(";")[0]!.trim();
+
+    // 2) 剥 direct URL reference：`pkg[specreq] @ url` —— `@` 之后是 URL。
+    //    PEP 508 里 `@` 只出现在 URL 位置（版本约束用 `==` 等）。
+    //    `atIdx > 0` 是因为裸名本身不以 `@` 开头 —— 以 `@` 开头的是 npm
+    //    scoped package（`@scope/pkg`），不属于 uv 语义；若真出现，`atIdx`
+    //    为 0 不截断，让第 3/4 步决定。
+    const atIdx = s.indexOf("@");
+    if (atIdx > 0) {
+        s = s.slice(0, atIdx).trim();
+    }
+
+    // 3) 剥 extras：`pkg[extra1,extra2]` —— `[` 起是 extras 列表。
+    //    `bracketIdx > 0` 同上：包名不以 `[` 开头。
+    const bracketIdx = s.indexOf("[");
+    if (bracketIdx > 0) {
+        s = s.slice(0, bracketIdx).trim();
+    }
+
+    // 4) 剥版本约束：`pkg>=1.0` / `pkg==1.0` / `pkg~=1.0` / `pkg===1.0` 等。
+    //    用正则找到第一个版本操作符位置，只保留左侧。`search` 返回 -1
+    //    表示没有版本操作符，不截断。
+    const versionMatch = s.match(/^(.*?)(?:===|==|!=|<=|>=|<|>|~=)/);
+    if (versionMatch) {
+        s = versionMatch[1]!.trim();
+    }
+
+    return s;
 }
 
 function bareNpmPackageName(pkg: string): string {
@@ -620,6 +694,26 @@ function uvTransformName(rel: string): string {
     return rel.toLowerCase().endsWith(".exe") ? rel : `${rel}.exe`;
 }
 
+/**
+ * ✨ 本轮修复：除 `bareUvPackageName` 之外，还给 `probeUvForSpec` 增加
+ * **store 目录兜底搜索**。
+ *
+ * 背景：
+ *   1. `bareUvPackageName` 之前未剥 extras → `entries.get("weilink[mcp]")`
+ *      miss。这是本轮主 bug，已由新的裸名提取修复。
+ *   2. 有些包（`uv tool install <pkg>[extras]`）在个别 uv 版本 / 平台下，
+ *      可执行文件不在 `UV_TOOL_BIN_DIR`（顶层 shim），而在
+ *      `UV_TOOL_DIR/<bare>/bin/`（uv venv 结构）——把可执行文件放进
+ *      tool 内部 venv，靠 `UV_TOOL_BIN_DIR` 里的 shell hook 或 PATH 暴露。
+ *      `probe` 只查 `uvToolBinDir()` 时也 miss。
+ *
+ * 修复策略（**只兜底，不改主路径**）：
+ *   - 主路径 = `uvToolBinDir()`，与历史 100% 一致；命中即返回（无回归）；
+ *   - 主路径 miss 才查 `uvToolStoreDir()/<bare>`——用同一个
+ *     `resolveExecutableAcrossRootAndBin`（root 之下 `executable` 与
+ *     `bin/executable` 都会被 `<root>/<candidate>` / `<root>/bin/<candidate>`
+ *     两条物理路径试到）。
+ */
 async function probeUvForSpec(
     spec: PackageSpec,
     entries: Map<string, { version?: string }>,
@@ -628,9 +722,9 @@ async function probeUvForSpec(
     const entry = entries.get(bare) ?? entries.get(spec.package);
     if (!entry) return null;
 
+    // ── 主路径：`uvToolBinDir()`（历史 100% 命中路径） ──
     const root = uvToolBinDir();
-
-    const result = await resolveExecutableAcrossRootAndBin(
+    const primaryResult = await resolveExecutableAcrossRootAndBin(
         spec,
         root,
         uvTransformName,
@@ -639,14 +733,78 @@ async function probeUvForSpec(
                 `[packages:uv] ${message}`,
             ),
     );
-    if (!result) return null;
+    if (primaryResult) {
+        return {
+            version: entry.version,
+            executablePath: primaryResult.executablePath,
+            via: primaryResult.via,
+            ...(primaryResult.scanRelPath
+                ? { scanRelPath: primaryResult.scanRelPath }
+                : {}),
+        };
+    }
 
-    return {
-        version: entry.version,
-        executablePath: result.executablePath,
-        via: result.via,
-        ...(result.scanRelPath ? { scanRelPath: result.scanRelPath } : {}),
-    };
+    // ── 兜底（防御性）：`uvToolStoreDir()/<bare>/` ──
+    //
+    // UV_TOOL_DIR 里的 tool 目录结构是 `<bare>/{bin,lib,pyvenv.cfg,...}`。
+    // 把 `<bare>` 作为 root，`resolveExecutableAcrossRootAndBin` 会试：
+    //   - `<bare>/<executable>`
+    //   - `<bare>/bin/<executable>`
+    // 两条路径，覆盖 uv venv 结构。
+    //
+    // 主路径命中就 return 了；能走到这里的都是主路径 miss 的情况，
+    // 对历史包无影响。
+    const fallbackRoot = join(uvToolStoreDir(), bare);
+    const fallbackResult = await resolveExecutableAcrossRootAndBin(
+        spec,
+        fallbackRoot,
+        uvTransformName,
+        () => {
+            // 静默：主路径已 warn 过；这里是兜底尝试，不重复报警。
+        },
+    );
+    if (fallbackResult) {
+        Logger.info(
+            `[packages:uv] spec=${spec.id} 兜底从 UV_TOOL_DIR 命中入口：` +
+            `${fallbackResult.executablePath}（bare=${bare}）`,
+        );
+        return {
+            version: entry.version,
+            executablePath: fallbackResult.executablePath,
+            via: fallbackResult.via,
+            ...(fallbackResult.scanRelPath
+                ? { scanRelPath: fallbackResult.scanRelPath }
+                : {}),
+        };
+    }
+
+    return null;
+}
+
+/**
+ * ✨ 与 `probeUvForSpec` 一致：`isInstalled` 也要能兜底从 `UV_TOOL_DIR`
+ * 命中。否则启动期 `#reconcileInstalledSpecs` 用 `isInstalled` 会误判
+ * "入口不存在" → 删状态记录。
+ *
+ * 主路径 + 兜底的语义与 `probeUvForSpec` 完全对齐：主路径先查，miss 才查
+ * store 目录；对历史包无回归。
+ */
+async function checkUvInstalled(spec: PackageSpec): Promise<boolean> {
+    if (
+        await checkInstalledAcrossRootAndBin(
+            spec,
+            uvToolBinDir(),
+            uvTransformName,
+        )
+    ) {
+        return true;
+    }
+    const bare = bareUvPackageName(spec.package);
+    return checkInstalledAcrossRootAndBin(
+        spec,
+        join(uvToolStoreDir(), bare),
+        uvTransformName,
+    );
 }
 
 const uvImpl: PackageImpl = {
@@ -661,11 +819,7 @@ const uvImpl: PackageImpl = {
     },
 
     async isInstalled(spec) {
-        return checkInstalledAcrossRootAndBin(
-            spec,
-            uvToolBinDir(),
-            uvTransformName,
-        );
+        return checkUvInstalled(spec);
     },
 
     async resolveManagerPath(spec) {
@@ -780,6 +934,9 @@ const uvImpl: PackageImpl = {
         if (!uv) return;
         const result = await runCommand({
             executable: uv,
+            // ✨ 修复：uv tool uninstall 只接受**裸名**（PEP 508 extras 是
+            // 安装期的概念，uninstall 不需要）；`bareUvPackageName` 修复后
+            // 这里也顺带正确，不再是 `weilink[mcp]` 这种无效命令。
             args: ["tool", "uninstall", bareUvPackageName(spec.package)],
             cwd: process.cwd(),
             env: uvEnv(dirname(uv)),

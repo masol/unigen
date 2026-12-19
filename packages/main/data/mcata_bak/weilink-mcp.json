@@ -1,0 +1,15 @@
+{
+    "id": "weilink-mcp",
+    "name": "微信 iLink Bot MCP",
+    "description": "收发微信消息（文本/图片/语音/文件/视频），管理会话与媒体。当用户需要通过微信 ClawBot 接收或回复消息时拉起。注意：需用户先发消息，回复限 24 小时内。",
+    "kind": "local",
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "weilink[mcp]",
+        "executable": "weilink"
+    },
+    "argvTemplate": [
+        "mcp"
+    ]
+}

@@ -1,5 +1,5 @@
 <!-- packages/renderer/src/route/page/fallback/workbench/chat-input/ChatReasoningSelect.svelte -->
-<!-- 思考深度快捷选择 · 下拉即用 · 「默认」= 不覆盖 · 具体级别 = 自动覆盖 -->
+<!-- 思考深度快捷选择 · 下拉即用 · 「自动」= 不覆盖 · 具体级别（含"默认（供应商默认值）"）= 覆盖 -->
 <!-- reasoning 允许三种语义：null（不覆盖）/ "provider-default"（覆盖但交给供应商）/ 具体级别 -->
 <script lang="ts">
   import { REASONING_LABELS } from "$lib/components/leftside/model-config/model-config.types";
@@ -12,8 +12,8 @@
 
   /**
    * reasoning → Select value：
-   *   null              → ""
-   *   "provider-default" / 级别 → 原值
+   *   null                      → ""   （自动 / 不覆盖）
+   *   "provider-default" / 级别 → 原值（覆盖）
    */
   let value = $derived(modelConfigStore.reasoning ?? "");
 
@@ -49,11 +49,17 @@
   function handleChange(next: string | undefined) {
     const v = next ?? "";
     if (!v) {
-      // 选「默认」→ 关闭覆盖；「provider-default」是覆盖值，不与 null 混淆
-      modelConfigStore.reasoning = null;
+      // 选「自动」→ 关闭覆盖（reasoning = null）。
+      // 必须走 setReasoning：store 的落盘（scheduleSave）与内部状态同步
+      // 都挂在这个 setter 上；直接按字段赋值会绕过它，导致
+      //   1) 不落盘（现象：「没设置上」）；
+      //   2) 若 store 内部为私有 $state + getter/setter，赋值被静默丢弃，
+      //      $derived 的 value 不变 → 触发器 label 也不变（现象：「toolbar 不变」）。
+      modelConfigStore.setReasoning(null);
       return;
     }
-    modelConfigStore.reasoning = v as ReasoningLevel;
+    // 选具体级别（含 "provider-default"）→ 覆盖为指定级别
+    modelConfigStore.setReasoning(v as ReasoningLevel);
   }
 
   const options = Object.entries(REASONING_LABELS) as [

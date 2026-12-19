@@ -9,8 +9,22 @@
     "m4v",
   ]);
 
+  function isDataUrl(value: string) {
+    return /^data:/i.test(value);
+  }
+
+  function isBlobUrl(value: string) {
+    return /^blob:/i.test(value);
+  }
+
   function getExt(value: string) {
     if (!value) return "";
+    if (isDataUrl(value)) {
+      const mime = /^data:([^;,]+)/i.exec(value)?.[1] ?? "";
+      const subtype = mime.split("/")[1] ?? "";
+      // image/svg+xml -> svg
+      return (subtype.split("+")[0] ?? "").toLowerCase();
+    }
     const path = value.split(/[?#]/, 1)[0] ?? "";
     const match = path.match(/\.([a-z0-9]+)$/i);
     return match?.[1]?.toLowerCase() ?? "";
@@ -44,7 +58,6 @@
   import { safeApi } from "$lib/utils/api";
   import autoAnimate from "@formkit/auto-animate";
   import Logger from "electron-log/renderer.js";
-  import { onMount } from "svelte";
   import VideoPlayer from "svelte-video-player";
 
   let {
@@ -79,8 +92,14 @@
   // 非响应式的竞态序号，仅在组件生命周期内自增
   let requestId = 0;
 
-  const ext = $derived(getExt(resolved || orig));
-  const kind = $derived(VIDEO_EXTS.has(ext) ? "video" : "image");
+  const kind = $derived.by(() => {
+    const v = resolved || orig;
+    if (isDataUrl(v)) {
+      const mime = /^data:([^;,]+)/i.exec(v)?.[1]?.toLowerCase() ?? "";
+      return mime.startsWith("video/") ? "video" : "image";
+    }
+    return VIDEO_EXTS.has(getExt(v)) ? "video" : "image";
+  });
 
   async function load(target: string) {
     const id = ++requestId;
@@ -92,6 +111,16 @@
     if (!target) {
       loading = false;
       failed = true;
+      return;
+    }
+
+    // data:/blob: 已是浏览器可直接消费的 URL，不应经过项目资源解析
+    // （base64 内嵌图片/视频必须走这条短路，否则 getURL 必然失败或返回空）
+    if (isDataUrl(target) || isBlobUrl(target)) {
+      if (id === requestId) {
+        resolved = target;
+        loading = false;
+      }
       return;
     }
 
@@ -112,10 +141,10 @@
     }
   }
 
-  onMount(() => {
+  // 用 $effect 替代 onMount：orig 变化时重新加载，卸载/切换时自动作废在途请求
+  $effect(() => {
     void load(orig);
     return () => {
-      // 卸载时使所有进行中的请求失效
       requestId++;
     };
   });
