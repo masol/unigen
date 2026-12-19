@@ -3,6 +3,10 @@
 import { ConstUntitled } from "$libs/const.js";
 import { getSmartModel } from "$libs/model/index.js";
 import type { PrjDB } from "$libs/project/controllers/drizzle/index.js";
+import { configService } from "$libs/store/index.js";
+import { buildAiTool } from "$libs/tooldb/builder.js";
+import { compactContextToolDef } from "$libs/tooldb/tools/meta-tools/compact.js";
+import { compactContextToolName } from "$libs/tooldb/tools/meta-tools/names.js";
 import { truncate } from "$libs/utils/str.js";
 import type { PacToolContext } from "$types/blueprint/compact.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
@@ -50,6 +54,18 @@ import type {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyToolLoopAgent = ToolLoopAgent<any, any, any, any>;
+
+/**
+ * 上下文窗口 fallback。
+ *
+ * 当 `configService().getModelByRef(provider::modelId)` 查不到 `inctx`
+ * （模型未在 UI 里配置窗口大小 / 该 provider 未知）时，按 1M 处理并 warn。
+ * 这样压缩阈值检测逻辑不会因缺失元数据而崩溃，且阀值默认高达 1M，
+ * 不会过早触发压缩——失败的代价是"该压缩时没压缩"，而不是"不该压缩时偏偏压缩"。
+ */
+const FALLBACK_CONTEXT_LIMIT = 1024 * 1024;
+/** `compact_ratio` 兜底，与 AppConfig 默认值保持一致。 */
+const FALLBACK_COMPACT_RATIO = 0.9;
 
 export async function executeAgent(
     compiled: CompiledPacAgent,
@@ -251,61 +267,41 @@ export async function executeAgent(
     // Compaction 支持：让 AI 在 loop 中主动压缩上下文（替换 instruction /
     // 重置 userMessage）。
     //
-    // ── 架构说明（新契约，务必与 tooldb/tools/meta-tools/compact.ts 对齐）──
+    // ── 架构说明（新契约）──
     //
-    // 【旧方案 — 已废弃】execution.ts 内 closure 持有 `pendingCompact`，
-    // 由 tool 通过 `createCompactContextTool({ onCompact })` 注入的闭包回写。
-    // 此方案的两个致命问题：
-    //   1. `invoke_tool` 等"转发型元工具"一旦按 `target.execute(input)` 调用，
-    //      丢失第二个 options 参数 → 闭包引用的 target execute 是 tooldb 注册的
-    //      另一实例（无 onCompact）→ 或反过来，闭包引用的实例始终没被触发；
-    //      表现为「工具可以调用但不生效」。
-    //   2. 用户在 PAC 文件 frontmatter `tools` 显式声明 `compact_context` 时，
-    //      走 tooldb 注册路径生成的实例**没有 onCompact 回调**；同时
-    //      `tools[COMPACT_CONTEXT_TOOL_NAME]` 已被占用 → 我们自动注入被跳过 →
-    //      最终形成一个「已注册但无法写入 compaction」的死工具。
-    //
-    // 【新方案】`ToolLoopAgent({ toolContext })` 传入一个**共享对象**；
-    // 每个 tool 的 `execute(input, options)` 第二参数 `options.context`
-    // 就是该对象。`compactTool.execute` 只需
+    // 【写入通道】`ToolLoopAgent({ toolsContext })` 传入一个**共享对象** keyed by
+    // `compactContextToolName`；每个 tool 的 `execute(input, options)` 第二参数
+    // 的 `options.context` 就是这份对象。`compactTool.execute` 只需
     //     options.context.compact.pending = { instruction?, userMessage? }
     // 即可写入，无需任何 closure。
     //
-    // 由此带来的性质：
-    //   - **任意调用路径都生效**：直接调用、`invoke_tool` 转发、跨 agent 通过
-    //     `run_cap` 触发 —— 只要链路上 options 没被丢弃；
-    //   - **无同名冲突**：tooldb 注册版与 execution.ts 注入版共享同一个
-    //     context 通道，功能完全等价，因此无需"if 已存在就跳过注入"的补丁；
-    //     系统版在本次 run 内**始终覆盖**（保证 compact 语义一定可用），
-    //     即便用户此前显式声明过一个"没接线"的同名工具。
-    //
-    // 【作用域】`toolContext` 是 per-executeAgent 的局部变量（不落 PacRunState，
+    // 【作用域】`toolContext` 是 per-executeAgent 的局部变量（不落 PacRunState、
     // 不进 ctx.setVar）—— 只在本次 agent 执行的生命周期内有效，父子 agent 天然
     // 隔离（每次 executeAgent 各自 create 一份 toolContext）。
     //
     // 【消费协议】
-    //   写入方：`tools.compact_context.execute(input, options)`
-    //           → 写 `options.context.compact.pending`（即本 toolContext）；
+    //   写入方：`tools[compactContextToolName].execute(input, options)`
+    //           → 写 `options.context.compact.pending`；
     //   消费方：`prepareStep` 每个 step 之前读 `toolContext.compact.pending`
     //           并清空，返回 `{ system / messages }` 覆盖。
     //
-    // 保留 TOOL 冲突判断的历史注释（仅作参考，不再执行）：这里曾有一份
-    // `if (tools[COMPACT_CONTEXT_TOOL_NAME]) { warn + skip } else { ...注入... }`
-    // 分支，因上述旧方案缺陷而设；新方案下已删除。
+    // 【工具注入策略 — 按需动态注入】
+    // `compact_context` **不预先挂在 tools 上**（省 tool schema token）。
+    // 而是在 `prepareStep` 里按上下文占用阀值**动态注入**：
+    //   - 阀值内：tools 里没有 compact_context，模型看不到它，不增 schema 开销；
+    //   - 首次超阀值：若 tools 里还没有 compact_context，则
+    //       `tools[compactContextToolName] = buildAiTool(compactContextToolDef)`
+    //     注入之；同时通过 `instructions` 覆盖给模型一条"上下文过高，请压缩"
+    //     系统提示（该提示 carry-forward 到后续 step，只注入一次）；
+    //   - 已注入后：工具持续存在于 tools 上，模型可以随时调用。
+    //
+    // ⚠️ **关键假设**（务必在心里确认）：`ToolLoopAgent` 内部每 step 会**重新读取**
+    // 我们传入的 `tools` 引用，而不是 loop 入口快照一份副本。因此 `prepareStep`
+    // 内修改 `tools[compactContextToolName]` 对后续 step 生效。
+    // 若哪天升级 AI SDK 后发现工具未生效（模型收不到 compact_context schema），
+    // 则改为在 loop 入口就以 activeTools 的方式声明"存在但需手动启用"，
+    // 或直接在 loop 前注入 + 依靠系统提示引导模型调用。
     const toolContext: PacToolContext = { compact: {} };
-
-    // // 无条件注入系统版 compact_context，语义明确、不留死角：
-    // //   - 用 AI SDK 的 `tool()` 包装 tooldb 里的 ToolDefinition（compactTool）；
-    // //   - **必须透传第二个参数 `opts`**（AI SDK 的 ToolCallOptions），
-    // //     其中的 `opts.context` 即 `ToolLoopAgent({ toolContext })` 设置的对象；
-    // //   - 一旦这里漏传 opts，compactTool.execute 读不到 context —— 表现为
-    // //     "工具看起来很成功但 prepareStep 永远读不到 pending"，
-    // //     这正是旧方案里同名工具"看似注册成功"的翻版。
-    // tools[COMPACT_CONTEXT_TOOL_NAME] = tool({
-    //     description: compactTool.description,
-    //     inputSchema: compactTool.inputSchema,
-    //     execute: (input, opts) => compactTool.execute(input, opts),
-    // });
 
     // 一次渲染同时拿到 system 与 user：I/O（输入 / 历史 / 会话快照）只做一次。
     const { system, user: userText } = await renderPrompts(
@@ -389,8 +385,72 @@ export async function executeAgent(
         toolCallTraces,
     );
 
-    // const toolsContext:Record<string,unknown> = {};
-    // toolsContext[]
+    // ── 上下文压缩阀值检测所需的共享状态（本次 executeAgent 作用域内） ──
+    //
+    // - lastStepUsage：最近一次模型调用的 usage。写入方：`onLanguageModelCallEnd`；
+    //   读取方：`prepareStep`（计算上下文占用 / 上下文窗口的比率）。
+    // - stepCounter：每步递增，用于给 `message.usage` 事件的 `stepNumber` 编号。
+    //   注意：**per-agent** 独立计数（每个 executeAgent 实例都从 1 开始）。
+    //   多 agent 并发/串行时，`stepNumber` 在不同 agent 间会重复；
+    //   客户端按 `messageId` 累积总 usage 不受影响（线性相加即可）。
+    // - compactAdvertised：是否曾经向模型注入过"上下文过高"的系统提示。
+    //   该提示通过 `instructions` 覆盖加入，AI SDK 语义下会 carry-forward 到后续
+    //   step，所以只需注入一次；后续步骤重新进入 `prepareStep` 时不会重复拼接。
+    // - compactToolInjected：是否已经动态注入过 `compact_context` 工具。
+    //   与 `compactAdvertised` 同生命周期，仅注入一次防重复覆盖。
+    // - cachedContextLimit：当前 agent 的模型上下文窗口。首次使用时按
+    //   `providerId::modelId` 查 `configService().getModelByRef()` 读取 `inctx`；
+    //   查不到则按 1M 兜底并 warn。之后复用，避免每个 step 都查 config。
+    //
+    // 因为这段声明在本次 executeAgent 内，父子 agent 天然隔离；生命周期与 AI SDK
+    // loop 严格一致（每次 executeAgent 独立一份）。
+    let lastStepUsage: ModelUsage | undefined = undefined;
+    let stepCounter = 0;
+    let compactAdvertised = false;
+    let compactToolInjected = false;
+    let cachedContextLimit: number | undefined = undefined;
+
+    /**
+     * 懒加载上下文窗口，并缓存结果到 `cachedContextLimit`。
+     *
+     * 首次调用会读一次 `configService().getModelByRef(...)`；
+     * 后续调用直接返回缓存值。读取时机在 `onLanguageModelCallEnd`
+     * 和 `prepareStep` 都可能发生，但两者都通过本函数读取，不会重复查询。
+     */
+    const ensureContextLimit = (): number => {
+        if (cachedContextLimit !== undefined) return cachedContextLimit;
+        const modelRef = `${providerId}::${modelId}`;
+        try {
+            const modelInfo = configService().getModelByRef(modelRef);
+            const inctx = modelInfo?.inctx;
+            if (typeof inctx === "number" && inctx > 0) {
+                cachedContextLimit = inctx;
+                return cachedContextLimit;
+            }
+        } catch (e) {
+            Logger.warn(
+                `[PAC][step=${stepPath}] 读取模型 ${modelRef} 的 inctx 失败，将按 1M 兜底`,
+                e,
+            );
+        }
+        Logger.warn(
+            `[PAC][step=${stepPath}] 未在配置中找到模型 ${modelRef} 的 inctx，` +
+            `上下文窗口按 1M (${FALLBACK_CONTEXT_LIMIT}) 兜底处理。`,
+        );
+        cachedContextLimit = FALLBACK_CONTEXT_LIMIT;
+        return cachedContextLimit;
+    };
+
+    /**
+     * 读取压缩阀值（0~1）。（防御性读取：schema 未来可能未同步 default）
+     * 每次 prepareStep 都重新读，允许运行中通过 `set("compact_ratio", ...)` 动态生效。
+     */
+    const readCompactRatio = (): number => {
+        const raw: unknown = configService().get("compact_ratio");
+        return typeof raw === "number" && raw > 0 && raw <= 1
+            ? raw
+            : FALLBACK_COMPACT_RATIO;
+    };
 
     const agent: AnyToolLoopAgent = new ToolLoopAgent({
         model,
@@ -400,9 +460,10 @@ export async function executeAgent(
         reasoning: settings.reasoning,
         // 共享 context：所有 tool 的 execute 第二参数 `options.context`
         // 都拿到这同一份对象；compact_context 写入 pending，prepareStep 读取。
+        // key 用 `compactContextToolName` 常量，与动态注入的工具名保持一致。
         // 该选项名为 AI SDK v7 的 ToolLoopAgent({ toolContext }) 契约。
         toolsContext: {
-            "compact_context": toolContext
+            [compactContextToolName]: toolContext,
         },
         ...(providerOptions !== undefined ? { providerOptions } : {}),
         ...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
@@ -411,6 +472,52 @@ export async function executeAgent(
         ...(settings.strict !== undefined ? { strict: settings.strict } : {}),
         onToolExecutionStart: callbacks.onToolExecutionStart,
         onToolExecutionEnd: callbacks.onToolExecutionEnd,
+        /**
+         * 每次 LanguageModel 调用完成后触发（tool 执行之前）。
+         *
+         * 我们用它做三件事：
+         *   1. 把本次 step 的 usage 存进 `lastStepUsage`，供下一轮 `prepareStep`
+         *      做上下文占用阀值判定。
+         *   2. 懒加载上下文窗口 `cachedContextLimit`（首次触发时读 config），
+         *      以便事件上报时携带。
+         *   3. 通过 `message.usage` 事件上报给客户端，让 UI 能按 step 展示用量 /
+         *      累计用量，不必等 message.end；同时附带当前模型的 `contextLimit`，
+         *      客户端无需再自己查模型配置。
+         *
+         * **作用域：所有 agent 都会上报**（根 / 普通 subAgent / run_cap 触发的
+         * 独立 run），不再判断 `isRoot`。
+         *
+         * 归属逻辑：
+         *   - 普通 subAgent（runSubAgent）：共享父 `state`，`state.messageId`
+         *     与父 agent 相同 → 事件归到同一条 assistant message 上，客户端按
+         *     messageId 累加得到本轮总消耗。
+         *   - run_cap 独立 run：`state.messageId` 是独立生成的（客户端可能不认
+         *     识该 id），上报后会成为「孤儿 message.usage」；客户端按 messageId
+         *     匹配不到时忽略即可。这与此前 trace.* 孤儿事件的降级策略一致。
+         *
+         * stepNumber 说明：**per-agent** 独立从 1 开始；不同 agent 间可能重复。
+         * 仅用于服务端感知本 agent 内的步序，以及客户端本地逐 step 展示；
+         * 累积合并（跨 agent 汇总到同一消息）请按 `messageId` 做线性相加，
+         * 与 `stepNumber` 无关。
+         */
+        onLanguageModelCallEnd: (ev: { usage?: ModelUsage }) => {
+            if (!ev?.usage) return;
+            lastStepUsage = ev.usage;
+            stepCounter++;
+
+            // 懒加载 contextLimit —— 上报事件前保证已知。
+            const contextLimit = ensureContextLimit();
+
+            // 无脑上报：所有 agent（根 / 子 / run_cap）都发事件。
+            // 客户端按 messageId 累积即可；附带 contextLimit 让客户端无需查模型配置。
+            ctx.report({
+                type: "message.usage",
+                messageId: state.messageId,
+                usage: ev.usage,
+                stepNumber: stepCounter,
+                contextLimit,
+            });
+        },
         onError: (ev: { error: unknown }) => {
             const msg = `发生内部错误(第[${stepPath}]步): ${getErrorMessage(ev.error)}`
             const from = `${compiled.name}`;
@@ -421,77 +528,166 @@ export async function executeAgent(
                 from
             });
         },
-        // 语义（与 compact_context 的 input 对齐）：
-        //   - undefined / null：该字段不做替换（与省略字段等价）；
-        //   - string（含空串）：用该字符串替换。
+        // prepareStep 的职责（按顺序）：
+        //   (A) 消费 compact_context 写入的 pending（instruction / userMessage 覆盖）；
+        //   (B) 上下文占用阀值检测：若最近一次调用的 totalTokens / inctx 达到
+        //       compact_ratio：
+        //        · 首次 → 动态注入 compact_context 工具（若 tools 里尚无）；
+        //        · 首次 → 向 instructions 追加"请压缩"系统提示；
+        //        · 每次 → 更新提示中的占用百分比（仅首次注入提示时用）。
         //
-        // 用 radashi.isString(...) 作判定：
-        //   - null / undefined / 非字符串一律忽略（与原"!==undefined && !==null"
-        //     逻辑语义等价）；
-        //   - 空串 "" 视为合法字符串，仍然执行替换（保留原语义）。
+        // 两者都包在独立 try/catch 里：prepareStep 一旦抛错 AI SDK 会中断整个 loop，
+        // 而这两个是"可选优化"，不该炸掉主流程。
         //
-        // 覆盖规则（AI SDK v7）：
-        //   - instruction → 返回 `system`（step-level override，整个 system 替换）；
-        //   - userMessage → 返回 `messages`（**整个** messages 替换）。
-        //     丢弃历史是用户主动要求压缩的预期语义：AI 明确选了 reset，
-        //     之后的对话从这条新 user 消息重新开始。
+        // 关于 carry-forward：
+        //   - `instructions` / `messages`：文档明确"carry forward 到后续 step"，除非
+        //     prepareStep 再次覆盖。因此 `compactAdvertised` 用一次性标志保证 hint
+        //     只注入一次；后续步骤不必重复拼接。
         //
-        // **健壮性**：prepareStep 一旦抛错，AI SDK 会中断整个 loop。
-        // 压缩是"可选"操作，一个坏掉的 compact 不该炸掉整次 run——因此这里
-        // 整体包 try/catch，任何分支失败都降级为"本次不做替换，继续原样执行"。
-        //
-        // **消费与清空**：`pending` 必须读一次就清空，否则下一 step prepareStep
-        // 会重复应用同一次压缩（AI SDK 每个 step 都会调 prepareStep）。
+        // **动态注入工具**：
+        //   - 首次超限时，若 `tools` 里还没有 `compact_context`，则
+        //       `tools[compactContextToolName] = buildAiTool(compactContextToolDef)`
+        //     注入之；后续步骤工具持续存在。
+        //   - 依赖 `ToolLoopAgent` 每 step 重新读取 `tools` 引用的行为（见上方假设说明）。
+        //   - 如果客户端的 tooldb 已经动态注入了同名工具（比如用户在 PAC 里显式
+        //     声明），本逻辑不会覆盖它——但我们仍然会注入系统提示让模型调用它。
         prepareStep: ({ stepNumber }: { stepNumber: number }) => {
-            const slot = toolContext.compact;
-            if (!slot?.pending) return undefined;
+            const update: {
+                instructions?: string;
+                messages?: ModelMessage[];
+            } = {};
 
-            const compact = slot.pending;
-            slot.pending = undefined;
-
+            // ── (A) 消费 compact 请求 ──
             try {
-                const update: { system?: string; messages?: ModelMessage[] } = {};
+                const slot = toolContext.compact;
+                if (slot?.pending) {
+                    const compact = slot.pending;
+                    slot.pending = undefined;
 
-                if (isString(compact.instruction)) {
-                    update.system = compact.instruction;
+                    if (isString(compact.instruction)) {
+                        update.instructions = compact.instruction;
+                    }
+                    if (isString(compact.userMessage)) {
+                        update.messages = [
+                            { role: "user", content: compact.userMessage },
+                        ];
+                    }
+
+                    if (
+                        update.instructions === undefined &&
+                        update.messages === undefined
+                    ) {
+                        // 两字段都缺失合法 string —— AI 摆了空字段或只传了非法类型。
+                        // 工具层其实已经过滤过（不会写 pending），这里再判一次是
+                        // 防御未来 compact.ts 实现变化。
+                        Logger.debug(
+                            `[PAC][step=${stepPath}] ${compiled.name}: compaction 请求了空替换，已跳过 @step=${stepNumber}`,
+                        );
+                    } else {
+                        Logger.debug(
+                            `[PAC][step=${stepPath}] ${compiled.name}: 应用 compaction @step=${stepNumber}`,
+                            {
+                                systemReplaced: update.instructions !== undefined,
+                                messagesReplaced: update.messages !== undefined,
+                            },
+                        );
+                    }
                 }
-
-                if (isString(compact.userMessage)) {
-                    update.messages = [
-                        { role: "user", content: compact.userMessage },
-                    ];
-                }
-
-                if (
-                    update.system === undefined &&
-                    update.messages === undefined
-                ) {
-                    // 两字段都缺失合法 string —— AI 摆了空字段或只传了非法类型。
-                    // 工具层其实已经过滤过（不会写 pending），这里再判一次是
-                    // 防御未来 compact.ts 实现变化。
-                    Logger.debug(
-                        `[PAC][step=${stepPath}] ${compiled.name}: compaction 请求了空替换，已跳过 @step=${stepNumber}`,
-                    );
-                    return undefined;
-                }
-
-                Logger.debug(
-                    `[PAC][step=${stepPath}] ${compiled.name}: 应用 compaction @step=${stepNumber}`,
-                    {
-                        systemReplaced: update.system !== undefined,
-                        messagesReplaced: update.messages !== undefined,
-                    },
-                );
-
-                return update;
             } catch (e) {
-                // 防御：任何未知失败都降级为"本次不替换"，保证 loop 不被打断。
                 Logger.warn(
                     `[PAC][step=${stepPath}] ${compiled.name}: 应用 compaction 失败，已跳过本次替换`,
                     e,
                 );
+            }
+
+            // ── (B) 上下文占用阀值检测 ──
+            try {
+                const usage = lastStepUsage;
+                // `totalTokens` 一般是 `inputTokens + outputTokens` 的简写；
+                // 少数 provider 可能不返回 `totalTokens`，此处兜底。
+                const totalTokens =
+                    usage?.totalTokens
+                    ?? ((usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0));
+
+                // 第一次 prepareStep 时没有任何 usage（step=1 的模型调用还没跑完），
+                // 此时不做阀值判断。
+                if (totalTokens > 0) {
+                    const contextLimit = ensureContextLimit();
+                    const compactRatio = readCompactRatio();
+                    const ratio = totalTokens / contextLimit;
+                    const ratioPct = (ratio * 100).toFixed(1);
+
+                    // 首次超限：注入工具（若尚未注入）+ 注入系统提示（若尚未广告）
+                    if (ratio >= compactRatio) {
+                        // ① 动态注入 compact_context 工具（若 tools 里尚未有该键）
+                        //    —— 复用 tooldb 通用构造器，与用户显式声明的版本共用
+                        //    toolsContext.compact 通道。
+                        const alreadyInTools =
+                            tools[compactContextToolName] !== undefined;
+                        if (!alreadyInTools && !compactToolInjected) {
+                            try {
+                                // `tools` 是 materializeTools 的引用，赋值对所有已持有该引用
+                                // 的地方（包括 ToolLoopAgent 内部）都可见。
+                                tools[compactContextToolName] =
+                                    buildAiTool(compactContextToolDef);
+                                compactToolInjected = true;
+                                Logger.debug(
+                                    `[PAC][step=${stepPath}] ${compiled.name}: ` +
+                                    `上下文占用 ${ratioPct}% 达阀值 ${compactRatio}，` +
+                                    `已动态注入工具 ${compactContextToolName} @step=${stepNumber}`,
+                                    {
+                                        totalTokens,
+                                        contextLimit,
+                                    },
+                                );
+                            } catch (e) {
+                                Logger.error(
+                                    `[PAC][step=${stepPath}] ${compiled.name}: ` +
+                                    `动态注入 ${compactContextToolName} 失败，跳过`,
+                                    e,
+                                );
+                            }
+                        }
+
+                        // ② 首次广告：向 instructions 追加系统提示（carry-forward）。
+                        if (!compactAdvertised) {
+                            compactAdvertised = true;
+
+                            const hint =
+                                `\n\n---\n\n⚠️ 当前上下文已占用 ${ratioPct}% ` +
+                                `(${totalTokens}/${contextLimit} tokens)，` +
+                                `请立即调用 \`${compactContextToolName}\` 工具压缩上下文，` +
+                                `避免溢出模型上下文窗口。`;
+
+                            // 保留本次已有 update.system（若 (A) 刚刚覆盖过），
+                            // 在其基础上追加。若无则用原始 `system`。
+                            update.instructions = (update.instructions ?? system) + hint;
+
+                            Logger.debug(
+                                `[PAC][step=${stepPath}] ${compiled.name}: 上下文占用 ${ratioPct}% ` +
+                                `达阀值 ${compactRatio}，已注入压缩提示 @step=${stepNumber}`,
+                                {
+                                    totalTokens,
+                                    contextLimit,
+                                },
+                            );
+                        }
+                    }
+                }
+            } catch (e) {
+                Logger.warn(
+                    `[PAC][step=${stepPath}] ${compiled.name}: 上下文压缩阀值检测失败，已跳过`,
+                    e,
+                );
+            }
+
+            if (
+                update.instructions === undefined &&
+                update.messages === undefined
+            ) {
                 return undefined;
             }
+            return update;
         },
     } as never);
 

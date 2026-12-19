@@ -5,7 +5,7 @@ import evtbus from '$libs/utils/evtbus.js';
 import { broadcast } from '$libs/utils/rpcevt.js';
 import type { ITelemetryService } from '$libs/utils/telemetry/telemetry.interface.js';
 import type { AppConfig } from '$types/appconfig.js';
-import type { Provider } from '$types/index.js';
+import type { Model, Provider } from '$types/index.js';
 import type { McpServerConfig } from '$types/shared/mcp.js';
 import { app } from 'electron';
 import Store from 'electron-store';
@@ -159,6 +159,28 @@ class ConfigService {
             return;
         }
         return models.find(m => m.id == providerId);
+    }
+
+    /**
+     * 按 providerId + modelId 查找模型定义。
+     * 找不到时返回 undefined。
+     */
+    getModel(providerId: string, modelId: string): Readonly<Model> | undefined {
+        const provider = this.getProvider(providerId);
+        if (!provider) return undefined;
+        return provider.models.find(m => m.id === modelId);
+    }
+
+    /**
+     * 按 `providerId::modelId` 形式的引用（如 `openai::gpt-4o`）查找模型定义。
+     * 该格式与 `AgentIdentity.model` / `state.modelInfo` 一致。
+     * 找不到或引用格式非法时返回 undefined。
+     */
+    getModelByRef(modelRef: string | undefined): Readonly<Model> | undefined {
+        if (!modelRef) return undefined;
+        const sep = modelRef.indexOf("::");
+        if (sep <= 0) return undefined;
+        return this.getModel(modelRef.slice(0, sep), modelRef.slice(sep + 2));
     }
 
     getMcpServer(serverId: string): Readonly<McpServerConfig> | undefined {

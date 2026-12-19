@@ -122,7 +122,7 @@ function wrapWithLimiter(
         },
     };
 
-    return wrapLanguageModel({ model: base, middleware: mw });
+    return wrapLanguageModel({ model: base, middleware: mw, providerId: c.provider.id });
 }
 
 function buildFallbackModel(

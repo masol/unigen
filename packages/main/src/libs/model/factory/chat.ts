@@ -6,5 +6,12 @@ import { createProvider } from './provider.js';
 //provider: $local： 以$开头的Provider为内建Provider.
 export function createModel(provider: Provider, modelId: string): LanguageModelV4 {
     const pvInst = createProvider(provider);
-    return pvInst.languageModel(modelId);
+    const model = pvInst.languageModel(modelId);
+    // try {
+    //     // @ts-expect-error 重置内部Provider.
+    //     model.real_provider = provider.id;
+    // } catch (e) {
+    //     Logger.error(getErrorMessage(e))
+    // }
+    return model;
 }

@@ -20,6 +20,12 @@ export const configSchema: Schema<AppConfig> = {
         minimum: 5,
         maximum: 30
     },
+    compact_ratio: {
+        type: 'number',
+        default: 0.9,
+        minimum: 0.1,
+        maximum: 1
+    },
     fontSize: {
         type: 'integer',
         default: 16,

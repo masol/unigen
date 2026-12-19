@@ -67,6 +67,18 @@ export interface AppConfig {
     keybindings: Record<string, string[]>;
     titleMethod: TitleMethod;
     modelNotFound: ModelNotFound; // 当精确模型指定失败时，如何处理。默认抛出异常。
+    /**
+     * 上下文压缩（compaction）触发阈值，0~1 之间的比率。
+     *
+     * 语义：最近一次模型调用的 `totalTokens / 模型上下文窗口(inctx)` 达到或超过
+     * 此比率时，将：
+     *   1) 通过 AI SDK 的 `activeTools` 显式激活 `compact_context` 工具；
+     *   2) 首次触发时向 system instructions 追加一条上下文过高的系统提示，
+     *      要求模型尽快调用 `compact_context` 进行压缩。
+     *
+     * 默认值 0.9（即 90%）；schema 建议同样配置默认值。
+     */
+    compact_ratio: number;
     // 其他配置...
 
     // ── Markdown 阅读外观 ─────────────────────────────────────
