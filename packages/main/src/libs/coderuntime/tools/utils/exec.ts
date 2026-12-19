@@ -18,7 +18,18 @@
 //     a) 与类型系统对齐（避免 2345）；
 //     b) 未来切换到 `lines: true` 等模式时零改动；
 //   统一用 `toText()` 收敛为 string。
+//
+// 【取消语义（signal）】
+//   - `signal`（用户取消信号）与 `timeoutMs`（超时）会被
+//     `combineSignals` 合并为一个 `AbortSignal`，作为 execa 的
+//     `cancelSignal`；任一触发都会让底层进程被 kill。
+//   - **不再**向 execa 传 `timeout` 选项：避免"timeout 与 cancelSignal
+//     里的超时信号两套取消机制并存"造成语义 / 行为分歧。
+//   - `timed_out` 通过检查 `cancelSignal.reason` 是否为 `TimeoutError`
+//     来区分「超时」与「用户取消」——两者都会让 abort 触发，但只有超时
+//     该让 `timed_out` 为 true。否则会给用户"执行超时"的误导提示。
 
+import { combineSignals } from "$libs/utils/signal.js";
 import { execa, type Options as ExecaOptions } from "execa";
 import { formatCommand, limitOutput } from "../shared.js";
 
@@ -29,6 +40,14 @@ export interface RunCommandOptions {
     env?: NodeJS.ProcessEnv;
     timeoutMs: number | undefined;
     stdin?: "ignore" | "inherit";
+    /**
+     * 用户侧取消信号（例如用户关闭对话、中断本次任务）。
+     *
+     * - 同时提供 `timeoutMs > 0`：`combineSignals` 合并后作为 cancelSignal；
+     * - 无 `timeoutMs`（或 `timeoutMs <= 0`）但提供 signal：直接透传；
+     * - 两者都没有：不传 cancelSignal（命令不限时）。
+     */
+    signal?: AbortSignal;
 }
 
 export interface RunCommandResult {
@@ -64,6 +83,23 @@ function toText(value: unknown): string {
 }
 
 /**
+ * 判断 `AbortSignal.reason` 是否是"超时"触发的 abort。
+ *
+ * `combineSignals` 内部使用 `AbortSignal.timeout` / `AbortSignal.any`：
+ *   - 超时时 reason 是 `TimeoutError`（DOMException）；
+ *   - 用户主动取消时 reason 由用户提供，通常没有 `name` 属性；
+ *   - 两者合并（`AbortSignal.any`）时，reason 是**先触发方**的 reason。
+ *
+ * 因此这个判定的语义是「由超时触发」还是「由用户取消触发」，而不是
+ * 「此刻两个通道都有信号」，符合 `timed_out` 字段的字段名。
+ */
+function isTimeoutAbortReason(reason: unknown): boolean {
+    if (reason === null || reason === undefined) return false;
+    if (typeof reason !== "object") return false;
+    return (reason as { name?: unknown }).name === "TimeoutError";
+}
+
+/**
  * 执行命令并返回统一形态。
  *
  * 语义要点：
@@ -75,23 +111,49 @@ function toText(value: unknown): string {
  *     显式传 "inherit" 时透传。
  *   - `windowsHide: true`：避免 Windows 下弹黑框。
  *   - 输出截断保留首尾（见 shared.ts#limitOutput）。
+ *   - **取消**：用户 signal 与 timeout 通过 `combineSignals` 合并后作为
+ *     `cancelSignal` 交给 execa；任一触发都会让底层进程被终止。
  */
 export async function runCommand(
     options: RunCommandOptions,
 ): Promise<RunCommandResult> {
-    const { executable, args, cwd, env, timeoutMs, stdin } = options;
+    const { executable, args, cwd, env, timeoutMs, stdin, signal } = options;
+
+    // ── 统一信号：超时 + 用户取消合并 ──
+    //
+    // 边界：
+    //   - `timeoutMs` 是 `0` / 负数 / NaN / undefined → 视为「不超时」，
+    //     与 execa 的 `timeout: 0 → 不超时` 语义保持一致；
+    //   - 此时若还有 signal，则直接使用 signal 本身（用户可取消但不超时）；
+    //   - 两者都没有：不传 cancelSignal。
+    let cancelSignal: AbortSignal | undefined;
+    if (
+        typeof timeoutMs === "number" &&
+        Number.isFinite(timeoutMs) &&
+        timeoutMs > 0
+    ) {
+        cancelSignal = combineSignals(signal, timeoutMs);
+    } else if (signal) {
+        cancelSignal = signal;
+    }
 
     const execaOptions: ExecaOptions = {
         cwd,
         env,
-        timeout: timeoutMs,
+        // 不再传 `timeout: timeoutMs`：超时由 cancelSignal 里的超时信号承担，
+        // 与用户取消走同一路径，避免"两套取消机制抢着 kill"。
         reject: false,
         windowsHide: true,
         stdin: stdin ?? "ignore",
+        ...(cancelSignal ? { cancelSignal } : {}),
     };
 
     const start = Date.now();
     const result = await execa(executable, [...args], execaOptions);
+
+    const timed_out =
+        cancelSignal?.aborted === true &&
+        isTimeoutAbortReason(cancelSignal.reason);
 
     return {
         exit_code: typeof result.exitCode === "number" ? result.exitCode : -1,
@@ -99,6 +161,6 @@ export async function runCommand(
         stderr: limitOutput(toText(result.stderr)),
         duration_ms: Date.now() - start,
         command: formatCommand(executable, args),
-        timed_out: result.timedOut === true,
+        timed_out,
     };
 }

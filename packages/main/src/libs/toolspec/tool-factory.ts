@@ -18,9 +18,22 @@
 //   `installNodeDependencies` 里通过 `pickNpmRegistry()` 注入
 //   `npm_config_registry`——与 `$libs/packages/manager/impl.ts` 的
 //   `npmEnv()` 共用同一份选择逻辑；避免两处各自 isChina 分支出现漂移。
+//
+// 【用户取消信号】
+//   execute 入口会尝试从 `getRunnerContextWithNull()` 读取 `ctx.signal`
+//   （无 ctx / 无 signal 时视为「无外部取消」并照常执行，**不**抛错），
+//   然后：
+//     - 传给 `runCommand`（命令执行可被取消 / 超时触发 kill）；
+//     - 传给 `installNodeDependencies`（npm install 走同一取消语义）；
+//   `installNodeDependencies` 内部同样用 `combineSignals` 合并「用户
+//   信号」+「超时」，与 `runCommand` 保持一致。
+//   **注意**：`combineSignals` 已含 timeout；`installNodeDependencies`
+//   的 `execa` 不再额外传 `timeout`（防止两套 kill 机制并存）。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
+import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
+import { combineSignals } from "$libs/utils/signal.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
 import { promises as fs } from "node:fs";
@@ -35,10 +48,8 @@ import {
     buildReport,
     type ReportMode,
 } from "../coderuntime/tools/utils/report.js";
-import type {
-    ReadyRuntime,
-} from "../coderuntime/types.js";
-// ⬇️ 新增：npm registry 选择器（与 packages 层共用同一份）。
+import type { ReadyRuntime } from "../coderuntime/types.js";
+// ⬇️ npm registry 选择器（与 packages 层共用同一份）。
 import { pickNpmRegistry } from "./programmatic/npm-registry.js";
 import { jsonSchemaToZod } from "./schema.js";
 import type {
@@ -261,6 +272,12 @@ async function resolveNpmPath(
  *     而不是 nodejs 安装目录；
  *   - 因此 nodejs 目录下的 .npmrc 在这条路径上**不生效**。
  *   唯一可靠的注入点是 `npm_config_registry` 环境变量。
+ *
+ * 【取消】
+ *   - 与 `runCommand` 同一语义：用户 signal 与 `timeoutMs` 由
+ *     `combineSignals` 合并为 cancelSignal；任一触发都会终止 npm install。
+ *   - 不额外向 execa 传 `timeout`（combineSignals 已含超时信号），
+ *     保持一处定义、一条 kill 路径。
  */
 async function installNodeDependencies(
     runtime: ReadyRuntime,
@@ -268,11 +285,12 @@ async function installNodeDependencies(
     cwd: string,
     env: NodeJS.ProcessEnv,
     timeoutMs: number,
+    signal?: AbortSignal,
 ): Promise<void> {
     if (deps.length === 0) return;
 
     const registry = pickNpmRegistry({
-        explicit: env.npm_config_registry
+        explicit: env.npm_config_registry,
     });
     const npmEnvForRun: NodeJS.ProcessEnv = { ...env };
     if (registry) npmEnvForRun.npm_config_registry = registry;
@@ -282,13 +300,17 @@ async function installNodeDependencies(
         `[toolspec] npm install ${deps.join(", ")}（cwd=${cwd}）` +
         (registry ? `（registry=${registry}）` : ""),
     );
+
+    // 同 `runCommand`：用户取消 + 超时，走 combineSignals 一条路。
+    const cancelSignal = combineSignals(signal, timeoutMs);
+
     await execa(
         npmPath,
         ["install", "--no-audit", "--no-fund", "--save", ...deps],
         {
             cwd,
             env: npmEnvForRun,
-            timeout: timeoutMs,
+            cancelSignal,
             windowsHide: true,
         },
     );
@@ -325,6 +347,19 @@ function makeExecute(
         const scriptPathInput = readScriptPath(input);
         const dependencies = readDependencies(input);
         const inputRecord = asRecord(input);
+
+        // 读取用户取消信号（可能为 undefined）。
+        //
+        // 语义约定：
+        //   - `getRunnerContextWithNull()` 本身**不**抛错；无 ctx / 无
+        //     signal 时返回 `undefined`，视为「无外部取消」继续执行；
+        //   - 这里**不**为了 signal 是否存在抛任何异常，避免破坏
+        //     testRuntime / 无 runner 上下文的场景。
+        const externalSignal = getRunnerContextWithNull()?.signal;
+
+        // 统一计算超时，避免在下面多处重复 `exec.timeoutMs ?? DEFAULT`
+        // 造成口径漂移。
+        const timeoutMs = exec.timeoutMs ?? 5 * 60 * 1000;
 
         assertSandboxForProjectOnlyFields(exec, input);
 
@@ -430,7 +465,8 @@ function makeExecute(
                         dependencies,
                         cwd,
                         env,
-                        exec.timeoutMs ?? 5 * 60 * 1000,
+                        timeoutMs,
+                        externalSignal,
                     );
                 }
             }
@@ -468,8 +504,9 @@ function makeExecute(
                 args: finalArgv,
                 cwd,
                 env,
-                timeoutMs: exec.timeoutMs ?? 5 * 60 * 1000,
+                timeoutMs,
                 stdin: exec.stdin ?? "ignore",
+                signal: externalSignal,
             });
 
             const warnings: string[] = [];

@@ -27,7 +27,7 @@
 //        · 无项目：**抛错**（无法弹权限，绝不静默启用）；
 //   4. 触发 ensureEngine；
 //   5. 以 evtbus 的 code-runtime:* 事件为主要就绪信号；
-//      p-timeout 仅作为“事件可能丢失”的兜底：
+//      p-timeout 仅作为"事件可能丢失"的兜底：
 //        - 每 90s 超时一次；
 //        - 超时后检查状态：ready → 成功；failed/not_ready → 抛错；
 //        - installing / interrupted / undefined → 继续等待，绝不因一次
@@ -36,18 +36,18 @@
 //
 // 为什么必须显式检查 enabled
 // --------------------------
-//   `RuntimeResolver.assertReady` 的语义是“尽力自愈”：状态为 not_ready /
+//   `RuntimeResolver.assertReady` 的语义是"尽力自愈"：状态为 not_ready /
 //   failed / interrupted 时，会尝试探测系统已安装的运行时，并**写 ready**。
 //   - 对于 bash 在 Linux/macOS 上 hasDefaultArchive === false，任何一次
 //     assertReady 调用都会命中这条兜底分支，只要宿主机装了 bash，就会
-//     “静默就绪”并被执行。
+//     "静默就绪"并被执行。
 //   - 这就绕过了用户对 `codeRuntime.engines[id].enabled` 的显式意图。
 //   因此懒安装入口必须先看 enabled，再决定能否进入快路径。
 //
 // 为什么无项目时拒绝而不是自动启用
 // ----------------------------
-//   历史实现是“无项目跳过权限、直接 set enabled”。这会把用户的
-//   “我压根没启用 bash”这个事实静默改写为“已启用”，造成权限绕过。
+//   历史实现是"无项目跳过权限、直接 set enabled"。这会把用户的
+//   "我压根没启用 bash"这个事实静默改写为"已启用"，造成权限绕过。
 //   本次修正：无项目 + 未启用 → 抛错，提示用户通过 UI 手动启用或先
 //   打开项目再调用。这尊重用户显式意图，也避免权限系统被绕过。
 //
@@ -68,15 +68,15 @@
 //   把预检放在权限窗之前，效果是：装不上时不打扰用户、直接给可读错误；
 //   能装时再走"弹权限 → 写配置 → 安装"。
 //
-// 为什么权限窗要展示“本次要执行的内容”
+// 为什么权限窗要展示"本次要执行的内容"
 // ------------------------------------
-//   只写“启用内建工具并下载运行环境”，用户无法判断接下来要做什么：
+//   只写"启用内建工具并下载运行环境"，用户无法判断接下来要做什么：
 //   装完 bash 是否真的只会跑他看到的命令？会不会跑别的？
 //   展示要执行的具体内容（命令 / 代码 / 下载 URL / 参数）后：
 //     - 用户能在知情前提下决定是否授权；
-//     - 即使某次调用的行为出乎意料，也留下了“授权时看到 X，实际
-//       执行了 Y”的可追溯依据。
-//   摘要只挑与“动作”相关的核心字段，**不展示** headers / env /
+//     - 即使某次调用的行为出乎意料，也留下了"授权时看到 X，实际
+//       执行了 Y"的可追溯依据。
+//   摘要只挑与"动作"相关的核心字段，**不展示** headers / env /
 //   dependencies，避免在权限窗泄露 token 或引入无关信息。
 //
 // 为什么新增 `purpose` 参数
@@ -109,11 +109,11 @@
 //
 //   `engines[engineId] = ...` 会**先 mutate** `stableConfig().get()` 返回的
 //   内部对象（当实现返回引用而非深拷贝时），随后 `set(...)` 传入的对象
-//   与内部“当前值”按值相等。若 `stableConfig().set` 内部有
+//   与内部"当前值"按值相等。若 `stableConfig().set` 内部有
 //   `deepEqual(current, next) → skip` 这一常见优化，本次写入会被**跳过
 //   落盘**：内存里 enabled = true（本次工具调用成功），但磁盘文件保持
 //   enabled = false —— 重启后 renderer 走 listRuntimes() 读到旧值，
-//   表现为“授权了但永远是 disable”。
+//   表现为"授权了但永远是 disable"。
 //
 //   与 `api/code::setRuntimeEnabled` 的写法保持一致，一次构造全新对象，
 //   绕开 mutate 捷径：
@@ -121,10 +121,32 @@
 //     const nextEngines = { ...engines, [engineId]: { ...current, enabled: true } };
 //     stableConfig().set("codeRuntime", { ...cfg, engines: nextEngines });
 //
+// 【用户取消（signal）】
+// ---------------------------
+//   `runEnsureEngineReadyOrThrow` 会在进入慢路径前尝试
+//   `getRunnerContextWithNull()?.signal`（**无 ctx 不抛错，视为无取消**），
+//   然后把「等待 promise」包装为 `waitForSignalOrPromise` —— 用户取消
+//   时抛 `AbortError` 给本次调用。
+//
+//   **重要：安装流水线本身不会因为用户取消而中断。**
+//   `ensureEngine` 触发的安装是**全局持久任务**（多个调用 / UI 都可能
+//   依赖同一份运行时）；用户这次调用取消的语义是"我不再等这个结果"，
+//   而不是"把后端正在进行的安装撕了"。
+//
+//   为什么把取消语义放在外层而非 `triggerAndWaitInstall` / `pending`
+//   内部：
+//     - `pending` 表里的 promise 是**同引擎多个调用共享**的；若某个调用
+//       者的 signal 触发了 `pending` promise 的 reject，其它并发调用者
+//       也会被一起拖挂 —— 这不是我们要的语义；
+//     - 把 signal 感知放在外层 `waitForSignalOrPromise`：每个调用者
+//       独立响应自己的取消，共享 promise 继续跑，其它调用者照常等待。
+//     - log / 事件层面的"失败语义"保持不变：`pending` promise 只在
+//       pipeline 真正失败时 reject。
+//
 // 并发语义
 // ------
 //   `CodeRuntimeService.ensureEngine` 内部已用 `#inflight` 去重；本文件
-//   只需要保证“多个工具调用并发等待同一事件”时不重复触发 ensure：
+//   只需要保证"多个工具调用并发等待同一事件"时不重复触发 ensure：
 //   - 用 `pending` Map 存 `engineId → Promise<void>`；同一引擎并发调用
 //     共享同一个等待 promise；
 //   - 拿到就绪后立即从 Map 清除（下次调用会重新走 `assertReady` 快路径，
@@ -133,6 +155,7 @@
 //     `runEnsureEngineReadyOrThrow` 参数注入，避免模块级全局状态。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
+import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
 import { stableConfig } from "$libs/store/stable.js";
 import { requirePermission } from "$libs/tooldb/tools/permit-util.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
@@ -147,7 +170,7 @@ import type {
 /**
  * p-timeout 兜底检查间隔（毫秒）。
  *
- * 语义：不是安装超时，而是“每 90 秒醒来检查一次状态”。
+ * 语义：不是安装超时，而是"每 90 秒醒来检查一次状态"。
  * 若状态仍是 installing / interrupted / undefined，则继续等待。
  */
 const READY_CHECK_INTERVAL_MS = 90_000;
@@ -156,7 +179,7 @@ const READY_CHECK_INTERVAL_MS = 90_000;
  * input 摘要的字符上限（用于权限窗口展示）。
  *
  * 800 字符足以容纳常见的一屏命令 / 短脚本；过长时截断头尾，保留
- * “命令开头”和“响应/输出前的最后一步”这两段信息量最高的部分。
+ * "命令开头"和"响应/输出前的最后一步"这两段信息量最高的部分。
  */
 const SUMMARY_MAX_CHARS = 800;
 
@@ -165,7 +188,7 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * 读取“用户是否显式启用了该引擎”。
+ * 读取"用户是否显式启用了该引擎"。
  *
  * 这是懒安装的第一道闸口。**不能省略**：`RuntimeResolver.assertReady`
  * 的系统兜底自愈在未启用时同样会跑，并**改写状态为 ready**——绕过
@@ -191,9 +214,25 @@ function isTimeoutError(error: unknown): boolean {
 }
 
 /**
+ * 判断 error 是否由 abort（用户取消或超时）触发。
+ *
+ * - `AbortError`：`AbortSignal` 被 abort 时 execa / 直接 `new Error`
+ *   携带的常见 name；
+ * - `TimeoutError`：`AbortSignal.timeout` 触发的（会通过
+ *   `combineSignals` 传播到这里的调用者）；
+ * - `signal.aborted === true`：兜底 —— 有些库 / 路径不设置 name，只要
+ *   signal 已 abort 就认定为"取消导致"。
+ */
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted === true) return true;
+    if (!(error instanceof Error)) return false;
+    return error.name === "AbortError" || error.name === "TimeoutError";
+}
+
+/**
  * 已启用 + 已就绪：直接进入后续步骤。
  *
- * **调用方必须先校验 enabled**；本函数不再重复检查（保持“就绪探测”单一
+ * **调用方必须先校验 enabled**；本函数不再重复检查（保持"就绪探测"单一
  * 职责）。`assertReady` 内部的磁盘自愈 / 系统兜底自愈都是 enabled 场景
  * 下才合理的语义。
  */
@@ -220,7 +259,7 @@ function readString(v: unknown): string {
  *
  * 为什么不用 `limitOutput`：
  *   - `limitOutput` 面向 stderr（排错信息集中在尾部），尾部权重 80%；
- *   - 权限窗展示的“命令 / 代码”，其语义头部与末尾同样重要（如 bash 的
+ *   - 权限窗展示的"命令 / 代码"，其语义头部与末尾同样重要（如 bash 的
  *     `for ... do ... done` 结构，开头决定语义、结尾决定范围），40/60 更
  *     能覆盖两侧信息；
  *   - 使用**同一套**截断函数会让输出在不同场景间的可读性差异变得不直观。
@@ -239,7 +278,7 @@ function truncateMiddle(text: string, maxChars: number): string {
 }
 
 /**
- * 把 input 里与“本次要执行什么”相关的字段抽出来，拼成一段可读文本。
+ * 把 input 里与"本次要执行什么"相关的字段抽出来，拼成一段可读文本。
  *
  * 字段选择与内建 5 个工具的实际 schema 一一对应：
  *   - bash      ：`command`
@@ -252,7 +291,7 @@ function truncateMiddle(text: string, maxChars: number): string {
  * `env`（可能含密钥）、`dependencies`（无关且长）。这条边界是有意的，
  * 避免权限窗成为泄露载体。
  *
- * 返回空字符串表示“没有可展示的核心字段”（例如未来出现只依赖
+ * 返回空字符串表示"没有可展示的核心字段"（例如未来出现只依赖
  * engine 本身的工具）；调用方据此退回单一 reason。
  */
 function summarizeInputForPermission(input: unknown): string {
@@ -283,8 +322,8 @@ function summarizeInputForPermission(input: unknown): string {
     }
 
     // `args` 仅在没有更具体的 command / code / script_path 时展示：
-    // ffmpeg 这类“整个命令就是参数数组”的工具靠它；python / nodejs
-    // 的 args 是“传给脚本的参数”，单独展示易被误读为要执行的内容。
+    // ffmpeg 这类"整个命令就是参数数组"的工具靠它；python / nodejs
+    // 的 args 是"传给脚本的参数"，单独展示易被误读为要执行的内容。
     const args = rec.args;
     if (
         Array.isArray(args) &&
@@ -302,7 +341,7 @@ function summarizeInputForPermission(input: unknown): string {
         }
     }
 
-    // `path`（probe_media 等）：与 url 互斥，避免看起来像“下载路径”。
+    // `path`（probe_media 等）：与 url 互斥，避免看起来像"下载路径"。
     const path = readString(rec.path);
     if (path && !url) {
         parts.push(`目标路径：${path}`);
@@ -394,8 +433,16 @@ function createEventWaiter(engineId: string): EventWaiter {
  * 关键点：
  *   1. **先订阅事件，再触发 ensure**，避免就绪事件早于订阅；
  *   2. 事件监听器在整个等待期间只注册一次；
- *   3. p-timeout 每 90 秒只做一次“状态兜底检查”，不是安装超时；
+ *   3. p-timeout 每 90 秒只做一次"状态兜底检查"，不是安装超时；
  *   4. 超时后若状态仍是 installing / interrupted / undefined，继续等待。
+ *
+ * 【为什么不接 signal】
+ *   - 本函数的职责是"共享地等待一个全局安装任务"。同引擎多个调用者
+ *     共享同一个 `pending` promise；若把用户 signal 接进 waiter，
+ *     任一调用者的取消会触发 waiter reject，把其它并发调用者也一起
+ *     拖挂。
+ *   - 因此用户取消的感知放在**外层**（见 `waitForSignalOrPromise`），
+ *     每个调用者独立响应，共享 promise 继续跑。
  */
 async function triggerAndWaitInstall(
     service: CodeRuntimeService,
@@ -466,7 +513,89 @@ async function triggerAndWaitInstall(
 }
 
 /**
- * 确保引擎“已启用”，必要时申请权限。
+ * 等待 `promise` 或 `signal` 先到者，两者之一触发后返回 / 抛错。
+ *
+ * 语义：
+ *   - `promise` 先 resolve / reject → 透传其成功 / 失败结果；
+ *   - `signal` 先 abort → 抛 `AbortError`（name = "AbortError"），
+ *     调用方据此区分「用户取消」与「安装失败」；
+ *   - 两者都未到 → 一直挂起，直到其一发生；
+ *   - `signal === undefined`：直接 await `promise`（原样语义）；
+ *   - 已 abort 的 signal：立即抛 `AbortError`（不再等 promise）。
+ *
+ * 【为什么在内部调 `promise.catch(() => undefined)`】
+ *   `promise` 本身可能被 `pending` 表复用；若我们因为 signal 先触发而
+ *   提前返回，`promise` 后续才 settle（尤其失败时）会在 Node 侧触发
+ *   "unhandledRejection" 警告。这里给 promise 挂一个不重抛的 handler，
+ *   防止 warn —— 不影响其它 await 该 promise 的调用者。
+ *
+ * 注意：这里压掉的只是 **unhandled warning 噪音**；`promise` 真正的
+ * 失败结果仍会传给其它 await 者（若存在），也会被 `pending.then`
+ * 后续清理逻辑按原语义处理。
+ */
+async function waitForSignalOrPromise(
+    promise: Promise<void>,
+    signal: AbortSignal | undefined,
+    engineId: string,
+): Promise<void> {
+    if (!signal) return promise;
+
+    if (signal.aborted) {
+        // 挂一个空的 handler，防止随后 promise settle 未处理导致 warn。
+        promise.catch(() => undefined);
+        const err = new Error(
+            `[${engineId}] 等待运行时就绪被用户取消。`,
+        );
+        err.name = "AbortError";
+        throw err;
+    }
+
+    return new Promise<void>((resolve, reject) => {
+        let settled = false;
+
+        const cleanup = (): void => {
+            signal.removeEventListener("abort", onAbort);
+        };
+
+        const finishResolve = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+        };
+
+        const finishReject = (error: unknown): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(error);
+        };
+
+        const onAbort = (): void => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            // 给 promise 挂一个空的 handler，防止我们提前结束后
+            // promise 才 settle 导致的 unhandledRejection。
+            promise.catch(() => undefined);
+            const err = new Error(
+                `[${engineId}] 等待运行时就绪被用户取消。`,
+            );
+            err.name = "AbortError";
+            reject(err);
+        };
+
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        promise.then(
+            () => finishResolve(),
+            (error) => finishReject(error),
+        );
+    });
+}
+
+/**
+ * 确保引擎"已启用"，必要时申请权限。
  *
  * 语义（按顺序）：
  *   1. 已启用 → 直接返回，不再申请权限；
@@ -478,8 +607,8 @@ async function triggerAndWaitInstall(
  *
  * 【为什么无项目时拒绝】
  * --------------------------------------------------------------
- *   历史实现是“跳过权限、直接 set enabled”，这会把用户“我压根没启用
- *   bash”这个事实静默改写为“已启用”，造成权限绕过。现在改为拒绝，
+ *   历史实现是"跳过权限、直接 set enabled"，这会把用户"我压根没启用
+ *   bash"这个事实静默改写为"已启用"，造成权限绕过。现在改为拒绝，
  *   提示用户在 UI 中手动启用，或先打开项目再重试。这尊重用户显式意图。
  *
  * 【关于 packages 场景的无项目约束】
@@ -642,8 +771,29 @@ async function requestPermissionAndEnable(
  *   - 未启用且无项目 → `throwUnprocessable`（拒绝静默启用）；
  *   - 未启用且当前环境装不上 → `throwUnprocessable`（不弹窗）；
  *   - 用户拒绝授权 → `throwUnprocessable`；
+ *   - 用户取消（signal abort）→ `AbortError`（name = "AbortError"）；
  *   - 安装失败 / 取消 / 超时后状态仍为失败 → `throwUnprocessable`；
  *   - 成功 → 正常返回。
+ *
+ * 【用户取消的语义边界】
+ * --------------------------------------------------------------
+ *   1. 用户 signal 来源于 `getRunnerContextWithNull()?.signal`（无 ctx
+ *      不抛错，视为无取消 —— 后续正常执行）；
+ *   2. 取消**只影响本次调用**（`runEnsureEngineReadyOrThrow` 这一处
+ *      await 会抛 `AbortError` 返回给调用者）；**不影响**后端已触发的
+ *      `ensureEngine` 安装流水线。原因：
+ *        - 安装是持久的全局任务，多个调用 / UI 都可能依赖；
+ *        - 若因某次调用取消就 abort 安装，其它并发调用会被拖挂；
+ *        - 取消语义 = "我不再等这个结果"，不是"把安装撕了"。
+ *   3. 快路径 `tryFastPath` 的 `assertReady` **不接 signal**：
+ *        - 该路径是同步文件访问（stat / access）+ 短探测，耗时极短；
+ *        - 用户取消再用 signal 打断也没有架构意义（且会增加整条链
+ *          路上 signal 的贯穿复杂度）；
+ *        - 真正的长耗时点（安装等待、命令执行）已各自接入 signal。
+ *   4. 在 `pending` 存在（同引擎已有并发等待）情况下，用户取消只
+ *      提前结束**本次**的等待：等 `pending` 的 still-wait 由其它
+ *      调用者继续。`pending` 表的 delete 时机保持原语义（promise
+ *      settle 后由 finally 清理），不受取消影响。
  */
 export async function runEnsureEngineReadyOrThrow(
     service: CodeRuntimeService,
@@ -653,15 +803,23 @@ export async function runEnsureEngineReadyOrThrow(
 ): Promise<void> {
     // ① enabled 闸口：
     //    未启用时**绝不**调用 tryFastPath —— `assertReady` 的系统兜底
-    //    会在“未启用”时依然探测到系统已安装的 bash/node/... 并写 ready，
-    //    这会把用户“未启用就是未启用”的显式意图静默绕过。
+    //    会在"未启用"时依然探测到系统已安装的 bash/node/... 并写 ready，
+    //    这会把用户"未启用就是未启用"的显式意图静默绕过。
     if (isEngineEnabled(engineId) && (await tryFastPath(service, engineId))) {
         return;
     }
 
+    // 获取用户取消信号：无 ctx / 无 signal 都按"无取消"处理，
+    // **不**抛错。这个信号是**本次调用**的外层独有（每个调用各自读
+    // 自己的 runner context；pending promise 跨调用共享，但被 await 时
+    // 各自响应各自的 signal）。
+    const signal = getRunnerContextWithNull()?.signal;
+
     const existing = pending.get(engineId);
     if (existing) {
-        await existing;
+        // 同引擎已有并发等待：不重复触发安装，只是等它。
+        // 取消感知在这里同样生效 —— 用户取消时本次调用提前结束。
+        await waitForSignalOrPromise(existing, signal, engineId);
         return;
     }
 
@@ -688,9 +846,23 @@ export async function runEnsureEngineReadyOrThrow(
 
     pending.set(engineId, promise);
     try {
-        await promise;
+        // signal 在这里才会被感知：promise 执行的整条慢路径（权限窗 /
+        // 安装触发 / 事件等待）都在 waitForSignalOrPromise 内部跑；
+        // 取消时本次调用提前返回，promise 继续跑完（语义见文件头注释）。
+        await waitForSignalOrPromise(promise, signal, engineId);
+    } catch (error) {
+        // 若为取消语义则原样抛出（调用者按 AbortError 判定即可）；
+        // 其它错误保留原始信息与类型。
+        if (isAbortError(error, signal)) {
+            throw error;
+        }
+        throw error;
     } finally {
-        // 无论成功失败都清理；下次调用会重新走 `assertReady` 快路径。
+        // 无论成功 / 失败 / 取消都清理 pending 表。
+        // 若 promise 仍在跑：其它并发调用者已持有该 promise 引用，
+        // 清理 Map 只是防止新调用误命中旧 promise（新调用会重新走
+        // 快路径 / 重新触发，属于幂等的应有之义）。
+        // 若已 settle：清理是幂等无害的。
         pending.delete(engineId);
     }
 }
