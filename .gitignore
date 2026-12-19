@@ -60,6 +60,7 @@ test-results/
 
 repomix-output.xml
 repo-path*.txt
+repo-task*.txt
 run-repomix.sh
 zcodebase.md
 codebase.md
