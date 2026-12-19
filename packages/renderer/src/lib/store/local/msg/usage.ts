@@ -14,12 +14,13 @@
 //   1. TraceNode.svelte —— 渲染 usage 徽章与 tooltip；
 //   2. msg/transcript.ts —— 导出标准化的 usage 字段到 transcript 纯文本；
 //   3. AssistantMessage.svelte —— 汇总整条 AI 消息 trace 树上全部节点的
-//      总 token 消耗（含 tool 内部发起的 LLM 调用）。
+//      总 token 消耗（含 tool 内部发起的 LLM 调用）；
+//   4. msg/stream.ts —— 把 message.usage（每个 step 的增量）累加到 agent 节点。
 //
 // 刻意不包含任何 UI 文案（如中文标签、tooltip 组装），保持纯数据层。
 
 import { hasTraceChildren } from "../chat.guards";
-import type { TraceNode } from "../chat.types";
+import type { ModelUsage, TraceNode } from "../chat.types";
 
 export type UsageView = {
     input?: number;
@@ -119,6 +120,57 @@ function mergeUsage(target: UsageView, source: UsageView): void {
     if (source.reasoning != null) {
         target.reasoning = (target.reasoning ?? 0) + source.reasoning;
     }
+}
+
+/**
+ * 将两份 ModelUsage 按字段相加，返回新的 ModelUsage。
+ *
+ * 用途：客户端把 message.usage 事件（每个 step 的增量）累加到 agent node.usage。
+ * 若一方缺失/为空，直接返回另一方；双方都无有效字段时返回 undefined。
+ *
+ * 实现要点：
+ * - 借助 readUsage 归一化后相加，覆盖嵌套 details 字段；
+ * - 结果序列化回 ModelUsage 结构，保持与原协议对齐，避免下游 readUsage 读到
+ *   非期望结构；
+ * - 通过调用方的「end.patch.usage 整体替换」语义完成「增量累加 → 最终替换」的
+ *   收敛（`trace.end` 里 Object.assign 直接覆盖 usage）。
+ */
+export function addModelUsage(
+    a: ModelUsage | undefined,
+    b: ModelUsage | undefined,
+): ModelUsage | undefined {
+    const va = readUsage(a);
+    const vb = readUsage(b);
+    if (!va && !vb) return undefined;
+    if (!va) return b;
+    if (!vb) return a;
+    const merged: UsageView = { ...va };
+    mergeUsage(merged, vb);
+    return usageViewToModelUsage(merged);
+}
+
+/**
+ * 将扁平化的 UsageView 还原为 ModelUsage（协议结构）。
+ * 缺字段不写空值，避免下游 readUsage 兜底时被误认为「存在但为 0」。
+ */
+function usageViewToModelUsage(view: UsageView): ModelUsage {
+    const out: ModelUsage = {};
+    if (view.input != null) out.inputTokens = view.input;
+    if (view.output != null) out.outputTokens = view.output;
+    if (view.total != null) out.totalTokens = view.total;
+
+    const inDet: Record<string, number> = {};
+    if (view.noCache != null) inDet.noCacheTokens = view.noCache;
+    if (view.cacheRead != null) inDet.cacheReadTokens = view.cacheRead;
+    if (view.cacheWrite != null) inDet.cacheWriteTokens = view.cacheWrite;
+    if (Object.keys(inDet).length > 0) out.inputTokenDetails = inDet;
+
+    const outDet: Record<string, number> = {};
+    if (view.text != null) outDet.textTokens = view.text;
+    if (view.reasoning != null) outDet.reasoningTokens = view.reasoning;
+    if (Object.keys(outDet).length > 0) out.outputTokenDetails = outDet;
+
+    return out;
 }
 
 /**

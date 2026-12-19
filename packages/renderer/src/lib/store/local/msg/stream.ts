@@ -20,6 +20,7 @@ import type {
     RunState,
     StreamSideEffects,
 } from "./types";
+import { addModelUsage } from "./usage";
 
 export function applyStreamEvent(
     messages: ChatMessage[],
@@ -116,6 +117,40 @@ export function applyStreamEvent(
             m.isError = true;
             m.content = event.error;
             forceEndTraces(m);
+            break;
+        }
+        case "message.usage": {
+            // 兼容性：老版本服务端可能不携带 traceId。缺 traceId 时客户端无法
+            // 定位具体哪只 agent，跳过 agent 维度更新即可 —— 顶部的
+            // "总 token" 通过 sumTraceUsage 的递归汇总自动得到（node.usage 在
+            // trace.end 时由服务端给到最终完整值），不受此路径影响。
+            if (!event.traceId) break;
+
+            const m = findMessageIn(messages, event.messageId);
+            if (!m) break;
+
+            const node = findTraceNodeIn(
+                messages,
+                event.messageId,
+                event.traceId,
+            );
+            if (!node || node.kind !== "agent") break;
+
+            // 累加：message.usage 是每个 step 的增量（per-agent 的 step 增量）。
+            // 这样流式期间，该 agent node.usage 就是"当前累计花费"；
+            // 当 trace.end 到达时，patch.usage 由 Object.assign 直接整体替换成
+            // "最终值"。父 agent 的汇总（sumTraceUsage）是 $derived 递归求和，
+            // 会随任一子 agent 的 usage 变化自动重算。
+            node.usage = addModelUsage(node.usage, event.usage);
+
+            // 记录 live 上下文（供 TraceNode 的 circular-progress 使用）。
+            // 需求：如果事件自带 contextLimit（>0），才更新，否则保留旧值。
+            if (event.contextLimit && event.contextLimit > 0) {
+                side.updateAgentLiveUsage(event.traceId, {
+                    lastUsage: event.usage,
+                    contextLimit: event.contextLimit,
+                });
+            }
             break;
         }
         case "trace.start": {

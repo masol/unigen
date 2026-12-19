@@ -50,14 +50,102 @@
     }
     return lines.join("\n");
   }
+
+  /**
+   * 上下文占用环的分级与配色。
+   *
+   * 颜色全部走 CSS 变量（`currentColor` 交给调用点注入），这样能自动适配
+   * light/dark；不使用裸 hex，避免深浅模式对比失衡。
+   *
+   * - ratio < RATIO_WARN  : 绿（emerald）
+   * - RATIO_WARN ≤ r < RATIO_DANGER : 黄（amber）
+   * - ratio ≥ RATIO_DANGER : 红（red）
+   *
+   * 阈值 0.5 / 0.8 是容量类 UI 的通用隐喻（磁盘、内存、配额），
+   * 用户容易形成"黄了要留意、红了要收手"的直觉。
+   */
+  const RATIO_WARN = 0.5;
+  const RATIO_DANGER = 0.8;
+
+  const COLOR_GREEN = "hsl(142 71% 45%)"; // emerald-500
+  const COLOR_YELLOW = "hsl(38 92% 50%)"; // amber-500
+  const COLOR_RED = "hsl(0 84% 60%)"; // red-500
+  /** 已结束（或历史回放）：弧与数字都灰化，表示"数据已冻结"。 */
+  const COLOR_MUTED = "hsl(var(--muted-foreground) / 0.7)";
+  /** 空态（无数据）：更淡的灰，仅画出容器边界，"我在这里但没有值"。 */
+  const COLOR_MUTED_EMPTY = "hsl(var(--muted-foreground) / 0.3)";
+
+  function ratioColor(ratio: number): string {
+    if (ratio >= RATIO_DANGER) return COLOR_RED;
+    if (ratio >= RATIO_WARN) return COLOR_YELLOW;
+    return COLOR_GREEN;
+  }
+
+  function statusOf(ratio: number): string {
+    if (ratio >= RATIO_DANGER) return "接近上限";
+    if (ratio >= RATIO_WARN) return "偏高";
+    return "正常";
+  }
+
+  /**
+   * 组装 title。设计原则：
+   *   1. 第一行永远回答"这个图标干嘛的"（小白用户最需要）。
+   *   2. 第二行回答"现在什么状态"（数值+状态词）。
+   *   3. 第三行是补充（tok 用量 / 上限），供进阶用户。
+   *
+   * 短句、加粗关键口语、避免堆砌术语。
+   */
+  function buildRingTitle(p: {
+    live: boolean;
+    hasData: boolean;
+    ratio: number;
+    total?: number;
+    limit?: number;
+  }): string {
+    if (!p.hasData) {
+      if (p.live) {
+        return "上下文占用：等待首次模型返回…\n模型刚开始响应，稍候会显示占用比例。";
+      }
+      return "上下文占用：这是运行期数据\n任务已结束，不再展示。";
+    }
+
+    const pct = (p.ratio * 100).toFixed(1);
+    if (p.live) {
+      const lines = [`上下文占用：${pct}%（${statusOf(p.ratio)}）`];
+      if (p.total != null && p.limit != null) {
+        lines.push(
+          `用量 ${p.total.toLocaleString()} / ${p.limit.toLocaleString()} tok`,
+        );
+      }
+      if (p.ratio >= RATIO_DANGER) {
+        lines.push("超过 80%，可能触发自动压缩。");
+      } else if (p.ratio >= RATIO_WARN) {
+        lines.push("超过 50%，留意上下文增长。");
+      }
+      return lines.join("\n");
+    }
+
+    const lines = [
+      `上下文占用：${pct}%（最后一次运行）`,
+      "任务已结束，此数值不再变化。",
+    ];
+    if (p.total != null && p.limit != null) {
+      lines.push(
+        `用量 ${p.total.toLocaleString()} / ${p.limit.toLocaleString()} tok`,
+      );
+    }
+    return lines.join("\n");
+  }
 </script>
 
 <script lang="ts">
   import MarkdownView from "$lib/components/markdown/Message.svelte";
   import { RuntimeIcon } from "$lib/components/runtimeicon";
+  import { CircularProgress } from "$lib/components/ui/circular-progress";
   import * as Trace from "$lib/components/ui/trace";
   import { hasTraceChildren } from "$lib/store/local/chat.guards";
   import type { TraceNode } from "$lib/store/local/chat.types";
+  import { messageStore } from "$lib/store/local/msg.svelte";
   import {
     IconAlertTriangle,
     IconArrowUpRight,
@@ -70,6 +158,7 @@
     IconTool,
   } from "@tabler/icons-svelte";
   import { cubicOut } from "svelte/easing";
+  import { tweened } from "svelte/motion";
   import { slide } from "svelte/transition";
   import Self from "./TraceNode.svelte";
 
@@ -133,11 +222,193 @@
   let autoOpen = $derived(autoExpand && hasChildren);
   let open = $derived(userOpen ?? autoOpen);
 
-  // ── Usage（模型用量）──────────────────────────────────────
+  // ── Usage（模型累计用量 · 徽章）──────────────────────────────
   // 协议：agent 节点结束时由 trace.end.patch.usage 下发；
   // 历史回放时由 TraceNode.usage 携带（服务端 traces.usage 列）。
+  // 运行期由 msg/stream.ts 把 message.usage 事件累加到 node.usage。
   // 仅 agent 节点展示，避免工具/推理/步骤节点出现空占位。
   let usage = $derived(node.kind === "agent" ? readUsage(node.usage) : null);
+
+  // ── 上下文占用模拟量表（circular-progress · 始终渲染）────────────
+  //
+  // 语义边界（务必读）：
+  //   · usageBadge（上面的徽章）=「累计花费」= 整个 agent 生命周期内产生的
+  //     token 总量，任务结束后仍会保留。
+  //   · 本环 =「上下文窗口当前占用」= 最近一次 step 的 totalTokens / contextLimit。
+  //     每 step 的 inputTokens 已含历史，所以这是"此刻占用多少"的精确度量，
+  //     也是 contextLimit 的唯一合法分母。
+  //
+  // 数据来源：
+  //   运行期：messageStore.agentLiveUsage[node.id]（由 msg/stream.ts 在
+  //          message.usage 事件里写入，带 contextLimit）。
+  //   DB 回放：现行服务端不持久化 contextLimit，仅持久化「累计 usage」。
+  //          因此回放会话时，如果 node.usage 与 agentLiveUsage 都缺失，
+  //          会以「无数据」态渲染（灰点空环 + 说明文案），而不是伪造比例。
+  //
+  // 状态合成（互斥）：
+  //   A. 运行中（status === "running" | "pending"）：
+  //        a. 已收到至少一次 message.usage → 用 lastUsage / contextLimit。
+  //        b. 尚未收到 → 中间显示 "·"（占位未定，绝不是 "0%"）。
+  //   B. 已结束（status === "success" | "error"）：
+  //        a. 有最后一帧 live 数据 → 灰环冻结在最后比例（title 说明是"最后一次"）。
+  //        b. 无 → 灰环 + "·" + "运行期数据，任务已结束，不再展示"。
+  //
+  // 为什么用 "·" 而不是 "0%"：
+  //   - "0%" 会被误读为"实际占用 0%"，而真实语义是"尚未测量"；
+  //   - "·" 是业界共识的"占位未定"，且视觉更轻，不抢焦点；
+  //   - 结束后·无数据复用同一个 "·" —— 图形本身一致传达"这里没数据"，
+  //     详细差异交给 title 分层解释（hover 才知道具体原因，符合"重要但不吵"）。
+
+  let liveEntry = $derived(messageStore.agentLiveUsage[node.id]);
+  let liveLastUsage = $derived(liveEntry?.lastUsage);
+  let liveContextLimit = $derived(liveEntry?.contextLimit);
+
+  /**
+   * 从 ModelUsage 中推导「该 step 的 totalTokens」。
+   * 少数 provider 不返回 totalTokens 时退回 input+output，与服务端一致。
+   */
+  function stepTotal(u: typeof liveLastUsage): number | undefined {
+    if (!u) return undefined;
+    if (typeof u.totalTokens === "number" && u.totalTokens >= 0) {
+      return u.totalTokens;
+    }
+    const i = typeof u.inputTokens === "number" ? u.inputTokens : 0;
+    const o = typeof u.outputTokens === "number" ? u.outputTokens : 0;
+    return i + o > 0 ? i + o : undefined;
+  }
+
+  /**
+   * "结束"以 status 是否处于 running/pending 为准，
+   * 而非 streaming —— trace.end 会同时置 streaming=false，
+   * 但 status 是最终落定值，语义更硬。
+   */
+  let isConcluded = $derived(
+    node.status !== "running" && node.status !== "pending",
+  );
+
+  type RingState = {
+    /** 环的填充百分比（0-100）。 */
+    value: number;
+    /** 环 + 数字颜色。 */
+    color: string;
+    /** 中央显示的文本：数字（int）或占位符 "·"。 */
+    label: string;
+    /** label 是真实值还是占位符（决定字号与淡度）。 */
+    hasValue: boolean;
+    /** 原生 title。 */
+    title: string;
+    /** 是否运行期（用于决定是否开启微动画）。 */
+    live: boolean;
+  };
+
+  let ring: RingState = $derived.by<RingState>(() => {
+    if (node.kind !== "agent") {
+      return {
+        value: 0,
+        color: COLOR_MUTED_EMPTY,
+        label: "·",
+        hasValue: false,
+        title: "",
+        live: false,
+      };
+    }
+
+    const total = stepTotal(liveLastUsage);
+    const limit =
+      liveContextLimit && liveContextLimit > 0 ? liveContextLimit : undefined;
+    const hasData = total != null && limit != null;
+    const ratio = hasData ? Math.min(1, total! / limit!) : 0;
+    const pctInt = hasData ? Math.round(ratio * 100) : 0;
+
+    if (!isConcluded) {
+      // 运行中 · 等待首次数据
+      if (!hasData) {
+        return {
+          value: 0,
+          color: COLOR_MUTED,
+          label: "·",
+          hasValue: false,
+          title: buildRingTitle({ live: true, hasData: false, ratio: 0 }),
+          live: true,
+        };
+      }
+      // 运行中 · 有数据 · 绿/黄/红
+      return {
+        value: ratio * 100,
+        color: ratioColor(ratio),
+        label: String(pctInt),
+        hasValue: true,
+        title: buildRingTitle({
+          live: true,
+          hasData: true,
+          ratio,
+          total,
+          limit,
+        }),
+        live: true,
+      };
+    }
+
+    // 已结束 · 无数据
+    if (!hasData) {
+      return {
+        value: 0,
+        color: COLOR_MUTED_EMPTY,
+        label: "·",
+        hasValue: false,
+        title: buildRingTitle({ live: false, hasData: false, ratio: 0 }),
+        live: false,
+      };
+    }
+    // 已结束 · 有数据（灰化冻结）
+    return {
+      value: ratio * 100,
+      color: COLOR_MUTED,
+      label: String(pctInt),
+      hasValue: true,
+      title: buildRingTitle({
+        live: false,
+        hasData: true,
+        ratio,
+        total,
+        limit,
+      }),
+      live: false,
+    };
+  });
+
+  /**
+   * 环填充动画值：等待首次数据 → 0；之后平滑跟随 ring.value。
+   *
+   * 用 tweened(..., { duration: 600, easing: cubicOut })：
+   *   - 600ms 在"能感知变化"与"不拖泥带水"之间取平衡；
+   *   - cubicOut 起步快、收尾稳，符合"数据到了，环跟着补齐"的直觉；
+   *   - 结束后冻结为灰环时 value 已收敛，不会跳变。
+   *
+   * 初始化 0：无论首帧是"等待"还是"有数据"（历史回放），
+   * 首帧都先画一个空环，再过渡到目标值——视觉上永远先看到容器边界。
+   */
+  let ringValue = tweened(0, { duration: 600, easing: cubicOut });
+
+  $effect(() => {
+    // 相同值不会重复触发动画（tweened 内部有相等短路）；
+    // 该操作幂等，重复调用安全。
+    void ringValue.set(ring.value);
+  });
+
+  let animatedValue = $derived($ringValue);
+
+  /**
+   * 数字淡入触发的 key：只要 label 变化就重放一次 80ms 微淡入。
+   *
+   * 为什么不给数字做逐帧数值动画：
+   *   - 12→18→24→31→38→45→52→59→67 的一路跳，对 trace 区域太吵；
+   *   - 使用 CSS transition 每次值变化淡入重绘，视觉重量极小但仍有反馈。
+   *
+   * Svelte 的 {#key} 机制：key 变化时销毁旧节点、挂载新节点，
+   * 配合 `animation: label-fade 80ms` 会重播一次动画。
+   */
+  let labelKey = $derived(`${ring.label}:${ring.live ? "live" : "static"}`);
 </script>
 
 {#snippet leadingIcon()}
@@ -184,6 +455,54 @@
   {/if}
 {/snippet}
 
+{#snippet usageRing()}
+  <!--
+    固定尺寸 + shrink-0 + 显式 min-w：环是一个稳定的"槽位"，
+    无论内部是空态 / 彩变 / 灰冻结，宽度恒定，不会推挤右侧 badge 或标题。
+
+    外层 span 承接原生 title（hover 直接看提示，不必点开）。
+    cursor-help 是刻意的语义信号：这个位置值得悬停。
+  -->
+  <span
+    class="ml-1 inline-flex size-5 shrink-0 cursor-help items-center justify-center"
+    title={ring.title}
+    aria-label={ring.title.split("\n")[0]}
+  >
+    <CircularProgress
+      value={animatedValue}
+      size={20}
+      thickness={2.5}
+      color={ring.color}
+      ariaLabel={ring.title.split("\n")[0]}
+    >
+      <!--
+        中央数字/占位符：
+        - 有值：9px、tabular-nums（避免数字宽度变化导致居中抖动）、
+          font-semibold 但 opacity 略降 —— 与环同色，形成"一个整体"的视觉
+          语言，不抢主内容；
+        - 占位 "·"：同样是 9px，opacity 更低、字重更轻 —— 只作为"这里没值"的
+          视觉暗示，不让用户误读为 "0%"；
+        - 每次 label 变化重播一次 80ms 微淡入（见 labelKey / 样式 label-fade），
+          克制反馈的同时保留"值刷新了"的可感知性。
+      -->
+      <span
+        class="pointer-events-none select-none text-[9px] leading-none tabular-nums transition-opacity"
+        class:font-semibold={ring.hasValue}
+        class:font-normal={!ring.hasValue}
+        class:opacity-90={ring.hasValue}
+        class:opacity-50={!ring.hasValue}
+        style:color={ring.color}
+      >
+        {#key labelKey}
+          <span class="inline-block animate-label-fade">
+            {ring.label}
+          </span>
+        {/key}
+      </span>
+    </CircularProgress>
+  </span>
+{/snippet}
+
 {#snippet line()}
   <Trace.Line status={traceStatus}>
     <Trace.Icon>
@@ -203,6 +522,7 @@
           <span>{descriptionText}</span>
         {/if}
       </Trace.Description>
+      {@render usageRing()}
       {#if usage}
         {@render usageBadge(usage)}
       {/if}
@@ -274,3 +594,33 @@
 {:else}
   {@render line()}
 {/if}
+
+<style>
+  /*
+    数字微淡入：80ms、opacity 0.4 → 1、scale 0.96 → 1。
+    这是一个极轻的"值刷新了"反馈：
+      - 时长 < 100ms，肉眼感知为"一闪"，而不是"动画"；
+      - 无位移、无颜色变化，不抢主内容的视觉焦点；
+      - 用户扫视 trace 区时仍能识别"哪个 agent 刚刷新了占用"。
+   */
+  .animate-label-fade {
+    animation: label-fade 80ms ease-out;
+  }
+
+  @keyframes label-fade {
+    from {
+      opacity: 0.4;
+      transform: scale(0.96);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .animate-label-fade {
+      animation: none;
+    }
+  }
+</style>

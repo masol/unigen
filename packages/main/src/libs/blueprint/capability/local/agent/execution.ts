@@ -495,6 +495,13 @@ export async function executeAgent(
          *     识该 id），上报后会成为「孤儿 message.usage」；客户端按 messageId
          *     匹配不到时忽略即可。这与此前 trace.* 孤儿事件的降级策略一致。
          *
+         * **traceId（新增）**：本 step 所属 agent 的 trace 节点 UUID。携带此字段
+         * 后，客户端可以把 usage 精准累加到对应 agent trace 节点上：
+         *   - 实时展示「当前上下文占用」(circular-progress)；
+         *   - 与「累计花费」(usageBadge) 分开展示；
+         * 不携带 traceId 时，客户端只能把用量归到 message 级总量上（会丢失每只
+         * agent 的细分粒度）。
+         *
          * stepNumber 说明：**per-agent** 独立从 1 开始；不同 agent 间可能重复。
          * 仅用于服务端感知本 agent 内的步序，以及客户端本地逐 step 展示；
          * 累积合并（跨 agent 汇总到同一消息）请按 `messageId` 做线性相加，
@@ -509,10 +516,11 @@ export async function executeAgent(
             const contextLimit = ensureContextLimit();
 
             // 无脑上报：所有 agent（根 / 子 / run_cap）都发事件。
-            // 客户端按 messageId 累积即可；附带 contextLimit 让客户端无需查模型配置。
+            // traceId 让客户端能按 agent 维度累加；contextLimit 让客户端无需查模型配置。
             ctx.report({
                 type: "message.usage",
                 messageId: state.messageId,
+                traceId: agentTraceNodeId,
                 usage: ev.usage,
                 stepNumber: stepCounter,
                 contextLimit,

@@ -6,7 +6,12 @@
 //   - AutoCompletionRuntime 是一次「手动请求 + 后续自动续写」链路的共享状态；
 //   - StreamSideEffects 把 MessageStore 的副作用注入到纯函数 `applyStreamEvent`，
 //     使流事件处理逻辑可不依赖 store 实例（更易测试，也避免循环引用 sessionStore）。
-import type { ChatMessage, ChatStreamEvent, TraceNode } from "../chat.types";
+import type {
+    ChatMessage,
+    ChatStreamEvent,
+    ModelUsage,
+    TraceNode,
+} from "../chat.types";
 import type { AutoCompletionConfig } from "../sess/session.types";
 
 export type { ChatMessage, ChatStreamEvent, TraceNode };
@@ -105,10 +110,41 @@ export interface RunState {
     autoBlocked: boolean;
 }
 
+/**
+ * 单个活跃 agent 节点的「当前上下文占用」实时态。
+ *
+ * 仅存在于渲染端内存（不持久化）：
+ *   - `lastUsage`: 最近一次 step 的 usage（反映此刻 context 占用，非累计）；
+ *   - `contextLimit`: 该 agent 所属模型的上下文窗口大小。
+ *
+ * 用途：TraceNode 上 circular-progress 环（当前上下文占用率）。
+ *
+ * 为什么不能用 `node.usage`：
+ *   - `node.usage` 语义是「该 agent 累计花费」；分母不是 contextLimit，
+ *     且 end 时会被 trace.end.patch.usage 整体替换；
+ *   - 上下文占用率只能用「**最近一次** step 的 totalTokens / contextLimit」，
+ *     因为每 step 的 inputTokens 已含历史（详见服务端 message.usage 注释）；
+ *   - 若把 contextLimit/lastUsage 塞进 node.usage，会污染 sumTraceUsage 等既有
+ *     汇总逻辑。
+ */
+export interface AgentLiveUsage {
+    lastUsage?: ModelUsage;
+    contextLimit?: number;
+}
+
 export interface StreamSideEffects {
     /** 消息计数变化时由 store 注入，避免纯函数直接依赖 sessionStore。 */
     bumpMessageCount: (delta: number, sessionId: string) => void;
 
     /** 上报协议层 message.error，供 diagnostics 面板记录。 */
     reportMessageError: (msg: string, from?: string) => void;
+
+    /**
+     * 更新单个 agent 节点的「当前上下文占用」实时态。
+     *
+     * 由 msg/stream.ts 的 message.usage 事件（携带 traceId）驱动；供 TraceNode 的
+     * circular-progress 环展示。缺 traceId 时 stream.ts 跳过更新，客户端保留
+     * 默认（不显示环）行为。
+     */
+    updateAgentLiveUsage: (nodeId: string, patch: AgentLiveUsage) => void;
 }

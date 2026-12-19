@@ -34,7 +34,7 @@ export type { MessageExtra, SessionPatch, TraceAgentNode, TraceInputNode, TraceN
 
 import type { AgentIdentity, ModelUsage, TraceNode, TraceStatus } from './api/chat.js';
 
-export { AgentIdentity, ModelUsage, TraceNode, TraceStatus };
+export type { AgentIdentity, ModelUsage, TraceNode, TraceStatus };
 
 /**
  * Trace 字段增量更新 patch。

@@ -35,6 +35,7 @@ import {
 import { applyStreamEvent } from "./msg/stream";
 import { buildSessionTitle } from "./msg/title";
 import type {
+    AgentLiveUsage,
     RunState,
     SelectedItem,
     StreamSideEffects,
@@ -48,24 +49,6 @@ export type { SelectedItem } from "./msg/types";
 const RUNCOMMAND_END_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 1 day
 const SELECTED_TOOLS_KEY = "selected_tools";
 const SELECTED_SKILLS_KEY = "selected_skills";
-
-const streamSide: StreamSideEffects = {
-    bumpMessageCount: (delta, sid) => sessionStore.updMessageCount(delta, sid),
-    reportMessageError: (msg, from) => {
-        try {
-            diagnosticsStore.addProblem({
-                type: "error",
-                msg,
-                ...(from ? { from } : {}),
-            });
-        } catch (err) {
-            Logger.error(
-                "[MessageStore] diagnosticsStore.addProblem failed",
-                err,
-            );
-        }
-    },
-};
 
 class MessageStore {
     constructor() {
@@ -166,11 +149,59 @@ class MessageStore {
             : null,
     );
 
+    /**
+     * 活跃 agent 节点的「当前上下文占用」实时态。
+     *
+     * key: agent trace nodeId (UUID)；value: { lastUsage?, contextLimit? }
+     *
+     * 由 msg/stream.ts 的 message.usage（带 traceId）驱动；供 TraceNode 的
+     * circular-progress 环使用。
+     *
+     * 生命周期：
+     *   - 随 message.usage 事件实时更新；
+     *   - trace.end 后由 UI 用 node.status 门控不再展示（记录保留，UUID 不冲突）；
+     *   - 不持久化（DB 中只存 agent 最终 usage，历史回放直接读 node.usage 即可）。
+     */
+    agentLiveUsage = $state<Record<string, AgentLiveUsage>>({});
+
     // ── Internals ───────────────────────────────────────────────
     #nextSeq = 1;
 
     #runsBySession = new Map<string, RunState>();
     #runsBySeq = new Map<number, RunState>();
+
+    /**
+     * stream.ts 纯函数的副作用集合。
+     *
+     * 之所以放在类内部而非模块顶层：
+     *   - `updateAgentLiveUsage` 需要写 `this.agentLiveUsage` —— 依赖实例；
+     *   - 但 loop 反向依赖（streamSide 引用 sessionStore，sessionStore 的 hooks
+     *     又回调 messageStore）在模块顶层很容易踩 "used before declaration"；
+     *     放入实例内由 `#runsBySession` 等字段按「Public state → Internals」
+     *     声明顺序自然规避。
+     */
+    #side: StreamSideEffects = {
+        bumpMessageCount: (delta, sid) =>
+            sessionStore.updMessageCount(delta, sid),
+        reportMessageError: (msg, from) => {
+            try {
+                diagnosticsStore.addProblem({
+                    type: "error",
+                    msg,
+                    ...(from ? { from } : {}),
+                });
+            } catch (err) {
+                Logger.error(
+                    "[MessageStore] diagnosticsStore.addProblem failed",
+                    err,
+                );
+            }
+        },
+        updateAgentLiveUsage: (nodeId, patch) => {
+            const prev = this.agentLiveUsage[nodeId];
+            this.agentLiveUsage[nodeId] = { ...prev, ...patch };
+        },
+    };
 
     async init(): Promise<void> {
         try {
@@ -461,7 +492,7 @@ class MessageStore {
 
     // ── Stream event entry ──────────────────────────────────────
     handleStreamEvent(event: ChatStreamEvent, state?: RunState): void {
-        applyStreamEvent(this.messages, event, state, streamSide);
+        applyStreamEvent(this.messages, event, state, this.#side);
     }
 
     #syncRunStateForActive(): void {
@@ -684,9 +715,9 @@ class MessageStore {
                     sessionStore.activeSessionId === sessionId &&
                     !this.isReloading
                 ) {
-                    applyStreamEvent(this.messages, evt, state, streamSide);
+                    applyStreamEvent(this.messages, evt, state, this.#side);
                 } else if (state.messages) {
-                    applyStreamEvent(state.messages, evt, state, streamSide);
+                    applyStreamEvent(state.messages, evt, state, this.#side);
                 }
             }
         } catch (err) {
@@ -713,7 +744,7 @@ class MessageStore {
                                 error: `处理失败：${errText}`,
                             },
                             state,
-                            streamSide,
+                            this.#side,
                         );
                     } else {
                         state.activeAssistantId = null;
