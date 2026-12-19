@@ -4,11 +4,12 @@ import { ConstUntitled } from "$libs/const.js";
 import { getSmartModel } from "$libs/model/index.js";
 import type { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { truncate } from "$libs/utils/str.js";
+import type { PacToolContext } from "$types/blueprint/compact.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ModelUsage } from "$types/shared/chat.js";
 import { isStepCount, ToolLoopAgent, type ModelMessage } from "ai";
 import Logger from "electron-log/main.js";
-import { getErrorMessage, isPlainObject } from "radashi";
+import { getErrorMessage, isPlainObject, isString } from "radashi";
 import { resolveEffectiveSettings, resolveModelOptions } from "../settings.js";
 import { renderPrompts } from "../template.js";
 import { nextSeq } from "../traceid.js";
@@ -39,6 +40,7 @@ import {
 } from "./lifecycle.js";
 import { materializeTools } from "./tools.js";
 import type {
+    ExecutionResult,
     IAgentExecutor,
     McpClientCache,
     PacRunState,
@@ -48,11 +50,6 @@ import type {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyToolLoopAgent = ToolLoopAgent<any, any, any, any>;
-
-export interface ExecutionResult {
-    text: string;
-    usage: unknown;
-}
 
 export async function executeAgent(
     compiled: CompiledPacAgent,
@@ -251,6 +248,65 @@ export async function executeAgent(
         }
     }
 
+    // Compaction 支持：让 AI 在 loop 中主动压缩上下文（替换 instruction /
+    // 重置 userMessage）。
+    //
+    // ── 架构说明（新契约，务必与 tooldb/tools/meta-tools/compact.ts 对齐）──
+    //
+    // 【旧方案 — 已废弃】execution.ts 内 closure 持有 `pendingCompact`，
+    // 由 tool 通过 `createCompactContextTool({ onCompact })` 注入的闭包回写。
+    // 此方案的两个致命问题：
+    //   1. `invoke_tool` 等"转发型元工具"一旦按 `target.execute(input)` 调用，
+    //      丢失第二个 options 参数 → 闭包引用的 target execute 是 tooldb 注册的
+    //      另一实例（无 onCompact）→ 或反过来，闭包引用的实例始终没被触发；
+    //      表现为「工具可以调用但不生效」。
+    //   2. 用户在 PAC 文件 frontmatter `tools` 显式声明 `compact_context` 时，
+    //      走 tooldb 注册路径生成的实例**没有 onCompact 回调**；同时
+    //      `tools[COMPACT_CONTEXT_TOOL_NAME]` 已被占用 → 我们自动注入被跳过 →
+    //      最终形成一个「已注册但无法写入 compaction」的死工具。
+    //
+    // 【新方案】`ToolLoopAgent({ toolContext })` 传入一个**共享对象**；
+    // 每个 tool 的 `execute(input, options)` 第二参数 `options.context`
+    // 就是该对象。`compactTool.execute` 只需
+    //     options.context.compact.pending = { instruction?, userMessage? }
+    // 即可写入，无需任何 closure。
+    //
+    // 由此带来的性质：
+    //   - **任意调用路径都生效**：直接调用、`invoke_tool` 转发、跨 agent 通过
+    //     `run_cap` 触发 —— 只要链路上 options 没被丢弃；
+    //   - **无同名冲突**：tooldb 注册版与 execution.ts 注入版共享同一个
+    //     context 通道，功能完全等价，因此无需"if 已存在就跳过注入"的补丁；
+    //     系统版在本次 run 内**始终覆盖**（保证 compact 语义一定可用），
+    //     即便用户此前显式声明过一个"没接线"的同名工具。
+    //
+    // 【作用域】`toolContext` 是 per-executeAgent 的局部变量（不落 PacRunState，
+    // 不进 ctx.setVar）—— 只在本次 agent 执行的生命周期内有效，父子 agent 天然
+    // 隔离（每次 executeAgent 各自 create 一份 toolContext）。
+    //
+    // 【消费协议】
+    //   写入方：`tools.compact_context.execute(input, options)`
+    //           → 写 `options.context.compact.pending`（即本 toolContext）；
+    //   消费方：`prepareStep` 每个 step 之前读 `toolContext.compact.pending`
+    //           并清空，返回 `{ system / messages }` 覆盖。
+    //
+    // 保留 TOOL 冲突判断的历史注释（仅作参考，不再执行）：这里曾有一份
+    // `if (tools[COMPACT_CONTEXT_TOOL_NAME]) { warn + skip } else { ...注入... }`
+    // 分支，因上述旧方案缺陷而设；新方案下已删除。
+    const toolContext: PacToolContext = { compact: {} };
+
+    // // 无条件注入系统版 compact_context，语义明确、不留死角：
+    // //   - 用 AI SDK 的 `tool()` 包装 tooldb 里的 ToolDefinition（compactTool）；
+    // //   - **必须透传第二个参数 `opts`**（AI SDK 的 ToolCallOptions），
+    // //     其中的 `opts.context` 即 `ToolLoopAgent({ toolContext })` 设置的对象；
+    // //   - 一旦这里漏传 opts，compactTool.execute 读不到 context —— 表现为
+    // //     "工具看起来很成功但 prepareStep 永远读不到 pending"，
+    // //     这正是旧方案里同名工具"看似注册成功"的翻版。
+    // tools[COMPACT_CONTEXT_TOOL_NAME] = tool({
+    //     description: compactTool.description,
+    //     inputSchema: compactTool.inputSchema,
+    //     execute: (input, opts) => compactTool.execute(input, opts),
+    // });
+
     // 一次渲染同时拿到 system 与 user：I/O（输入 / 历史 / 会话快照）只做一次。
     const { system, user: userText } = await renderPrompts(
         compiled, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
@@ -333,12 +389,21 @@ export async function executeAgent(
         toolCallTraces,
     );
 
+    // const toolsContext:Record<string,unknown> = {};
+    // toolsContext[]
+
     const agent: AnyToolLoopAgent = new ToolLoopAgent({
         model,
         instructions: system,
         stopWhen: isStepCount(settings.maxSteps),
         tools,
         reasoning: settings.reasoning,
+        // 共享 context：所有 tool 的 execute 第二参数 `options.context`
+        // 都拿到这同一份对象；compact_context 写入 pending，prepareStep 读取。
+        // 该选项名为 AI SDK v7 的 ToolLoopAgent({ toolContext }) 契约。
+        toolsContext: {
+            "compact_context": toolContext
+        },
         ...(providerOptions !== undefined ? { providerOptions } : {}),
         ...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
         ...(settings.maxOutputTokens !== undefined ? { maxOutputTokens: settings.maxOutputTokens } : {}),
@@ -355,6 +420,78 @@ export async function executeAgent(
                 msg,
                 from
             });
+        },
+        // 语义（与 compact_context 的 input 对齐）：
+        //   - undefined / null：该字段不做替换（与省略字段等价）；
+        //   - string（含空串）：用该字符串替换。
+        //
+        // 用 radashi.isString(...) 作判定：
+        //   - null / undefined / 非字符串一律忽略（与原"!==undefined && !==null"
+        //     逻辑语义等价）；
+        //   - 空串 "" 视为合法字符串，仍然执行替换（保留原语义）。
+        //
+        // 覆盖规则（AI SDK v7）：
+        //   - instruction → 返回 `system`（step-level override，整个 system 替换）；
+        //   - userMessage → 返回 `messages`（**整个** messages 替换）。
+        //     丢弃历史是用户主动要求压缩的预期语义：AI 明确选了 reset，
+        //     之后的对话从这条新 user 消息重新开始。
+        //
+        // **健壮性**：prepareStep 一旦抛错，AI SDK 会中断整个 loop。
+        // 压缩是"可选"操作，一个坏掉的 compact 不该炸掉整次 run——因此这里
+        // 整体包 try/catch，任何分支失败都降级为"本次不做替换，继续原样执行"。
+        //
+        // **消费与清空**：`pending` 必须读一次就清空，否则下一 step prepareStep
+        // 会重复应用同一次压缩（AI SDK 每个 step 都会调 prepareStep）。
+        prepareStep: ({ stepNumber }: { stepNumber: number }) => {
+            const slot = toolContext.compact;
+            if (!slot?.pending) return undefined;
+
+            const compact = slot.pending;
+            slot.pending = undefined;
+
+            try {
+                const update: { system?: string; messages?: ModelMessage[] } = {};
+
+                if (isString(compact.instruction)) {
+                    update.system = compact.instruction;
+                }
+
+                if (isString(compact.userMessage)) {
+                    update.messages = [
+                        { role: "user", content: compact.userMessage },
+                    ];
+                }
+
+                if (
+                    update.system === undefined &&
+                    update.messages === undefined
+                ) {
+                    // 两字段都缺失合法 string —— AI 摆了空字段或只传了非法类型。
+                    // 工具层其实已经过滤过（不会写 pending），这里再判一次是
+                    // 防御未来 compact.ts 实现变化。
+                    Logger.debug(
+                        `[PAC][step=${stepPath}] ${compiled.name}: compaction 请求了空替换，已跳过 @step=${stepNumber}`,
+                    );
+                    return undefined;
+                }
+
+                Logger.debug(
+                    `[PAC][step=${stepPath}] ${compiled.name}: 应用 compaction @step=${stepNumber}`,
+                    {
+                        systemReplaced: update.system !== undefined,
+                        messagesReplaced: update.messages !== undefined,
+                    },
+                );
+
+                return update;
+            } catch (e) {
+                // 防御：任何未知失败都降级为"本次不替换"，保证 loop 不被打断。
+                Logger.warn(
+                    `[PAC][step=${stepPath}] ${compiled.name}: 应用 compaction 失败，已跳过本次替换`,
+                    e,
+                );
+                return undefined;
+            }
         },
     } as never);
 

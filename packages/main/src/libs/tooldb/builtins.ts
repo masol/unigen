@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/builtins.ts
+import Logger from "electron-log/main.js";
 import { builtinId } from "./naming.js";
 import { createArchiveTool } from "./tools/archive/create_archive.js";
 import { extractArchiveTool } from "./tools/archive/extract_archive.js";
@@ -24,6 +25,7 @@ import { confirmTool } from "./tools/interaction/user_confirm.js";
 import { renderImageTool } from "./tools/media/renderimage.js";
 import { selfHistoryTool } from "./tools/memory/data.js";
 import { kvStoreTool } from "./tools/memory/kv.js";
+import { compactContextToolDef } from "./tools/meta-tools/compact.js";
 import { createEnsureMcpToolDef } from "./tools/meta-tools/ensure-mcp.js";
 import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
 import {
@@ -61,6 +63,7 @@ export function getMetaTools(
         createSearchToolDef(toolDB),
         createInvokeToolDef(toolDB),
         createEnsureMcpToolDef(toolDB),
+        compactContextToolDef,
         SearchMcpToolDef,
         searchSkillsToolDef,
         loadSkillToolDef,
@@ -86,9 +89,24 @@ export function getMetaTools(
  */
 export function ensureMetaTools(toolDB: ToolDBFacade): void {
     for (const def of getMetaTools(toolDB)) {
-        const id = builtinId(def.name);
-        if (!toolDB.hasTool(id)) {
-            toolDB.registerMetaTool(def);
+        if (!def || typeof def.name !== "string" || def.name.length === 0) {
+            Logger.error(
+                "[ToolDB] meta 工具定义无效（缺少 name），已跳过。",
+                { def },
+            );
+            continue;
+        }
+        try {
+            const id = builtinId(def.name);
+            if (!toolDB.hasTool(id)) {
+                toolDB.registerMetaTool(def);
+            }
+        } catch (error) {
+            // 单个 meta 工具失败不应阻断其余注册。
+            Logger.error(
+                `[ToolDB] meta 工具注册失败：${def.name}`,
+                error,
+            );
         }
     }
 }

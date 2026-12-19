@@ -213,3 +213,23 @@ export interface IAgentExecutor {
         state: PacRunState,
     ): Promise<string>;
 }
+
+/**
+ * `executeAgent` 的返回值。
+ *
+ * 独立于 execution.ts 定义放到本文件，避免：
+ *   - `execution.ts ↔ core.ts` 之间因类型 import 造成不必要的互相拖拽
+ *     （core.ts 只需按返回类型使用结果，不必连带 import execution.ts 的实现）；
+ *   - 未来其它模块（例如 collector / 上层封装）只要类型而不要实现时，
+ *     有稳定落点。
+ *
+ * 当前形状只含 `text` 与 `usage`：
+ *   - `text`  —— 最终回复正文（子 agent 会作为工具返回值传递；根 agent 仅
+ *               用作 message.end 的 content / finishMessage 的正文）；
+ *   - `usage` —— AI SDK v7 原生的 `LanguageModelUsage`，未做内部扁平化，
+ *               透传后由 `finishAgentTrace` 写入 trace 节点的 `usage`。
+ */
+export interface ExecutionResult {
+    text: string;
+    usage: unknown;
+}

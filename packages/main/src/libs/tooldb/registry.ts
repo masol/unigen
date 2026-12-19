@@ -108,7 +108,18 @@ export class ToolRegistry {
     }
 
     /** 分配唯一 llmName：原名 → serverId_原名 → 原名_N */
-    #allocLlmName(name: string, id: string, serverId?: string): string {
+    #allocLlmName(name: unknown, id: string, serverId?: string): string {
+        // 防御：meta / builtin 注册路径都要求 name 是非空字符串。
+        // 若为 undefined / 空串，`sanitizeToolName(name)` 会 `name.replace` 崩溃，
+        // 抛一条好定位的错误，而不是 "Cannot read properties of undefined"。
+        if (typeof name !== "string" || name.length === 0) {
+            throw new Error(
+                `[ToolDB] 工具注册失败：name 缺失或非字符串（id=${id}，` +
+                `source=${serverId ?? "builtin"}）。` +
+                `请检查对应的 ToolDefinition 是否设置了 name 字段。`,
+            );
+        }
+
         const base = sanitizeToolName(name);
         const candidates = [
             base,
