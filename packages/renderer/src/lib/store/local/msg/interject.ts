@@ -24,8 +24,12 @@
 // 不 import 任何 electron / IPC / Svelte runtime / route 子目录组件，
 // 保证本文件可被主进程侧直接复用类型，也便于后续分层。
 
+import { safeApi } from "$lib/utils/api";
+import type { InterjectPayload } from "@app/main/types";
+import { toast } from "svelte-sonner";
 import type { SelectedItem } from "./types";
 
+export type { InterjectPayload };
 /**
  * 固定指令表。
  *
@@ -37,7 +41,7 @@ import type { SelectedItem } from "./types";
  */
 export const INTERJECT_FIXED_COMMANDS = [
     {
-        id: "/compact_context",
+        id: "compact_context",
         label: "整理一下再继续",
         description: "让 AI 清空杂念，把现在的情况理清楚、收拾一下，再接着干。",
     },
@@ -45,34 +49,6 @@ export const INTERJECT_FIXED_COMMANDS = [
 
 export type InterjectFixedCommandId =
     (typeof INTERJECT_FIXED_COMMANDS)[number]["id"];
-
-/**
- * 提交给主进程的完整载荷。
- *
- * 由 store 侧从 traceId 反推 messageId + seqId 后与 draft 合并生成；
- * UI 层不直接构造 InterjectPayload。
- */
-export type InterjectPayload = {
-    /** 触发插话的 assistant message id。store 反推。 */
-    messageId: string;
-    /** 所属 run 的 seq。store 反推。 */
-    seqId: number;
-    /** 目标 agent trace node id（UUID）。UI 唯一需要的定位符。 */
-    traceId: string;
-    /** 用户自由正文（完整一条，不做按行剖切）。 */
-    userContent: string;
-    /**
-     * 固定指令 id 数组。独立字段，与 userContent 并列。
-     * 主进程可对具体的 id 做语义分发（例如 /compact_context 触发压缩）。
-     */
-    fixedCommands: InterjectFixedCommandId[];
-    /** 本次插话关联的工具 id 快照。空数组表示不附加工具。 */
-    tools: string[];
-    /** 本次插话关联的技能 id 快照。空数组表示不附加技能。 */
-    skills: string[];
-    /** 本次插话关联的文件完整路径快照。空数组表示不附加文件。 */
-    files: string[];
-};
 
 /**
  * UI → store 的草稿态。
@@ -153,8 +129,9 @@ export function buildPayload(
 export async function dispatchInterject(
     payload: InterjectPayload,
 ): Promise<void> {
-    console.warn(
-        "[Interject] dispatchInterject is a placeholder. Implement it here.",
-        payload,
-    );
+
+    const result = await safeApi().project.interject(payload)
+    if (result && !result.accepted) {
+        toast.warning("本次插话未被接受")
+    }
 }

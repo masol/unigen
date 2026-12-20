@@ -24,6 +24,8 @@ import {
 } from "./attachments.js";
 import { MessageDeltaBuffer } from "./buffer.js";
 import { createToolCallbacks } from "./callbacks.js";
+import { explainModelError } from "./errors.js";
+import { applyInterject } from "./execution.interject.js";
 import { generateAgent, streamAgent } from "./executor.js";
 import {
     appendSubAgentHistory,
@@ -452,6 +454,14 @@ export async function executeAgent(
             : FALLBACK_COMPACT_RATIO;
     };
 
+    // 插话提示的 flush 标志：
+    //   - applyInterject 注入插话块时置 true；
+    //   - 下一次无插话的 prepareStep 会消费该标志并清回原 system。
+    //
+    // 用对象持有（而非裸 boolean）是因为 applyInterject 需要直接改它；
+    // 对象传递比"函数返回新值 → 调用方赋值"更直观，也避免控制流收窄坑。
+    const interjectFlushHolder = { pending: false };
+
     const agent: AnyToolLoopAgent = new ToolLoopAgent({
         model,
         instructions: system,
@@ -527,13 +537,14 @@ export async function executeAgent(
             });
         },
         onError: (ev: { error: unknown }) => {
-            const msg = `发生内部错误(第[${stepPath}]步): ${getErrorMessage(ev.error)}`
-            const from = `${compiled.name}`;
-            Logger.warn(from, msg);
+            Logger.warn(
+                `[PAC] 发生内部错误(第[${stepPath}]步) ${compiled.name}:`,
+                ev.error,
+            );
             ctx.prj.notify("toast", {
                 type: "error",
-                msg,
-                from
+                msg: explainModelError(ev.error, { from: compiled.name }),
+                from: compiled.name,
             });
         },
         // prepareStep 的职责（按顺序）：
@@ -564,6 +575,35 @@ export async function executeAgent(
                 instructions?: string;
                 messages?: ModelMessage[];
             } = {};
+
+            // ── (0) 插话应用 ──
+            // 位置在 (A) compact 消费前面，因为：
+            //   - 用户明确插入 → 优先级最高；
+            //   - 若与 compact 的 instruction 覆盖冲突，由后续合并顺序保证插话
+            //     内容"包住"compact（见下）。
+            //
+            // **关键**：此调用每个 step 都会执行，因此用户在 run 过程中任何时刻
+            // 通过 `PrjRunner.interject` 写入 ctx 的插话，都会在下一个 step 边界
+            // 被本 agent 认领并注入 —— 不再有"入口只泵一次漏掉"的时序问题。
+            try {
+                const applied = applyInterject(
+                    ctx,
+                    agentTraceNodeId,
+                    system,
+                    interjectFlushHolder,
+                    stepPath,
+                    compiled.name,
+                    stepNumber,
+                );
+                if (applied?.instructions !== undefined) {
+                    update.instructions = applied.instructions;
+                }
+            } catch (e) {
+                Logger.warn(
+                    `[PAC][step=${stepPath}] ${compiled.name}: 应用插话失败，已跳过`,
+                    e,
+                );
+            }
 
             // ── (A) 消费 compact 请求 ──
             try {

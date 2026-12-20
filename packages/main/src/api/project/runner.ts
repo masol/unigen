@@ -1,13 +1,12 @@
 import { PrjRunner } from '$libs/project/controllers/runner.js';
-import { userClarifyTool } from '$libs/tooldb/tools/interaction/clarify.js';
+import { UI_clarify } from '$libs/utils/ui/clarify.js';
 import type { ChatStreamEvent } from '$types/index.js';
+import { interjectPayloadSchema, interjectResultSchema } from '$types/shared/api/interject.js';
 import { RunnerParamSchema } from '$types/shared/api/runner.js';
 import { os } from "@orpc/server";
 import Logger from 'electron-log/main.js';
 import { z } from 'zod';
 import { RpcContext } from '../type.js';
-
-
 
 const waitFinish = os
     .input(z.void())
@@ -18,10 +17,6 @@ const waitFinish = os
         await runner.waitFinish();
     });
 
-/**
- * 查询当前项目是否有正在执行中的命令。
- * 用于「关闭/切换项目」前的状态检查；渲染端在 beforeClose hook 内调用。
- */
 const hasRunning = os
     .input(z.void())
     .output(z.boolean())
@@ -31,11 +26,6 @@ const hasRunning = os
         return runner.hasRunning();
     });
 
-/**
- * 强制终止所有执行中的命令并等待其释放资源。
- * @param timeoutMs 可选超时（毫秒），默认由 PrjRunner 决定。
- * @returns true：全部结束；false：超时仍未结束。
- */
 const forceQuit = os
     .input(z.object({ timeoutMs: z.number().optional() }).optional())
     .output(z.boolean())
@@ -45,7 +35,6 @@ const forceQuit = os
         return await runner.forceQuit(input?.timeoutMs);
     });
 
-
 const clarify = os
     .input(z.object({
         uuid: z.string(),
@@ -54,35 +43,51 @@ const clarify = os
     .output(z.boolean())
     .handler(({ input }) => {
         if (input.answer) {
-            return userClarifyTool.resolveClarification(input.uuid, input.answer);
+            return UI_clarify.reject(input.uuid, input.answer);
         }
-        return userClarifyTool.rejectClarification(input.uuid, input.answer);
+        return UI_clarify.reject(input.uuid, input.answer);
     });
 
-// type ReflectPhase = {
-//     title: string;
-//     detail: string;
-// } | null;
-// // 流式事件：阶段更新 or 最终文本（真实场景可再加 token 增量等）
-// type StreamEvent =
-//     | { type: "phase"; phase: NonNullable<ReflectPhase> }
-//     | { type: "text"; text: string };
+/**
+ * 插话（interject）。
+ *
+ * 语义：用户在一次 run 进行中，向**指定正在运行的 agent（traceId 标识）**
+ * 追加一段"弱化的 user turn"，可以携带固定指令 / 自由正文 / 临时工具技能附件。
+ *
+ * 关键约定：
+ *  - 定位走 `seqId` 反查 `#cmdRunners`，而不是信任 payload 里的 messageId；
+ *  - 写入通过 ctx.setVar，key 由 `PrjRunner` 内心持有（INT_INTERJECT_VAR_KEY），
+ *    避免与 PacRunState 内的队列双轨——context 是唯一入口，PacRunState 是唯一出口；
+ *  - 若指定 seq 不在运行中，返回 `accepted: false`（不抛错）。
+ *    为什么不抛错：客户端的 toast 文案里"该 run 已结束"是友好业务提示，不是 bug；
+ *    抛 error 会让 orpc 框架打一条堆栈，反而噪音。
+ */
+const interject = os
+    .input(interjectPayloadSchema)
+    .output(interjectResultSchema)
+    .handler(({ input, context }): { accepted: boolean } => {
+        const ctx = context as RpcContext;
+        const runner = PrjRunner.ensure(ctx.project);
+        const accepted = runner.interject(input);
+        Logger.debug(
+            `[interject] seq=${input.seqId} trace=${input.traceId} -> accepted=${accepted}, ` +
+            `content=${input.userContent.length}ch, ` +
+            `tools=${input.tools.length}, skills=${input.skills.length}, ` +
+            `files=${input.files.length}, fixed=${input.fixedCommands.join(",")}`,
+        );
+        return { accepted };
+    });
 
 const runCommand = os
     .input(RunnerParamSchema)
     .handler(async function* ({ input, context, signal }) {
         // @ts-expect-error 不写类型定义了。
-        const externalSignal: AbortSignal | undefined = signal ?? context?.signal;
+        const externalSignal: AbortSignal | undefined = signal ?? (context as RpcContext)?.signal;
         const ctx = context as RpcContext;
 
-        // Logger.debug('signal on runCommand:', externalSignal);
-
-        // 无论外部有没有 signal，都用一个内部 controller 兜底：
-        // 1) 内层总能拿到可用 signal；2) client 断开时我们能主动触发它。
         const controller = new AbortController();
         const innerSignal = controller.signal;
 
-        // 把外部 signal 的 abort 转发到内部 controller，保持两者一致。
         const forwardAbort = () => {
             if (!controller.signal.aborted) controller.abort();
         };
@@ -91,7 +96,6 @@ const runCommand = os
             else externalSignal.addEventListener('abort', forwardAbort);
         }
 
-        // 外部监听清理（幂等）
         let externalListenerRemoved = false;
         const removeExternalListener = () => {
             if (externalListenerRemoved) return;
@@ -101,11 +105,9 @@ const runCommand = os
 
         const project = PrjRunner.ensure(ctx.project);
 
-        // 待消费的事件队列
         const queue: ChatStreamEvent[] = [];
         let resolveNext: (() => void) | null = null;
 
-        // 唤醒正在等待的消费者（幂等：取出后置空）
         const wakeup = () => {
             if (resolveNext) {
                 const r = resolveNext;
@@ -114,18 +116,11 @@ const runCommand = os
             }
         };
 
-        // 回调（生产者）：title 为空 -> text 事件；否则 -> phase 事件。
         const onReport = (evt: ChatStreamEvent) => {
             queue.push(evt);
-            //if (!title) {
-            //     queue.push({ type: 'text', text: detail });
-            // } else {
-            //     queue.push({ type: 'phase', phase: { title, detail } });
-            // }
             wakeup();
         };
 
-        // 结束通知（幂等）
         let endNotified = false;
         const notifyEnd = (suc: boolean) => {
             if (endNotified) return;
@@ -137,15 +132,12 @@ const runCommand = os
             }
         };
 
-        // 提前取消：内层还没启动，视为未成功
         if (innerSignal.aborted) {
             removeExternalListener();
             notifyEnd(false);
             return;
         }
 
-        // 用对象包状态，规避 TS 对 let 字面量的控制流收窄；
-        // 成功/失败只看 runPromise 的真实落定结果，与 signal 无关。
         const state = {
             done: false,
             settled: 'pending' as 'pending' | 'fulfilled' | 'rejected',
@@ -162,57 +154,39 @@ const runCommand = os
             })
             .finally(() => {
                 state.done = true;
-                wakeup(); // 完成时也唤醒，避免消费者永久阻塞
+                wakeup();
             });
 
-        // abort 时唤醒消费者，让循环尽快退出
         const onAbort = () => wakeup();
         innerSignal.addEventListener('abort', onAbort);
 
         try {
             while (true) {
-                // 优先把已入队的事件全部消费完（保证已产生的数据不丢）
                 if (queue.length > 0) {
                     yield queue.shift()!;
                     continue;
                 }
-
-                // 退出条件：被取消，或 runCommand 已结束且队列已清空
                 if (innerSignal.aborted) break;
                 if (state.done) break;
 
-                // 等待新的事件 / 完成 / 取消
                 await new Promise<void>((resolve) => {
                     resolveNext = resolve;
                 });
             }
 
-            // 内层真的报错、且不是取消导致的，才向上抛
             if (state.settled === 'rejected' && !innerSignal.aborted) {
                 throw state.error;
             }
         } finally {
-
-            // 成功判定：未aborted并且 runPromise 是否成功落定
             const suc = !innerSignal.aborted && state.settled === 'fulfilled';
-            // 若退出并非 abort 触发（例如 orpc client 断开导致 return），
-            // 主动触发 innerSignal，给内层一个退出机会。
             if (state.settled === "pending" && !innerSignal.aborted) {
                 controller.abort();
             }
-
-            // 移除所有监听，避免泄漏
             innerSignal.removeEventListener('abort', onAbort);
             removeExternalListener();
-
-            // 断开 resolveNext 引用，防止悬空回调
             resolveNext = null;
-
-            // 等内层真正结束——await 之后 state.settled 一定是终态
             await runPromise.catch(() => { });
-
             notifyEnd(suc);
-
             Logger.debug('quit runCommand successfully.', suc);
         }
     });
@@ -223,4 +197,5 @@ export default {
     clarify,
     hasRunning,
     forceQuit,
+    interject,
 }

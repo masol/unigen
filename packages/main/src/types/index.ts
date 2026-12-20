@@ -28,6 +28,8 @@ export type { WindowEventPayload, WindowEventType } from './shared/rpcevt.js'
 export type { TaskSnapshot, TaskStatus, TaskWarning } from "./shared/task-progress.js"
 export type * from './shared/template/index.js'
 
+export type { InterjectPayload } from './shared/api/interject.js'
+
 export type {
     AskSecretAcceptedResult,
     AskSecretClarifyMode,

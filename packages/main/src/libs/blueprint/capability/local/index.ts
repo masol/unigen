@@ -7,6 +7,7 @@ import { getErrorMessage } from "radashi";
 import { scopeRunnerContext } from "../run-env.js";
 import type { CapaRunInput, ICapaFunctor } from "../type.js";
 import { RunTraceCollector } from "./agent/collector.js";
+import { explainModelError } from "./agent/errors.js";
 import { PacAgent } from "./agent/index.js";
 import { compilePacAgent } from "./compiler/index.js";
 import type { CompiledPacAgent } from "./type.js";
@@ -307,11 +308,11 @@ export class PACFunctor implements ICapaFunctor {
 
             Logger.debug(e);
 
-            const msg = `运行失败: ${getErrorMessage(e)}`;
+            const msg = explainModelError(e, { from: this.type });
             ctx.prj.notify("toast", {
                 type: "error",
-                msg: msg,
-                from: this.type
+                msg,
+                from: this.type,
             });
             ctx.error(msg);
             return "";

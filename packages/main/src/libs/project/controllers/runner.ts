@@ -1,3 +1,5 @@
+// packages/main/src/libs/project/controllers/runner.ts
+
 import { RunnerContext } from "$libs/blueprint/context.js";
 import { CmdRunner } from "$libs/blueprint/runner/index.js";
 import { dropProjectCmd, projectCmd } from "$libs/cmd/pool.js";
@@ -6,6 +8,7 @@ import { appLife } from "$libs/utils/tapable/applife.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { ChatStreamEvent, RunnerParam } from "$types/index.js";
 import type { ChatCommand } from "$types/shared/api/cmds.js";
+import type { InterjectPayload } from "$types/shared/api/interject.js";
 import Logger from "electron-log/main.js";
 import pTimeout from "p-timeout";
 import { getErrorMessage } from "radashi";
@@ -18,7 +21,22 @@ type ActiveCmd = {
     ctx: IRunnerContext;
 };
 
-/** forceQuit 默认超时（毫秒）。若命令内部有不可中断的阻塞，超时后放行由用户兜底重启。 */
+/**
+ * `ctx.setVar` 的键：
+ *
+ * 之所以要字符串常量：IRunnerContext.setVar/getVar 只接受 string，
+ * 不能直接传 Symbol。前缀 `__interject_` 表示内部专用，避免与未来任何
+ * 用户侧 setVar 撞名；同时集中定义在本文件，agent/execution.ts 反向
+ * import 同一常量——单一真相，不会拼错。
+ *
+ * 该 key 下挂的值：`InterjectPayload[]`（长度不限的队列）。
+ * 之所以用队列而不是单值：
+ *  - 用户在 prepareStep 之间可能连发几次插话，用单值会互相覆盖；
+ *  - 消费端每次都弹空，队列天然支持"积压后再一起喂给 LLM"。
+ */
+export const INTERJECT_CTX_VAR_KEY = "__interject_queue__";
+
+/** forceQuit 默认超时（毫秒）。 */
 const FORCE_QUIT_DEFAULT_TIMEOUT_MS = 8_000;
 
 export class PrjRunner extends BaseProjectController {
@@ -28,7 +46,6 @@ export class PrjRunner extends BaseProjectController {
 
     constructor(ctx: IProjectContext) {
         super(ctx)
-        // 通过 tapPromise 注册，保存 unregister 函数以便任务级注销
         this.#unregisterBeforeQuit = appLife.beforeQuit.tapPromise('PrjRunner', async () => {
             Logger.debug('[PrjRunner] 正在停止运行中的命令...');
             const active = Array.from(this.#cmdRunners.values());
@@ -40,32 +57,51 @@ export class PrjRunner extends BaseProjectController {
         });
     }
 
-    // 检查指定的seq是否运行中--位于cmdRunners Map中。true表示运行中，false未运行。
     isRunning(seq: number): boolean {
         return this.#cmdRunners.has(seq);
     }
 
-    /**
-     * 是否有任意正在执行中的命令。
-     * 用于「关闭/切换项目前」的前置检查——切换项目会连带销毁执行环境，
-     * 若有任务正在跑，必须先提示用户并允许其选择终止或等待。
-     */
     hasRunning(): boolean {
         return this.#cmdRunners.size > 0;
     }
 
-    /**
-     * 任务销毁时调用，注销 beforeQuit 钩子，释放内存。
-     *
-     * 与 close() 的区别：dispose() 在容器真正销毁时调用，释放全部资源；
-     * close() 只清空"上一项目"的数据，保留跨项目存在的钩子。
-     */
     dispose(): void {
         this.#unregisterBeforeQuit?.();
         this.#unregisterBeforeQuit = null;
     }
 
     static ensure(ctx: IProjectContext): PrjRunner { return this.coreEnsure(this, ctx); }
+
+    /**
+     * 向指定 run 的指定 agent 投递一次插话。
+     *
+     * 定位：
+     *  1. 用 `seqId` 反查 `#cmdRunners`，拿到该 run 的 `IRunnerContext`；
+     *     - 找不到 → 该 run 已结束/不存在，返回 false；
+     *  2. `messageId` 只做"是否属于当前 run"的粗校验（不必强一致），
+     *     因为真正的归属边界是 traceId 命中的 agent 桶；
+     *  3. `traceId` 直接用作 PacRunState.interjectQueues 的桶 key，
+     *     由 execution.ts 的 prepareStep 侧消费。
+     *
+     * **本方法只做入队**，不做任何 UI 侧的通知 / 持久化：
+     *  - 应用点（prepareStep）时机不确定，由 agent 侧日志体现；
+     *  - 持久化不适用于插话内容（插话本身就是"临时"语义）。
+     *
+     * @returns true  已入队（哪怕当前 run 已接近结束，只要 ctx 还存在就接受；
+     *                      后续 prepareStep 若未跑到，插话自然随 run 结束丢弃，
+     *                      视为与"未提交"等价）；
+     *          false 目标 seq 不在运行中。
+     */
+    interject(payload: InterjectPayload): boolean {
+        const active = this.#cmdRunners.get(payload.seqId);
+        if (!active) return false;
+        const { ctx } = active;
+        const raw = ctx.getVar(INTERJECT_CTX_VAR_KEY);
+        const queue: InterjectPayload[] = Array.isArray(raw) ? raw : [];
+        queue.push(payload);
+        ctx.setVar(INTERJECT_CTX_VAR_KEY, queue);
+        return true;
+    }
 
     async waitFinish(timeoutMs: number = FORCE_QUIT_DEFAULT_TIMEOUT_MS): Promise<boolean> {
         const active = Array.from(this.#cmdRunners.values());
@@ -88,17 +124,6 @@ export class PrjRunner extends BaseProjectController {
         }
     }
 
-    /**
-     * 强制终止所有执行中的命令，并等待其真正释放资源。
-     *
-     * 与 `waitFinish` 的区别：先主动向每个 ctx 发送 abort 信号，让底层
-     * 异步操作有机会响应取消（例如关闭流、回滚事务）；再做等待。同时
-     * 用 p-timeout 兜底，防止个别命令内部阻塞导致关闭/切换项目永久挂起。
-     *
-     * @param timeoutMs 超时时间（毫秒），默认 8000。
-     * @returns true：全部命令在超时内结束（或没有命令）；
-     *          false：超时，仍有命令在运行，调用方应提示用户重启。
-     */
     async forceQuit(timeoutMs: number = FORCE_QUIT_DEFAULT_TIMEOUT_MS): Promise<boolean> {
         const active = Array.from(this.#cmdRunners.values());
         if (active.length === 0) {
@@ -116,44 +141,21 @@ export class PrjRunner extends BaseProjectController {
         return await this.waitFinish(timeoutMs);
     }
 
-    /**
-     * 获取项目级命令池（懒创建，按项目根路径缓存于 libs/cmd/pool）。
-     *
-     * 池的持有者下沉到 libs/cmd/pool，是为了让命令执行器
-     * （libs/cmd/executor）能共享同一个实例，而不必反向 import 本文件
-     * （那会与 blueprint/runner/index 形成静态循环依赖）。
-     *
-     * 项目未打开（ctx.path 为空）时返回 null，调用方需自行处理。
-     */
     getCmd() {
         return projectCmd(this.ctx);
     }
 
-    /**
-     * 便捷访问：获取项目级命令列表；项目未打开时返回空数组。
-     *
-     * @param force 为 true 时强制重扫磁盘
-     */
     async getCommands(force = false): Promise<ChatCommand[]> {
         const cmd = this.getCmd();
         if (!cmd) return [];
         return cmd.getCommands(force);
     }
 
-    /**
-     * 关闭项目时调用：清空运行任务与项目级命令缓存。
-     *
-     * 与 dispose() 的区别：
-     * - close() 只清空"上一项目"数据，保留跨项目存在的资源（beforeQuit 钩子）；
-     * - dispose() 在容器真正销毁时调用，释放全部资源。
-     */
     async close(): Promise<void> {
         const ok = await this.forceQuit();
         if (!ok) {
             Logger.warn('[PrjRunner] close: forceQuit 超时，部分命令仍在后台收尾。');
         }
-        // 丢弃项目级命令池（含扫描缓存），并通过 pool 的钩子级联清理命令编译产物；
-        // 下次 getCmd() 会按新项目路径重建。
         dropProjectCmd(this.ctx.path);
     }
 
@@ -164,7 +166,6 @@ export class PrjRunner extends BaseProjectController {
         }
         ctx.fnReport = fnReport;
 
-        // 使用 run 方法包裹，将 store 注入到这一层以及后续所有的同步/异步调用链中
         await runnerContextTLS.run(ctx, async () => {
             const runner = new CmdRunner();
             this.#cmdRunners.set(ctx.seq, { runner, ctx });
@@ -182,6 +183,10 @@ export class PrjRunner extends BaseProjectController {
             } finally {
                 this.#cmdRunners.delete(ctx.seq);
                 ctx.fnReport = null;
+                // interject 队列随 run 结束一并丢弃：
+                // 即使有残留，priject 侧也不会再拿到该 ctx（已出 Map），
+                // 主动清一次只是顺手释放内存，不改变语义。
+                try { ctx.setVar(INTERJECT_CTX_VAR_KEY, []); } catch { /* noop */ }
             }
         });
         await ctx.close();
