@@ -43,7 +43,7 @@ const clarify = os
     .output(z.boolean())
     .handler(({ input }) => {
         if (input.answer) {
-            return UI_clarify.reject(input.uuid, input.answer);
+            return UI_clarify.resolve(input.uuid, input.answer);
         }
         return UI_clarify.reject(input.uuid, input.answer);
     });

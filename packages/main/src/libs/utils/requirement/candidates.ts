@@ -1,15 +1,37 @@
 // packages/main/src/libs/utils/requirement/candidates.ts
 //
 // 候选选择策略：只做“从快照中挑一个可行动项”的决策，不写任何配置。
+//
+// 结构：
+//   - `listLocalCandidates`：同步、无副作用。返回
+//       · enabled      —— 已启用 provider 里满足 spec 的模型；
+//       · enableDisabled —— 禁用 provider 里满足 spec 的模型。
+//   - `listRemoteCandidates`：异步、无副作用。对每个 provider 调用 listModels，
+//       按 classify 归类、排除已测项，形成远端候选；候选携带
+//       `nextProviderList`（追加新 model、必要时启用 provider）。
+//   - `selectModelCandidate`：能力检查路径用，不变。
+//
+// 落盘（写 models / 写 embed_model）全部由 `simple.ts` / `embedding.ts` 负责。
 
-import type { ModelTags } from "$types/shared/model.js";
+import { listModels } from "$libs/model/list.js";
+import type {
+    Model,
+    ModelOption,
+    ModelTags,
+    Provider,
+} from "$types/shared/model.js";
+import Logger from "electron-log/main.js";
+import { getErrorMessage } from "radashi";
+import { classifyModelId } from "./classify.js";
 import {
     findAllModels,
     findAnyByRef,
     findAvailableByRef,
     formatModelRef,
     parseModelRef,
-    type ModelMatch,
+    withModelAppended,
+    withProviderEnabled,
+    type ModelMatch
 } from "./provider.js";
 import type { ConfigSnapshot } from "./snapshot.js";
 import type {
@@ -18,84 +40,206 @@ import type {
     SimpleSpec,
 } from "./types.js";
 
-function toSimpleCandidate(match: ModelMatch): SimpleCandidate {
+/** 本地各阶段候选集合。 */
+export interface LocalCandidates {
+    /** 已启用 provider 中的匹配模型。 */
+    enabled: SimpleCandidate[];
+    /** 禁用 provider 中的匹配模型（需要启用）。 */
+    enableDisabled: SimpleCandidate[];
+}
+
+function toEnabledCandidate(match: ModelMatch): SimpleCandidate {
     return {
         modelId: match.model.id,
         configValue: formatModelRef(match.provider.id, match.model.id),
         provider: match.provider,
-        enableProviderId: match.provider.disabled
-            ? match.provider.id
-            : undefined,
+        model: match.model,
+    };
+}
+
+function toDisabledCandidate(match: ModelMatch): SimpleCandidate {
+    return {
+        modelId: match.model.id,
+        configValue: formatModelRef(match.provider.id, match.model.id),
+        provider: match.provider,
+        model: match.model,
+        enableProviderId: match.provider.id,
     };
 }
 
 /**
- * 为 embedding / rerank 列出候选，按“优先沿用当前配置，其次已启用 provider”排序。
+ * 生成“本地候选”：
+ *   1. 若 `preferredName` 命中的模型在已启用 provider 中，放 enabled 首位；
+ *      否则命中禁用 provider 的放 enableDisabled 首位；
+ *   2. 再追加所有其它满足 `spec.tag` 的模型，enabled 优先。
  *
- * `preferredName` 既可能是规范配置值 `::providerID::modelID`，也可能是旧版
- * 裸模型 id；解析后优先沿用。返回顺序即 ensure 的测试顺序：调用方应逐个做
- * 有效性测试，直到找到第一个可用候选。
+ * 返回的候选：
+ *   - enabled：provider 已启用，无需改 models；
+ *   - enableDisabled：`enableProviderId = provider.id`，落盘时启用该 provider。
  */
-export function listSimpleCandidates(
+export function listLocalCandidates(
     spec: SimpleSpec,
     snap: ConfigSnapshot,
     preferredName: string,
-): SimpleCandidate[] {
-    const out: SimpleCandidate[] = [];
+): LocalCandidates {
+    const enabled: SimpleCandidate[] = [];
+    const enableDisabled: SimpleCandidate[] = [];
     const seen = new Set<string>();
 
-    const push = (match: ModelMatch) => {
+    const push = (
+        bucket: SimpleCandidate[],
+        match: ModelMatch,
+        factory: (m: ModelMatch) => SimpleCandidate,
+    ): void => {
         const key = `${match.provider.id}\u0000${match.model.id}`;
         if (seen.has(key)) return;
         seen.add(key);
-        out.push(toSimpleCandidate(match));
+        bucket.push(factory(match));
     };
 
+    // —— 优先沿用当前配置 —— //
     if (preferredName) {
         const ref = parseModelRef(preferredName);
         if (ref) {
-            const hit = ref.providerId
-                ? findAnyByRef(snap.providers, ref, [spec.tag])
-                : (findAvailableByRef(snap.providers, ref, [spec.tag]) ??
-                    findAnyByRef(snap.providers, ref, [spec.tag]));
-            if (hit) push(hit);
+            const preferredMatch =
+                findAvailableByRef(snap.providers, ref, [spec.tag]) ??
+                findAnyByRef(snap.providers, ref, [spec.tag]);
+            if (preferredMatch) {
+                if (preferredMatch.provider.disabled) {
+                    push(enableDisabled, preferredMatch, toDisabledCandidate);
+                } else {
+                    push(enabled, preferredMatch, toEnabledCandidate);
+                }
+            }
         }
     }
 
+    // —— 其余匹配项，enabled 优先 —— //
     const all = findAllModels(snap.providers, [spec.tag]);
-
-    // 优先测试已启用的 provider，避免为了一个不可用模型先去改 disabled。
-    const ordered = [...all].sort(
+    all.sort(
         (a, b) => Number(a.provider.disabled) - Number(b.provider.disabled),
     );
-    for (const match of ordered) push(match);
+    for (const match of all) {
+        if (match.provider.disabled) {
+            push(enableDisabled, match, toDisabledCandidate);
+        } else {
+            push(enabled, match, toEnabledCandidate);
+        }
+    }
 
-    return out;
+    return { enabled, enableDisabled };
+}
+
+/** 供 `listRemoteCandidates` 生成远端候选时的单 provider 结果。 */
+interface RemoteProviderResult {
+    providerId: string;
+    candidates: SimpleCandidate[];
 }
 
 /**
- * 为 embedding / rerank 选择候选。
+ * 对每个 provider 调 listModels 并归类。
  *
- * 顺序：
- *   1. 沿用当前配置名（若能在任意 provider 中找到，必要时启用其 provider）；
- *   2. 否则挑第一个具备对应能力标签的模型（优先已启用的 provider）。
+ * 规则：
+ *   - **允许空 apiKey**：本地 provider（llama.cpp 等）通常无鉴权，
+ *     传空字符串直接请求即可；请求失败由本函数捕获并跳过该 provider；
+ *   - 拉回的 model id 若经 classify 归类为 `spec.tag`，则成为候选；
+ *   - 跳过 `excludedModelKeys` 已包含的项（本地阶段已测过）；
+ *   - 跳过该 provider 已在 config 中存在的同 id model（避免与本地阶段重复）；
+ *   - 候选携带 `nextProviderList`：追加新 model，必要时启用 provider。
  *
- * 注意：本函数只负责“排序后的第一个候选”。需要做有效性测试时请使用
- * `listSimpleCandidates` 逐个尝试。
+ * 全部 provider 并行发起，单个失败只影响自己。
  */
-export function selectSimpleCandidate(
+export async function listRemoteCandidates(
     spec: SimpleSpec,
     snap: ConfigSnapshot,
-    preferredName: string,
-): SimpleCandidate | null {
-    return listSimpleCandidates(spec, snap, preferredName)[0] ?? null;
+    excludedModelKeys: ReadonlySet<string>,
+): Promise<SimpleCandidate[]> {
+    const results = await Promise.allSettled(
+        snap.providers.map(async (provider): Promise<RemoteProviderResult> => {
+            // 空 apiKey 是合法的：本地 provider 一般无鉴权。
+            // 若远端 provider 需要 key 且为空，listModels 会 401，由下方 catch 处理。
+            const apiKey = (provider.apiKey ?? "").trim();
+
+            let options: ModelOption[];
+            try {
+                options = await listModels(provider.baseUrl, apiKey);
+            } catch (e) {
+                Logger.debug(
+                    `[requirement/ensure] listModels 失败（provider=${provider.id}）：${getErrorMessage(e)}`,
+                );
+                return { providerId: provider.id, candidates: [] };
+            }
+
+            const candidates: SimpleCandidate[] = [];
+            for (const opt of options) {
+                // 1. 能力归类
+                if (classifyModelId(opt.id) !== spec.tag) continue;
+
+                // 2. 已尝试过 → 跳过
+                const key = `${provider.id}\u0000${opt.id}`;
+                if (excludedModelKeys.has(key)) continue;
+
+                // 3. 已在 config 里存在 → 跳过（本地阶段已覆盖）
+                if (provider.models.some((m) => m.id === opt.id)) continue;
+
+                const model: Model = {
+                    id: opt.id,
+                    abilities: [spec.tag],
+                };
+
+                // 落盘用的完整 provider 列表：
+                //   - 追加 model；
+                //   - 若原 provider 被禁用，则同时启用。
+                let nextProviderList = withModelAppended(
+                    snap.providers,
+                    provider.id,
+                    model,
+                );
+                if (provider.disabled) {
+                    nextProviderList = withProviderEnabled(
+                        nextProviderList,
+                        provider.id,
+                    );
+                }
+
+                // 供 validate 使用的 provider 快照：包含模型、状态已启用。
+                const nextProvider: Provider = {
+                    ...provider,
+                    disabled: false,
+                    models: [...provider.models, model],
+                };
+
+                candidates.push({
+                    modelId: opt.id,
+                    configValue: formatModelRef(provider.id, opt.id),
+                    provider: nextProvider,
+                    model,
+                    // 列表本身已经包含启用状态，无需单开 enableProviderId
+                    nextProviderList,
+                });
+            }
+
+            return { providerId: provider.id, candidates };
+        }),
+    );
+
+    const out: SimpleCandidate[] = [];
+    for (const r of results) {
+        if (r.status === "fulfilled") {
+            out.push(...r.value.candidates);
+        } else {
+            Logger.debug(
+                `[requirement/ensure] listModels 分支异常：${getErrorMessage(r.reason)}`,
+            );
+        }
+    }
+    return out;
 }
 
 /**
  * 为 `model` 类需求选择候选：启用第一个匹配项所属的 provider。
  *
- * 走到这里时 `checkModel` 已失败，说明所有匹配项都在被禁用的 provider 里；
- * 启用第一个即可让 check 通过。
+ * 走到这里时 `checkModel` 已失败，说明所有匹配项都在被禁用的 provider 里。
  */
 export function selectModelCandidate(
     snap: ConfigSnapshot,

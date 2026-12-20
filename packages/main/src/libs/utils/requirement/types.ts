@@ -4,6 +4,7 @@
 // 刻意不依赖 `types/shared/template/requirement.ts`：本模块只描述
 // “某个能力当前是否就绪”以及“自动补齐的结果”，与模板协议解耦。
 
+import type { IProjectContext } from "$libs/project/type.js";
 import type { PermissionLevel } from "$libs/tooldb/tools/permit-util.js";
 import type { ModelTags, Provider } from "$types/shared/model.js";
 
@@ -34,11 +35,21 @@ export type CheckResult = { ok: true } | CheckFailure;
 /**
  * ensure 的失败原因。
  *
- * - `no-candidate`：当前 Provider 列表中找不到可满足的候选；
- * - `denied`：用户拒绝授予写配置权限；
- * - `error`：写入后复查仍未通过，或发生未预期异常。
+ * - `missing-model`：连候选模型都找不到，也未能通过任何兜底路径补齐；
+ * - `no-candidate` ：兼容旧命名，语义同上（保留以对齐历史调用方）；
+ * - `denied`       ：用户拒绝授予写配置权限；
+ * - `auth-failed`  ：默认引导流程中用户取消 / 拒绝提供 API Key，
+ *                    或本进程已因用户"永不再问"禁用该流程；
+ * - `list-failed`  ：listModels 调用失败（网络 / 非鉴权类错误等）；
+ * - `error`        ：写入后复查仍未通过，或发生未预期异常。
  */
-export type EnsureFailureReason = "no-candidate" | "denied" | "error";
+export type EnsureFailureReason =
+    | "missing-model"
+    | "no-candidate"
+    | "denied"
+    | "auth-failed"
+    | "list-failed"
+    | "error";
 
 /** `ensureXxx` 的整体结果。 */
 export type EnsureResult =
@@ -56,6 +67,20 @@ export type EnsureResult =
 export interface EnsureOptions {
     /** 覆盖写配置所需的权限等级；缺省为 `"config"`。 */
     permission?: PermissionLevel;
+    /**
+     * 是否启用「默认推荐便利 Provider」引导流程。
+     * 默认开启；对纯离线 / 强管控场景，调用方可传 `false` 关闭，
+     * 让 ensure 在阶段 3 失败后直接返回 `no-candidate`。
+     */
+    allowDefaultProvider?: boolean;
+    /**
+     * 项目上下文：供 `askSecrets` 等 UI 交互使用。
+     *
+     * 缺省（`undefined` / `null`）时，若走到「默认推荐 Provider」阶段，
+     * 会直接返回 `auth-failed`（不弹出表单）；上层应在进入 ensure
+     * 之前先通过 `acquireProjectWithNull()` 解析并传入。
+     */
+    prj?: IProjectContext | null;
 }
 
 /* ============================================================================
@@ -76,14 +101,30 @@ export interface SimpleSpec {
     label: string;
 }
 
-/** 简单能力的候选：最终要写入配置的模型引用，以及（可选）需要启用的 provider。 */
+/**
+ * 简单能力的候选。
+ *
+ * - 携带完整的 `Model` 对象（可能来自新拉取的 provider，尚未落盘）；
+ * - `enableProviderId`：若 provider 原本被禁用，落盘时应启用；
+ * - `nextProviderList`：若 provider 列表本身需要变更（拉取补模型 /
+ *   追加默认 provider），携带最新的完整列表；`undefined` 表示不替换。
+ */
 export interface SimpleCandidate {
-    /** 模型 ID（不含 provider 前缀），用于实际创建模型。 */
+    /** 模型 ID（不含 provider 前缀）。 */
     modelId: string;
     /** 写入配置的规范值：`::providerID::modelID`。 */
     configValue: string;
+    /** 候选 provider 的最新快照（供 validate 使用）。 */
     provider: Provider;
+    /** 候选 model 的最新快照。 */
+    model: Provider["models"][number];
+    /** 若该 provider 原本被禁用，需写入此字段以启用。 */
     enableProviderId?: string;
+    /**
+     * 若候选来源需要重写整个 `models` 配置项（拉取补模型 / 追加默认 provider），
+     * 携带最新的完整列表；`undefined` 表示不需要替换。
+     */
+    nextProviderList?: Provider[];
 }
 
 /** `model` 类需求的候选：需要启用的 provider id 列表。 */

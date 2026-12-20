@@ -13,7 +13,6 @@ export async function listModels(
     const normalizedBaseURL = baseURL.replace(/\/+$/, "");
     const url = `${normalizedBaseURL}/models`;
 
-    Logger.error("url=", url)
     const headers: Record<string, string> = {
         "Content-Type": "application/json",
         Accept: "application/json",

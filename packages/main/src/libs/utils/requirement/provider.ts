@@ -146,3 +146,65 @@ export function findAnyById(
     }
     return null;
 }
+
+/* ============================================================================
+ * 不可变写操作（返回新数组，不修改入参）
+ * ========================================================================== */
+
+/**
+ * 以不可变方式启用指定 provider。
+ * 若目标 id 不存在或已启用，原样返回。
+ */
+export function withProviderEnabled(
+    providers: readonly Provider[],
+    providerId: string,
+): Provider[] {
+    const idx = providers.findIndex((p) => p.id === providerId);
+    if (idx < 0) return providers.slice();
+    const target = providers[idx];
+    if (!target.disabled) return providers.slice();
+    const next = providers.slice();
+    next[idx] = { ...target, disabled: false };
+    return next;
+}
+
+/**
+ * 以不可变方式在指定 provider 上追加模型。
+ *
+ * 若该模型 id 已存在（无论是否同一 `Model` 实例），原样返回，避免重复。
+ */
+export function withModelAppended(
+    providers: readonly Provider[],
+    providerId: string,
+    model: Model,
+): Provider[] {
+    const idx = providers.findIndex((p) => p.id === providerId);
+    if (idx < 0) return providers.slice();
+    const target = providers[idx];
+    if (target.models.some((m) => m.id === model.id)) {
+        return providers.slice();
+    }
+    const next = providers.slice();
+    next[idx] = { ...target, models: [...target.models, model] };
+    return next;
+}
+
+/**
+ * 以不可变方式整体替换 provider（常用于"追加默认 provider"或
+ * "用 listModels 结果覆盖 provider.models" 场景）。
+ *
+ * - 若同 id 已存在：替换；
+ * - 否则：追加。
+ */
+export function withProviderUpserted(
+    providers: readonly Provider[],
+    provider: Provider,
+): Provider[] {
+    const idx = providers.findIndex((p) => p.id === provider.id);
+    if (idx >= 0) {
+        const next = providers.slice();
+        next[idx] = provider;
+        return next;
+    }
+    return [...providers, provider];
+}

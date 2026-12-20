@@ -146,6 +146,132 @@
     renderers?: MarkdownRenderers;
   } = $props();
 
+  // ── 双击选区边界（引用 / 行内代码） ───────────────────────
+  // 目标：双击文件名时，以最近的引号或 <code> 元素为边界，
+  // 而不是让浏览器把整行/整个块都选中。
+  let rootEl: HTMLDivElement;
+
+  /**
+   * 兼容 Chrome/Safari 的 caretRangeFromPoint 与 Firefox 的
+   * caretPositionFromPoint，返回点击位置的折叠 Range（插入点）。
+   */
+  function getCaretRangeFromPoint(x: number, y: number): Range | null {
+    const doc = document as Document & {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      caretPositionFromPoint?: (
+        x: number,
+        y: number,
+      ) => { offsetNode: Node; offset: number } | null;
+    };
+    if (typeof doc.caretRangeFromPoint === "function") {
+      return doc.caretRangeFromPoint(x, y);
+    }
+    if (typeof doc.caretPositionFromPoint === "function") {
+      const pos = doc.caretPositionFromPoint(x, y);
+      if (pos) {
+        const range = document.createRange();
+        range.setStart(pos.offsetNode, pos.offset);
+        range.collapse(true);
+        return range;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 在文本节点内从 offset 向左扫描，找到最近的引号字符。
+   * 只扫描当前文本节点，不跨节点——跨节点的引号配对极少见，
+   * 且跨节点容易引入选区方向/顺序的边界问题，故不处理。
+   */
+  function scanLeftInText(
+    node: Node,
+    offset: number,
+  ): { node: Text; offset: number; quote: string } | null {
+    if (node.nodeType !== Node.TEXT_NODE) return null;
+    const text = node.textContent ?? "";
+    const start = Math.min(offset, text.length) - 1;
+    for (let i = start; i >= 0; i--) {
+      const ch = text[i];
+      if (ch === "'" || ch === '"' || ch === "`") {
+        return { node: node as Text, offset: i, quote: ch };
+      }
+    }
+    return null;
+  }
+
+  /** 对称：从 offset 向右扫描最近的引号字符。 */
+  function scanRightInText(
+    node: Node,
+    offset: number,
+  ): { node: Text; offset: number; quote: string } | null {
+    if (node.nodeType !== Node.TEXT_NODE) return null;
+    const text = node.textContent ?? "";
+    const start = Math.max(offset, 0);
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "'" || ch === '"' || ch === "`") {
+        return { node: node as Text, offset: i, quote: ch };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 双击处理：
+   * 1) 点击在 <code> 内（Markdown 反引号渲染结果）→ 选中整个 code 内容；
+   * 2) 否则在点击位置左右扫描同类引号，找到一对 → 选中引号之间的内容；
+   * 3) 都不满足 → 不调用 preventDefault，保持浏览器默认选区不变。
+   *
+   * 用 caretRangeFromPoint 而非 selection.getRangeAt(0)：
+   * 即使浏览器默认已经把整行选中，我们仍以「实际点击位置」为准，
+   * 从而能把选区精确收拢到引号/代码边界内。
+   */
+  function handleDblClick(event: MouseEvent) {
+    if (!rootEl) return;
+
+    const caretRange = getCaretRangeFromPoint(event.clientX, event.clientY);
+    if (!caretRange) return;
+    if (!rootEl.contains(caretRange.startContainer)) return;
+
+    const selection = window.getSelection();
+    if (!selection) return;
+
+    const startNode = caretRange.startContainer;
+    const startOffset = caretRange.startOffset;
+
+    // 1) <code> 元素：选中整个 code 内容（不含 code 标签本身）
+    const startElement =
+      startNode instanceof Element ? startNode : startNode.parentElement;
+    const codeEl = startElement?.closest("code");
+    if (codeEl && rootEl.contains(codeEl)) {
+      const newRange = document.createRange();
+      newRange.selectNodeContents(codeEl);
+      selection.removeAllRanges();
+      selection.addRange(newRange);
+      event.preventDefault();
+      return;
+    }
+
+    // 2) 引号扫描：从点击位置向左/右找一对同类引号
+    const left = scanLeftInText(startNode, startOffset);
+    const right = scanRightInText(startNode, startOffset);
+    if (
+      left &&
+      right &&
+      left.node === right.node &&
+      left.quote === right.quote &&
+      // 中间至少有一个字符，避免 '' / "" 这类空引号对
+      left.offset + 1 < right.offset
+    ) {
+      const newRange = document.createRange();
+      newRange.setStart(left.node, left.offset + 1);
+      newRange.setEnd(right.node, right.offset);
+      selection.removeAllRanges();
+      selection.addRange(newRange);
+      event.preventDefault();
+    }
+  }
+
   // ── 流式状态注入 ─────────────────────────────────────────
   // 通过 Svelte Context 把"文档级流式"注入给所有 ext 渲染器（尤其是 CodeBlock）。
   // 用 $state 包裹保证下游（getContext 后）在变更时响应更新。
@@ -209,6 +335,10 @@
 </script>
 
 <div
+  bind:this={rootEl}
+  role="button"
+  tabindex="-1"
+  ondblclick={handleDblClick}
   class={[
     "prose prose-sm w-full min-w-0 max-w-none wrap-break-word select-text",
     proseClass,

@@ -38,16 +38,6 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
     ): Promise<ClarifyOutput> {
         return UI_clarify.clarify(ctx.prj, { ...input, sid: ctx.sessId });
     }
-
-    /** @deprecated 请改用 UI_clarify.resolve；保留以兼容既有调用方。 */
-    resolveClarification(uuid: string, answer: string): boolean {
-        return UI_clarify.resolve(uuid, answer);
-    }
-
-    /** @deprecated 请改用 UI_clarify.reject；保留以兼容既有调用方。 */
-    rejectClarification(uuid: string, reason?: string): boolean {
-        return UI_clarify.reject(uuid, reason);
-    }
 }
 
 // ─────────────────────────────────────────────────────────────

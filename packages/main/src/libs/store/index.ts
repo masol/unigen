@@ -221,6 +221,93 @@ class ConfigService {
         this.set('mcpServers', list);
     }
 
+    /* ============================================================================
+     * Provider 便捷方法（供 requirement / 设置页等模块使用）
+     *
+     * 统一通过 `set('models', ...)` 走广播路径，避免各模块手写
+     * `svc.get("models")` + 手动拼装后再 `svc.set(...)`。
+     * 全部按“不可变更新”语义返回并写入新数组，不改动入参。
+     * ========================================================================== */
+
+    /**
+     * 按 id 查找 provider 在列表中的下标；不存在时返回 -1。
+     */
+    private indexOfProvider(list: readonly Provider[], providerId: string): number {
+        return list.findIndex(p => p.id === providerId);
+    }
+
+    /**
+     * 按 id 启用 provider（将 `disabled` 置为 false）。
+     *
+     * - provider 不存在：no-op，返回 false；
+     * - 已经启用：no-op，返回 true（幂等，不重写）；
+     * - 成功启用：写入并返回 true。
+     */
+    enableProvider(providerId: string): boolean {
+        const current = this.get("models") ?? [];
+        const idx = this.indexOfProvider(current, providerId);
+        if (idx < 0) return false;
+        if (current[idx].disabled === false || current[idx].disabled === undefined) {
+            return true;
+        }
+        const next = current.slice();
+        next[idx] = { ...next[idx], disabled: false };
+        this.set("models", next);
+        return true;
+    }
+
+    /**
+     * 按 id 部分更新 provider 字段（浅合并，`models` 也会被整体替换，
+     * 如只需追加模型请使用 `upsertProviderModel`）。
+     *
+     * - provider 不存在：no-op，返回 false；
+     * - 成功写入：返回 true。
+     */
+    patchProvider(providerId: string, patch: Partial<Omit<Provider, "id">>): boolean {
+        const current = this.get("models") ?? [];
+        const idx = this.indexOfProvider(current, providerId);
+        if (idx < 0) return false;
+        const next = current.slice();
+        next[idx] = { ...next[idx], ...patch, id: current[idx].id };
+        this.set("models", next);
+        return true;
+    }
+
+    /**
+     * 在指定 provider 上追加一个模型；若同 id 模型已存在则用新定义替换。
+     *
+     * - provider 不存在：no-op，返回 false；
+     * - 成功写入：返回 true。
+     */
+    upsertProviderModel(providerId: string, model: Model): boolean {
+        const current = this.get("models") ?? [];
+        const idx = this.indexOfProvider(current, providerId);
+        if (idx < 0) return false;
+        const provider = current[idx];
+        const modelIdx = provider.models.findIndex(m => m.id === model.id);
+        let nextModels: Model[];
+        if (modelIdx >= 0) {
+            nextModels = provider.models.slice();
+            nextModels[modelIdx] = model;
+        } else {
+            nextModels = [...provider.models, model];
+        }
+        const next = current.slice();
+        next[idx] = { ...provider, models: nextModels };
+        this.set("models", next);
+        return true;
+    }
+
+    /**
+     * 整体替换 `models` 列表（一次性批量应用候选 provider 快照）。
+     *
+     * 与 `set("models", list)` 等价，为 requirement 模块的
+     * `nextProviderList` 提供语义化入口。
+     */
+    replaceProviders(list: readonly Provider[]): void {
+        this.set("models", [...list]);
+    }
+
     /**
      * 通用设置配置项方法
      * 传入的 key 必须是 AppConfig 的键，value 的类型会被严格约束为该键对应的类型
