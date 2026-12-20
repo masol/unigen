@@ -85,9 +85,9 @@ export const OUT = {
  */
 export const BASE_MODELS: BaseSpec[] = [
     // ===== OpenAI ——
-    { match: 'gpt-5-mini', abilities: [...OMNI_R, T.Flash], inctx: CTX.K256, outctx: OUT.K128, score: 88 },
-    { match: 'gpt-5-nano', abilities: [...OMNI_R, T.Micro], inctx: CTX.K256, outctx: OUT.K128, score: 82 },
-    { match: 'gpt-5', abilities: [...OMNI_R], inctx: CTX.K256, outctx: OUT.K128, score: 95 },
+    { match: 'gpt-5-mini', abilities: [...OMNI_R, T.Flash], inctx: CTX.M1, outctx: OUT.K128, score: 88 },
+    { match: 'gpt-5-nano', abilities: [...OMNI_R, T.Micro], inctx: CTX.M1, outctx: OUT.K128, score: 82 },
+    { match: 'gpt-5', abilities: [...OMNI_R], inctx: CTX.M1, outctx: OUT.K128, score: 95 },
 
     // ===== Anthropic ——
     { match: 'claude-opus-4', abilities: [...REASON_V, T.Ultra], inctx: CTX.K200, outctx: OUT.K32, score: 93 },
@@ -104,7 +104,7 @@ export const BASE_MODELS: BaseSpec[] = [
     { match: 'qwen3-max', abilities: [...REASON_V, T.Ultra], inctx: CTX.M1, outctx: OUT.K32, score: 86 },
 
     // ===== xAI ——
-    { match: 'grok-4', abilities: [...REASON_V, T.Search, T.Ultra], inctx: CTX.K256, outctx: OUT.K64, score: 92 },
+    { match: 'grok-4', abilities: [...REASON_V, T.Search, T.Ultra], inctx: CTX.M1, outctx: OUT.K64, score: 92 },
 ];
 
 /**
