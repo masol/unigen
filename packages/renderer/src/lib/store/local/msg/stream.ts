@@ -160,6 +160,17 @@ export function applyStreamEvent(
                 m.traces = [];
             }
 
+            // trace.start 是实时流入口：节点刚进入执行态时，服务端不一定在
+            // node 上显式携带 streaming=true。若此处不补，TraceNode 会把
+            // “status=running 但 streaming 缺失”视作已终止，导致 spinner 与
+            // 插话入口（尤其子 agent、尚未产生 detail.delta 的节点）不显示。
+            // 与 recovery.ts 的 reviveRunningTraces 保持同一口径：
+            // 仅 running / pending 节点补齐 streaming=true。
+            const node = event.node;
+            if (node.status === "running" || node.status === "pending") {
+                node.streaming = true;
+            }
+
             if (event.parentId) {
                 const parent = findTraceNodeIn(
                     messages,
@@ -175,16 +186,16 @@ export function applyStreamEvent(
                     if (!Array.isArray(parent.children)) {
                         parent.children = [];
                     }
-                    parent.children.push(event.node);
+                    parent.children.push(node);
                 } else {
                     Logger.warn(
                         "trace.start: parentId not found or not expandable, mounting to root",
-                        { parentId: event.parentId, nodeId: event.node.id },
+                        { parentId: event.parentId, nodeId: node.id },
                     );
-                    m.traces.push(event.node);
+                    m.traces.push(node);
                 }
             } else {
-                m.traces.push(event.node);
+                m.traces.push(node);
             }
             break;
         }

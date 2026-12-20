@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/fallback/workbench/messages/AssistantMessage.svelte -->
 <!-- 助手消息 · traces + 流式 markdown · 操作内联到 header（无右键菜单） -->
 <!--
   命令回应样式：

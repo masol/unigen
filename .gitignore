@@ -59,8 +59,8 @@ test-results/
 /.idea/csv-plugin.xml
 
 repomix-output.xml
+repomix-task*.txt
 repo-path*.txt
-repo-task*.txt
 run-repomix.sh
 zcodebase.md
 codebase.md

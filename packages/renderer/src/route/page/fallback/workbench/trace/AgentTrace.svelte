@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/fallback/workbench/trace/AgentTrace.svelte -->
 <!-- Trace 根渲染：接收节点数组，交给递归 TraceNode -->
 <script lang="ts">
   import type { TraceNode as TraceNodeData } from "$lib/store/local/chat.types";
@@ -6,6 +7,11 @@
   let {
     nodes,
     autoExpand = false,
+    /**
+     * 是否允许自动展开有子节点的 trace 节点。
+     * 由 AssistantMessage 依据「消息是否处于思考阶段」计算后传入：
+     * 思考进行中且尚未输出正文时为 true，否则为 false（历史对话默认 false）。
+     */
   }: {
     nodes: TraceNodeData[];
     /**

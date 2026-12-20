@@ -1,3 +1,4 @@
+<!-- packages/renderer/src/route/page/fallback/workbench/trace/TraceNode.svelte -->
 <!-- 单个 trace 节点 · 显示真实动态内容 -->
 <script lang="ts" module>
   import {
@@ -126,7 +127,7 @@
     }
 
     const lines = [
-      `上下文占用：${pct}%（最后一次运行）`,
+      `上下文占用：${pct}%（最后一步）`,
       "任务已结束，此数值不再变化。",
     ];
     if (p.total != null && p.limit != null) {
@@ -154,12 +155,14 @@
     IconCircleDashed,
     IconLink,
     IconLoader2,
+    IconMessageForward,
     IconRobot,
     IconTool,
   } from "@tabler/icons-svelte";
   import { cubicOut } from "svelte/easing";
   import { tweened } from "svelte/motion";
   import { slide } from "svelte/transition";
+  import { openInterjectDialog } from "../interject.launcher";
   import Self from "./TraceNode.svelte";
 
   let {
@@ -409,6 +412,14 @@
    * 配合 `animation: label-fade 80ms` 会重播一次动画。
    */
   let labelKey = $derived(`${ring.label}:${ring.live ? "live" : "static"}`);
+
+  let canInterject = $derived(node.kind === "agent" && isRunning);
+
+  function handleInterject(event: MouseEvent) {
+    // 事件来自放在 Trace.Line 左侧的小按钮；阻止冒泡，避免触发展开/折叠。
+    event.stopPropagation();
+    void openInterjectDialog(node.id);
+  }
 </script>
 
 {#snippet leadingIcon()}
@@ -508,20 +519,50 @@
     <Trace.Icon>
       {@render leadingIcon()}
     </Trace.Icon>
+
+    {#if canInterject}
+      <button
+        type="button"
+        onclick={handleInterject}
+        title="向该 Agent 插话（会带来额外费用）"
+        aria-label="向该 Agent 插话"
+        class="ml-1 flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground/70 transition-colors hover:bg-amber-500/10 hover:text-amber-600 active:scale-90"
+      >
+        <IconMessageForward size={12} stroke={2} />
+      </button>
+    {/if}
+
     <Trace.Title>{node.title}</Trace.Title>
 
     {#if node.kind === "agent" && node.agent}
-      <Trace.Description>
-        <span>{node.agent.name}</span>
-        {#if node.agent.model}
-          <span class="mx-1 text-border">·</span>
-          <span class="font-mono">{node.agent.model}</span>
-        {/if}
-        {#if descriptionText}
-          <span class="mx-1 text-border">·</span>
-          <span>{descriptionText}</span>
-        {/if}
-      </Trace.Description>
+      <!--/*
+        去重：服务端下发的子 agent 节点里 node.title 常等于 node.agent.name
+        （title 被直接设为 agent 名以便黑体展示），此前两处各渲染一次，
+        造成"黑体 + 淡色"两份完全相同的名字。
+        修复：以 Title 为权威展示位；Description 仅在 name 与 title 不同
+        时才再次展示 name，剩余槽位由 model / description 填充。
+      */}-->
+      {@const descriptionItems: Array<{ text: string; mono: boolean }> = [
+        ...(node.agent.name && node.agent.name !== node.title
+          ? [{ text: node.agent.name, mono: false }]
+          : []),
+        ...(node.agent.model
+          ? [{ text: node.agent.model, mono: true }]
+          : []),
+        ...(descriptionText
+          ? [{ text: descriptionText, mono: false }]
+          : []),
+      ]}
+      {#if descriptionItems.length > 0}
+        <Trace.Description>
+          {#each descriptionItems as it, i (i)}
+            {#if i > 0}
+              <span class="mx-1 text-border">·</span>
+            {/if}
+            <span class={it.mono ? "font-mono" : ""}>{it.text}</span>
+          {/each}
+        </Trace.Description>
+      {/if}
       {@render usageRing()}
       {#if usage}
         {@render usageBadge(usage)}

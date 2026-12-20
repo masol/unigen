@@ -9,9 +9,8 @@ import type { BuiltinTool } from "@app/main/types";
 import log from 'electron-log/renderer';
 import Logger from "electron-log/renderer.js";
 import pTimeout, { TimeoutError } from "p-timeout";
-import { toast } from "svelte-sonner";
-
 import { getErrorMessage } from "radashi";
+import { toast } from "svelte-sonner";
 import { configStore } from "../config.svelte";
 import type { ChatMessage, ChatStreamEvent } from "./chat.types";
 import { modelConfigStore } from "./model-config.store.svelte";
@@ -25,9 +24,16 @@ import {
     createDeferred,
     findMessageIn,
     findPairBoundary,
+    findTraceNodeIn,
     forceEndTraces,
     newId,
 } from "./msg/helpers";
+import {
+    buildPayload,
+    canSubmitDraft,
+    dispatchInterject,
+    type InterjectDraft
+} from "./msg/interject";
 import {
     repairIdleMessages,
     restoreRunningMessages,
@@ -164,7 +170,52 @@ class MessageStore {
      */
     agentLiveUsage = $state<Record<string, AgentLiveUsage>>({});
 
+    /**
+     * 插话草稿（按 traceId 存放，一份 / 目标 agent）。
+     *
+     * key 用 traceId 而非 messageId:traceId：
+     *   - traceId 是全局唯一 UUID，不会跨会话串味；
+     *   - 会话切换时主动清理（见 reload），避免"切回来还能看到上次插话"的
+     *     认知偏差。
+     *
+     * 之所以放 store：
+     *   - 弹窗关闭 / 重开时保留编辑内容；
+     *   - 工具 / 技能选择面板（PickerMenu）需要绑定到这里，保持与主输入区
+     *     一致的"选择与输入分离"语义。
+     */
+    interjectDrafts = $state<Record<string, InterjectDraft>>({});
+
+    /**
+     * 生成草稿的唯一 key。外部（TraceNode）只需要 messageId + traceId。
+     */
+    interjectDraftKey(messageId: string, traceId: string): string {
+        return `${messageId}:${traceId}`;
+    }
+
+    /**
+     * 显式暴露给 UI 的"该 agent 是否仍在运行"查询。
+     *
+     * 之所以不直接暴露运行中的 runState，是因为它是一个 **立即失效** 的
+     * 私有结构（run 一结束就删除）。UI 需要在点击发送瞬间判断，因此
+     * 这里只暴露"能 / 不能"这一最终语义。
+     */
+    isAgentRunning(messageId: string, traceId: string): boolean {
+        const msg = findMessageIn(this.messages, messageId);
+        if (!msg) return false;
+        const node = findTraceNodeIn(this.messages, messageId, traceId);
+        if (!node) return false;
+        return node.status === "running" && node.streaming !== false;
+    }
+
     // ── Internals ───────────────────────────────────────────────
+    /**
+     * 上一次 reload() 完成时的 sessionId。
+     *
+     * 用来感知"会话切换"——只有 sid 变化时才清理一次 interjectDrafts，
+     * 避免同会话内的键盘级 reload 也叫"切换"。
+     */
+    #lastReloadedSid: string | null = null;
+
     #nextSeq = 1;
 
     #runsBySession = new Map<string, RunState>();
@@ -298,6 +349,14 @@ class MessageStore {
         if (runState?.messages && runState.messages.length > 0) {
             liveSnapshot = runState.messages
         }
+
+        // 会话切换：跨会话的插话草稿一律作废。
+        // 判断依据是"新的 sid 和上一次 reload 的 sid 不同"，
+        // 同会话内的软 reload（切回来 / 手动刷新）不清，保留编辑语义。
+        if (sid && sid !== this.#lastReloadedSid) {
+            this.interjectDrafts = {};
+        }
+        this.#lastReloadedSid = sid ?? null;
 
         this.messages = []
         // log.debug('[MessageStore] reload() called', {
@@ -488,6 +547,139 @@ class MessageStore {
      */
     toggleCommandsVisible() {
         this.commandsVisible = !this.commandsVisible;
+    }
+
+    // ── Interject ───────────────────────────────────────────────
+    /**
+     * 从 traceId 反查所属 messageId。
+     *
+     * 契约：
+     *   - 返回 undefined 表示该 traceId 已不在当前 messages 中；
+     *   - 只读，不触碰运行态，UI 由 launcher 侧调用时使用。
+     */
+    findMessageIdByTraceNodeId(traceId: string): string | undefined {
+        if (!traceId) return undefined;
+        for (const msg of this.messages) {
+            if (!Array.isArray(msg.traces) || msg.traces.length === 0) continue;
+            if (findTraceNodeIn(this.messages, msg.id, traceId)) {
+                return msg.id;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * 该 agent 当前是否可插话。
+     *
+     * 判据：
+     *   - 有匹配的 trace 节点；
+     *   - kind === "agent"；
+     *   - status === "running"（不要求 streaming：见 TraceNode 侧注释）。
+     *
+     * 之所以不用 `streaming` 再叠加一次：
+     *   - message.end / trace.end 都会置终态，forceEndTraces 兜底；
+     *   - 子 agent 常见 "trace.start 后立刻跟 trace.detail.delta 或直接 end"
+     *     的紧凑形态，若 strict 依赖 streaming 会导致短暂窗口里图标不出现。
+     */
+    isAgentInterjectable(traceId: string): boolean {
+        const messageId = this.findMessageIdByTraceNodeId(traceId);
+        if (!messageId) return false;
+        const node = findTraceNodeIn(this.messages, messageId, traceId);
+        if (!node) return false;
+        return node.kind === "agent" && node.status === "running";
+    }
+
+    /**
+     * 获取指定 traceId 的 agent 展示名。
+     *
+     * 用于 UI（插话对话框标题等）让用户看清"打断的是哪一个 agent"。
+     * 语义与 `isAgentInterjectable` 平行：
+     *   - 优先 node.agent.name（真实 agent 名，语义清晰）；
+     *   - 回退 node.title（部分老协议节点只填 title 而不填 agent.name）；
+     *   - 找不到 / 非 agent 节点 / 全都空 → 返回 undefined
+     *     （由调用方决定是否在 UI 里呈现名字）。
+     */
+    getAgentDisplayName(traceId: string): string | undefined {
+        const messageId = this.findMessageIdByTraceNodeId(traceId);
+        if (!messageId) return undefined;
+        const node = findTraceNodeIn(this.messages, messageId, traceId);
+        if (!node || node.kind !== "agent") return undefined;
+        const name = node.agent?.name?.trim();
+        if (name) return name;
+        return node.title?.trim() || undefined;
+    }
+
+    /**
+     * 保存一份插话草稿。
+     *
+     * 之所以拆成独立 setter（而不是让 UI 直接操作 interjectDrafts）：
+     *   - 未来可能要知道"保存时机"做持久化 / 上报；
+     *   - 只有 store 有权改内部数据结构，UI 走 setter 是清晰契约。
+     */
+    setInterjectDraft(draft: InterjectDraft): void {
+        if (!draft.traceId) return;
+        this.interjectDrafts[draft.traceId] = draft;
+    }
+
+    /**
+     * 清除某条草稿（成功提交后由 #doInterject 内部调用）。
+     */
+    clearInterjectDraft(traceId: string): void {
+        if (!traceId) return;
+        delete this.interjectDrafts[traceId];
+    }
+
+    /**
+     * 提交插话。
+     *
+     * 完整职责：
+     *   1. 校验 draft（canSubmitDraft）；
+     *   2. 通过 traceId 反查 messageId；
+     *   3. 通过 #runsBySession 反查 runState 以获取 seqId；
+     *   4. 校验 agent 是否仍在运行（isAgentInterjectable + runState 活）；
+     *   5. buildPayload → dispatchInterject；
+     *   6. 成功清草稿 + toast.success；失败 toast.error + 保留草稿。
+     *
+     * 返回 true 表示对话框可以关闭（成功）；
+     * 返回 false 表示保留对话框（失败 / 校验未通过）。
+     */
+    async interject(draft: InterjectDraft): Promise<boolean> {
+        if (!canSubmitDraft(draft)) {
+            toast.warning("请至少填写插话内容、附加文件，或勾选固定指令");
+            return false;
+        }
+
+        if (!this.isAgentInterjectable(draft.traceId)) {
+            toast.warning("该 Agent 已结束运行，无法插话");
+            return false;
+        }
+
+        const messageId = this.findMessageIdByTraceNodeId(draft.traceId);
+        if (!messageId) {
+            toast.warning("无法定位目标消息，无法插话");
+            return false;
+        }
+
+        const sid = sessionStore.activeSessionId;
+        const runState = sid ? this.#runsBySession.get(sid) : undefined;
+        if (!runState || runState.activeAssistantId !== messageId) {
+            toast.warning("无法定位当前运行任务，请稍后再试");
+            return false;
+        }
+
+        const payload = buildPayload(messageId, runState.seq, draft);
+
+        try {
+            await dispatchInterject(payload);
+            this.clearInterjectDraft(draft.traceId);
+            toast.success("已向 Agent 插话");
+            return true;
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            Logger.error("[MessageStore] interject failed", err);
+            toast.error(`插话失败：${msg}`);
+            return false;
+        }
     }
 
     // ── Stream event entry ──────────────────────────────────────
@@ -694,7 +886,7 @@ class MessageStore {
                     ? appendPassivePrompt(userMessage.content, state.auto)
                     : userMessage.content;
 
-            stream = (await safeApi().project.runCommand(
+            stream = await safeApi().project.runCommand(
                 {
                     msg: sendContent,
                     msgId: userMessage.id,
@@ -707,7 +899,7 @@ class MessageStore {
                     sessId: sessionId
                 },
                 { signal },
-            )) as AsyncGenerator<ChatStreamEvent>;
+            );
 
             for await (const evt of stream) {
                 if (signal.aborted) break;

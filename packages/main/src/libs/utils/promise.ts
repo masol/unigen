@@ -1,17 +1,16 @@
-export const delay = (ms: number, signal?: AbortSignal) => {
-    return new Promise<void>((resolve) => {
-        if (signal?.aborted) return resolve();
-        const t = setTimeout(resolve, ms);
-        signal?.addEventListener(
-            "abort",
-            () => {
-                clearTimeout(t);
-                resolve();
-            },
-            { once: true },
-        );
+import pTimeout from 'p-timeout';
+
+export async function delay(ms: number, signal?: AbortSignal): Promise<void> {
+    // 创建一个永远不会 resolve 的 Promise（或者一个在很久以后才 resolve 的 Promise，但 pTimeout 会处理超时）
+    // 实际上，pTimeout 需要一个 input promise。我们可以使用一个永不 resolve 的 Promise。
+    const neverResolve = new Promise<void>(() => { });
+
+    await pTimeout(neverResolve, {
+        milliseconds: ms,
+        signal,
+        fallback: () => { }, // 超时时解析为 undefined
     });
-}
+};
 
 
 export class TrackableDeferred<T> {

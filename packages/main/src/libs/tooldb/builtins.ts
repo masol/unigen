@@ -43,6 +43,11 @@ import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
 import { buildBuiltinProcTools } from "./tools/proc/index.js";
+import { gpuInfoTool } from "./tools/system/gpu.js";
+import { systemLiveTool } from "./tools/system/live.js";
+import { systemOverviewTool } from "./tools/system/overview.js";
+import { systemStorageProcessesTool } from "./tools/system/storage-processes.js";
+import { delayTool } from "./tools/time/delay.js";
 import type { ToolDBFacade, ToolDefinition } from "./type.js";
 
 /**
@@ -161,5 +166,12 @@ export function getBuiltinTools(
         confirmTool,
         // 项目记忆 / 数据（新增）
         kvStoreTool,
+        // 时间
+        delayTool,
+        // 系统
+        systemLiveTool,
+        systemOverviewTool,
+        gpuInfoTool,
+        systemStorageProcessesTool,
     ] as ToolDefinition<unknown, unknown>[];
 }
