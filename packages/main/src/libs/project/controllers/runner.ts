@@ -34,10 +34,10 @@ type ActiveCmd = {
  *  - 用户在 prepareStep 之间可能连发几次插话，用单值会互相覆盖；
  *  - 消费端每次都弹空，队列天然支持"积压后再一起喂给 LLM"。
  */
-export const INTERJECT_CTX_VAR_KEY = "__interject_queue__";
+export const INTERJECT_CTX_VAR_KEY = "__interject_queue__" as const;
 
 /** forceQuit 默认超时（毫秒）。 */
-const FORCE_QUIT_DEFAULT_TIMEOUT_MS = 8_000;
+const FORCE_QUIT_DEFAULT_TIMEOUT_MS = 8_000 as const;
 
 export class PrjRunner extends BaseProjectController {
     static readonly serviceKey = Symbol.for('project.controller.PrjRunner');

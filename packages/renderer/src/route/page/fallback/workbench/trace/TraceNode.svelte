@@ -232,7 +232,7 @@
   // 仅 agent 节点展示，避免工具/推理/步骤节点出现空占位。
   let usage = $derived(node.kind === "agent" ? readUsage(node.usage) : null);
 
-  // ── 上下文占用模拟量表（circular-progress · 始终渲染）────────────
+  // ── 上下文占用模拟量表（circular-progress · 按需渲染）────────────
   //
   // 语义边界（务必读）：
   //   · usageBadge（上面的徽章）=「累计花费」= 整个 agent 生命周期内产生的
@@ -245,22 +245,11 @@
   //   运行期：messageStore.agentLiveUsage[node.id]（由 msg/stream.ts 在
   //          message.usage 事件里写入，带 contextLimit）。
   //   DB 回放：现行服务端不持久化 contextLimit，仅持久化「累计 usage」。
-  //          因此回放会话时，如果 node.usage 与 agentLiveUsage 都缺失，
-  //          会以「无数据」态渲染（灰点空环 + 说明文案），而不是伪造比例。
   //
-  // 状态合成（互斥）：
-  //   A. 运行中（status === "running" | "pending"）：
-  //        a. 已收到至少一次 message.usage → 用 lastUsage / contextLimit。
-  //        b. 尚未收到 → 中间显示 "·"（占位未定，绝不是 "0%"）。
-  //   B. 已结束（status === "success" | "error"）：
-  //        a. 有最后一帧 live 数据 → 灰环冻结在最后比例（title 说明是"最后一次"）。
-  //        b. 无 → 灰环 + "·" + "运行期数据，任务已结束，不再展示"。
-  //
-  // 为什么用 "·" 而不是 "0%"：
-  //   - "0%" 会被误读为"实际占用 0%"，而真实语义是"尚未测量"；
-  //   - "·" 是业界共识的"占位未定"，且视觉更轻，不抢焦点；
-  //   - 结束后·无数据复用同一个 "·" —— 图形本身一致传达"这里没数据"，
-  //     详细差异交给 title 分层解释（hover 才知道具体原因，符合"重要但不吵"）。
+  // 渲染策略：
+  //   - 运行中（未收到首次 usage）→ 展示「等待」占位环（即将有数据，占位有意义）；
+  //   - 运行中或已结束，但有 live 数据 → 展示彩色/冻结环；
+  //   - 已结束且无 live 数据（历史回放）→ 不渲染环（无法传达任何信息）。
 
   let liveEntry = $derived(messageStore.agentLiveUsage[node.id]);
   let liveLastUsage = $derived(liveEntry?.lastUsage);
@@ -289,6 +278,26 @@
     node.status !== "running" && node.status !== "pending",
   );
 
+  /**
+   * 是否渲染上下文占用环。
+   *
+   * 判断依据（与 ring 的语义严格绑定）：
+   *   - 存在 live 数据（lastUsage + contextLimit）→ 展示；
+   *   - 否则，若仍在运行中 → 展示（明确的"即将有数据"占位）；
+   *   - 否则（已结束且无 live 数据，即历史回放）→ 不展示。
+   *
+   * 为什么"已结束 + 无数据"不展示：
+   *   - 该场景几乎专属于历史回放（服务端不持久化 contextLimit），
+   *     灰点空环 + `·` 不传达任何可操作信息，只占用视觉空间；
+   *   - 而"运行中 + 无数据"仍展示，因为那是"即将有数据"，占位有意义。
+   */
+  let showUsageRing = $derived(
+    (liveLastUsage != null &&
+      liveContextLimit != null &&
+      liveContextLimit > 0) ||
+      !isConcluded,
+  );
+
   type RingState = {
     /** 环的填充百分比（0-100）。 */
     value: number;
@@ -304,6 +313,13 @@
     live: boolean;
   };
 
+  /**
+   * 环的视觉状态（全函数）。
+   *
+   * 注意：「已结束 + 无数据」的兜底分支在代码里保留但不会渲染 ——
+   * 该状态由 showUsageRing 过滤。保留它是为了让 ring 覆盖所有输入组合，
+   * 避免将来调策略（例如服务端改为持久化 contextLimit）时需要两处同改。
+   */
   let ring: RingState = $derived.by<RingState>(() => {
     if (node.kind !== "agent") {
       return {
@@ -352,7 +368,7 @@
       };
     }
 
-    // 已结束 · 无数据
+    // 已结束 · 无数据（当前不会渲染：见 showUsageRing）
     if (!hasData) {
       return {
         value: 0,
@@ -473,6 +489,9 @@
 
     外层 span 承接原生 title（hover 直接看提示，不必点开）。
     cursor-help 是刻意的语义信号：这个位置值得悬停。
+
+    出场时机由上层 showUsageRing 决定；本 snippet 自身不管"该不该显示"，
+    只负责"一旦显示就正确渲染"。
   -->
   <span
     class="ml-1 inline-flex size-5 shrink-0 cursor-help items-center justify-center"
@@ -563,7 +582,9 @@
           {/each}
         </Trace.Description>
       {/if}
-      {@render usageRing()}
+      {#if showUsageRing}
+        {@render usageRing()}
+      {/if}
       {#if usage}
         {@render usageBadge(usage)}
       {/if}
