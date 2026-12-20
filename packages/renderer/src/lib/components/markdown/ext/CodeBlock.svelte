@@ -12,9 +12,10 @@
      整体卸载。
   5. 浮动出现 = header 消失 = 代码块顶部一定在可见区域上方，因此"滚动到上方"
      永远有意义 —— 直接无条件显示。
-     "滚动到下方"是否显示只需看 `rect.bottom > vpBottom + tolerance`
+     "滚动到下方"是否可用只需看 `rect.bottom > vpBottom + tolerance`
      （该条件已隐含"代码块够长"）。
-     按钮顺序（左→右）：[滚动到下方（条件）] [滚动到上方（固定）] [复制]。
+     按钮顺序（左→右）：[滚动到上方] [滚动到下方] [复制]。
+     "滚动到下方"到底时**禁用而非卸载**，保持布局稳定、可预期。
      "滚动到上方 / 下方"按钮只在浮动工具栏内显示，header 内不重复。
   注意事项：
   - 外层容器含 `contain:[layout_style]`，会为 `position: fixed` 后代创建新的
@@ -136,6 +137,11 @@
 
   const headerIconBtn =
     "inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50";
+
+  // 浮动工具栏按钮：统一 transition（含 opacity），禁用态有明确视觉反馈。
+  // 注意：disabled 属性切换会触发 :disabled 伪类变化，进而触发 opacity 过渡。
+  const floatIconBtn =
+    "inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-[opacity,color,background-color] duration-200 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground";
 
   let documentStreaming = $derived(
     streamingCtx?.documentStreaming ?? streamingProp ?? false,
@@ -352,7 +358,7 @@
       ? scrollRect.right - inset.right
       : window.innerWidth;
 
-    // "滚动到下方"是否显示：代码块底部是否还在可见区域下方。
+    // "滚动到下方"是否可用：代码块底部是否还在可见区域下方。
     // 不需要 isLong 判断 —— 该条件本身已隐含"代码块够长"。
     showScrollBottom = rect.bottom > vpBottom + SCROLL_EDGE_TOLERANCE;
 
@@ -593,11 +599,13 @@
   - 渲染在 container 同级（escape 外层容器的 contain）；
   - 通过 $effect 挂到 document.body（escape 更上层祖先的 transform/contain）。
   - "可见区域"参照系 = 最近的滚动祖先的 padding-box。
-  - 按钮顺序（左→右）：[滚动到下方（条件）] [滚动到上方（固定）] [复制]
-    - 滚动到下方：代码块底部还在可见区域下方时显示（条件已隐含"够长"）
-    - 滚动到上方：浮动出现 = header 消失 = 顶部一定在可见区域上方，无条件显示
-    - 复制：始终显示
-  z-index 用 z-[100]，覆盖多数 UI 库的 toast/dialog 层。
+  - 按钮顺序（左→右）：[滚动到上方（固定）] [滚动到下方（禁用而非卸载）] [复制]
+    - 滚动到上方：浮动出现 = header 消失 = 顶部一定在可见区域上方，无条件可用
+    - 滚动到下方：代码块底部还在可见区域下方时可用；到底时**禁用**（保持
+      布局稳定），通过 opacity-30 + cursor-not-allowed 给出明确视觉反馈，
+      并带 duration-200 过渡动画
+    - 复制：始终渲染，禁用逻辑与 header 一致
+  z-index 用 z-100，覆盖多数 UI 库的 toast/dialog 层。
 -->
 {#if floatingVisible}
   <div
@@ -616,38 +624,41 @@
       role="group"
       aria-label="代码块操作"
     >
-      <!-- 滚动到下方：最左，条件显示 -->
-      {#if showScrollBottom}
-        <button
-          type="button"
-          onclick={scrollToBottom}
-          aria-label="滚动至代码块结尾"
-          title="滚动至代码块结尾"
-          class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-        >
-          <IconArrowDown size={14} stroke={1.5} />
-        </button>
-      {/if}
-
-      <!-- 滚动到上方：中间，固定显示（浮动出现即 header 已消失） -->
+      <!-- 滚动到上方：左侧，固定显示（浮动出现即 header 已消失） -->
       <button
         type="button"
         onclick={scrollToTop}
         aria-label="滚动至代码块开头"
         title="滚动至代码块开头"
-        class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        class={floatIconBtn}
       >
         <IconArrowUp size={14} stroke={1.5} />
       </button>
 
-      <!-- 复制：最右 -->
+      <!--
+        滚动到下方：中间，**始终渲染**。
+        到底时用 disabled 而非卸载 —— 保持按钮位置稳定，符合直觉；
+        禁用态通过 opacity + cursor + 无 hover 反馈 + 过渡动画给出明确视觉信号。
+      -->
+      <button
+        type="button"
+        onclick={scrollToBottom}
+        disabled={!showScrollBottom}
+        aria-label={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
+        title={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
+        class={floatIconBtn}
+      >
+        <IconArrowDown size={14} stroke={1.5} />
+      </button>
+
+      <!-- 复制：右侧 -->
       <button
         type="button"
         onclick={handleCopy}
         disabled={copyDisabled}
         aria-label={copyTooltip}
         title={copyTooltip}
-        class="inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+        class={floatIconBtn}
       >
         {#if copied}
           <IconCheck size={14} stroke={1.5} />
