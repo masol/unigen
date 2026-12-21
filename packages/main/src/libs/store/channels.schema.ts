@@ -32,10 +32,10 @@ import { CHANNEL_TYPES } from '$types/shared/channels.js';
 const wechatChannelSchema = {
     type: 'object',
     additionalProperties: false,
-    required: ['type', 'authenticated'],
+    required: ['type', 'linked'],
     properties: {
         type: { type: 'string', enum: [...CHANNEL_TYPES] },
-        authenticated: { type: 'boolean', default: false },
+        linked: { type: 'boolean', default: false },
         agentDir: { type: 'string', minLength: 1 },
     },
 } as const;

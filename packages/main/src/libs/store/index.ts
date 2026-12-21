@@ -10,9 +10,184 @@ import type { ChannelConfig, ChannelType } from '$types/shared/channels.js';
 import type { McpServerConfig } from '$types/shared/mcp.js';
 import { app } from 'electron';
 import Store from 'electron-store';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { isEqual } from 'radashi';
+import { z } from 'zod';
 import { configSchema } from './schema.js';
+
+let cachedZodSchema: z.ZodType | null = null;
+let zodSchemaInitAttempted = false;
+
+/**
+ * 将 JSON Schema 转换为 Zod schema。
+ * z.fromJSONSchema() 在 Zod v4 中仍标记为实验性 API，
+ * 因此这里做一次 try-catch 兜底，避免转换失败导致启动崩溃。
+ */
+function getZodConfigSchema(): z.ZodType | undefined {
+    if (!zodSchemaInitAttempted) {
+        zodSchemaInitAttempted = true;
+        try {
+            // configSchema 是 electron-store 的 JSON Schema，z.fromJSONSchema 接受纯 JSON Schema 对象
+            cachedZodSchema = z.fromJSONSchema(configSchema);
+        } catch (error) {
+            console.error(
+                '[Config] 无法将 JSON Schema 转换为 Zod schema，将回退到保守模式（不做字段级清洗）。',
+                error,
+            );
+        }
+    }
+    return cachedZodSchema ?? undefined;
+}
+
+/**
+ * 从转换后的 Zod schema 中提取字段级 shape。
+ * 仅当转换结果是一个 ZodObject 时才可用。
+ */
+function getConfigShape(): Record<string, z.ZodTypeAny> | undefined {
+    const zodSchema = getZodConfigSchema();
+    if (zodSchema instanceof z.ZodObject) {
+        return zodSchema.shape as Record<string, z.ZodTypeAny>;
+    }
+    return undefined;
+}
+
+/**
+ * 用 zod 逐字段校验原始配置，只保留通过校验的字段。
+ * 校验失败的字段会被丢弃并记录日志，其余字段完整保留。
+ * 若 Zod schema 转换失败（无法获取 shape），则保守地返回原始数据不做清洗。
+ */
+function sanitizeRawConfig(raw: unknown): { data: Partial<AppConfig>; changed: boolean } {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { data: {}, changed: true };
+    }
+
+    const shape = getConfigShape();
+    const zodSchema = getZodConfigSchema();
+
+    if (!shape) {
+        if (zodSchema) {
+            const parsed = zodSchema.safeParse(raw);
+            if (parsed.success) {
+                return {
+                    data: parsed.data as Partial<AppConfig>,
+                    changed: !isEqual(parsed.data, raw),
+                };
+            }
+            console.warn('[Config] Zod schema 整体校验失败，保留原始数据并回退默认值。', parsed.error);
+            return { data: {}, changed: true };
+        }
+        // 连 Zod schema 都没有，保守保留原始数据
+        console.warn('[Config] 未获取到可用的 Zod schema，跳过字段级清洗。');
+        return { data: raw as Partial<AppConfig>, changed: false };
+    }
+
+    const record = raw as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    let changed = false;
+
+    for (const key of Object.keys(record)) {
+        if (!(key in shape)) {
+            changed = true;
+            console.warn(`[Config] 未知配置字段 "${key}"，已丢弃。`);
+        }
+    }
+
+    for (const [key, fieldSchema] of Object.entries(shape)) {
+        const value = record[key];
+        if (value === undefined) continue;
+
+        const parsed = fieldSchema.safeParse(value);
+        if (parsed.success) {
+            out[key] = parsed.data;
+            if (!isEqual(parsed.data, value)) changed = true;
+        } else {
+            changed = true;
+            console.warn(
+                `[Config] 字段 "${key}" 校验失败，已丢弃，将回退到默认值。`,
+                parsed.error,
+            );
+        }
+    }
+
+    return { data: out as Partial<AppConfig>, changed };
+}
+
+/**
+ * 从 Zod schema 中提取字段级默认值。
+ * 仅用于替代 electron-store schema 被移除后丢失的 schema 默认值能力。
+ * 依赖 z.fromJSONSchema() 将 JSON Schema 的 default 映射为 Zod 的 .default()。
+ */
+function buildSchemaDefaults(): Partial<AppConfig> {
+    const shape = getConfigShape();
+    const zodSchema = getZodConfigSchema();
+
+    if (!shape) {
+        if (zodSchema) {
+            const parsed = zodSchema.safeParse({});
+            return parsed.success ? (parsed.data as Partial<AppConfig>) : {};
+        }
+        return {};
+    }
+
+    const out: Record<string, unknown> = {};
+    for (const [key, fieldSchema] of Object.entries(shape)) {
+        const parsed = fieldSchema.safeParse(undefined);
+        if (parsed.success && parsed.data !== undefined) {
+            out[key] = parsed.data;
+        }
+    }
+    return out as Partial<AppConfig>;
+}
+
+/**
+ * 构造 electron-store 之前先读取并清洗配置文件。
+ * 这样 electron-store 不再需要 schema / clearInvalidConfig，
+ * 也就不会因为个别字段非法而把整个配置清空。
+ */
+function prepareConfigFile(): Partial<AppConfig> {
+    const configPath = join(app.getPath('userData'), 'config.json');
+    if (!existsSync(configPath)) return {};
+
+    let rawText: string;
+    try {
+        rawText = readFileSync(configPath, 'utf-8');
+    } catch (error) {
+        console.warn('[Config] 读取配置文件失败，回退到默认值。', error);
+        return {};
+    }
+
+    let raw: unknown;
+    try {
+        raw = JSON.parse(rawText);
+    } catch (error) {
+        const backupPath = `${configPath}.corrupt-${Date.now()}.bak`;
+        try {
+            writeFileSync(backupPath, rawText, 'utf-8');
+            writeFileSync(configPath, JSON.stringify({}), 'utf-8');
+            console.warn(
+                `[Config] 配置文件不是合法 JSON，已备份到 ${backupPath} 并重置。`,
+                error,
+            );
+        } catch (writeError) {
+            console.warn('[Config] 备份/重置损坏配置文件失败。', writeError);
+        }
+        return {};
+    }
+
+    const { data, changed } = sanitizeRawConfig(raw);
+    if (changed) {
+        const backupPath = `${configPath}.backup-${Date.now()}.bak`;
+        try {
+            writeFileSync(backupPath, rawText, 'utf-8');
+            writeFileSync(configPath, JSON.stringify(data, null, 2), 'utf-8');
+            console.warn(`[Config] 已丢弃无效配置字段，原始文件备份到 ${backupPath}。`);
+        } catch (writeError) {
+            console.warn('[Config] 写回清洗后的配置文件失败。', writeError);
+        }
+    }
+    return data;
+}
 
 /**
  * 首次运行时应用的默认快捷键方案。
@@ -74,7 +249,7 @@ class ConfigService {
         this.store = store;
 
         // 确保如果磁盘上的物理文件遭遇人为损坏（如变成了空文件或非法 JSON），
-        // 也能在初始化时立即根据 configSchema 重置并生成一个干净、合规的默认 JSON 配置文件。
+        // 也能在初始化时立即重置并生成一个干净、合规的默认 JSON 配置文件。
         try {
             if (!this.store.store || typeof this.store.store !== 'object') {
                 this.store.clear();
@@ -108,13 +283,31 @@ class ConfigService {
      *
      * 注意：
      * - 依赖 `configSchema` 中 `keybindings` **不设置 `default`**，
-     *   否则 store 初始化时会被 `{}` 填充，导致该方法永远不会生效。
+     *   否则默认值会被提前写入，导致该方法永远不会生效。
      * - 用户显式清空（写入 `{}`）后不会再次被重置。
      */
     private ensureDefaultKeybindings(): void {
         const current = this.store.get('keybindings');
         if (current === undefined || current === null) {
             this.store.set('keybindings', DEFAULT_KEYBINDINGS);
+        }
+    }
+
+    private getFieldSchema(key: keyof AppConfig): z.ZodTypeAny | undefined {
+        const shape = getConfigShape();
+        return shape?.[key as string];
+    }
+
+    private assertFieldValid<K extends keyof AppConfig>(
+        key: K,
+        value: AppConfig[K],
+    ): void {
+        const fieldSchema = this.getFieldSchema(key);
+        if (!fieldSchema) return;
+
+        const parsed = fieldSchema.safeParse(value);
+        if (!parsed.success) {
+            throw parsed.error;
         }
     }
 
@@ -131,7 +324,16 @@ class ConfigService {
      * 如果配置不符合 schema 规范，会直接向外抛出异常
      */
     setAll(config: AppConfig): void {
-        const mcpChanged = !isEqual(config.mcpServers, this.store.store.mcpServers)
+        const zodSchema = getZodConfigSchema();
+        if (zodSchema) {
+            const parsed = zodSchema.safeParse(config);
+            if (!parsed.success) {
+                throw parsed.error;
+            }
+            config = parsed.data as AppConfig;
+        }
+
+        const mcpChanged = !isEqual(config.mcpServers, this.store.store.mcpServers);
 
         this.store.store = config;
         const prj = getCurrentProject();
@@ -142,7 +344,7 @@ class ConfigService {
         });
 
         if (mcpChanged) {
-            evtbus.emit("config:mcpChanged", { mcpcfg: config.mcpServers })
+            evtbus.emit("config:mcpChanged", { mcpcfg: config.mcpServers });
         }
     }
 
@@ -368,6 +570,8 @@ class ConfigService {
         key: K,
         value: Exclude<AppConfig[K], undefined>
     ): void {
+        this.assertFieldValid(key, value);
+
         const mcp_old = this.store.store.mcpServers;
 
         this.store.set(key, value);
@@ -375,7 +579,7 @@ class ConfigService {
         if (key === "mcpServers") {
             const servers = value as AppConfig["mcpServers"];
             if (!isEqual(servers, mcp_old)) {
-                evtbus.emit("config:mcpChanged", { mcpcfg: servers })
+                evtbus.emit("config:mcpChanged", { mcpcfg: servers });
             }
         }
 
@@ -403,17 +607,20 @@ export const configService = (): ConfigService => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const g = globalThis as any;
     if (!g[KEY]) {
+        const schemaDefaults = buildSchemaDefaults();
         const dynamicDefaults = buildDynamicDefaults();
+        const sanitized = prepareConfigFile();
+
         g[KEY] = new ConfigService(
             new Store<AppConfig>({
-                schema: configSchema,
                 name: 'config',
-                defaults: dynamicDefaults,
+                // 不再把 JSON Schema 传给 electron-store，也不再启用 clearInvalidConfig。
+                // 校验与清洗完全由 Zod（通过 z.fromJSONSchema 转换得到）在构造前完成：
+                // schema 默认值 < 动态默认值 < 用户配置中通过校验的字段
+                defaults: { ...schemaDefaults, ...dynamicDefaults, ...sanitized },
                 // 频繁读、少数写：开启内存缓存；写操作后 electron-store 会自动丢弃缓存。
                 // 注意：开启后 .store / .get() 返回的对象和数组是冻结的，只读使用。
                 cache: true,
-                // 与构造函数中的“损坏则重置”意图一致：构造期遇到非法 JSON / schema 校验失败时清空并重写。
-                clearInvalidConfig: true,
             }),
         );
     }

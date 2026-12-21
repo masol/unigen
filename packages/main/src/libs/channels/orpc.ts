@@ -1,16 +1,13 @@
 // packages/main/src/libs/channels/orpc.ts
 /**
- * 通道 orpc 过程（agentDir 绑定项目 + 二维码关联入口 + 取消）。
+ * 通道 orpc 过程（agentDir 绑定 + 二维码关联 + 取消）。
  *
- * 职责边界（v6）：
- *   - `setAgentDir` —— **纯业务配置**：写 `ChannelConfig.agentDir`；
- *       与 channel 生命周期**无关**；前置校验 `authenticated === true`；
- *   - `qrLoginURL` —— 通过 `ensureChannel` 拿到 IChannel 后调用其 `getLoginQr()`；
- *       支持「初次」与「重新」关联两场景（详见其 JSDoc）；
- *   - `cancelLogin` —— 取消登录尝试 + 依持久化 `authenticated` 决定是否恢复。
+ * 语义（v7）—— 见 `types/shared/channels.ts` 文件头：
+ *   - `linked`（持久化）= 曾经关联过（凭据落盘）；
+ *   - `loggedIn`（runtime）= 当前会话活着。
  *
- * 持久化 `authenticated` 的写入**只**发生在 `event/index.ts::dispatchEvent`，
- * 由事件驱动。本文件**不**直接修改它。
+ * 本文件所有「是否允许」判断一律走 `linked`，**不**走 `loggedIn`；
+ * 只有在需要「当前能不能发 / 该不该停 bot」时才看 runtime。
  */
 
 import { MetaDirname } from '$libs/const.js';
@@ -34,8 +31,7 @@ import { z } from 'zod';
 async function isValidProjectDir(path: string): Promise<boolean> {
     if (!path || path.trim().length === 0) return false;
     try {
-        const typeJsonPath = join(path, MetaDirname, 'type.json');
-        await fs.access(typeJsonPath);
+        await fs.access(join(path, MetaDirname, 'type.json'));
         return true;
     } catch {
         return false;
@@ -44,13 +40,11 @@ async function isValidProjectDir(path: string): Promise<boolean> {
 
 function buildChannelConfig(
     type: ChannelType,
-    authenticated: boolean,
+    linked: boolean,
     agentDir?: string,
 ): ChannelConfig {
-    const cfg: ChannelConfig = { type, authenticated };
-    if (agentDir && agentDir.length > 0) {
-        cfg.agentDir = agentDir;
-    }
+    const cfg: ChannelConfig = { type, linked };
+    if (agentDir && agentDir.length > 0) cfg.agentDir = agentDir;
     return cfg;
 }
 
@@ -65,15 +59,11 @@ function resolveProjectPath(input: string): string {
 // ── orpc 过程 ───────────────────────────────────────────────────────────
 
 /**
- * 更新指定通道的 `agentDir`（业务侧项目绑定），或清空之。
+ * 更新 agentDir（业务侧项目绑定）或清空。
  *
- * 语义（v6）：
- *   - **前置校验**：`authenticated === true`；
- *   - `path` 为非空 → 校验是否为有效项目目录；
- *       有效则写入 `agentDir`，并调用 `ensureProjectByPath` 打开项目；
- *   - `path` 为 null / 空串 → 清空 `agentDir`；
- *   - 最后广播 `im:targetChanged`；
- *   - **不**影响 channel 的 start/stop。
+ * 前置：`linked === true`（曾经关联过才允许设 agentDir，
+ * 关联里没有凭据时设置的 agentDir 会成孤儿）。
+ * 语义：与通道生命周期无关，不联动 start/stop。
  */
 const setAgentDir = os
     .input(
@@ -87,10 +77,9 @@ const setAgentDir = os
         const { type, path } = input;
 
         const prevConfig = configService().getChannel(type);
-        if (!prevConfig || prevConfig.authenticated !== true) {
+        if (!prevConfig || prevConfig.linked !== true) {
             throw new Error(
-                `通道 ${type} 尚未关联（authenticated=false），` +
-                `不允许设置 agentDir。请先完成关联。`,
+                `通道 ${type} 尚未关联（linked=false），不允许设置 agentDir。请先完成关联。`,
             );
         }
         const prevAgentDir = prevConfig.agentDir;
@@ -157,62 +146,44 @@ const setAgentDir = os
 /**
  * 请求二维码关联 URL。
  *
- * 支持「初次关联」与「重新关联」两种场景，共用同一入口：
+ * ⚠ **不**在入口处顺手 `stop` 现有实例（v6 的老行为）——
+ *   若实例正在 running，stop 会中断正在跑的会话（这是巨大的
+ *   副作用，也是此前「关联完 bot 被杀」的帮凶之一）。
  *
- *   - **初次关联**（`channels` 池中无此 type 实例）：
- *     `ensureChannel` 建新实例 → `getLoginQr` → `IChannel.start` →
- *     `bot.run()` → SDK `onQrUrl` 回调 → 广播 `channel:qr` 拿到 url。
- *
- *   - **重新关联**（池中可能有 `authenticated=true` 内存态实例）：
- *     `IChannel.getLoginQr` 因 `this.authenticated` 拒绝（设计上要求上层
- *     先断开），因此此处**先 `stop()`**（清内存态 + 停 bot，保留
- *     `storageDir` 凭据、**不动** 持久化 `authenticated`）→ 重建新实例
- *     → `getLoginQr`。
- *
- * **持久化 `authenticated` 的写入只发生在 `event/index.ts::dispatchEvent`**，
- * 由 `channel:login authenticated` 事件驱动。本过程**不**直接改它——
- * 若用户在「重新关联」中途中止，则调用 `cancelLogin` 依持久化值决定回退。
+ * 正确做法：
+ *   1. 若池里有实例 —— 直接调 `getLoginQr()`。
+ *      由 IChannel 自己决定语义：
+ *        - 首次进入（stopped）：`getLoginQr` 会 `start()` 并走扫码；
+ *        - 已关联但 stopped（linked=true, status=stopped）：
+ *          `getLoginQr` 应重新 ── 见 WeChatChannel 实现，它会清空
+ *          storageDir 备份后强走扫码；
+ *        - 已关联且 running：**拒绝**（正在跑，不让打断）。
+ *          这种场景是「用户想看二维码」但 bot 本跑着的误操作 ——
+ *          应该由 UI 显式提供「先停再关联」的动作。
+ *   2. 池里没实例 —— `ensureChannel` 建一个，调 `getLoginQr()`。
  */
 const qrLoginURL = os
     .input(z.object({ type: channelTypeSchema }))
     .output(z.string())
     .handler(async ({ input }): Promise<string> => {
         const { type } = input;
-
-        // 若已有实例且非 stopped —— 先 stop 以便重建（重新关联 / 异常 stale）。
-        // 说明：
-        //   - stop() 会清 pendingQrLogin / bot / 内存态 authenticated；
-        //   - storageDir 凭据文件**不动**（SDK 用于 session:restored 恢复）；
-        //   - 持久化 authenticated **不动**（由 cancelLogin 依据此值决定是否
-        //     恢复 start；由 dispatchEvent(login=authenticated) 覆盖为 true）。
-        const existing = appLife.channels.getChannel(type);
-        if (existing && existing.getRuntimeInfo().status !== 'stopped') {
-            Logger.info(
-                `[channels:orpc] qrLoginURL(${type}): 现有实例 status=` +
-                `${existing.getRuntimeInfo().status}，先 stop 清理后再发起扫码`,
-            );
-            await appLife.channels.stop(type);
-        }
-
         const ch = appLife.channels.ensureChannel(type);
         return ch.getLoginQr();
     });
 
 /**
- * 取消正在进行的关联尝试（用户 ESC / 遮罩 / X）。
+ * 取消正在进行的关联尝试。
  *
- * 语义：**回退**——依据**持久化** `authenticated` 决定后续动作：
- *
- *   - `authenticated === true`（用户**重新关联**中途取消，此前是已关联态）：
- *     - 通道实例已 `stop()` 清掉内存态 + bot 已断；
- *     - 再次 `start(type)` → `bot.run()` → SDK 从 `storageDir` 恢复会话
- *       → `session:restored` 事件 → 广播 `channel:login authenticated`；
- *     - 若 SDK 无法恢复（凭据文件被外部清掉等），失败通过 `channel:error` 广播。
- *
- *   - `authenticated === false`（用户**初次关联**中途取消）：
- *     - 只 `stop()` 掉白占实例（无凭据可恢复）。
- *
- * **不写持久化 `authenticated`。** 全部由事件驱动。
+ * 语义（v7 修正）：
+ *   - **只 `stop()`**。不隐式 `start()`！
+ *   - v6 里「`linked === true` → 恢复 start」是 bug：
+ *       用户在「重新关联」中按 ESC，`linked` 还是 true，
+ *       `cancelLogin` 就会立刻用旧凭据把 bot 拉起来 → 用户看到
+ *       诡异的重连事件 + 又进入下一轮扫码 → 状态机混乱。
+ *   - 用户已有关联凭据但主动取消这次重扫：**通道保持停止**。
+ *     要恢复会话：让用户自己在卡片上点「启动」，或下次启动
+ *     `init()` 自动拉起。这是最不乱、可预期行为。
+ *   - 初次关联中途取消：同理，只 stop，清白收尾。
  */
 const cancelLogin = os
     .input(z.object({ type: channelTypeSchema }))
@@ -220,7 +191,6 @@ const cancelLogin = os
     .handler(async ({ input }): Promise<boolean> => {
         const { type } = input;
 
-        // 1) 清理当前（登录中）实例
         const ch = appLife.channels.getChannel(type);
         if (ch) {
             try {
@@ -233,26 +203,13 @@ const cancelLogin = os
             }
         }
 
-        // 2) 依据持久化状态决定是否恢复运行
-        const cfg = configService().getChannel(type);
-        if (cfg?.authenticated === true) {
-            try {
-                await appLife.channels.start(type);
-                Logger.info(
-                    `[channels:orpc] cancelLogin(${type})：已关联场景，恢复 start`,
-                );
-            } catch (e) {
-                Logger.error(
-                    `[channels:orpc] cancelLogin(${type}) 恢复 start 失败：${e instanceof Error ? e.message : String(e)
-                    }`,
-                );
-            }
-        } else {
-            Logger.info(
-                `[channels:orpc] cancelLogin(${type})：初次关联取消，仅 stopped`,
-            );
-        }
-
+        const linked = configService().getChannel(type)?.linked === true;
+        Logger.info(
+            `[channels:orpc] cancelLogin(${type})：已 stop` +
+            (linked
+                ? `；linked=true（已有凭据），保持停止 —— 需恢复请在卡片上手动启动`
+                : `；linked=false（初次关联），收尾完成`),
+        );
         return true;
     });
 

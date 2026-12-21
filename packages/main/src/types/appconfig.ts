@@ -54,15 +54,14 @@ export interface AppConfig {
     models: Provider[];
     mcpServers: McpServerConfig[];
     /**
-     * 通信通道配置（**只记录非默认值**）。
-     *
-     * - 与 `mcpServers` / `models` 并列，由 `ChannelManager` 消费；
-     * - 每条记录至少包含 `type` 与 `enabled`；
-     * - `agentDir` 缺省或等于默认路径时**不落盘**，由 Manager 聚合时用
-     *   `channelAgentDir(type)` 填充；
-     * - 通道相关的敏感数据（凭据、会话）不写入此字段，而是落在
-     *   `<userData>/channels/<type>/storage` 下，由具体通道 SDK 管理。
-     */
+         * 通信通道配置（**只记录非默认值**）。
+         *
+         * - 每条记录至少包含 `type` 与 `linked`；
+         * - `linked` 语义：曾成功关联过（凭据落盘）；**不**代表当前会话是否活着；
+         *   运行时状态见 `ChannelRuntimeInfo.loggedIn`；
+         * - `agentDir` 缺省或等于默认路径时**不落盘**；
+         * - 通道敏感数据（凭据、会话）落在 `<userData>/channels/<type>/storage`。
+         */
     channels: ChannelConfig[];
     concurrency: number;
     telemetry: string; // COLLECTOR_URL配置。

@@ -1,23 +1,22 @@
 // packages/main/src/libs/channels/event/index.ts
 /**
- * 通道**控制事件**统一处理入口（v6）。
+ * 通道**控制事件**统一处理入口（v7）。
  *
  * 与 `messages/index.ts::dispatchMessage` 的分工：
  *   - `dispatchMessage`：入站消息业务（envelope 级语义）；
  *   - `dispatchEvent`：控制事件（status / qr / login / error）。
  *
- * 由 `IChannel` 实现内部直接调用，不再经过 Manager 转发。
+ * ⚠ `linked`（持久化）语义 —— 见 `types/shared/channels.ts` 文件头。
  *
- * 职责：
- *   1) 广播对应的 channels 事件给渲染进程（`channel:status/qr/login/error`）；
- *   2) 生命周期持久化点：
- *        - `login.state === 'authenticated'` → 写入 `ChannelConfig.authenticated=true`；
- *        - `login.state === 'expired'`        → 写入 `ChannelConfig.authenticated=false`。
+ * 关键：**`login.state === 'expired'` 不写 `linked = false`**。
+ *   凭据过期 ≠ 从未关联。过期由 `IChannel` 内部把 runtime `loggedIn`
+ *   置 false、广播 status 事件、让 UI 提示用户重新关联 —— 但 `linked`
+ *   永远是 true。这样下次启动仍会尝试恢复凭据（SDK 也许会 refresh
+ *   成功），不会自废武功。
  *
- * 注意：
- *   - **不**做业务决策；业务动作（例如"登录成功后自动 start"、"会话过期后
- *     stop"）应由后续扩展在相应分支补充，不要在没有确认需求前加入。
- *   - 写入 `ChannelConfig` 时保持完整结构（不丢失已有的 `agentDir` 字段）。
+ * 唯一把 `linked` 从 false → true 的地方：`login.state === 'authenticated'`
+ * （用户真的扫上了）。**没有**任何地方把 `linked` 从 true → false
+ * （除非未来实现「主动解除关联」业务）。
  */
 
 import { configService } from '$libs/store/index.js';
@@ -32,7 +31,6 @@ import type {
 } from '$types/shared/channels.js';
 import Logger from 'electron-log/main.js';
 
-/** 控制事件统一入口。fire-and-forget 友好（内部 try-catch）。 */
 export async function dispatchEvent(
     type: ChannelType,
     event: ChannelEvent,
@@ -45,9 +43,6 @@ export async function dispatchEvent(
                     srcId: -1,
                     payload: event.runtime,
                 });
-                if (event.runtime.status === 'running') {
-                    // TODO(业务扩展)：通道进入 running 后的业务处理。
-                }
                 break;
             }
             case 'qr': {
@@ -62,11 +57,15 @@ export async function dispatchEvent(
                     retry: event.retry,
                 };
                 broadcast({ name: 'channel:login', srcId: -1, payload });
+
+                // 唯一写 linked 的位置：真扫上了。
+                // 其他 state（scanned / expired / need-code）不动 linked。
                 if (event.state === 'authenticated') {
-                    setAuthenticated(type, true);
-                } else if (event.state === 'expired') {
-                    setAuthenticated(type, false);
+                    setLinked(type, true);
                 }
+                // 重要：'expired' 不写 linked=false。
+                // 凭据过期是运行期事件；linked 语义是「曾经关联过」。
+                // 若这里错写 false，下次启动永远救不回来（原 bug）。
                 break;
             }
             case 'error': {
@@ -83,19 +82,19 @@ export async function dispatchEvent(
     }
 }
 
-/** 持久化 `authenticated`（保留已有的 `agentDir` 字段）。 */
-function setAuthenticated(type: ChannelType, authenticated: boolean): void {
+/** 持久化 linked=true（保留已有的 agentDir 字段）。 */
+function setLinked(type: ChannelType, linked: boolean): void {
     try {
         const prev = configService().getChannel(type);
         const next: ChannelConfig = {
             type,
-            authenticated,
+            linked,
             ...(prev?.agentDir ? { agentDir: prev.agentDir } : {}),
         };
         configService().setChannel(next);
     } catch (e) {
         Logger.error(
-            `[channels:event] 写入 ${type} authenticated=${authenticated} 失败：${e instanceof Error ? e.message : String(e)
+            `[channels:event] 写入 ${type} linked=${linked} 失败：${e instanceof Error ? e.message : String(e)
             }`,
         );
     }

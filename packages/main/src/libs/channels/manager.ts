@@ -1,22 +1,15 @@
 // packages/main/src/libs/channels/manager.ts
 /**
- * 通道子系统管理器（v6）。
+ * 通道子系统管理器（v7）。
  *
- * 职责（极简）：
- *   1) 维护 `type → ChannelProvider` 静态映射；
- *   2) 维护 `type → IChannel` 活跃实例池；
- *   3) 生命周期控制：`start / stop / restart`；
- *   4) `init()`：注册 beforeQuit 并批量启动「`authenticated === true`」的通道。
+ * 名称被修正：**唯一**持久化「是否关联过」的字段叫 `linked`。
  *
- * **不再负责**（对比 v5）：
- *   - 不再提供 `getLoginQr / submitVerifyCode / send / getRecentMessages`：
- *     调用方（rpc / orpc）先 `getChannel`（或 `ensureChannel`）拿到 IChannel，
- *     再直接调用；
- *   - 不再提供 `notifyXxx` 事件接收：IChannel 内部直接调用
- *     `dispatchMessage(type, envelope)` / `dispatchEvent(type, event)`，
- *     由业务层（messages/index.ts / event/index.ts）处理广播与持久化；
- *   - 不再校验 `agentDir`：agentDir 是业务配置，与通道生命周期无关。
+ * `startAllEligible` 语义：
+ *   - `linked === true` 就尝试 start；
+ *   - start 失败 → 记 error 但不删 linked（下次仍会尝试，直到 `unlinked` 事件）；
+ *   - 不再将 authenticated 用作判断依据。
  */
+
 import { configService } from '$libs/store/index.js';
 import { channelStorageDir } from '$libs/utils/sys/dir.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
@@ -45,7 +38,7 @@ export class ChannelManager implements ChannelManagerService {
         for (const p of providers) this.providers.set(p.type, p);
     }
 
-    // ── 启动编排入口 ────────────────────────────────────────
+    // ── 启动编排 ────────────────────────────────────────────
 
     async init(): Promise<void> {
         if (this.inited) return;
@@ -83,13 +76,13 @@ export class ChannelManager implements ChannelManagerService {
         return ch;
     }
 
-    // ── 生命周期控制 ────────────────────────────────────────
+    // ── 生命周期 ────────────────────────────────────────────
 
     async start(type: ChannelType): Promise<void> {
         const cfg = this.resolveConfig(type);
-        if (!cfg || cfg.authenticated !== true) {
+        if (!cfg || cfg.linked !== true) {
             Logger.debug(
-                `[channels] ${type} 未登录 (authenticated!=true)，忽略 start()`,
+                `[channels] ${type} 未关联（linked!=true），忽略 start()`,
             );
             return;
         }
@@ -136,26 +129,23 @@ export class ChannelManager implements ChannelManagerService {
 
     private requireProvider(type: ChannelType): ChannelProvider {
         const p = this.providers.get(type);
-        if (!p) {
-            throw new Error(`[channels] 不支持的通道类型：${type}`);
-        }
+        if (!p) throw new Error(`[channels] 不支持的通道类型：${type}`);
         return p;
     }
 
     /**
-     * 批量启动 eligible channels：`authenticated === true`。
+     * 启动所有 `linked === true` 的通道。
+     * 语义：不是「authenticated=true」（这个名字已废弃）；
+     *      `linked` 表示「有凭据，曾经关联过」，本地启动时都该试着拉起。
      */
     private async startAllEligible(): Promise<void> {
         const list = configService().get('channels') ?? [];
-        const eligibleTypes: ChannelType[] = [];
-        for (const c of list) {
-            if (c.authenticated === true) {
-                eligibleTypes.push(c.type);
-            }
-        }
+        const eligible = list
+            .filter((c) => c.linked === true)
+            .map((c) => c.type);
 
         await pMap(
-            eligibleTypes,
+            eligible,
             async (type) => {
                 try {
                     await this.start(type);
