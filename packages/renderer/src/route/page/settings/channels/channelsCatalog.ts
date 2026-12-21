@@ -50,10 +50,41 @@ export const CHANNEL_CATALOG: readonly ChannelCatalogEntry[] = [
     },
 ];
 
-/** 登录方式 → 用户可读文案。 */
+/** 登录方式 → 用户可读文案（徽章用）。 */
 export const LOGIN_METHOD_LABEL: Record<ChannelLoginMethod, string> = {
-    qr: '二维码登录',
+    qr: '二维码关联',
     oauth: 'OAuth',
     token: 'Token',
-    none: '无需登录',
+    none: '无需关联',
 };
+
+/**
+ * 登录方式 → 关联动作文案（用于 `请使用微信扫一扫${...}`）。
+ *
+ * 之所以按 loginMethod 数据化：未来会有多种关联方式（oauth / token），
+ * 它们对应的动词不同（如 oauth→授权），避免在弹窗内硬编码「登录」。
+ */
+export const LINK_METHOD: Record<ChannelLoginMethod, string> = {
+    qr: '关联',
+    oauth: '授权',
+    token: '填写 Token',
+    none: '关联',
+};
+
+/**
+ * 卡片状态按钮文案：
+ *   - `unauthenticated`：尚未关联时的 CTA；
+ *   - `authenticated`：已关联后的 CTA（点击→走一遍新扫码流程）。
+ *
+ * 文案精简为「关联 / 重新关联」——不再拼「未关联，点击关联」/
+ * 「已关联，点击重新关联」这种状态句。原因：
+ *   - 按钮已不再与「未关联 button 突出 / 已关联 button 弱化」的视觉分裂
+ *     绑定，视觉统一后，超长文案在窄卡片上会换行/压缩其他内容；
+ *   - `title` / `aria-label` 复用同一 `actionLabel`，语义清晰；
+ *   - 「关联」而非「登录」——核心语义是把 agent 关联到聊天工具，
+ *     「登录」只是其中一种实现手段。
+ */
+export const STATUS_ACTION_LABEL = {
+    unauthenticated: '关联',
+    authenticated: '重新关联',
+} as const;

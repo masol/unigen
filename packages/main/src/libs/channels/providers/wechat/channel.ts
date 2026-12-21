@@ -2,36 +2,47 @@
 /**
  * 微信通道实现（基于 `@wechatbot/wechatbot`）—— v2。
  *
- * 核心变化：
- *   - 通道不再持有任何外部 `onMessage` 回调集合；
- *   - 所有对外事件（状态、登录、消息、错误）都通过构造时传入的
- *     `ChannelSink` 以 `ChannelEvent` 形式 emit；
- *   - 通道自身职责只做三件事：
- *       a) 把 SDK 事件翻译为 `ChannelEvent`；
- *       b) 管理入站消息缓存（用于引用回复）与 `inbox` 落盘（可选）；
- *       c) 轮询 `outbox` 目录，发送（**出站**轮询）。
+ * 核心变化（v6）：
+ *   - 通道**不再**持有外部 `onMessage` 回调集合，也不再持有 `agentDir`；
+ *   - 所有事件（状态、登录、消息、错误）都通过 `dispatchEvent` /
+ *     `dispatchMessage` 直接上报到业务层（不再经过 Manager 的 notifyXxx）；
+ *   - 所有目录（inbox/outbox）都通过 `channelAgentDir(this.type, ...)` 派生，
+ *     不再假设 `agentDir` 结构 —— channel 只操作 `<userData>/channels/<type>/`
+ *     下的目录。
  *
  *   「消息事件」的『事件 vs 轮询』：
  *     - 入站（receive）：SDK 自身提供 push 事件（`onMessage`），
- *       通道将其翻译为 `ChannelEvent.kind = 'message'` emit。**无需轮询**。
- *     - 出站（send）：无 SDK 推送通知；`outbox` 是通过轮询感知的。
+ *       通道将其翻译为 `ChannelIncomingEnvelope` 并 `dispatchMessage`。**无需轮询**。
+ *     - 出站（send 的 outbox 部分）：`outbox` 是通过轮询感知的。
  *       本类保留 outbox 轮询（1s），因为这是协议约定而非事件源。
  *
  * 凭据与存储：
- *   - 由 SDK 的 `storage: 'file'` 写入 `storageDir`（Manager 注入）。
+ *   - SDK 的 `storage: 'file'` 写入 `storageDir`（Manager 注入）。
+ *   - 通道自身只使用 `channelAgentDir(this.type, 'inbox'/'outbox')` 与
+ *     `storageDir`；与业务侧 `ChannelConfig.agentDir` 完全无关。
+ *
+ *   「重新关联」的凭据处理：
+ *     - 用户主动重启「关联」时，需要强制走**扫码**而非会话恢复
+ *       （否则 SDK 读到 storageDir 里的旧凭据会立即 `session:restored` →
+ *       广播 authenticated → 弹窗「成功」并关闭，从来没让用户看到二维码）。
+ *     - 因此在 `getLoginQr()` 中，若 storageDir 已有旧凭据，先备份 + 清空，
+ *       再交给 SDK 走扫码。
+ *     - 备份的生命周期：
+ *         · 扫码成功（`login` 事件）→ 删除备份（新凭据已在 storageDir 中）；
+ *         · `stop()`（用户取消 / 退出 / 失败回滚）→ 恢复备份，
+ *           让 `orpc.cancelLogin` 能依 `authenticated=true` 重新 `start()` 并
+ *           从 `storageDir` 恢复旧会话。
+ *     - 首次关联（storageDir 空）时，本机制自动 no-op。
  *
  * ── 状态机 ──────────────────────────────────────────────────────────
  *   stopped ──start()──▶ starting ──(bot.run)──▶ running ──(stop)──▶ stopped
  *                        │
  *                        └─(bot.run 失败)─▶ error
- *
- * `authenticated` 独立布尔量，与 status 解耦。
  */
 
+import { channelAgentDir } from '$libs/utils/sys/dir.js';
 import type {
-    ChannelEvent,
     ChannelIncomingEnvelope,
-    ChannelLoginMethod,
     ChannelOutgoingEnvelope,
     ChannelRuntimeInfo,
     ChannelStatusKind,
@@ -39,6 +50,8 @@ import type {
 import { WeChatBot, type IncomingMessage } from '@wechatbot/wechatbot';
 import Logger from 'electron-log/main.js';
 import {
+    copy,
+    emptyDir,
     ensureDir,
     remove,
 } from 'fs-extra';
@@ -48,16 +61,20 @@ import {
     readdir,
     readFile,
     rename,
-    writeFile
-} from "node:fs/promises";
+    writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
-import type { BootstrapConfig, ChannelSink, IChannel } from '../../api.js';
+import type { BootstrapConfig, IChannel } from '../../api.js';
+import { dispatchEvent } from '../../event/index.js';
+import { dispatchMessage } from '../../messages/index.js';
 import { UnigenBotAgent } from '../utils.js';
 
 const OUTBOX_POLL_INTERVAL_MS = 1000;
 const VERIFY_CODE_TIMEOUT_MS = 120_000;
 const QR_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_MESSAGE_CACHE_SIZE = 1000;
+/** 「重新关联」期间旧凭据的备份目录后缀（与 storageDir 同级）。 */
+const RELOGIN_BACKUP_SUFFIX = '.relogin-backup';
 
 interface PendingInput {
     resolve: (value: string) => void;
@@ -68,11 +85,7 @@ interface PendingInput {
 export class WeChatChannel implements IChannel {
     readonly type = 'wechat' as const;
 
-    private readonly name: string;
-    private readonly agentDir: string;
     private readonly storageDir: string;
-    private readonly sink: ChannelSink;
-
     private status: ChannelStatusKind = 'stopped';
     private authenticated = false;
     private accountId?: string;
@@ -95,11 +108,19 @@ export class WeChatChannel implements IChannel {
         timer: NodeJS.Timeout;
     }> = [];
 
-    constructor(bootstrap: BootstrapConfig, sink: ChannelSink) {
-        this.name = bootstrap.name;
-        this.agentDir = bootstrap.agentDir;
+    private pendingQrLogin?: Promise<string>;
+
+    /**
+     * 「重新关联」期间旧凭据的备份目录；`undefined` 表示当前未处于
+     * 重新关联备份态。
+     *
+     * 见文件头「凭据与存储」一节：由 `getLoginQr` 创建，`stop()` 或
+     * `login` 事件清理。
+     */
+    private loginBackupDir?: string;
+
+    constructor(bootstrap: BootstrapConfig) {
         this.storageDir = bootstrap.storageDir;
-        this.sink = sink;
     }
 
     // ── 状态 ────────────────────────────────────────────────
@@ -108,17 +129,11 @@ export class WeChatChannel implements IChannel {
         return {
             type: this.type,
             status: this.status,
-            authenticated: this.authenticated,
             accountId: this.accountId,
             error: this.error,
             startedAt: this.startedAt,
             lastMessageAt: this.lastMessageAt,
-            agentDir: this.agentDir,
         };
-    }
-
-    getLoginMethod(): ChannelLoginMethod {
-        return 'qr';
     }
 
     // ── 生命周期 ────────────────────────────────────────────
@@ -133,8 +148,10 @@ export class WeChatChannel implements IChannel {
         this.emitStatus();
 
         try {
-            await ensureDir(join(this.agentDir, 'inbox'));
-            await ensureDir(join(this.agentDir, 'outbox'));
+            const inboxDir = channelAgentDir(this.type, 'inbox');
+            const outboxDir = channelAgentDir(this.type, 'outbox');
+            await ensureDir(inboxDir);
+            await ensureDir(outboxDir);
             await mkdir(this.storageDir, { recursive: true });
 
             const bot = new WeChatBot({
@@ -152,12 +169,16 @@ export class WeChatChannel implements IChannel {
             void bot
                 .run()
                 .then(() => {
+                    // stop() 可能在 bot.run() 完成前发生；避免把已停止的实例
+                    // 重新置为 running 并启动 outbox 定时器。
+                    if (this.bot !== bot) return;
                     this.status = 'running';
                     this.startedAt = Date.now();
                     this.emitStatus();
                     this.startOutboxPolling();
                 })
                 .catch((e: unknown) => {
+                    if (this.bot !== bot) return;
                     this.status = 'error';
                     this.error = e instanceof Error ? e.message : String(e);
                     this.emitStatus();
@@ -180,7 +201,10 @@ export class WeChatChannel implements IChannel {
         this.status = 'stopped';
         this.emitStatus();
 
+        this.lastQrUrl = undefined;
         this.clearQrWaiters(new Error('通道已停止'));
+        this.resetPendingQrLogin(new Error('通道已停止'));
+
         if (this.outboxTimer) {
             clearInterval(this.outboxTimer);
             this.outboxTimer = null;
@@ -206,23 +230,74 @@ export class WeChatChannel implements IChannel {
             this.accountId = undefined;
             this.emitStatus();
         }
+
+        // bot 已停止后再恢复凭据，避免 SDK 占用 storageDir。
+        // 语义：
+        //   - 用户取消「重新关联」→ stop 被调用 → 恢复旧凭据（保留会话）；
+        //   - 应用退出 / 失败回滚→ 同上，让下次启动能看到旧会话；
+        //   - 无备份 → no-op。
+        await this.restoreBackupIfAny();
     }
 
     // ── 登录 ────────────────────────────────────────────────
 
     async getLoginQr(): Promise<string> {
         if (this.authenticated) {
-            throw new Error('已登录，无需再次获取二维码');
+            const err = new Error('已登录，无需再次获取二维码');
+            throw err;
         }
-        if (!this.bot) {
-            throw new Error('通道未启动');
-        }
-        if (this.lastQrUrl) return this.lastQrUrl;
 
+        // 重新关联场景：若 storageDir 已有旧凭据，先备份 + 清空，
+        // 强制 SDK 走「扫码」而非「会话恢复（session:restored）」。
+        // 否则用户在弹窗里看不到二维码，SDK 一启动就广播 authenticated
+        // 事件 → 弹窗「成功」并关闭（本文最顶端 docstring 的详细说明）。
+        await this.backupStorageBeforeRelogin();
+
+        if (!this.bot) {
+            await this.start();
+        }
+
+        if (!this.bot) {
+            throw new Error('通道启动失败，无法获取二维码');
+        }
+
+        const pending = this.pendingQrLogin;
+        if (pending) return pending;
+
+        const p = this.createQrWaiter();
+        this.pendingQrLogin = p;
+
+        p.then(
+            () => this.resetPendingQrLogin(),
+            () => this.resetPendingQrLogin(),
+        );
+
+        return p;
+    }
+
+    private resetPendingQrLogin(err?: Error): void {
+        const pending = this.pendingQrLogin;
+        if (!pending) return;
+        this.pendingQrLogin = undefined;
+        if (err) {
+            void Promise.resolve().then(() => {
+                void pending.catch(() => undefined);
+            });
+        }
+    }
+
+    private createQrWaiter(): Promise<string> {
+        if (this.lastQrUrl) {
+            return Promise.resolve(this.lastQrUrl);
+        }
         return new Promise<string>((resolve, reject) => {
             const timer = setTimeout(() => {
-                this.qrWaiters = this.qrWaiters.filter((w) => w.timer !== timer);
-                reject(new Error(`等待二维码超时 (${QR_WAIT_TIMEOUT_MS}ms)`));
+                this.qrWaiters = this.qrWaiters.filter(
+                    (w) => w.timer !== timer,
+                );
+                reject(
+                    new Error(`等待二维码超时 (${QR_WAIT_TIMEOUT_MS}ms)`),
+                );
             }, QR_WAIT_TIMEOUT_MS);
             this.qrWaiters.push({ resolve, reject, timer });
         });
@@ -238,24 +313,121 @@ export class WeChatChannel implements IChannel {
                     clearTimeout(w.timer);
                     w.resolve(url);
                 }
-                this.sink.emit({ kind: 'qr', url });
+                this.notifyQr(url);
             },
             onScanned: () => {
-                this.sink.emit({ kind: 'login', state: 'scanned' });
+                this.notifyLogin('scanned');
             },
             onExpired: () => {
                 this.lastQrUrl = undefined;
-                this.sink.emit({ kind: 'login', state: 'expired' });
+                const err = new Error('二维码已过期');
+                // 若仍有等待二维码的调用，应立即失败，而不是拖到 60s 超时。
+                this.clearQrWaiters(err);
+                this.resetPendingQrLogin(err);
+                this.notifyLogin('expired');
             },
             onVerifyCode: async (isRetry: boolean) => {
-                this.sink.emit({
-                    kind: 'login',
-                    state: 'need-code',
-                    retry: isRetry,
-                });
+                this.notifyLogin('need-code', isRetry);
                 return this.waitForInput('verify-code');
             },
         };
+    }
+
+    // ── 重新关联时的凭据备份 / 恢复 / 清理 ──────────────────
+
+    /**
+     * 重新关联前：若 `storageDir` 里已有旧凭据，把它备份到旁路目录并清空
+     * `storageDir`，迫使 SDK 走「扫码」（否则会在 `start()` 里直接
+     * `session:restored`，跳过了整个扫码流程）。
+     *
+     * - 首次关联（storageDir 空或不存在）→ no-op。
+     * - 幂等：若 `loginBackupDir` 已在备份态，直接返回。
+     * - 即使 storageDir 空，也顺手清掉可能由上次异常退出遗留的旧 backup。
+     */
+    private async backupStorageBeforeRelogin(): Promise<void> {
+        if (this.loginBackupDir) return;
+
+        const backupDir = `${this.storageDir}${RELOGIN_BACKUP_SUFFIX}`;
+
+        let hasEntries;
+        try {
+            const entries = await readdir(this.storageDir);
+            hasEntries = entries.length > 0;
+        } catch {
+            // 目录不存在（首次关联场景）→ 无需备份。
+            hasEntries = false;
+        }
+
+        if (!hasEntries) {
+            // 清理上次异常退出可能遗留的 backup（无害兜底）。
+            await remove(backupDir).catch(() => undefined);
+            return;
+        }
+
+        try {
+            await remove(backupDir);
+            await ensureDir(backupDir);
+            await copy(this.storageDir, backupDir);
+            await emptyDir(this.storageDir);
+            this.loginBackupDir = backupDir;
+            Logger.info(
+                `[channels:wechat:${this.type}] 重新关联：已备份旧凭据 → ${backupDir}，` +
+                `并清空 storageDir 以强制走扫码`,
+            );
+        } catch (e) {
+            Logger.error(
+                `[channels:wechat:${this.type}] 备份旧凭据失败：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+        }
+    }
+
+    /**
+     * 扫码成功：删除旧凭据备份（新凭据已由 SDK 写入 `storageDir`）。
+     *
+     * 由 `login` 事件触发；异步执行，不阻塞事件传播。
+     */
+    private async clearBackupAfterSuccess(): Promise<void> {
+        const backupDir = this.loginBackupDir;
+        if (!backupDir) return;
+        this.loginBackupDir = undefined;
+        try {
+            await remove(backupDir);
+            Logger.info(
+                `[channels:wechat:${this.type}] 重新关联成功：已清理旧凭据备份`,
+            );
+        } catch (e) {
+            Logger.error(
+                `[channels:wechat:${this.type}] 清理旧凭据备份失败：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+        }
+    }
+
+    /**
+     * 取消「重新关联」：把备份的旧凭据恢复到 `storageDir`。
+     *
+     * 由 `stop()` 触发，保证 `orpc.cancelLogin` 之后若走
+     * `authenticated === true` → `start()` 分支时，SDK 能从 storageDir 恢复
+     * 旧会话（与本文件头 docstring 中的「凭据与存储」一致）。
+     */
+    private async restoreBackupIfAny(): Promise<void> {
+        const backupDir = this.loginBackupDir;
+        if (!backupDir) return;
+        this.loginBackupDir = undefined;
+        try {
+            await emptyDir(this.storageDir);
+            await copy(backupDir, this.storageDir);
+            await remove(backupDir);
+            Logger.info(
+                `[channels:wechat:${this.type}] 重新关联已取消：旧凭据已恢复`,
+            );
+        } catch (e) {
+            Logger.error(
+                `[channels:wechat:${this.type}] 恢复旧凭据失败：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+        }
     }
 
     // ── 输入挂起 ────────────────────────────────────────────
@@ -294,28 +466,35 @@ export class WeChatChannel implements IChannel {
     // ── Bot 事件 ────────────────────────────────────────────
 
     private attachBotListeners(bot: WeChatBot): void {
-        // SDK 事件：入站消息（push），直接翻译为 ChannelEvent。
         bot.onMessage((msg) => this.handleIncoming(msg));
 
         bot.on('login', (creds) => {
             this.authenticated = true;
             this.accountId = creds?.accountId;
             this.emitStatus();
-            this.sink.emit({ kind: 'login', state: 'authenticated' });
+            this.resetPendingQrLogin();
+            // 扫码成功：清理重新关联期间的旧凭据备份。
+            void this.clearBackupAfterSuccess();
+            this.notifyLogin('authenticated');
         });
 
         bot.on('session:restored', (creds) => {
             this.authenticated = true;
             this.accountId = creds?.accountId;
             this.emitStatus();
-            this.sink.emit({ kind: 'login', state: 'authenticated' });
+            this.resetPendingQrLogin();
+            // 注：session:restored 是「从 storageDir 的凭据恢复会话」，
+            // 属于「重新关联」修复后**不应命中**的分支（因为凭据已清）。
+            // 首次关联或非重新关联场景下正常触发，此时没有 backup，
+            // 无需清理。
+            this.notifyLogin('authenticated');
         });
 
         bot.on('session:expired', () => {
             this.authenticated = false;
             this.accountId = undefined;
             this.emitStatus();
-            this.sink.emit({ kind: 'login', state: 'expired' });
+            this.notifyLogin('expired');
         });
 
         bot.on('error', (err) => {
@@ -325,7 +504,7 @@ export class WeChatChannel implements IChannel {
             Logger.error(
                 `[channels:wechat:${this.type}] bot error：${message}`,
             );
-            this.sink.emit({ kind: 'error', error: message });
+            this.notifyError(message);
         });
     }
 
@@ -356,24 +535,27 @@ export class WeChatChannel implements IChannel {
             }
         }
 
-        // 落盘 inbox：这是协议层持久化保证；上层 agent 从该目录读。
-        const inboxPath = join(this.agentDir, 'inbox', `${envelope.id}.json`);
+        // 落盘 inbox：这是协议层持久化保证；上层业务（agent 流水线）从该目录读。
+        // 路径来自 `channelAgentDir(this.type, 'inbox')`，与业务侧 `agentDir` 无关。
+        const inboxPath = join(
+            channelAgentDir(this.type, 'inbox'),
+            `${envelope.id}.json`,
+        );
         void writeFile(inboxPath, JSON.stringify(envelope, null, 2), 'utf8')
             .then(() => {
-                // 落盘成功后，通过 sink 上报事件（manager 会转到 messages）。
-                this.sink.emit({ kind: 'message', envelope });
+                this.notifyMessage(envelope);
             })
             .catch((e: unknown) => {
                 const message = e instanceof Error ? e.message : String(e);
                 Logger.error(
                     `[channels:wechat:${this.type}] 写 inbox 失败：${message}`,
                 );
-                this.sink.emit({ kind: 'error', error: message });
+                this.notifyError(message);
             });
     }
 
     /**
-     * 最近缓存消息（旧→新）。用于 `getRecentMessages`。
+     * 最近缓存消息（旧→新）。
      */
     getRecentMessages(): ChannelIncomingEnvelope[] {
         const out: ChannelIncomingEnvelope[] = [];
@@ -417,10 +599,7 @@ export class WeChatChannel implements IChannel {
             // typing 失败不应阻塞投递。
         }
 
-        if (
-            typeof envelope.text === 'string' &&
-            envelope.text.length > 0
-        ) {
+        if (typeof envelope.text === 'string' && envelope.text.length > 0) {
             await send({ text: envelope.text });
         }
 
@@ -462,7 +641,8 @@ export class WeChatChannel implements IChannel {
         this.outboxProcessing = true;
 
         try {
-            const outboxDir = join(this.agentDir, 'outbox');
+            // 路径来自 `channelAgentDir(this.type, 'outbox')`，与业务侧 `agentDir` 无关。
+            const outboxDir = channelAgentDir(this.type, 'outbox');
             let names: string[];
             try {
                 names = await readdir(outboxDir);
@@ -524,11 +704,31 @@ export class WeChatChannel implements IChannel {
         }
     }
 
-    // ── 状态广播 ────────────────────────────────────────────
+    // ── 事件上报（直接走 dispatchEvent / dispatchMessage） ────
 
     private emitStatus(): void {
-        const runtime = this.getRuntimeInfo();
-        const event: ChannelEvent = { kind: 'status', runtime };
-        this.sink.emit(event);
+        void dispatchEvent(this.type, {
+            kind: 'status',
+            runtime: this.getRuntimeInfo(),
+        });
+    }
+
+    private notifyQr(url: string): void {
+        void dispatchEvent(this.type, { kind: 'qr', url });
+    }
+
+    private notifyLogin(
+        state: 'qr' | 'scanned' | 'expired' | 'need-code' | 'authenticated',
+        retry?: boolean,
+    ): void {
+        void dispatchEvent(this.type, { kind: 'login', state, retry });
+    }
+
+    private notifyMessage(envelope: ChannelIncomingEnvelope): void {
+        void dispatchMessage(this.type, envelope);
+    }
+
+    private notifyError(message: string): void {
+        void dispatchEvent(this.type, { kind: 'error', error: message });
     }
 }

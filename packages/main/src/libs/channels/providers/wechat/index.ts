@@ -2,7 +2,8 @@
 /**
  * 微信通道 Provider。
  *
- * v2 变化：`create` 增加第二参数 `sink`，透传给 `WeChatChannel`。
+ * v5 变化：`create` 只接收 `bootstrap`，不再注入 `sink`。
+ * 通道实现内部通过 `appLife.channels.notifyXxx` 上报事件。
  */
 import type { ChannelMetadata } from '$types/shared/channels.js';
 import type { ChannelProvider } from '../../api.js';
@@ -19,5 +20,5 @@ const metadata: ChannelMetadata = {
 export const wechatProvider: ChannelProvider = {
     type: 'wechat',
     metadata,
-    create: (bootstrap, sink) => new WeChatChannel(bootstrap, sink),
+    create: (bootstrap) => new WeChatChannel(bootstrap),
 };

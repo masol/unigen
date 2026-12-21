@@ -4,10 +4,15 @@
  *
  * 设计：
  *   - 用户配置**只记录非默认值**；
- *   - schema 层面对 `enabled` 必填、其余可选；
+ *   - schema 层面对 `authenticated` 必填、其余可选；
  *   - `type` 是判别字段，决定由哪个 provider 构建实例；
  *   - `type` 的枚举值经 `CHANNEL_TYPES` **派生于 types/shared/channels.ts**
  *     （与 orpc zod schema 共享唯一真相，避免双处维护）。
+ *
+ * 语义变更（相对旧版）：
+ *   - **移除 `enabled`**（不再有用户开关字段）；
+ *   - **新增 `authenticated`**（必填，代表是否已登录）；
+ *   - 是否启动通道由 `authenticated && 有效 agentDir` 联合判定，不在此 schema 表达。
  *
  * 多通道类型时改为：
  *   export const channelSchema = { oneOf: [wechatChannelSchema, ...] };
@@ -27,10 +32,10 @@ import { CHANNEL_TYPES } from '$types/shared/channels.js';
 const wechatChannelSchema = {
     type: 'object',
     additionalProperties: false,
-    required: ['type', 'enabled'],
+    required: ['type', 'authenticated'],
     properties: {
         type: { type: 'string', enum: [...CHANNEL_TYPES] },
-        enabled: { type: 'boolean' },
+        authenticated: { type: 'boolean', default: false },
         agentDir: { type: 'string', minLength: 1 },
     },
 } as const;

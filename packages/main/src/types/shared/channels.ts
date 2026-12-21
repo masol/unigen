@@ -22,10 +22,9 @@
  *
  * ── 与 Agent 的通信协议 ──────────────────────────────────────────────
  *
- * 每个已启动的通道维护一个消息交换目录（`agentDir`，默认
- * `<userData>/channels/<type>/agent`），Agent 通过它读入站、写出站：
+ * 每个通道的 message 交换目录（不依赖用户配置的 `ChannelConfig.agentDir`）：
  *
- *   <agentDir>/
+ *   <userData>/channels/<type>/agent/
  *   ├── inbox/                 ← 通道写入
  *   │   └── <messageId>.json   （= ChannelIncomingEnvelope）
  *   └── outbox/                ← Agent 写入，通道轮询
@@ -34,10 +33,21 @@
  *
  * 文件名为幂等键；通道只轮询 outbox，投递成功后删；inbox 清理由 Agent 负责。
  *
+ * ⚠ 注意：`ChannelConfig.agentDir` 是**业务侧**的配置（"绑定到哪个用户项目"），
+ * 与通道自身 message 交换目录**无关** —— 通道只用自己 type 目录下的路径
+ * （`channelAgentDir(type)` / `channelStorageDir(type)`），不对 `agentDir`
+ * 做任何结构假设。
+ *
  * ────────────────────────────────────────────────────────────────────
- * 通道对外（→ manager）的统一事件类型为 `ChannelEvent`。通道是"翻译层"：
- * 把 SDK 的 push/poll 归一化为此类型的事件；manager 是"分流器"：根据
- * `event.kind` 决定广播 / 交给 messages 通道。
+ * 通道对外（→ 业务层）的事件统一由两个 dispatch 入口接收，不再经过 Manager 转发：
+ *   - `dispatchMessage(type, envelope)`（`messages/index.ts`）：入站消息业务；
+ *   - `dispatchEvent(type, event)`（`event/index.ts`）：status / qr / login / error
+ *     等控制事件（广播 + 登录态持久化）。
+ *
+ * Manager 只承担 channel 实例的**池化与生命周期**（`ensureChannel/getChannel/
+ * listChannels/start/stop/restart/init`），不再提供 send / getLoginQr /
+ * notifyXxx 等转发 API —— 调用方（rpc / orpc）先用 `getChannel`/`ensureChannel`
+ * 拿到 `IChannel`，再直接调用。
  * ────────────────────────────────────────────────────────────────────
  */
 
@@ -52,13 +62,6 @@ import { z } from 'zod';
  *   1) `channelTypeSchema`（orpc 边界 zod 校验）；
  *   2) `store/channels.schema.ts` 的 JSON schema `enum`（electron-store 校验）；
  *   3) 其余 `CHANNEL_TYPES` 派生消费点。
- *
- * ⚠ 迁移提醒：`store/channels.schema.ts` 中的 `wechatChannelSchema` 是
- *   「单类型阶段」的占位形态（其 `type.enum` 直接派生于本列表 —— 现阶段
- *   等价于 `['wechat']`）。当本数组扩展为多类型时，需把 per-type schema
- *   的 `type.enum` 改回**各自窄 enum**，并改由
- *   `channelSchema = { oneOf: [wechatChannelSchema, ...] }` 处理全局聚合，
- *   避免 per-type schema 误收不相干类型。
  *
  * ⚠ `libs/channels/providers/index.ts` 的 `defaultProviders()` 注册列表仍需
  *   手动维护（每项是静态附带的 provider 引用，无法从字面量自动派生）。
@@ -101,16 +104,20 @@ export type ChannelOutgoingMediaKind = z.infer<
 
 /**
  * 通道运行时快照 —— 通过 `getRuntime` / `listRuntimes` 经 orpc 返回客户端。
+ *
+ * 注（v5）：
+ *   - `authenticated` 字段已移除；唯一能代表"是否曾经登录过"的真相是
+ *     `ChannelConfig.authenticated`（持久化）。
+ *   - `agentDir` 字段已移除；`agentDir` 是业务侧项目绑定值，与通道自身
+ *     运行状态无关（见本文件头部的说明）。
  */
 export const channelRuntimeInfoSchema = z.object({
     type: channelTypeSchema,
     status: channelStatusKindSchema,
-    authenticated: z.boolean(),
     accountId: z.string().optional(),
     error: z.string().optional(),
     startedAt: z.number().optional(),
     lastMessageAt: z.number().optional(),
-    agentDir: z.string(),
 });
 export type ChannelRuntimeInfo = z.infer<typeof channelRuntimeInfoSchema>;
 
@@ -144,9 +151,6 @@ export type ChannelIncomingEnvelope = z.infer<
  *     `ReferenceError`；
  *   - `z.custom<Buffer>()` 只做类型层约束（`infer` → `Buffer`），运行时
  *     不做严格检查（本字段本就允许任意二进制载荷）。
- *
- * 通过 orpc 传递时优先使用 `string`（base64）形态 —— Node IPC /
- * 结构化克隆对 `Buffer` 的保留行为依赖通信栈实现，不可依赖。
  */
 export const channelOutgoingMediaSchema = z.object({
     kind: channelOutgoingMediaKindSchema,
@@ -175,20 +179,33 @@ export type ChannelOutgoingEnvelope = z.infer<
 // ── 纯 TS 类型（不跨 orpc / IPC 边界） ──────────────────────────────────────
 
 /**
- * 登录方式字面量（供 `IChannel.getLoginMethod()` 与 `ChannelMetadata`
- * 使用）。仅在同进程 API 内传递，**不**经 orpc 边界 —— 保持纯 TS。
+ * 登录方式字面量（供 `ChannelMetadata.loginMethod` 使用）。
  */
 export type ChannelLoginMethod = 'qr' | 'oauth' | 'token' | 'none';
 
 // ── 持久化配置 ────────────────────────────────────────────────────────────
 
+/**
+ * 通道持久化配置（**只记录非默认值**）。
+ *
+ * 语义：
+ *   - **无 `enabled`**：不维护用户开关字段；
+ *   - **有 `authenticated`**：表示**曾经登录过**；
+ *   - 运行时是否启动，由 `authenticated === true` 决定；
+ *   - **`agentDir` 仅是业务配置**（"我绑定到哪个用户项目"），通道本身**不**
+ *     读取它来写入 inbox/outbox —— 通道对 `agentDir` 的结构不做任何假设，
+ *     它只操作 `<userData>/channels/<type>/` 下的目录。
+ */
 export interface ChannelConfig {
     type: ChannelType;
-    enabled: boolean;
     /**
-     * Agent 与通道交换消息的目录。
-     * 缺省（undefined）时由 Manager 推导为 `<userData>/channels/<type>/agent`。
-     * 用户**显式设置非默认值时才落盘**。
+     * 是否曾经登录过。由登录/注销事件驱动写入
+     * （`event/index.ts` 的 `dispatchEvent` 内处理）。
+     */
+    authenticated: boolean;
+    /**
+     * 业务侧绑定的项目目录（语义由使用方定义，通道透明）。
+     * 缺省时由业务侧自行决定展示逻辑。
      */
     agentDir?: string;
 }
@@ -206,11 +223,12 @@ export interface ChannelMetadata {
 // ── 客户端聚合视图 ────────────────────────────────────────────────────────
 
 export interface ChannelView extends ChannelMetadata {
-    enabled: boolean;
+    /** 持久化登录态（`ChannelConfig.authenticated`）。 */
+    authenticated: boolean;
+    /** 业务侧绑定的项目目录（`ChannelConfig.agentDir`）。 */
     agentDir: string;
 
     status: ChannelStatusKind;
-    authenticated: boolean;
     accountId?: string;
     error?: string;
     startedAt?: number;
@@ -221,7 +239,7 @@ export interface ChannelView extends ChannelMetadata {
 
 export interface ChannelConfigEvent {
     type: ChannelType;
-    action: 'enabled' | 'disabled' | 'updated';
+    action: 'updated' | 'authenticated' | 'unauthenticated' | 'agentDirChanged';
 }
 
 export interface ChannelQrEvent {
@@ -240,8 +258,21 @@ export interface ChannelErrorEvent {
     error: string;
 }
 
-// ── 通道内部事件（通道 → manager，同进程 sink，不经 orpc） ─────────────────
+// ── 通道内部事件（通道 → 业务层，语义与广播 payload 一致） ─────────────────
 
+/**
+ * 通道控制事件 union —— 由 `event/index.ts::dispatchEvent` 统一消费。
+ *
+ * ⚠ 入站消息**不在**此 union 中，它通过 `messages/index.ts::dispatchMessage`
+ *   单独入口分发。
+ *
+ *   | `kind`      | 通道调用 | 业务层动作 |
+ *   |-------------|----------|------------|
+ *   | `status`    | `dispatchEvent(type, { kind:'status', runtime })` | 广播 `channel:status` |
+ *   | `qr`        | `dispatchEvent(type, { kind:'qr', url })`         | 广播 `channel:qr`    |
+ *   | `login`     | `dispatchEvent(type, { kind:'login', state, retry? })` | 广播 + 持久化 `authenticated` |
+ *   | `error`     | `dispatchEvent(type, { kind:'error', error })`    | 广播 `channel:error` |
+ */
 export type ChannelEvent =
     | { kind: 'status'; runtime: ChannelRuntimeInfo }
     | { kind: 'qr'; url: string }
@@ -250,5 +281,4 @@ export type ChannelEvent =
         state: 'qr' | 'scanned' | 'expired' | 'need-code' | 'authenticated';
         retry?: boolean;
     }
-    | { kind: 'message'; envelope: ChannelIncomingEnvelope }
     | { kind: 'error'; error: string };

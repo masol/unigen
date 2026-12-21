@@ -4,10 +4,22 @@
   import { Separator } from "$lib/components/ui/separator";
   import autoAnimate from "@formkit/auto-animate";
   import ChannelCard from "./ChannelCard.svelte";
+  import ChannelLoginDialog from "./ChannelLoginDialog.svelte";
   import ChannelsEmptyState from "./ChannelsEmptyState.svelte";
   import ChannelsHeader from "./ChannelsHeader.svelte";
   import ChannelsSearchBar from "./ChannelsSearchBar.svelte";
   import { channelsStore } from "./channelsStore.svelte";
+
+  /**
+   * 关联弹窗当前目标通道（从 `loginType` 派生）。
+   * 若 `loginType` 指向一个不存在的通道（异常态），`loginChannel` 为
+   * undefined，弹窗不渲染（防御性）。
+   */
+  const loginChannel = $derived(
+    channelsStore.loginType
+      ? channelsStore.items.find((i) => i.type === channelsStore.loginType)
+      : undefined,
+  );
 </script>
 
 <div class="flex h-full w-full flex-col overflow-hidden bg-background">
@@ -24,8 +36,6 @@
           {#each channelsStore.filtered as channel (channel.type)}
             <ChannelCard
               {channel}
-              onToggleEnabled={(enabled) =>
-                void channelsStore.setEnabled(channel.type, enabled)}
               onAgentDirCommit={(dir) =>
                 void channelsStore.setAgentDir(channel.type, dir)}
               onPickProject={() => void channelsStore.pickProject(channel.type)}
@@ -43,4 +53,18 @@
       <div class="h-8"></div>
     </ScrollArea>
   </div>
+
+  <!--
+    关联弹窗：fixed 遮罩渲染，与 ScrollArea 相对独立。
+    放在最外层确保在视口上正确覆盖；若将来出现定位异常，可挪到
+    `document.body` Portal / dialogStore 中，不影响功能语义。
+  -->
+  {#if loginChannel}
+    <ChannelLoginDialog
+      type={loginChannel.type}
+      channelName={loginChannel.name}
+      loginMethod={loginChannel.loginMethod}
+      onClose={() => channelsStore.closeLogin()}
+    />
+  {/if}
 </div>

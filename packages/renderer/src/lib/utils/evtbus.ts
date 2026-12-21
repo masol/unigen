@@ -1,5 +1,18 @@
 // evtbus.ts
-import type { AppConfig, ChannelType, IndexStatusSnapshot, McpProcessBroadcastPayload, McpServiceBroadcastPayload, RecentProject, TaskSnapshot, WindowEventPayload } from "@app/main/types";
+import type {
+    AppConfig,
+    ChannelErrorEvent,
+    ChannelLoginEvent,
+    ChannelQrEvent,
+    ChannelRuntimeInfo,
+    ChannelType,
+    IndexStatusSnapshot,
+    McpProcessBroadcastPayload,
+    McpServiceBroadcastPayload,
+    RecentProject,
+    TaskSnapshot,
+    WindowEventPayload,
+} from "@app/main/types";
 import mitt, { type Emitter } from "mitt";
 
 /**
@@ -18,7 +31,7 @@ export type Events = {
     "cfg:set": { name: string; value: unknown };
     "sys:usedark": boolean; // 更改了操作系统的深色/浅色模式。
     "lang:changed": string; // 更新了语言设置。
-    "im:targetChanged": { project: string, channel: ChannelType | null },
+    "im:targetChanged": { project: string | null, channel: ChannelType | null },
     "task_finished": { success: boolean; reason?: string; seq: number }; // 任务结束，启动时间。
     "clarify": { uuid: string; question: string; mode?: string; options?: string[], sid?: string }; // 请求用户澄清,在projectStore处理。
     "runcommand-end": { suc: boolean; seq: number };
@@ -42,6 +55,16 @@ export type Events = {
     // ── 通用任务进度 ─────────────────────────────────────────
     /** 任意长时任务（启动 / 下载 / 安装 / 同步...）的最新快照 */
     "task:update": TaskSnapshot;
+
+    // ── 通道子系统（主进程 broadcast → 渲染进程 evtbus） ─────
+    /** 通道运行时状态快照 */
+    "channel:status": ChannelRuntimeInfo;
+    /** 二维码已生成 */
+    "channel:qr": ChannelQrEvent;
+    /** 登录状态流转（scanned / expired / need-code / authenticated） */
+    "channel:login": ChannelLoginEvent;
+    /** 通道错误 */
+    "channel:error": ChannelErrorEvent;
 };
 
 export type EventNameType = keyof Events;
