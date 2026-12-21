@@ -1,7 +1,6 @@
 <!-- packages/renderer/src/route/page/settings/mcp/mcp.svelte -->
 <script lang="ts">
   import { ScrollArea } from "$lib/components/ui/scroll-area";
-  import { Separator } from "$lib/components/ui/separator";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { dialogStore } from "$lib/store/ui/dialog.svelte";
   import { safeApi } from "$lib/utils/api";
@@ -138,7 +137,6 @@
           <SearchFilterBar
             filteredServerCount={mcpStore.filteredServers.length}
           />
-          <Separator />
         {/if}
 
         <div class="space-y-6" use:autoAnimate>

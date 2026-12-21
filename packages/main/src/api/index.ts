@@ -6,6 +6,7 @@ import window from './common/window.js';
 import { alsMiddleware } from "./als.js";
 import agent from './common/agent.js';
 import config from './common/cfg.js';
+import channels from "./common/channels.js";
 import code from './common/code.js';
 import mcp from './common/mcp.js';
 import nlp from './common/nlp.js';
@@ -30,6 +31,7 @@ const appRouter = os
         code,
         mcp,
         nlp,
+        channels,
     });
 
 export type AppRouter = typeof appRouter;

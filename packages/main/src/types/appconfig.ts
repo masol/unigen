@@ -1,4 +1,5 @@
 // packages/main/src/types/appconfig.ts
+import type { ChannelConfig } from "$types/shared/channels.js";
 import type { RecentProject } from "./shared/api/recents.js";
 import type {
     CodeRuntimeConfig,
@@ -20,7 +21,7 @@ export type {
     NpmRegistryCache
 } from "./shared/env/code-runtime.js";
 
-/**
+/** 
  * Markdown 正文可用字体族集合。
  * 具体字体栈由 renderer 侧映射，此处仅存语义键，便于将来切换/扩展。
  */
@@ -34,7 +35,6 @@ export type MarkdownFontFamily = "system" | "sans" | "serif";
  * - simple：LanceDB 内置简单分词，主要用于排查与兼容。
  */
 export type FtsTokenizer = "jieba" | "icu" | "simple";
-
 
 export type TitleMethod = "keyword" | "truncate"
 export type ModelNotFound = "throw" | "continue" | "force"
@@ -53,6 +53,17 @@ export interface AppConfig {
     parallelRun: boolean;
     models: Provider[];
     mcpServers: McpServerConfig[];
+    /**
+     * 通信通道配置（**只记录非默认值**）。
+     *
+     * - 与 `mcpServers` / `models` 并列，由 `ChannelManager` 消费；
+     * - 每条记录至少包含 `type` 与 `enabled`；
+     * - `agentDir` 缺省或等于默认路径时**不落盘**，由 Manager 聚合时用
+     *   `channelAgentDir(type)` 填充；
+     * - 通道相关的敏感数据（凭据、会话）不写入此字段，而是落在
+     *   `<userData>/channels/<type>/storage` 下，由具体通道 SDK 管理。
+     */
+    channels: ChannelConfig[];
     concurrency: number;
     telemetry: string; // COLLECTOR_URL配置。
     disableHA: boolean; // 禁用硬件加速。 disableHardwareAcceleration 

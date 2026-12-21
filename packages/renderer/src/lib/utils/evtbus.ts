@@ -1,5 +1,5 @@
 // evtbus.ts
-import type { AppConfig, IndexStatusSnapshot, McpProcessBroadcastPayload, McpServiceBroadcastPayload, RecentProject, TaskSnapshot, WindowEventPayload } from "@app/main/types";
+import type { AppConfig, ChannelType, IndexStatusSnapshot, McpProcessBroadcastPayload, McpServiceBroadcastPayload, RecentProject, TaskSnapshot, WindowEventPayload } from "@app/main/types";
 import mitt, { type Emitter } from "mitt";
 
 /**
@@ -18,6 +18,7 @@ export type Events = {
     "cfg:set": { name: string; value: unknown };
     "sys:usedark": boolean; // 更改了操作系统的深色/浅色模式。
     "lang:changed": string; // 更新了语言设置。
+    "im:targetChanged": { project: string, channel: ChannelType | null },
     "task_finished": { success: boolean; reason?: string; seq: number }; // 任务结束，启动时间。
     "clarify": { uuid: string; question: string; mode?: string; options?: string[], sid?: string }; // 请求用户澄清,在projectStore处理。
     "runcommand-end": { suc: boolean; seq: number };

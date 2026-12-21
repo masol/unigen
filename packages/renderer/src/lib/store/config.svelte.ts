@@ -5,6 +5,7 @@ import evtbus from '$lib/utils/evtbus';
 import { ModelTags } from '$lib/utils/model/base_models';
 import type {
     AppConfig,
+    ChannelConfig,
     MarkdownFontFamily,
     McpServerConfig,
     Model,
@@ -43,6 +44,7 @@ class ConfigStore {
     #rerankModel = $state<string>('')                   // 原始值 → $state
     #providers = $state<Provider[]>([])           // 复合对象整体替换 → $state.raw
     #mcpServers = $state<McpServerConfig[]>([])   // 复合对象整体替换 → $state.raw
+    #channels = $state<ChannelConfig[]>([]);
     #task_dir = $state<string>("")           // 复合对象整体替换 → $state.raw
     #model_dir = $state<string>("")
     #autoupdate = $state<boolean>(true)
@@ -87,6 +89,7 @@ class ConfigStore {
     get localModel() { return this.#rerankModel }
     get providers() { return this.#providers }
     get mcpServers() { return this.#mcpServers }
+    get channels() { return this.#channels }
     get autoupdate() { return this.#autoupdate }
     get disableHA() { return this.#disableHA }
     get itemsPerPage() { return this.#itemsPerPage }
@@ -199,6 +202,9 @@ class ConfigStore {
                 break;
             case 'mcpServers':
                 this.#mcpServers = value as AppConfig['mcpServers'];
+                break;
+            case 'channels':
+                this.#channels = value as AppConfig['channels'];
                 break;
             case 'autoupdate':
                 this.#autoupdate = value as AppConfig['autoupdate'];
@@ -339,6 +345,7 @@ class ConfigStore {
         this.#rerankModel = config.rerank_model
         this.#providers = config.models
         this.#mcpServers = config.mcpServers
+        this.#channels = config.channels
         this.#autoupdate = config.autoupdate
         this.#disableHA = config.disableHA
         this.#itemsPerPage = config.itemsPerPage

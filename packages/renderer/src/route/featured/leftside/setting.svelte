@@ -13,6 +13,7 @@
     IconCloud,
     IconCodePlus,
     IconDeviceDesktopCog,
+    IconDeviceMobileMessage,
     IconFolders,
     IconKey,
     IconKeyboard,
@@ -138,6 +139,14 @@
           icon: IconLifebuoy,
           path: "commands",
           keywords: ["commands", "外援", "外援团队"],
+        },
+        {
+          id: "channels",
+          label: "聊天工具",
+          description: "管理关联的聊天工具",
+          icon: IconDeviceMobileMessage,
+          path: "channels",
+          keywords: ["channels", "im", "聊天工具"],
         },
         {
           id: "develops",

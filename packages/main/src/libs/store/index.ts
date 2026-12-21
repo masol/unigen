@@ -6,6 +6,7 @@ import { broadcast } from '$libs/utils/rpcevt.js';
 import type { ITelemetryService } from '$libs/utils/telemetry/telemetry.interface.js';
 import type { AppConfig } from '$types/appconfig.js';
 import type { Model, Provider } from '$types/index.js';
+import type { ChannelConfig, ChannelType } from '$types/shared/channels.js';
 import type { McpServerConfig } from '$types/shared/mcp.js';
 import { app } from 'electron';
 import Store from 'electron-store';
@@ -219,6 +220,52 @@ class ConfigService {
         }
         const list = current.filter(s => s.id !== serverId);
         this.set('mcpServers', list);
+    }
+
+    /* ============================================================================
+     * Channel 便捷方法（供设置页 / ChannelManager 使用）
+     *
+     * 与 MCP 系列同构：走 `get('channels')` / `set('channels', ...)` 统一路径，
+     * 变更通过 `cfg:set` 广播到所有客户端。
+     *
+     * 注：通道按 `type` 唯一标识（单实例模型）；不再按 `id` 索引。
+     * ========================================================================== */
+
+    /**
+     * 按 type 查找通道配置；不存在时返回 undefined。
+     */
+    getChannel(type: ChannelType): Readonly<ChannelConfig> | undefined {
+        const channels = this.get('channels');
+        if (!channels) return undefined;
+        return channels.find(c => c.type === type);
+    }
+
+    /**
+     * 按 type 新增或整体替换单个通道配置。
+     * 变更通过 `set('channels', ...)` 走统一广播路径（cfg:set）。
+     */
+    setChannel(config: ChannelConfig): void {
+        const current = this.get('channels') ?? [];
+        const list = [...current];
+        const index = list.findIndex(c => c.type === config.type);
+        if (index >= 0) {
+            list[index] = config;
+        } else {
+            list.push(config);
+        }
+        this.set('channels', list);
+    }
+
+    /**
+     * 按 type 移除单个通道配置。若不存在则 no-op。
+     */
+    removeChannel(type: ChannelType): void {
+        const current = this.get('channels') ?? [];
+        if (!current.some(c => c.type === type)) {
+            return;
+        }
+        const list = current.filter(c => c.type !== type);
+        this.set('channels', list);
     }
 
     /* ============================================================================

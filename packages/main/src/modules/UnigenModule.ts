@@ -1,6 +1,7 @@
 // packages/main/src/modules/UnigenModule.ts
 // packages/main/src/modules/UnigenModule.ts
 import { intereg } from '$libs/blueprint/index.js';
+import { ChannelManager } from '$libs/channels/index.js';
 import { globalCmd } from '$libs/cmd/index.js';
 import { CodeRuntimeManager } from '$libs/coderuntime/manager/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
@@ -91,6 +92,9 @@ class UnigenModule implements AppModule {
         appLife.setMcpRoute(new McpRoute())
         appLife.setCoderuntime(new CodeRuntimeManager())
         appLife.setGlobalToolDB(new GlobalToolDB())
+        // 通道管理器的注册**必须**在 `appLife.channels.init()` 之前完成；
+        // 该实例本身是惰性的——`init()` 才会读配置、扫描并启动通道。
+        appLife.setChannels(new ChannelManager())
         setupEvthandle()
 
         // initGlobalToolDB 内部已做完整容错：

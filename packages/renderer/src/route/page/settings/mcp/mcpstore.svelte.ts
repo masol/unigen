@@ -21,12 +21,6 @@ class MCPStore {
         this.showOnlyEnabled,
     );
 
-    toggleTransportFilter(t: McpTransport['type']) {
-        const idx = this.transportFilters.indexOf(t);
-        if (idx >= 0) this.transportFilters.splice(idx, 1);
-        else this.transportFilters.push(t);
-    }
-
     toggleShowOnlyEnabled() {
         this.showOnlyEnabled = !this.showOnlyEnabled;
     }

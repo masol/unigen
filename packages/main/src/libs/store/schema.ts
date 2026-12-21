@@ -1,5 +1,6 @@
 import { AppConfig } from '$types/appconfig.js';
 import { Schema } from 'electron-store';
+import { channelSchema } from './channels.schema.js';
 import { keybindingsSchema } from './common.schema.js';
 import { mcpServerSchema } from './mcp.schema.js';
 import { providerSchema } from './provider.schema.js';
@@ -124,6 +125,11 @@ export const configSchema: Schema<AppConfig> = {
         type: 'array',
         default: [],
         items: mcpServerSchema,
+    },
+    channels: {
+        type: 'array',
+        default: [],
+        items: channelSchema,
     },
     keybindings: keybindingsSchema,
 

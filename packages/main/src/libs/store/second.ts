@@ -29,7 +29,7 @@ class ConfigService {
         }
 
         this.lru = new QuickLRU({
-            maxSize: 6,
+            maxSize: 9,
         })
         const recents = this.get('recents');
         // 按 time 降序排序，时间小的在前，方便LRU正确移除。

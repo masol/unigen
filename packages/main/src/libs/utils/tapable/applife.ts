@@ -1,5 +1,6 @@
 // packages/main/src/libs/utils/tapable/applife.ts
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import type { ChannelManagerService } from '$libs/channels/api.js';
 import type { CodeRuntimeService } from '$libs/coderuntime/types.js';
 import type { McpRouteService } from '$libs/mcp/api.js';
 import type { PackageService } from '$libs/packages/api.js';
@@ -38,6 +39,11 @@ import { AsyncParallelHook } from './hookable.js';
  * - `packages`：二级软件包服务的注册表。调用方通过
  *   `appLife.setPackages(service)` / `appLife.packages` 访问能力，
  *   避免直接 import `$libs/packages` 的实现或单例。
+ * - `channels`：通信通道管理器。调用方通过
+ *   `appLife.setChannels(service)` / `appLife.channels` 访问能力，
+ *   避免直接 import `$libs/channels/manager` 的实现；
+ *   从而打断 `UnigenModule → channels/manager → store → ... → UnigenModule`
+ *   这类可能出现的循环依赖。
  */
 class AppLife {
     /**
@@ -211,6 +217,41 @@ class AppLife {
      */
     public setPackages(service: PackageService) {
         this._packages = service;
+    }
+
+    /**
+     * 通信通道管理器注册位（依赖注入）。
+     *
+     * 对外契约：`ChannelManagerService`（见 `$libs/channels/api.ts`）。
+     * 该接口是**纯类型**，运行时零依赖，因此在本文件里对它做 `import type`
+     * 不会引入新的循环边。
+     */
+    private _channels: ChannelManagerService | null = null;
+
+    /**
+     * 读取通道管理器。
+     *
+     * 未注入时抛错，与其它服务的行为对齐。
+     */
+    public get channels(): ChannelManagerService {
+        const service = this._channels;
+        if (!service) {
+            throw new Error(
+                '[AppLife] channels 尚未注入；应在启动编排中调用 ' +
+                '`appLife.setChannels(...)` 传入一个 `ChannelManagerService` 实现。',
+            );
+        }
+        return service;
+    }
+
+    /**
+     * 注入通道管理器。由应用启动编排调用。
+     *
+     * 不提供清空方法：进程生命周期内应始终有可用的通道管理器；
+     * 若测试需要重置，直接操作 `_channels` 即可（测试专用）。
+     */
+    public setChannels(service: ChannelManagerService) {
+        this._channels = service;
     }
 
     public init(app: App, timeoutMs: number = 30000): void {

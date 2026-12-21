@@ -3,11 +3,12 @@ import { api, procApiError, safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
 import { DbKeys } from "$lib/utils/service/dbkeys";
-import type { ProjectActivityData, RunState } from "@app/main/types";
+import type { ChannelType, ProjectActivityData, RunState } from "@app/main/types";
 import { location, push } from "@keenmate/svelte-spa-router";
 import { COMMON_ORPC_ERROR_DEFS, ORPCError } from "@orpc/client";
 import Logger from "electron-log/renderer";
 import { toast } from "svelte-sonner";
+import { configStore } from './config.svelte';
 import { pluginStore } from "./plugin.svelte";
 import { ProjectActivity } from "./ui/activity/activity";
 import { confirmStore } from "./ui/confirm.svelte";
@@ -32,6 +33,8 @@ class ProjectStore {
     #icon = $state<string>("");
     #title = $state<string>("");
     #detail = $state<string>("");
+
+    #targetIM = $state<ChannelType | null>(null);
     /**
      * pluginId → PluginMeta
      * Map 整体替换触发顶层响应；Meta 内字段逐个修改触发细粒度响应
@@ -50,6 +53,10 @@ class ProjectStore {
     }
     get runState(): RunState {
         return this.#runState;
+    }
+
+    get targetIM(): ChannelType | null {
+        return this.#targetIM;
     }
 
     get name(): string {
@@ -99,6 +106,12 @@ class ProjectStore {
     constructor() {
         evtbus.on("task_finished", () => {
             this.#runState = "idle";
+        })
+
+        evtbus.on("im:targetChanged", ({ project, channel }) => {
+            if (this.#path === project) {
+                this.#targetIM = channel;
+            }
         })
     }
 
@@ -260,6 +273,7 @@ class ProjectStore {
         this.#icon = "";
         this.#title = "";
         this.#detail = "";
+        this.#targetIM = null;
         await this.gotoWorkbench();
         if (this.#activity) {
             setTimeout(() => {
@@ -287,6 +301,17 @@ class ProjectStore {
     private async gotoWorkbench() {
         if (location() !== "/") {
             await push("/");
+        }
+    }
+
+    private updateTargetIM() {
+        const channel = configStore.channels.find((c) => {
+            return c.agentDir === this.path
+        })
+        if (channel) {
+            this.#targetIM = channel.type;
+        } else {
+            this.#targetIM = null;
         }
     }
 
@@ -331,6 +356,7 @@ class ProjectStore {
             }
             await hooks.callHookParallel("project:loaded", { path: this.#path });
             Logger.debug("项目打开成功", this.#path)
+            this.updateTargetIM();
             return true;
         } catch (e) {
             return this.procError(e);
@@ -369,6 +395,7 @@ class ProjectStore {
             );
             if (prjInfo === null) return false; // 用户取消
             // await this.createImpl(prjInfo.typeId, prjInfo.name);
+            this.updateTargetIM();
             return true;
         } finally {
             this.loading = null;

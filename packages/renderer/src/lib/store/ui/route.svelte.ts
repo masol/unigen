@@ -14,6 +14,7 @@ import EditorPage from '../../../route/page/editor/EditorPage.svelte';
 import FallbackComponent from "../../../route/page/fallback/Main.svelte";
 import FlowPage from "../../../route/page/flow/FlowPage.svelte";
 import PacEditor from '../../../route/page/pac/editor.svelte';
+import ChannelSetting from '../../../route/page/settings/channels/channels.svelte';
 import CodeRuntimePanel from '../../../route/page/settings/code-runtime/CodeRuntimePanel.svelte';
 import CommandSetting from '../../../route/page/settings/commands/ExternalHelpManager.svelte';
 import DevSetting from "../../../route/page/settings/develops/DevSettingsPanel.svelte";
@@ -61,6 +62,7 @@ class RouterStore {
         "/settings/api/kb": KbSetting,
         "/settings/api/skill": SkillSetting,
         "/settings/general": GeneralSetting,
+        "/settings/channels": ChannelSetting,
         "/settings/code-runtime": CodeRuntimePanel,
         "/settings/sandbox": SandboxPanel,
         "/settings/environments": EnvironmentsPanel,

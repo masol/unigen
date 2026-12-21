@@ -1,9 +1,15 @@
-import { CmdsDirName, DataDirName, KcDirName, McpDirName, SkillsDirName } from "$libs/const.js";
+// packages/main/src/libs/utils/sys/dir.ts
+import { ChannelsDirName, CmdsDirName, DataDirName, KcDirName, McpDirName, SkillsDirName } from "$libs/const.js";
 import type { PackageManagerId } from "$libs/packages/types.js";
 import { configService } from "$libs/store/index.js";
 import { app } from "electron";
 import Logger from "electron-log";
 import { join } from "node:path";
+
+/**
+ * 通道子系统根目录名。
+ * 与 KcDirName / McpDirName 等并列，集中放在 userData 下。
+ */
 
 /**
  * monaco编辑器的主题存放路径。
@@ -115,12 +121,19 @@ export const codeRuntimePackageRoot = (
     return codeRuntimePackagesRoot(manager, sanitizePkgId(pkgId));
 };
 
-/**
- * 包 id 会被当作目录名使用，允许任意合法文件系统目录名（含中文等 Unicode）。
- * 只拒绝会破坏路径语义或文件系统不接受的情况，详见下方 reason 链。
- * 校验失败直接抛错：这是最后一道防线，不能"报错了还放行"。
- */
-const PKG_ID_MAX_LEN = 200;
+/* ============================================================================
+ * 磁盘目录名安全校验（通用）
+ *
+ * 说明：
+ * - 用于把用户可控的「id」作为目录名落盘；一旦校验失败，直接抛错，
+ *   绝不"报错了还放行"；
+ * - 允许任意合法文件系统目录名（含中文等 Unicode），
+ *   只拒绝会破坏路径语义或文件系统不接受的情况；
+ * - `sanitizePkgId`（软件包）与 `sanitizeChannelType`（通道）共用同一套规则，
+ *   差异仅在日志的 label 前缀。
+ * ========================================================================== */
+
+const ID_MAX_LEN = 200;
 
 const hasPathSeparator = (s: string) => s.includes('/') || s.includes('\\');
 const hasNul = (s: string) => s.includes('\0');
@@ -140,15 +153,24 @@ const hasControlChar = (s: string): boolean => {
 const WINDOWS_FORBIDDEN = /[<>:"|?*]/;
 const BIDI_CONTROLS = /[\u202A-\u202E\u2066-\u2069]/;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
-const sanitizePkgId = (raw: string): string => {
+
+/**
+ * 目录名安全校验入口。
+ *
+ * @param raw  用户可控的 id
+ * @param label 用于日志前缀（如 "包" / "通道"）
+ * @returns 校验通过的 id（与入参一致）
+ * @throws 任何一条规则不通过都会抛错（不返回 null）
+ */
+function sanitizeId(raw: string, label: string): string {
     const id = raw;
     const reason =
         id.length === 0
             ? 'id 不能为空'
             : id !== id.trim()
                 ? 'id 不能包含首尾空白'
-                : id.length > PKG_ID_MAX_LEN
-                    ? `id 长度不能超过 ${PKG_ID_MAX_LEN}`
+                : id.length > ID_MAX_LEN
+                    ? `id 长度不能超过 ${ID_MAX_LEN}`
                     : id === '.' || id === '..'
                         ? 'id 不能是 "." 或 ".."'
                         : hasNul(id)
@@ -170,11 +192,71 @@ const sanitizePkgId = (raw: string): string => {
                                                         : null;
 
     if (reason) {
-        Logger.error(`[packages] 非法包 id ${JSON.stringify(raw)}：${reason}`);
-        throw new Error(`[packages] 非法包 id ${JSON.stringify(raw)}：${reason}`);
+        Logger.error(`[${label}] 非法 id ${JSON.stringify(raw)}：${reason}`);
+        throw new Error(`[${label}] 非法 id ${JSON.stringify(raw)}：${reason}`);
     }
     return id;
-};
+}
+
+/** 软件包 id 校验（内部使用与 `sanitizePkgId` 公开导出保持兼容）。 */
+export const sanitizePkgId = (raw: string): string =>
+    sanitizeId(raw, 'packages');
+
+/**
+ * 通道类型校验。
+ *
+ * 传入的是 `ChannelType`（受控字面量联合），正常情况下无需校验；
+ * 但为了防止调用方拼接 `..` 之类破坏目录结构，仍走统一规则。
+ */
+export const sanitizeChannelType = (raw: string): string =>
+    sanitizeId(raw, 'channels');
+
+/**
+ * 通道子系统根目录：`<userData>/channels`。
+ *
+ * 每个通道一个子目录：`<userData>/channels/<type>/`。
+ */
+export function channelsRootDir(...sub: string[]): string {
+    return join(app.getPath("userData"), ChannelsDirName, ...sub);
+}
+
+/**
+ * 单个通道的根目录：`<userData>/channels/<type>/`。
+ *
+ * `type` 会经过 `sanitizeChannelType` 校验；不允许路径穿越。
+ * 说明：通道以 `type` 唯一标识（单实例模型），因此目录直接用 type 划分，
+ * 不再需要额外的 `id` 层。
+ */
+export function channelDir(type: string, ...sub: string[]): string {
+    return channelsRootDir(sanitizeChannelType(type), ...sub);
+}
+
+/**
+ * 通道自身的持久化存储目录：`<userData>/channels/<type>/storage/`。
+ *
+ * 放置凭据 / 会话 / 缓存等敏感数据（如微信 SDK 的 `storage: 'file'`）。
+ * 用户不可配置；由 Manager 按 type 自动拼接后通过 `BootstrapConfig` 注入实现。
+ */
+export function channelStorageDir(
+    type: string,
+    ...sub: string[]
+): string {
+    return channelDir(type, "storage", ...sub);
+}
+
+/**
+ * 通道与 Agent 交换消息的默认目录：`<userData>/channels/<type>/agent/`。
+ *
+ * 该目录可由用户在 `ChannelConfig.agentDir` 中覆盖；缺省时使用此处。
+ * Manager 在聚合视图时填充：若配置未设置，则实际生效路径 = 此函数返回值。
+ */
+export function channelAgentDir(
+    type: string,
+    ...sub: string[]
+): string {
+    return channelDir(type, "agent", ...sub);
+}
+
 /**
  * uv 缓存目录（`UV_CACHE_DIR`）。
  * 限制在应用数据目录下，避免写入 `~/.cache/uv`。
@@ -206,7 +288,7 @@ export function getBuildinPath(name: string, ...sub: string[]): string {
             break
         case 'code-runtime':
             basePath = codeRuntimeDir();
-            break;
+            break
         default:
             try {
                 // @ts-expect-error 无类型。
