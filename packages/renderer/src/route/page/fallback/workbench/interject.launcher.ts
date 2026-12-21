@@ -11,7 +11,7 @@
 // 定位策略：
 //   - 上层（TraceNode）只需要 traceId；
 //   - 本启动器据 traceId 反查商店里的草稿（上次编辑内容），
-//     未命中则用**全空**默认草稿（不预选固定指令、不预置工具/技能/附件——
+//     未命中则用**全空**默认草稿（不预选固定指令、不预置工具——
 //     插话本次的附加能力必须独立于会话级输入栏）；
 //   - agent 展示名一并取出，透传给 InterjectDialog 用于标题，让用户清楚
 //     "打断的是哪个 agent"。
@@ -51,18 +51,12 @@ export async function openInterjectDialog(traceId: string): Promise<void> {
 
     const existing = messageStore.interjectDrafts[traceId];
     const defaultDraft: InterjectDraft = existing
-        ? {
-            ...existing,
-            // 兼容旧草稿：老版本草稿可能缺 files 字段。
-            files: existing.files ?? [],
-        }
+        ? { ...existing }
         : {
             traceId,
             content: "",
             fixedCommandIds: [],
             tools: [],
-            skills: [],
-            files: [],
         };
 
     const result = await dialogStore.safeShow(

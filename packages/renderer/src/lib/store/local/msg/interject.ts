@@ -5,21 +5,21 @@
 // 语义定位：
 //   - 用户在一次 run 进行中，向**指定正在运行的 agent（traceId 标识）**追加插话；
 //   - 插话本身就构成一次"弱化的 user turn"：携带 **固定指令** + **自由正文**，
-//     并可选携带 **本次临时的工具 / 技能 / 附件**（独立于会话级选择）。
+//     并可选携带 **本次临时的工具**（独立于会话级选择）。
 //   - 插话内容不进入当前 AI 消息正文（可能作用于子 agent），
 //     通过 toast 汇报结果。
 //
 // 字段拆分原则（关键）：
 //   - fixedCommands：语义化枚举，与自由正文**并列**，不与正文混淆；
 //   - userContent：用户自由正文（完整一条，不做按行剖切）；
-//   - tools / skills：本次临时附加，独立于会话级选择；
-//   - files：本次临时附件，独立于会话级选择。
+//   - tools：本次临时附加，独立于会话级选择；
+//   - 不支持"临时技能 / 临时附件"：目的是让插话保持轻量、语义集中。
 //
 // 本模块仅包含：
 //   1) 类型契约（Payload / Draft）；
 //   2) 固定指令常量；
 //   3) 纯函数（归一化 / 组装 / 校验）；
-//   4) 空 hook（dispatchInterject）。
+//   4) hook（dispatchInterject）。
 //
 // 不 import 任何 electron / IPC / Svelte runtime / route 子目录组件，
 // 保证本文件可被主进程侧直接复用类型，也便于后续分层。
@@ -55,7 +55,7 @@ export type InterjectFixedCommandId =
  *
  * 与 InterjectPayload 分离：
  *   - Draft 保持 UI 原始输入（content 为完整一条文本，不按行剖切）；
- *   - Draft 不携带 messageId / seqId / traceId 之外的定位信息，
+ *   - Draft 不携带 messageId / seqId 之外的定位信息，
  *     因为 UI 只知道 traceId（messageId 由 store 反推）；
  *   - Payload 是规范化的发送形态，只在 store.interject() 内部构造。
  */
@@ -68,10 +68,6 @@ export type InterjectDraft = {
     fixedCommandIds: InterjectFixedCommandId[];
     /** 本次临时附加的工具（独立于会话级）。 */
     tools: SelectedItem[];
-    /** 本次临时附加的技能（独立于会话级）。 */
-    skills: SelectedItem[];
-    /** 本次临时附加的文件完整路径（独立于会话级）。 */
-    files: string[];
 };
 
 /**
@@ -79,14 +75,16 @@ export type InterjectDraft = {
  *
  * 规则：
  *   - traceId 非空；
- *   - 至少一样有值：固定指令 / 用户正文 / 附件。
+ *   - 至少一样有值：固定指令 / 用户正文。
+ *
+ * 注：tools 属于"附加能力"，不能单独构成一次有效插话——必须至少给出
+ * 一条固定指令或一段正文；这是为了防误触，避免"只挂工具"的无意义提交。
  */
 export function canSubmitDraft(draft: InterjectDraft): boolean {
     if (!draft.traceId) return false;
     const hasFixed = draft.fixedCommandIds.length > 0;
     const hasUser = draft.content.trim().length > 0;
-    const hasFiles = draft.files.length > 0;
-    return hasFixed || hasUser || hasFiles;
+    return hasFixed || hasUser;
 }
 
 /**
@@ -111,13 +109,11 @@ export function buildPayload(
         userContent: draft.content.trim(),
         fixedCommands: [...draft.fixedCommandIds],
         tools: draft.tools.map((t) => t.id),
-        skills: draft.skills.map((s) => s.id),
-        files: [...draft.files],
     };
 }
 
 /**
- * 空 hook：占位实现，用户后续替换。
+ * 派发插话到主进程。
  *
  * 契约：
  *   - 只在 payload 校验通过后被调用；

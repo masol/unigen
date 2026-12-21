@@ -344,8 +344,7 @@
         <div class="min-w-0">
           <p class="text-sm font-medium text-foreground">搜索自动配置</p>
           <p class="text-xs text-muted-foreground mt-0.5">
-            开启后，AI
-            发现需要搜索时会自动配置嵌入与重排模型；关闭后不再自动配置，检索将退化为全文检索。
+            开启后，AI发现需要搜索时会自动配置嵌入与重排模型；关闭后不再自动配置。
           </p>
         </div>
       </div>

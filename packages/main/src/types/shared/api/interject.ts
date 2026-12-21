@@ -39,10 +39,13 @@ export type InterjectFixedCommandId = z.infer<typeof interjectFixedCommandIdSche
  *
  * 内容部分：
  *  - userContent   ：用户自由正文（完整一条）。trim 后可为空——插话允许
- *                    "只带固定指令"或"只带附件"；
+ *                    "只带固定指令"；
  *  - fixedCommands ：固定指令 id 数组，独立字段，不与正文混淆；
- *  - tools / skills：本次临时附加（独立于会话级选择）；
- *  - files         ：本次临时附件（独立于会话级选择）。
+ *  - tools         ：本次临时附加（独立于会话级选择）。
+ *
+ * 注：本载荷刻意不支持"临时技能 / 临时附件"——插话聚焦于"补一句话 + 加一条
+ * 快捷指令 + 临时加一点工具"，避免 UI 过重、语义过载。若未来需要，可按同样
+ * 方式扩展新的独立字段。
  */
 export const interjectPayloadSchema = z.object({
     messageId: z.string().min(1),
@@ -51,8 +54,6 @@ export const interjectPayloadSchema = z.object({
     userContent: z.string().default(""),
     fixedCommands: z.array(interjectFixedCommandIdSchema).default([]),
     tools: z.array(z.string()).default([]),
-    skills: z.array(z.string()).default([]),
-    files: z.array(z.string()).default([]),
 });
 
 export type InterjectPayload = z.infer<typeof interjectPayloadSchema>;

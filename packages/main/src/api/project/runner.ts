@@ -71,9 +71,7 @@ const interject = os
         const accepted = runner.interject(input);
         Logger.debug(
             `[interject] seq=${input.seqId} trace=${input.traceId} -> accepted=${accepted}, ` +
-            `content=${input.userContent.length}ch, ` +
-            `tools=${input.tools.length}, skills=${input.skills.length}, ` +
-            `files=${input.files.length}, fixed=${input.fixedCommands.join(",")}`,
+            `content=${input.userContent.length}ch, `,
         );
         return { accepted };
     });

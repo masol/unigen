@@ -15,7 +15,10 @@ export function setupToaster() {
                 toast.success(finalMsg);
                 break;
             case 'info':
-                toast.info(finalMsg);
+                toast.info(finalMsg, {
+                    duration: Infinity,
+                    position: "bottom-center"
+                });
                 break;
             case 'warning':
                 toast.warning(finalMsg);

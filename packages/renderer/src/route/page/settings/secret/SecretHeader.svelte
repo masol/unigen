@@ -28,7 +28,7 @@
         </h1>
         <p class="mt-1 max-w-3xl text-xs leading-relaxed text-muted-foreground">
           加密存储的鉴权信息。AI
-          只能管理名称，永远看不到鉴权用密码，无需担心泄密。
+          只能管理名称，永远看不到鉴权信息，无需担心泄密。
         </p>
       </div>
     </div>

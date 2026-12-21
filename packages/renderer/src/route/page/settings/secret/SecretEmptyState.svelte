@@ -29,7 +29,7 @@
     <div class="space-y-2 text-center">
       <h3 class="text-lg font-medium">暂无密钥</h3>
       <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
-        系统尚未缓冲任何鉴权信息。MCP 授权或其他密钥写入后会出现在这里。
+        系统尚未缓冲任何鉴权信息。密钥写入后会出现在这里。
       </p>
     </div>
 
