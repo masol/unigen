@@ -204,7 +204,7 @@ class ConfigStore {
                 this.#mcpServers = value as AppConfig['mcpServers'];
                 break;
             case 'channels':
-                this.#channels = value as AppConfig['channels'];
+                this.#channels = (value as AppConfig['channels']) ?? [];
                 break;
             case 'autoupdate':
                 this.#autoupdate = value as AppConfig['autoupdate'];
@@ -345,7 +345,7 @@ class ConfigStore {
         this.#rerankModel = config.rerank_model
         this.#providers = config.models
         this.#mcpServers = config.mcpServers
-        this.#channels = config.channels
+        this.#channels = config.channels ?? []
         this.#autoupdate = config.autoupdate
         this.#disableHA = config.disableHA
         this.#itemsPerPage = config.itemsPerPage

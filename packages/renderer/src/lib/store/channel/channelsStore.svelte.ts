@@ -93,7 +93,8 @@ class ChannelsStore {
 
     items: ChannelItem[] = $derived(
         this.catalog.map((entry) => {
-            const found = configStore.channels.find((c) => c.type === entry.type);
+            const channels = configStore.channels ?? []; // 防御 undefined
+            const found = channels.find((c) => c.type === entry.type);
             const rt = this.runtimeByType[entry.type];
             return {
                 ...entry,
