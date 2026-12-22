@@ -1,6 +1,6 @@
 // packages/main/src/libs/channels/orpc.ts
 /**
- * 通道 orpc 过程（agentDir 绑定 + 二维码关联 + 取消 + 批量运行态快照）。
+ * 通道 orpc 过程（agentDir 绑定 + 二维码关联 + 取消 + 批量运行态快照 + AI 回复回声）。
  *
  * 语义（v8）—— 见 `types/shared/channels.ts` 文件头：
  *   - `linked`（持久化）= 曾经关联过（凭据落盘）；
@@ -34,10 +34,13 @@
  *   - `setAgentDir` 只负责写配置、广播、reconcile，**不再**打开项目窗口；
  *     项目窗口由入站消息处理（`messages/index.ts`）在收到消息后按需
  *     `projectManager.ensureProjectByPath` 打开。
+ *   - 新增 `sendMessage`：由 renderer 在 run 结束、不再自动续写时调用，
+ *     把最终 AI 回复回声给最近的入站用户（文本 + 文件附件）。
  */
 
 import { MetaDirname } from '$libs/const.js';
 import { configService } from '$libs/store/index.js';
+import { md2text } from "$libs/utils/md2text.js";
 import { broadcast } from '$libs/utils/rpcevt.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
 import type {
@@ -51,8 +54,9 @@ import {
 } from '$types/shared/channels.js';
 import { os } from '@orpc/server';
 import Logger from 'electron-log/main.js';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 
 // ── 工具函数 ────────────────────────────────────────────────────────────
@@ -83,6 +87,19 @@ function resolveProjectPath(input: string): string {
     return isAbsolute(trimmed)
         ? trimmed
         : resolve(configService().get('task_dir'), trimmed);
+}
+
+/**
+ * 根据文件绝对路径判定附件类型。
+ *   - image：jpg/jpeg/png/gif/webp/bmp
+ *   - video：mp4/mov/webm/avi/mkv
+ *   - file ：其余（含无扩展名）
+ */
+function classifyMediaKind(filePath: string): 'image' | 'video' | 'file' {
+    const lower = filePath.toLowerCase();
+    if (/\.(jpg|jpeg|png|gif|webp|bmp)$/.test(lower)) return 'image';
+    if (/\.(mp4|mov|webm|avi|mkv)$/.test(lower)) return 'video';
+    return 'file';
 }
 
 // ── orpc 过程 ───────────────────────────────────────────────────────────
@@ -302,6 +319,98 @@ const getRunningSnapshot = os
         return out;
     });
 
+/**
+ * 通过 IM 通道向用户推送一条消息（AI 回复回声）。
+ *
+ * 由 renderer 在 run 结束、不再自动续写时调用。语义：
+ *   - 目标用户：该通道「最近一条入站消息」的 `userId`；
+ *   - 回复关联：以最近入站消息的 `id` 作为 `replyToMessageId`，让 SDK
+ *     以引用形态挂到原对话下；
+ *   - 文本：已通过 markdown → 纯文本转换的内容；空字符串时跳过；
+ *   - 附件：`files` 为绝对路径列表，主进程逐个 `fs.readFile` 成 Buffer
+ *     后作为**独立** media envelope 发送（协议中一个 envelope 只能带
+ *     一个 media，故循环发送）；
+ *   - 读文件失败：日志 + 跳过该文件，不中断其余文本 / 附件的发送。
+ *
+ * ⚠ 边界：
+ *   - 通道未运行（instance 不存在 / 无入站历史）→ throw，由 renderer
+ *     侧 catch 处理（只 warn，不影响主流程）；
+ *   - 本 handler **不做**「linked / agentDir」判定 —— 那是 renderer 侧
+ *     `channelsStore` 的职责（它持有更完整的状态快照）；
+ *   - 返回 `true` 仅代表“已尝试投递”，各附件的独立投递失败不使整体失败。
+ */
+const sendMessage = os
+    .input(
+        z.object({
+            type: channelTypeSchema,
+            text: z.string(),
+            files: z.array(z.string()).optional(),
+        }),
+    )
+    .output(z.boolean())
+    .handler(async ({ input }): Promise<boolean> => {
+        const { type, text, files } = input;
+
+        const ch = appLife.channels.getChannel(type);
+        if (!ch) {
+            throw new Error(`通道 ${type} 未运行，无法发送消息`);
+        }
+
+        // 以最近一条入站消息作为回复目标：
+        //   - userId: 发送目标
+        //   - replyToMessageId: 让 SDK 以引用方式回复，形式上关联到原对话
+        const recent = ch.getRecentMessages?.();
+        const last =
+            recent && recent.length > 0
+                ? recent[recent.length - 1]
+                : undefined;
+        if (!last) {
+            throw new Error(`通道 ${type} 没有可回复的入站消息`);
+        }
+
+        // 文本消息
+        if (text.trim().length > 0) {
+            await ch.send({
+                id: randomUUID(),
+                channelType: type,
+                userId: last.userId,
+                text: md2text(text),
+                replyToMessageId: last.id,
+            });
+        }
+
+        // 附件（每个文件一条独立 media envelope）
+        if (files && files.length > 0) {
+            for (const filePath of files) {
+                let data: Buffer;
+                try {
+                    data = await fs.readFile(filePath);
+                } catch (e) {
+                    Logger.warn(
+                        `[channels:orpc] sendMessage(${type}) 读取附件失败 ` +
+                        `path=${filePath}：` +
+                        `${e instanceof Error ? e.message : String(e)}`,
+                    );
+                    continue;
+                }
+
+                await ch.send({
+                    id: randomUUID(),
+                    channelType: type,
+                    userId: last.userId,
+                    replyToMessageId: last.id,
+                    media: {
+                        kind: classifyMediaKind(filePath),
+                        data,
+                        fileName: basename(filePath),
+                    },
+                });
+            }
+        }
+
+        return true;
+    });
+
 // ── 导出 ────────────────────────────────────────────────────────────────
 
 export const channelsOrpc = {
@@ -309,6 +418,7 @@ export const channelsOrpc = {
     qrLoginURL,
     cancelLogin,
     getRunningSnapshot,
+    sendMessage,
 } as const;
 
 export default channelsOrpc;

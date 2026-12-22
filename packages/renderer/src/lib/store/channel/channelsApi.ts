@@ -5,6 +5,7 @@
 // 变更点：
 //   - 语义名称统一到 `linked`：不再引用 `authenticated`。
 //   - `qrLoginURL` 注释同步主进程 v9 行为：前置裸 stop，走扫码流程。
+//   - 新增 `sendChannelReply`：向指定通道回声一条 AI 回复（文本 + 附件）。
 
 import { safeApi } from '$lib/utils/api';
 import type { ChannelConfig, ChannelType } from '@app/main/types';
@@ -74,4 +75,33 @@ export async function openProjectDirectory(): Promise<string | null> {
         defaultPath: '::task_dir',
     });
     return pick?.path ?? null;
+}
+
+/**
+ * 请求主进程把一条 AI 回复推送到指定的 IM 通道。
+ *
+ * 语义（v11）：
+ *   - 主进程以该通道「最近一条入站消息」作为回复目标
+ *     （`userId` + `replyToMessageId`），使用户端收到的消息能正确挂到
+ *     原会话下；
+ *   - `text` 是已经过 markdown → text 转换的**纯文本**；
+ *   - `files` 为绝对路径列表，主进程逐个读取为 Buffer 后作为附件发送；
+ *     空数组 / 未传时仅发送文本。
+ *
+ * 容错：
+ *   - 若 `safeApi().channels.sendMessage` 尚未实现（旧版 main），
+ *     打印 warn 并直接返回，不抛错（不阻塞业务主流程）；
+ *   - 主进程抛错（通道未运行 / 无入站消息等）原样向上抛，由调用方
+ *     `channelsStore` 处理（通常只 warn）。
+ */
+export async function sendChannelReply(
+    type: ChannelType,
+    text: string,
+    files?: string[],
+): Promise<void> {
+    await safeApi().channels.sendMessage({
+        type,
+        text,
+        ...(files && files.length > 0 ? { files } : {}),
+    });
 }

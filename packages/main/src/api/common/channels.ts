@@ -5,4 +5,5 @@ export default {
     qrLoginURL: channelsOrpc.qrLoginURL,
     cancelLogin: channelsOrpc.cancelLogin,
     getRunningSnapshot: channelsOrpc.getRunningSnapshot,
+    sendMessage: channelsOrpc.sendMessage,
 };

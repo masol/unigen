@@ -46,7 +46,9 @@
 //     由应用在运行环境就绪后、任意 UI 进入前调用一次；
 //   - 原 `hydrate()` 改为私有 `syncRuntimeSnapshot()`；
 //   - `initialize()` 幂等，重复调用返回同一个 Promise；失败可重试；
-//   - 事件订阅与基线同步顺序固定为：先 attach，再拉快照。
+//   - 事件订阅与基线同步顺序固定为：先 attach，再拉快照；
+//   - 新增 `sendReplyByAgentDir`：对外暴露"按 agentDir 向对应通道回声"的
+//     能力；供 messageStore 在 run 结束时推送最终 AI 回复。
 
 import { configStore } from '$lib/store/config.svelte';
 import { safeApi } from '$lib/utils/api';
@@ -58,7 +60,11 @@ import type {
 } from '@app/main/types';
 import log from 'electron-log/renderer';
 import { toast } from 'svelte-sonner';
-import { openProjectDirectory, cancelLogin as rpcCancelLogin } from './channelsApi';
+import {
+    openProjectDirectory,
+    cancelLogin as rpcCancelLogin,
+    sendChannelReply,
+} from './channelsApi';
 import {
     CHANNEL_CATALOG,
     type ChannelCatalogEntry,
@@ -293,6 +299,47 @@ class ChannelsStore {
     isLinkedLoggedInAgentDir(path: string): boolean {
         if (path.trim() === '') return false;
         return this.linkedLoggedInAgentDirs.has(path);
+    }
+
+    /**
+     * 通过 agentDir 向对应通道 Echo 一条 AI 回复。
+     *
+     * 使用场景：messageStore 在 run 结束、不再自动续写时，将最终 AI
+     * 回复推回绑定通道。
+     *
+     * 调用前提：外部已通过 `isLinkedLoggedInAgentDir(agentDir)` 确认该
+     * agentDir 有通道在线；本方法内部再次校验一次（防御性，避免直接
+     * 调用时误发）。
+     *
+     * 匹配策略与 `isLinkedLoggedInAgentDir` 保持一致：
+     *   `item.linked && item.loggedIn && item.agentDir === agentDir`
+     * 找不到则**静默 return**（在线通道消失属正常业务状态，不视为异常）。
+     *
+     * 失败只记录日志，不抛 —— 通道回声属最佳努力，不应影响用户主流程。
+     */
+    async sendReplyByAgentDir(
+        agentDir: string,
+        text: string,
+        files?: string[],
+    ): Promise<void> {
+        if (agentDir.trim() === '') return;
+
+        const target = this.items.find(
+            (item) =>
+                item.linked &&
+                item.loggedIn &&
+                item.agentDir === agentDir,
+        );
+        if (!target) return;
+
+        try {
+            await sendChannelReply(target.type, text, files);
+        } catch (err) {
+            log.warn(
+                `[channelsStore] sendReplyByAgentDir(${target.type}) 失败：${err instanceof Error ? err.message : String(err)
+                }`,
+            );
+        }
     }
 
     toggleShowOnlyLinked(): void {

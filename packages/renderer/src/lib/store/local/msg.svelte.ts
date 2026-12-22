@@ -1,5 +1,6 @@
 // packages/renderer/src/lib/store/local/msg.svelte.ts
 
+import { channelsStore } from "$lib/store/channel/channelsStore.svelte";
 import { diagnosticsStore } from "$lib/store/diagnostics.svelte";
 import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "$lib/utils/api";
@@ -1006,6 +1007,13 @@ class MessageStore {
                     this.#syncRunStateForActive();
                 }
 
+                // ── 通道回声 ──
+                // 不再自动续写且当前项目绑定了在线通道时，把最终 AI 回复推回通道。
+                // 最佳努力、不阻塞 run 收尾；内部完整 try/catch。
+                // 触发判定由 #dispatchReplyToChannel 内部完成
+                // （先 channelsStore.isLinkedLoggedInAgentDir 门禁）。
+                void this.#dispatchReplyToChannel(state);
+
                 this.#notifyChatEnd(sessionId);
             }
         }
@@ -1028,6 +1036,67 @@ class MessageStore {
         if (!assistant) return null;
 
         return decideAutoContinue(state.auto, assistant);
+    }
+
+    /**
+ * 把本次 run 的最后一条 AI 回复推回绑定的 IM 通道。
+ *
+ * 触发条件（全部满足才发送）：
+ *   1. 当前打开的项目路径非空；
+ *   2. 该路径存在「已关联 + 已登录」的通道（由 channelsStore 判定）；
+ *   3. 本次 run 产生了「有 content 的非 error」的 assistant 消息；
+ *   4. assistant.content trim 之后非空。
+ *
+ * 约定：
+ *   - content 先经 `md2text` 转为纯文本（当前实现原文返回，后续可替换为
+ *     实际 markdown 转换）；
+ *   - `assistant.files` 为绝对路径数组，逐个作为附件传给通道；
+ *   - 任何异常仅记录日志，不影响主流程（通道回声属最佳努力）。
+ *
+ * 注意：
+ *   - `state.messages` 在 run 结束后仍指向该 session 的消息数组（见
+ *     RunState.messages 注释），因此即使跑完 run 后用户切走 session，
+ *     也能取到本次 run 的消息；
+ *   - 不修改 `state` 的其它字段，纯读。
+ */
+    async #dispatchReplyToChannel(state: RunState): Promise<void> {
+        try {
+            const projectPath = projectStore.path;
+            if (!projectPath) return;
+
+            // 门禁：仅当该 agentDir 存在「已关联 + 已登录」的通道才走回声。
+            if (!channelsStore.isLinkedLoggedInAgentDir(projectPath)) return;
+
+            const messageSource = state.messages ?? this.messages;
+            const assistantId = state.lastAssistantId;
+            if (!assistantId) return;
+
+            const assistant = findMessageIn(messageSource, assistantId);
+            if (!assistant || assistant.role !== "assistant") return;
+            if (assistant.isError) return;
+
+            const rawContent =
+                typeof assistant.content === "string" ? assistant.content : "";
+            if (rawContent.trim().length === 0) return;
+
+            const files = Array.isArray(assistant.files)
+                ? assistant.files.filter(
+                    (f): f is string =>
+                        typeof f === "string" && f.trim().length > 0,
+                )
+                : [];
+
+            await channelsStore.sendReplyByAgentDir(
+                projectPath,
+                rawContent,
+                files.length > 0 ? files : undefined,
+            );
+        } catch (err) {
+            Logger.error(
+                "[MessageStore] dispatchReplyToChannel failed",
+                err,
+            );
+        }
     }
 
     #startAutoRound(prevState: RunState, content: string): void {
