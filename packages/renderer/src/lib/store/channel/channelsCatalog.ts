@@ -1,4 +1,4 @@
-// packages/renderer/src/route/page/settings/channels/channelsCatalog.ts
+// packages/renderer/src/lib/store/channel/channelsCatalog.ts
 //
 // 通道目录：客户端写死。
 //
@@ -27,12 +27,19 @@ export const CHANNEL_CATALOG: readonly ChannelCatalogEntry[] = [
         name: '微信',
         description: '微信机器人通道，支持文本 / 图文消息收发。',
         loginMethod: 'qr',
-        icon: "IconBrandWechat",
+        icon: 'IconBrandWechat',
     },
     {
         type: 'larksuite',
         name: '飞书',
         description: '飞书机器人通道，扫码关联后即可收发文本 / 图文消息。',
+        loginMethod: 'qr',
+        icon: 'IconRobot',
+    },
+    {
+        type: 'dingtalk',
+        name: '钉钉',
+        description: '钉钉机器人通道（Stream 模式），扫码关联后即可收发文本消息。',
         loginMethod: 'qr',
         icon: 'IconRobot',
     },

@@ -144,7 +144,7 @@
       case "loading":
         return "正在获取二维码…";
       case "qr":
-        return `请使用微信扫一扫${linkMethodText}`;
+        return `请使用${channelName}扫一扫${linkMethodText}`;
       case "scanned":
         return "已扫描，请在手机上确认关联";
       case "expired":
