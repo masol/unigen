@@ -1,5 +1,5 @@
 <!-- packages/renderer/src/route/page/fallback/workbench/ChatMessageList.svelte -->
-<!-- 消息列表：虚拟滚动 + 自动跟随底部 + DOM 测量式 scrollspy + 比例兜底 + 底部居中"回到底部"按钮 -->
+<!-- 消息列表：虚拟滚动 + 自动跟随底部 + DOM 测量式 scrollspy + 比例兜底 + 右下角"回到底部"按钮 -->
 <!--
   命令显隐说明：
   - 全局过滤结果集中在 `visibleMessages`，它是渲染 / 虚拟列表 / minimap /
@@ -617,17 +617,53 @@
 
   {#if showJumpButton}
     <div
-      class="pointer-events-none absolute bottom-6 left-1/2 z-30 -translate-x-1/2 animate-slide-up"
+      class="pointer-events-none absolute bottom-6 right-3 z-30 animate-slide-up"
     >
       <Button
         variant="secondary"
         size="icon"
         onclick={jumpToBottom}
-        class="pointer-events-auto size-10 rounded-full border border-border/50 opacity-10 shadow-lg backdrop-blur-sm transition-all duration-200 hover:-translate-y-1 hover:opacity-100 hover:shadow-xl focus-visible:opacity-100 active:scale-95 dark:opacity-30 dark:hover:opacity-100 dark:focus-visible:opacity-100"
-        aria-label="回到底部"
-        title="回到底部"
+        class="pointer-events-auto relative size-10 rounded-full border border-border/50 opacity-60 shadow-lg backdrop-blur-sm transition-all duration-200 hover:-translate-y-1 hover:opacity-100 hover:shadow-xl focus-visible:opacity-100 active:scale-95"
+        aria-label={messageStore.isLoading
+          ? "任务中，回到底部"
+          : "回到底部"}
+        aria-live={messageStore.isLoading ? "polite" : undefined}
+        title={messageStore.isLoading ? "任务中 · 回到底部" : "回到底部"}
       >
-        <IconArrowDown size={18} stroke={1.5} />
+        <!--
+          旋转外环：与箭头同心的缺口圆环，纯 CSS border 实现。
+          - border-radius:50% 成圆；border-color 只留上边 → 缺口弧；
+          - size-8 (32px) 比 24px 箭头大一圈，同心成套，不贴按钮边也不缩在箭头里；
+          - 仅流式时 opacity-100 + 慢速旋转；非流式 opacity-0 渐隐；
+          - border-t-primary 走主题变量，light/dark 自动适配；
+          - motion-reduce:animate-none 尊重 reduced motion。
+        -->
+        <span
+          aria-hidden="true"
+          class="pointer-events-none absolute left-1/2 top-1/2 size-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-transparent border-t-primary transition-opacity duration-[180ms] {messageStore.isLoading
+            ? 'opacity-100 animate-spin [animation-duration:1.6s] motion-reduce:animate-none'
+            : 'opacity-0'}"
+        ></span>
+
+        <!-- 向下箭头：24px，始终可见、不旋转，语义恒为“回到底部”。 -->
+        <svg
+          class="relative"
+          width="24"
+          height="24"
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <path
+            d="M12 4.5v15m0 0-5.5-5.5M12 19.5l5.5-5.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
       </Button>
     </div>
   {/if}

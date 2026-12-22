@@ -160,7 +160,7 @@
       <p
         class="text-xs leading-relaxed text-amber-700/80 dark:text-amber-300/80"
       >
-        插话会多花钱，也会打断 AI 当前节奏。
+        插话会多花钱，还可能会打断 AI 当前节奏。
         短任务先改岗位手册；长任务确实要问进度、调方向时再用。
       </p>
     </div>
@@ -169,9 +169,9 @@
   <!-- 要补的话 -->
   <div class="space-y-2">
     <label class="text-xs font-medium text-foreground" for="interject-body">
-      要补的话
+      要插的话
       <span class="ml-1 text-[10px] font-normal text-muted-foreground">
-        （可不填，只要勾了快捷指令也可以）
+        （可选，下方快捷指令为常用插话）
       </span>
     </label>
     <textarea
@@ -188,9 +188,6 @@
   <div class="space-y-2">
     <div class="space-y-0.5">
       <p class="text-xs font-medium text-foreground">快捷指令（可选）</p>
-      <p class="text-[11px] text-muted-foreground">
-        默认都不选。需要哪条点哪条。
-      </p>
     </div>
     <div class="flex flex-col gap-1.5">
       {#each INTERJECT_FIXED_COMMANDS as cmd (cmd.id)}
