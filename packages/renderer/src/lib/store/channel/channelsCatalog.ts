@@ -29,6 +29,13 @@ export const CHANNEL_CATALOG: readonly ChannelCatalogEntry[] = [
         loginMethod: 'qr',
         icon: "IconBrandWechat",
     },
+    {
+        type: 'larksuite',
+        name: '飞书',
+        description: '飞书机器人通道，扫码关联后即可收发文本 / 图文消息。',
+        loginMethod: 'qr',
+        icon: 'IconRobot',
+    },
 ];
 
 export const LOGIN_METHOD_LABEL: Record<ChannelLoginMethod, string> = {

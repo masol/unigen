@@ -11,8 +11,9 @@
  * `manager.registerProvider()` —— 但出于接口保持最小，暂不暴露）。
  */
 import type { ChannelProvider } from '../api.js';
+import { larksuiteProvider } from './larksuite/index.js';
 import { wechatProvider } from './wechat/index.js';
 
 export function defaultProviders(): ChannelProvider[] {
-    return [wechatProvider];
+    return [wechatProvider, larksuiteProvider];
 }

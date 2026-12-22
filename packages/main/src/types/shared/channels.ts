@@ -41,7 +41,7 @@ import { z } from 'zod';
 // ── zod schema（跨 orpc / IPC 边界） ─────────────────────────────────────
 
 /** 通道类型字面量集合（**唯一真相**）。 */
-export const CHANNEL_TYPES = ['wechat'] as const;
+export const CHANNEL_TYPES = ['wechat', 'larksuite'] as const;
 
 export const channelTypeSchema = z.enum(CHANNEL_TYPES);
 export type ChannelType = z.infer<typeof channelTypeSchema>;
