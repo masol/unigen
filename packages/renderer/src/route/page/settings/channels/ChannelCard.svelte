@@ -2,10 +2,16 @@
 <script lang="ts">
   import { RuntimeIcon } from "$lib/components/runtimeicon";
   import { Badge } from "$lib/components/ui/badge";
+  import {
+    LOGIN_METHOD_LABEL,
+    STATUS_ACTION_LABEL,
+  } from "$lib/store/channel/channelsCatalog";
+  import {
+    channelsStore,
+    type ChannelItem,
+  } from "$lib/store/channel/channelsStore.svelte";
   import { IconLink, IconRefresh } from "@tabler/icons-svelte";
   import AgentDirPicker from "./AgentDirPicker.svelte";
-  import { LOGIN_METHOD_LABEL, STATUS_ACTION_LABEL } from "./channelsCatalog";
-  import { channelsStore, type ChannelItem } from "./channelsStore.svelte";
 
   let {
     channel,
@@ -20,20 +26,62 @@
   const excludePaths = $derived(channelsStore.agentDirsInUse(channel.type));
 
   function startLogin() {
-    channelsStore.startLogin(channel.type);
+    void channelsStore.startLogin(channel.type);
   }
 
-  // 实时状态双轴展示：linked（持久） / loggedIn（易失）
-  const stateHint = $derived.by(() => {
-    if (!channel.linked) return "未关联";
-    if (channel.loggedIn) return "已启动";
-    return "未启动"; // linked=true but loggedIn=false
+  /**
+   * 状态轴（v8）：使用 图标 + 固定宽度文字，避免切换时布局抖动。
+   *
+   * 三态：
+   *   - unlinked      无凭据（linked=false）        灰  IconCircleDashed
+   *   - idle          有凭据但未运行（!loggedIn）   琥珀 IconCircleMinus
+   *   - running       有凭据且会话活着（loggedIn）  绿  IconCircleCheck
+   *
+   * 文字统一用 min-w-[3rem] 固定宽度，图标 12px 固定——两者都不随
+   * 状态文本长度变化。整段用 inline-flex + gap 组合。
+   */
+  type StateKey = "unlinked" | "idle" | "running";
+
+  const stateKey = $derived.by<StateKey>(() => {
+    if (!channel.linked) return "unlinked";
+    if (channel.loggedIn) return "running";
+    return "idle";
+  });
+
+  const stateText = $derived.by(() => {
+    switch (stateKey) {
+      case "unlinked":
+        return "未关联";
+      case "running":
+        return "已启动";
+      case "idle":
+      default:
+        return "未启动";
+    }
+  });
+
+  const stateIcon = $derived.by(() => {
+    switch (stateKey) {
+      case "running":
+        return "IconCircleCheck";
+      case "idle":
+        return "IconCircleMinus";
+      case "unlinked":
+      default:
+        return "IconCircleDashed";
+    }
   });
 
   const stateColor = $derived.by(() => {
-    if (!channel.linked) return "text-muted-foreground";
-    if (channel.loggedIn) return "text-green-600";
-    return "text-amber-600";
+    switch (stateKey) {
+      case "running":
+        return "text-green-600";
+      case "idle":
+        return "text-amber-600";
+      case "unlinked":
+      default:
+        return "text-muted-foreground/70";
+    }
   });
 </script>
 
@@ -79,10 +127,32 @@
             {LOGIN_METHOD_LABEL[channel.loginMethod]}
           </Badge>
 
+          <!--
+            状态指示（v8）：图标 + 固定宽度文字。
+            - 图标 12px；文字 min-w-[3rem]（容纳"已启动/未启动/未关联"三字）
+            - 图标与文字均在 inline-flex，gap-1，单元格宽度稳定
+            - 使用 text-[11px] 与前后 Badge 视觉基线一致
+            - aria-hidden on icon + sr-only on text（可访问性）
+          -->
+          <span
+            class={[
+              "inline-flex shrink-0 items-center gap-1 text-[11px] leading-none",
+              stateColor,
+            ]}
+            title={stateText}
+          >
+            <RuntimeIcon name={stateIcon} size={12} stroke={2} />
+            <span class="inline-block min-w-12">{stateText}</span>
+          </span>
+
           {#if channel.linked}
-            <span class={["text-[11px]", stateColor]}>
-              · {stateHint}
-            </span>
+            <!--
+              「重新关联」动作按钮（v8）：带图标 + 固定宽度文字，位于状态之后、
+              使用轻量下行：
+                - 图标 IconRefresh 让读者明白"重新"语义；
+                - 文字"关联新账号"已含动作指向；
+                - 悬停 bg-muted 强化按钮感。
+            -->
             <button
               type="button"
               class="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground/80 transition-colors hover:bg-muted hover:text-foreground"

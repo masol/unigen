@@ -2,10 +2,11 @@
 /**
  * 通道子系统接口层（纯类型，运行时零依赖）。
  *
- * v7 语义 —— 见 `types/shared/channels.ts` 文件头：
- *   - 持久化 `ChannelConfig.linked` 决定「应用启动时是否尝试拉起」；
+ * v8 语义 —— 见 `types/shared/channels.ts` 文件头：
+ *   - 持久化 `ChannelConfig.linked` 决定「是否有凭据」；
+ *   - `ChannelConfig.agentDir` 决定「和哪个 agent / 项目对话」；
  *   - 运行时 `ChannelRuntimeInfo.loggedIn` 决定「当前能不能收发」；
- *   - 两个字段语义**完全独立**。
+ *   - 「是否该在应用启动时拉起」= `linked && agentDir`（由 manager 判定）。
  */
 import type {
     ChannelEvent,
@@ -47,6 +48,8 @@ export interface ChannelManagerService {
     start(type: ChannelType): Promise<void>;
     stop(type: ChannelType): Promise<void>;
     restart(type: ChannelType): Promise<void>;
+    /** v8 新增：根据当前配置收敛通道生命周期（幂等）。 */
+    reconcile(type: ChannelType): Promise<void>;
 }
 
 export type { ChannelEvent };

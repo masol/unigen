@@ -23,9 +23,9 @@ export async function user_confirm(
     prj: IProjectContext,
     request: UserConfirmRequest,
 ): Promise<boolean> {
-    const parsed = userConfirmRequestSchema.parse(request);
-
     try {
+        const parsed = userConfirmRequestSchema.parse(request);
+
         const { user_response } = await UI_clarify.clarify(prj, {
             question: parsed.message,
             mode: USER_CONFIRM_CLARIFY_MODE,

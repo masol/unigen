@@ -1,10 +1,10 @@
 // packages/renderer/src/route/page/settings/channels/channelsApi.ts
 //
-// 通道设置客户端写接口的薄封装（v7）。
+// 通道设置客户端写接口的薄封装（v11）。
 //
 // 变更点：
 //   - 语义名称统一到 `linked`：不再引用 `authenticated`。
-//   - `cancelLogin` 的注释更新：主进程现在只 stop，不隐式 start。
+//   - `qrLoginURL` 注释同步主进程 v9 行为：前置裸 stop，走扫码流程。
 
 import { safeApi } from '$lib/utils/api';
 import type { ChannelConfig, ChannelType } from '@app/main/types';
@@ -37,11 +37,15 @@ export async function saveChannelConfig(config: ChannelConfig): Promise<void> {
 /**
  * 请求二维码关联 URL。
  *
- * 语义（v7）：
- *   - 主进程 `qrLoginURL` **不**顺手 stop 正在运行的实例；
- *   - 若通道已在有效会话中，会 throw（前端 toast 展示即可）；
- *   - 重新关联的场景由用户在卡片上先手动停止 → 再点「重新关联」，
- *     或依赖 `stop` 后的新实例扫码。
+ * 语义（v9）：
+ *   - 主进程 `qrLoginURL` 内部**前置裸 stop**（不 reconcile），随后
+ *     `ensureChannel` + `getLoginQr()` 走扫码流程；客户端无需也无法
+ *     手动停通道；
+ *   - `getLoginQr()` 仍保留「当前会话运行中」防御（正常路径不会触发，
+ *     因为前置 stop 已收敛）；
+ *   - 扫码成功后主进程 `login.authenticated` 会写 `linked=true` 并
+ *     `reconcile`：已绑定 `agentDir` → 恢复运行；未绑定 → 保持 stop。
+ *   - 用户取消：`cancelLogin` → `stop`（自动恢复旧凭据）+ `reconcile`。
  */
 export async function qrLoginURL(type: ChannelType): Promise<string> {
     return await safeApi().channels.qrLoginURL({ type });
@@ -49,11 +53,6 @@ export async function qrLoginURL(type: ChannelType): Promise<string> {
 
 /**
  * 取消正在进行的关联尝试。
- *
- * 语义（v7 修正）：
- *   - 主进程 **只 stop**，不再依 `linked` 隐式 `start`；
- *   - 若用户此前 `linked=true` 但中途取消，通道保持停止，
- *     需要在卡片上手动启动（或下次启动应用时 `init()` 自动拉起）。
  */
 export async function cancelLogin(type: ChannelType): Promise<void> {
     try {

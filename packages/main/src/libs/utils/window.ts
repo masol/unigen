@@ -6,6 +6,16 @@ import { RpcContext } from "../../api/type.js";
 import { notify } from "./rpcevt.js";
 import { closeSplash } from "./splash.js";
 
+// ─── 全局单例键 ────────────────────────────────────────────────
+
+const WINDOW_SERVICE_SINGLETON_KEY = Symbol.for(
+  "unigen.singleton.windowService",
+);
+
+function getWindowServiceGlobalStore(): Record<PropertyKey, unknown> {
+  return globalThis as unknown as Record<PropertyKey, unknown>;
+}
+
 // ─── 工具函数 ───────────────────────────────────────────────────
 
 function isVisibleOnAnyDisplay(bounds: Rectangle): boolean {
@@ -48,9 +58,12 @@ export async function bringWindowToFront(win: BrowserWindow): Promise<void> {
         done = true;
         if (timer) clearTimeout(timer);
 
-        win.setAlwaysOnTop(wasAlwaysOnTop);
+        if (!win.isDestroyed()) {
+          win.removeListener("focus", finalize);
+          win.setAlwaysOnTop(wasAlwaysOnTop);
+        }
 
-        if (process.platform === 'darwin') {
+        if (process.platform === "darwin") {
           app.dock?.show();             // 确保 Dock 图标可见（可选链）
           app.focus({ steal: true });   // 强制应用获取焦点（Electron 9.0+）
         }
@@ -64,7 +77,7 @@ export async function bringWindowToFront(win: BrowserWindow): Promise<void> {
         return;
       }
 
-      win.once('focus', finalize);
+      win.once("focus", finalize);
 
       // 兜底：某些平台/时序下 focus 可能不触发，避免永远挂起
       timer = setTimeout(finalize, 900);
@@ -73,8 +86,8 @@ export async function bringWindowToFront(win: BrowserWindow): Promise<void> {
   // 先等最小化恢复完成，再做前台操作
   if (win.isMinimized()) {
     await new Promise((resolve) => {
-      win.once('restore', () => {
-        resolve(true)
+      win.once("restore", () => {
+        resolve(true);
       });
       win.restore();
     });
@@ -124,20 +137,33 @@ export class WindowService {
 
   // ── 单例 ────────────────────────────────────────────────────
 
-  static #instance: WindowService | undefined;
-
   static get instance(): WindowService {
-    if (!WindowService.#instance) {
+    const store = getWindowServiceGlobalStore();
+    const instance = store[WINDOW_SERVICE_SINGLETON_KEY] as
+      | WindowService
+      | undefined;
+
+    if (!instance) {
       throw new Error("WindowService尚未初始化!");
     }
-    return WindowService.#instance;
+    return instance;
   }
 
-  static init(opts: { initConfig: AppInitConfig; openDevTools?: boolean }) {
-    if (!WindowService.#instance) {
-      WindowService.#instance = new WindowService(opts);
+  static init(opts: {
+    initConfig: AppInitConfig;
+    openDevTools?: boolean;
+  }): WindowService {
+    const store = getWindowServiceGlobalStore();
+    let instance = store[WINDOW_SERVICE_SINGLETON_KEY] as
+      | WindowService
+      | undefined;
+
+    if (!instance) {
+      instance = new WindowService(opts);
+      store[WINDOW_SERVICE_SINGLETON_KEY] = instance;
     }
-    return WindowService.#instance;
+
+    return instance;
   }
 
   // ── reveal 状态管理 ─────────────────────────────────────────
@@ -306,7 +332,8 @@ export class WindowService {
       Logger.debug("[Window] main window 'ready-to-show'");
       st.readyToShow = true;
 
-      // "B 门"：等待 renderer 主动 reveal；若 4s 内 renderer 没动静则强推。
+      // "B 门"：等待 renderer 主动 reveal；
+      // 若 REVEAL_FALLBACK_MS 内 renderer 没动静则强推。
       st.revealFallbackTimer = setTimeout(() => {
         if (st.revealed) return;
         Logger.warn(
@@ -321,7 +348,7 @@ export class WindowService {
     });
 
     // 若窗口在 show 之前就关闭（renderer 崩溃、加载失败未触发 ready、被用户强制关闭），
-    // 及时释放 splash，避免用户被困在 splash；同时清理所有 pening timer。
+    // 及时释放 splash，避免用户被困在 splash；同时清理所有 pending timer。
     browserWindow.once("closed", () => {
       const closedSt = this.revealStates.get(browserWindow);
       if (closedSt) this.clearRevealTimers(closedSt);
@@ -366,24 +393,31 @@ export class WindowService {
       throw new Error("无法定位当前窗口！");
     }
 
-    if (this.dialogOpenSet.has(parent.id)) {
-      throw new Error(`Window ${parent.id} already has a modal dialog open`);
+    const parentId = parent.id;
+
+    if (this.dialogOpenSet.has(parentId)) {
+      throw new Error(`Window ${parentId} already has a modal dialog open`);
     }
-    this.dialogOpenSet.add(parent.id);
+
+    this.dialogOpenSet.add(parentId);
     parent.setEnabled(false);
 
     try {
       return await fn(parent);
     } finally {
-      parent.setEnabled(true);
-      parent.focus();
-      this.dialogOpenSet.delete(parent.id);
+      if (!parent.isDestroyed()) {
+        parent.setEnabled(true);
+        parent.focus();
+      }
+      this.dialogOpenSet.delete(parentId);
     }
   }
 
   // ── 窗口操作 ─────────────────────────────────────────────────
 
   ensureWindowVisible(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+
     const bounds = win.getBounds();
     if (!isVisibleOnAnyDisplay(bounds)) {
       win.center();

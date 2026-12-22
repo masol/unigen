@@ -2,13 +2,13 @@
 <script lang="ts">
   import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Separator } from "$lib/components/ui/separator";
+  import { channelsStore } from "$lib/store/channel/channelsStore.svelte";
   import autoAnimate from "@formkit/auto-animate";
   import ChannelCard from "./ChannelCard.svelte";
   import ChannelLoginDialog from "./ChannelLoginDialog.svelte";
   import ChannelsEmptyState from "./ChannelsEmptyState.svelte";
   import ChannelsHeader from "./ChannelsHeader.svelte";
   import ChannelsSearchBar from "./ChannelsSearchBar.svelte";
-  import { channelsStore } from "./channelsStore.svelte";
 
   /**
    * 关联弹窗当前目标通道（从 `loginType` 派生）。

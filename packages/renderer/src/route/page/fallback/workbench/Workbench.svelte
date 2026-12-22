@@ -6,6 +6,7 @@
   import { messageStore } from "$lib/store/local/msg.svelte";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import { eventToCombo } from "$lib/utils/commands/keycode";
+  import { detectCommand } from "$lib/utils/str";
   import type { ChatCommandBase as ChatCommand } from "@app/main/types";
   import { toast } from "svelte-sonner";
   import { fade } from "svelte/transition";
@@ -99,38 +100,6 @@
     if (!messageStore.isReloading) return;
     blurActive();
   });
-
-  /**
-   * 判定用户输入是否为"命令"。
-   *
-   * 规则：
-   *   - 跳过前导空白，取首个非空白字符；
-   *   - 必须是 "/"；
-   *   - 紧随的字符若是 "/"、"*" 或空格，则视为源码注释 / 普通以斜杠开头的
-   *     文本 —— 一律不算命令。
-   *
-   * 该判定只看首几字节，不扫描全字符串，避免长输入下的无谓开销。
-   */
-  function detectCommand(input: string): { isCommand: boolean; body: string } {
-    const firstNonWhitespaceIndex = input.search(/\S/);
-    if (firstNonWhitespaceIndex < 0) {
-      return { isCommand: false, body: "" };
-    }
-
-    const commandMarker = input[firstNonWhitespaceIndex];
-    const nextChar = input[firstNonWhitespaceIndex + 1];
-
-    if (
-      commandMarker !== "/" ||
-      nextChar === "/" ||
-      nextChar === "*" ||
-      nextChar === " "
-    ) {
-      return { isCommand: false, body: input.trim() };
-    }
-
-    return { isCommand: true, body: input };
-  }
 
   /**
    * 发送入口。

@@ -7,6 +7,8 @@
 -->
 <script lang="ts">
   import * as QRCode from "$lib/components/ui/qr-code";
+  import { cancelLogin, qrLoginURL } from "$lib/store/channel/channelsApi";
+  import { LINK_METHOD } from "$lib/store/channel/channelsCatalog";
   import evtbus from "$lib/utils/evtbus";
   import type {
     ChannelErrorEvent,
@@ -22,8 +24,6 @@
     IconX,
   } from "@tabler/icons-svelte";
   import { onMount } from "svelte";
-  import { cancelLogin, qrLoginURL } from "./channelsApi";
-  import { LINK_METHOD } from "./channelsCatalog";
 
   type LoginState =
     | "loading"

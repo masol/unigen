@@ -152,6 +152,7 @@
 
       // 全部就绪，切换到正式界面
       ready = true;
+      windowStore.setReady(true);
     } catch (e) {
       console.error("initialization failed", e);
       initError = e;
@@ -164,6 +165,7 @@
 
   onDestroy(() => {
     window.removeEventListener("keydown", handleKeydown, true);
+    windowStore.setReady(false);
   });
 </script>
 

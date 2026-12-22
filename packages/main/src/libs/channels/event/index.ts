@@ -1,6 +1,6 @@
 // packages/main/src/libs/channels/event/index.ts
 /**
- * 通道**控制事件**统一处理入口（v7）。
+ * 通道**控制事件**统一处理入口（v9）。
  *
  * 与 `messages/index.ts::dispatchMessage` 的分工：
  *   - `dispatchMessage`：入站消息业务（envelope 级语义）；
@@ -17,6 +17,12 @@
  * 唯一把 `linked` 从 false → true 的地方：`login.state === 'authenticated'`
  * （用户真的扫上了）。**没有**任何地方把 `linked` 从 true → false
  * （除非未来实现「主动解除关联」业务）。
+ *
+ * v9：`login.authenticated` 写 `linked=true` 后主动 `reconcile` ——
+ *   扫码成功后通道内部已 `running`（`getLoginQr` 里 `start()` → `bot.run()`）；
+ *   但配置视角下 `linked && agentDir` 才算 eligible。首次关联时
+ *   `agentDir` 尚未设置，必须由 `reconcile` 让通道收敛回 `stopped`，
+ *   否则会出现「未选择项目却已启动」的不一致状态。
  */
 
 import { configService } from '$libs/store/index.js';
@@ -62,6 +68,28 @@ export async function dispatchEvent(
                 // 其他 state（scanned / expired / need-code）不动 linked。
                 if (event.state === 'authenticated') {
                     setLinked(type, true);
+
+                    // 状态收敛：扫码成功后通道内部已经处于 running
+                    // （`getLoginQr` 里的 `start()` → `bot.run()` 拉起），
+                    // 但按语义 `linked && agentDir` 才允许运行：
+                    //   - 已绑定项目 → reconcile 是 no-op（保持 running）；
+                    //   - 未绑定项目 → reconcile 会 stop（首次关联场景）。
+                    //
+                    // 用动态 import 避免顶层循环依赖：
+                    //   appLife → ChannelManager → WeChatChannel → event
+                    void (async () => {
+                        try {
+                            const { appLife } = await import(
+                                '$libs/utils/tapable/applife.js'
+                            );
+                            await appLife.channels.reconcile(type);
+                        } catch (e) {
+                            Logger.error(
+                                `[channels:event] login.authenticated 后 reconcile(${type}) 失败：` +
+                                `${e instanceof Error ? e.message : String(e)}`,
+                            );
+                        }
+                    })();
                 }
                 // 重要：'expired' 不写 linked=false。
                 // 凭据过期是运行期事件；linked 语义是「曾经关联过」。

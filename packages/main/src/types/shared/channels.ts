@@ -102,6 +102,14 @@ export const channelIncomingEnvelopeSchema = z.object({
     type: channelMessageKindSchema,
     timestamp: z.number(),
     replyToMessageId: z.string().optional(),
+    /**
+     * 通道已落盘的二进制附件绝对路径列表。
+     *
+     * 文本消息不落盘，因此通常为空；图片 / 文件 / 语音 / 视频等
+     * 二进制消息由通道保存到磁盘后，将全路径附在这里，供业务侧
+     * 通过 `sendmessage` 透传给项目。
+     */
+    files: z.array(z.string()).optional(),
 });
 export type ChannelIncomingEnvelope = z.infer<
     typeof channelIncomingEnvelopeSchema

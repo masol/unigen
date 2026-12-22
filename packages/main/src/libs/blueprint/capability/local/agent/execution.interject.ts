@@ -23,7 +23,7 @@
 //   插话**不再**携带 skills / files —— 这两类资源由上游在初始 ctx 上一次性建立，
 //   插话期间不追加。
 
-import { INTERJECT_CTX_VAR_KEY } from "$libs/project/controllers/runner.js";
+import { INTERJECT_CTX_VAR_KEY } from "$libs/const.js";
 import { compactContextToolName } from "$libs/tooldb/tools/meta-tools/names.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import type { InterjectPayload } from "$types/shared/api/interject.js";

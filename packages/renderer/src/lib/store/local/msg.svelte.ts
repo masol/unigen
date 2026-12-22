@@ -784,29 +784,29 @@ class MessageStore {
     }
 
     // ── Run lifecycle ───────────────────────────────────────────
-    async AIResponse(userMessage: ChatMessage, mode: string | null = null): Promise<void> {
+    async AIResponse(userMessage: ChatMessage, mode: string | null = null): Promise<boolean> {
         if (this.isDeleting) {
             toast.error("正在删除消息，请稍后");
-            return;
+            return false;
         }
         if (this.isReloading) {
             toast.error("正在同步会话，请稍后");
-            return;
+            return false;
         }
         if (!projectStore.opened) {
             toast.error("请先打开一个项目");
-            return;
+            return false;
         }
 
         const sid = sessionStore.activeSessionId;
         if (!sid) {
             toast.error("请先选择会话");
-            return;
+            return false;
         }
 
         if (this.#runsBySession.has(sid)) {
             toast.error("当前会话已有任务正在进行，请等待完成或先终止");
-            return;
+            return false;
         }
 
         const tools = this.selectedTools.map((t) => t.id);
@@ -861,6 +861,7 @@ class MessageStore {
 
         try {
             await run;
+            return true;
         } finally {
             if (runState.promise === run) {
                 runState.promise = null;

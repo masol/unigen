@@ -1,6 +1,6 @@
 // packages/main/src/libs/channels/providers/wechat/channel.ts
 /**
- * 微信通道实现（基于 `@wechatbot/wechatbot`）—— v7。
+ * 微信通道实现（基于 `@wechatbot/wechatbot`）—— v8。
  *
  * 状态字段命名（v7 修正）：
  *   - `loggedIn`（易失）：当前是否在有效会话中；
@@ -15,6 +15,19 @@
  *   - `bot.on('session:expired')` → loggedIn=false，notifyLogin('expired')
  *     ⚠ dispatchEvent 收 expired **不写持久化 linked**
  *   - `bot.on('error')`         → 广播 error
+ *
+ * v8 变更：
+ *   - 入站消息处理改为「二进制附件先落盘 → envelope.files 附全路径 →
+ *     写 inbox JSON → dispatchMessage」：
+ *       * 文本消息不落盘（`msg.type === 'text'` 时不调用 `bot.download`）；
+ *       * 二进制消息（image/file/video/voice）经 `bot.download(msg)`
+ *         取到 Buffer，保存到 `<agentDir>/inbox/files/<messageId><ext>`，
+ *         绝对路径写入 `envelope.files`。
+ *   - 附件下载/落盘失败仅日志并继续投递（信封带空 files），不让文本
+ *     摘要因此丢失。
+ *   - 尽最大努力保证 `handleIncoming` 本身同步返回：实际处理流程
+ *     `processIncoming` 是 async 的，但由 `void` 触发（不阻塞 SDK
+ *     的 message 处理回调）。
  */
 
 import { channelAgentDir } from '$libs/utils/sys/dir.js';
@@ -196,7 +209,7 @@ export class WeChatChannel implements IChannel {
 
     async getLoginQr(): Promise<string> {
         // 正在运行时拒绝 —— 不要偷偷把正在跑的 bot 干掉
-        if (this.loggedIn && this.status === 'running') {
+        if (this.status === 'running' || this.status === 'starting') {
             throw new Error('当前会话运行中，请先停止通道再重新关联');
         }
 
@@ -447,43 +460,145 @@ export class WeChatChannel implements IChannel {
 
     private handleIncoming(msg: IncomingMessage): void {
         this.lastMessageAt = Date.now();
-        const envelope: ChannelIncomingEnvelope = {
-            id: msg.messageId ?? randomUUID(),
-            channelType: this.type,
-            userId: msg.userId,
-            text: msg.text,
-            type: msg.type,
-            timestamp:
-                msg.timestamp instanceof Date
-                    ? msg.timestamp.getTime()
-                    : Date.now(),
-            replyToMessageId: msg.quotedMessage?.messageId,
-        };
+        // 二进制附件落盘需要 async（bot.download），不进 SDK 的同步回调链。
+        void this.processIncoming(msg);
+    }
 
-        if (msg.messageId) {
-            this.messageCache.set(msg.messageId, msg);
-            this.messageOrder.push(msg.messageId);
-            while (this.messageOrder.length > DEFAULT_MESSAGE_CACHE_SIZE) {
-                const oldest = this.messageOrder.shift();
-                if (oldest) this.messageCache.delete(oldest);
+    private async processIncoming(msg: IncomingMessage): Promise<void> {
+        try {
+            const id = msg.messageId ?? randomUUID();
+
+            // 文本消息不落盘；只有二进制类型才走 download + 写文件。
+            const files = msg.type === 'text'
+                ? undefined
+                : await this.saveIncomingMedia(msg, id);
+
+            const envelope: ChannelIncomingEnvelope = {
+                id,
+                channelType: this.type,
+                userId: msg.userId,
+                text: msg.text,
+                type: msg.type,
+                timestamp:
+                    msg.timestamp instanceof Date
+                        ? msg.timestamp.getTime()
+                        : Date.now(),
+                replyToMessageId: msg.quotedMessage?.messageId,
+                ...(files && files.length > 0 ? { files } : {}),
+            };
+
+            if (msg.messageId) {
+                this.messageCache.set(msg.messageId, msg);
+                this.messageOrder.push(msg.messageId);
+                while (this.messageOrder.length > DEFAULT_MESSAGE_CACHE_SIZE) {
+                    const oldest = this.messageOrder.shift();
+                    if (oldest) this.messageCache.delete(oldest);
+                }
             }
+
+            const inboxPath = join(
+                channelAgentDir(this.type, 'inbox'),
+                `${envelope.id}.json`,
+            );
+            await writeFile(
+                inboxPath,
+                JSON.stringify(envelope, null, 2),
+                'utf8',
+            );
+            this.notifyMessage(envelope);
+        } catch (e) {
+            const message = e instanceof Error ? e.message : String(e);
+            Logger.error(
+                `[channels:wechat:${this.type}] 处理入站消息失败：${message}`,
+            );
+            this.notifyError(message);
+        }
+    }
+
+    /**
+     * 下载并落盘非文本消息的二进制附件，返回**绝对路径**列表。
+     *
+     * 落盘策略：
+     *   - 目标目录：`<agentDir>/inbox/files/`；
+     *   - 文件名：`<messageId><ext>`（用 messageId 保证唯一性，不信任
+     *     远端提供的文件名用于 base，避免路径穿越；只从中取扩展名）；
+     *   - 扩展名推导：`media.fileName` 的扩展 → 按 `media.type` 兜底
+     *     （image=.jpg / video=.mp4 / voice=.silk / file=.bin）。
+     *
+     * 失败策略：download / 写盘失败**仅日志 + 返回 []**，不让这条
+     * 入站消息整体丢失——文本摘要仍会投递。
+     */
+    private async saveIncomingMedia(
+        msg: IncomingMessage,
+        messageId: string,
+    ): Promise<string[]> {
+        const bot = this.bot;
+        if (!bot) return [];
+
+        let media: Awaited<ReturnType<WeChatBot['download']>> | undefined;
+        try {
+            media = await bot.download(msg);
+        } catch (e) {
+            Logger.warn(
+                `[channels:wechat:${this.type}] 下载附件失败 ` +
+                `(msg=${messageId}, type=${msg.type})：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+            return [];
         }
 
-        const inboxPath = join(
-            channelAgentDir(this.type, 'inbox'),
-            `${envelope.id}.json`,
-        );
-        void writeFile(inboxPath, JSON.stringify(envelope, null, 2), 'utf8')
-            .then(() => {
-                this.notifyMessage(envelope);
-            })
-            .catch((e: unknown) => {
-                const message = e instanceof Error ? e.message : String(e);
-                Logger.error(
-                    `[channels:wechat:${this.type}] 写 inbox 失败：${message}`,
-                );
-                this.notifyError(message);
+        const data = (media as { data?: Buffer } | null | undefined)?.data;
+        if (!media || !data) return [];
+
+        try {
+            const dir = channelAgentDir(this.type, 'inbox', 'files');
+            await ensureDir(dir);
+            const ext = this.pickMediaExtension({
+                type: (media as { type?: string }).type,
+                fileName: (media as { fileName?: string }).fileName,
             });
+            const filePath = join(dir, `${messageId}${ext}`);
+            await writeFile(filePath, data);
+            return [filePath];
+        } catch (e) {
+            Logger.error(
+                `[channels:wechat:${this.type}] 保存附件失败 (msg=${messageId})：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+            return [];
+        }
+    }
+
+    /**
+     * 推导附件扩展名。
+     *   - 优先取 `media.fileName` 的最后一个 `.ext`（只接受
+     *     `^\.[A-Za-z0-9]{1,8}$`，避免怪字符 / 路径分隔符）；
+     *   - 否则按 `media.type` 兜底。
+     */
+    private pickMediaExtension(media: {
+        type?: string;
+        fileName?: string;
+    }): string {
+        const fileName = media.fileName;
+        if (fileName) {
+            const dot = fileName.lastIndexOf('.');
+            if (dot >= 0 && dot < fileName.length - 1) {
+                const ext = fileName.slice(dot);
+                if (/^\.[A-Za-z0-9]{1,8}$/.test(ext)) return ext;
+            }
+        }
+        switch (media.type) {
+            case 'image':
+                return '.jpg';
+            case 'video':
+                return '.mp4';
+            case 'voice':
+                return '.silk';
+            case 'file':
+                return '.bin';
+            default:
+                return '.bin';
+        }
     }
 
     getRecentMessages(): ChannelIncomingEnvelope[] {

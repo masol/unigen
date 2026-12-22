@@ -12,3 +12,4 @@ export const STARTUP_TASK_ID = "startup" as const;
 export const KnowlegeDirName = 'knowledge' as const;
 export const DataDirName = 'data' as const;
 export const ChannelsDirName = "channels" as const;
+export const INTERJECT_CTX_VAR_KEY = "__interject_queue__" as const;

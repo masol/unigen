@@ -3,6 +3,7 @@
 import { RunnerContext } from "$libs/blueprint/context.js";
 import { CmdRunner } from "$libs/blueprint/runner/index.js";
 import { dropProjectCmd, projectCmd } from "$libs/cmd/pool.js";
+import { INTERJECT_CTX_VAR_KEY } from "$libs/const.js";
 import { throwPrecondition } from "$libs/utils/err.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import type { IRunnerContext } from "$types/blueprint/context.js";
@@ -34,7 +35,6 @@ type ActiveCmd = {
  *  - 用户在 prepareStep 之间可能连发几次插话，用单值会互相覆盖；
  *  - 消费端每次都弹空，队列天然支持"积压后再一起喂给 LLM"。
  */
-export const INTERJECT_CTX_VAR_KEY = "__interject_queue__" as const;
 
 /** forceQuit 默认超时（毫秒）。 */
 const FORCE_QUIT_DEFAULT_TIMEOUT_MS = 8_000 as const;

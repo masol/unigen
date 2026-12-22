@@ -6,10 +6,12 @@ import evtbus from "$lib/utils/evtbus";
 import Logger from "electron-log/renderer.js";
 import { ASK_SECRET_CLARIFY_MODE, handleAskSecretClarify } from "./askSecret";
 import { handleConfirmClarify } from "./confirm";
+import { RPC_CLARIFY_MODE } from "./crpc/constants";
+import { handleCrpcClarify } from "./crpc/handleCrpcClarify";
 
 export function setupClarify() {
     // 单一入口：clarify 通道只注册一个 listener，内部按 mode 分发。
-    // 专用模式（confirm / ask_secret）的处理逻辑拆到各自文件，但注册点不拆。
+    // 专用模式（confirm / ask_secret / rpc）的处理逻辑拆到各自文件，但注册点不拆。
     evtbus.on("clarify", async ({ question, uuid, options, mode, sid }) => {
         if (mode === "confirm") {
             await handleConfirmClarify({ question, uuid, options });
@@ -18,6 +20,11 @@ export function setupClarify() {
 
         if (mode === ASK_SECRET_CLARIFY_MODE) {
             await handleAskSecretClarify({ question, uuid, options });
+            return;
+        }
+
+        if (mode === RPC_CLARIFY_MODE) {
+            await handleCrpcClarify({ question, uuid, options });
             return;
         }
 

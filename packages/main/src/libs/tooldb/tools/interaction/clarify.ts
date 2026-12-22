@@ -13,15 +13,15 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
     readonly name = "clarify_user";
 
     readonly description =
-        "向用户发起一次澄清追问，等待用户输入文字回答后返回。" +
-        "适用于需要用户补充信息、解释需求、提供参数或在多个选项中说明选择的场景。" +
-        "只用于需要文字或选择信息的澄清；不要用于征求用户是否同意、授权或拒绝。";
+        "向用户发起澄清追问，等待用户以文字或选项作答后返回。" +
+        "适用于需要用户补充信息、解释需求、提供参数或说明选择的场景；" +
+        "不要用于征求同意、授权或拒绝。";
 
     readonly inputSchema = clarifyInputSchema;
     readonly outputSchema = clarifyOutputSchema;
 
     /**
-     * ToolDefinition.execute:提供给统一的工具调用器使用。
+     * ToolDefinition.execute：供统一工具调用器使用。
      * 上下文通过 getRunnerContext() 获取，与 render_image 一致。
      */
     async execute(input: ClarifyInput): Promise<ClarifyOutput> {
@@ -29,14 +29,22 @@ class UserClarifyTool implements ToolDefinition<ClarifyInput, ClarifyOutput> {
     }
 
     /**
-     * 底层实现:允许外部直接传入 ctx，便于非工具调用场景或测试。
-     * 跨进程逻辑已在同文件的 UI_clarify 中，这里只取 prj 并 await。
+     * 底层实现：允许外部直接传入 ctx，便于非工具调用场景或测试。
+     * 跨进程逻辑在 UI_clarify 中，这里只负责透传参数与取消信号。
      */
     async callTool(
         input: ClarifyInput,
         ctx: IRunnerContext,
     ): Promise<ClarifyOutput> {
-        return UI_clarify.clarify(ctx.prj, { ...input, sid: ctx.sessId });
+        const { question, options, timeoutMs } = input;
+
+        return UI_clarify.clarify(ctx.prj, {
+            question,
+            ...(ctx.sessId !== undefined ? { sid: ctx.sessId } : {}),
+            ...(options !== undefined ? { options } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        });
     }
 }
 

@@ -1,6 +1,7 @@
 <!-- packages/renderer/src/lib/components/status-bar/StatusBarGlobalIndicators.svelte -->
 <script lang="ts">
   import DiagnosticsPopover from "$lib/components/diagnostics/DiagnosticsPopover.svelte";
+  import ChannelRunningIndicator from "./ChannelRunningIndicator.svelte";
   import IndexStatusIndicator from "./IndexStatusIndicator.svelte";
   import McpProcessStatusIndicator from "./McpProcessStatusIndicator.svelte";
   import McpServiceStatusIndicator from "./McpServiceStatusIndicator.svelte";
@@ -29,4 +30,6 @@
 
   <McpServiceStatusIndicator />
   <McpProcessStatusIndicator />
+
+  <ChannelRunningIndicator />
 </div>

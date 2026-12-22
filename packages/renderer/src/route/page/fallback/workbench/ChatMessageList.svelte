@@ -640,8 +640,8 @@
         -->
         <span
           aria-hidden="true"
-          class="pointer-events-none absolute left-1/2 top-1/2 size-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-transparent border-t-primary transition-opacity duration-[180ms] {messageStore.isLoading
-            ? 'opacity-100 animate-spin [animation-duration:1.6s] motion-reduce:animate-none'
+          class="pointer-events-none absolute left-1/2 top-1/2 size-8 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-transparent border-t-primary transition-opacity duration-180 {messageStore.isLoading
+            ? 'opacity-100 animate-spin animation-duration-[1.6s] motion-reduce:animate-none'
             : 'opacity-0'}"
         ></span>
 

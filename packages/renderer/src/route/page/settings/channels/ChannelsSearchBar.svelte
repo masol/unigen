@@ -1,8 +1,8 @@
 <!-- packages/renderer/src/route/page/settings/channels/ChannelsSearchBar.svelte -->
 <script lang="ts">
+  import { channelsStore } from "$lib/store/channel/channelsStore.svelte";
   import { IconFilterOff } from "@tabler/icons-svelte";
   import SearchBar from "../_shared/SearchBar.svelte";
-  import { channelsStore } from "./channelsStore.svelte";
 
   const totalCount = $derived(channelsStore.items.length);
   const linkedCount = $derived(channelsStore.linkedCount);

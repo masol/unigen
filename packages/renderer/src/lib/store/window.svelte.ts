@@ -24,6 +24,7 @@ class WindowStore {
   // ── 核心状态 ──
   #visualState = $state<WindowVisualState>('normal')       // 原始值 → $state
   #isFocused = $state(true)                                // 原始值 → $state
+  #ready = $state(false) // 客户端已经完全加载完毕后，被设置为true。
 
   // ── 派生 ──
   readonly isMaximized = $derived(this.#visualState === 'maximized')
@@ -36,6 +37,15 @@ class WindowStore {
 
   get wid(): number {
     return this.#wid;
+  }
+
+  get ready(): boolean {
+    return this.#ready;
+  }
+
+  // 只允许App.svelte调用，用于指示客户端就绪，可以调用了。
+  setReady(isReady = true): void {
+    this.#ready = isReady;
   }
 
   // ── 只读门面 ──
