@@ -13,8 +13,9 @@
 import type { ChannelProvider } from '../api.js';
 import { dingtalkProvider } from './dingtalk/index.js';
 import { larksuiteProvider } from './larksuite/index.js';
+import { qqProvider } from './qq/index.js';
 import { wechatProvider } from './wechat/index.js';
 
 export function defaultProviders(): ChannelProvider[] {
-    return [wechatProvider, larksuiteProvider, dingtalkProvider];
+    return [wechatProvider, larksuiteProvider, dingtalkProvider, qqProvider];
 }

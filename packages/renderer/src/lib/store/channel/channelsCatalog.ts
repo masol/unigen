@@ -7,6 +7,8 @@
 //     替代旧 `unauthenticated` / `authenticated`。
 //   - 卡片 CTA 文案沿用「关联 / 重新关联」，但代码字段名对应持久化
 //     `linked`，与主进程语义一一对应。
+//
+// v12：新增 QQ 机器人目录项。
 
 import type {
     ChannelLoginMethod,
@@ -42,6 +44,13 @@ export const CHANNEL_CATALOG: readonly ChannelCatalogEntry[] = [
         description: '钉钉机器人通道（Stream 模式），扫码关联后即可收发文本消息。',
         loginMethod: 'qr',
         icon: 'IconRobot',
+    },
+    {
+        type: 'qq',
+        name: 'QQ',
+        description: 'QQ 机器人通道，扫码关联后即可收发文本 / 图文消息。',
+        loginMethod: 'qr',
+        icon: 'IconBrandQq',
     },
 ];
 
