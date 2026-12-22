@@ -9,6 +9,7 @@
   import * as ImageZoom from "$lib/components/ui/image-zoom/index";
   import { Toaster } from "$lib/components/ui/sonner";
   import { setup as setupEvtHanle } from "$lib/evthandle";
+  import { channelsStore } from "$lib/store/channel/channelsStore.svelte";
   import { configStore } from "$lib/store/config.svelte";
   import { i18nStore } from "$lib/store/i18n.svelte";
   import { commandsStore } from "$lib/store/local/commands.store.svelte";
@@ -146,6 +147,7 @@
         messageStore.init(),
         mcpCatalog.load(), // 当前存入数据库，需要收到就绪信号之后加载。
         commandsStore.init(),
+        channelsStore.initialize(),
       ]);
 
       await windowStore.maximize();
