@@ -32,6 +32,13 @@
 //       预期耗时 `POST_EXTRACT_EXPECTED_MS`（1 小时）；硬上限 92%，
 //       即使后处理运行 1.5 小时也不会越界。
 //     · `#stepVerify` 起始点从 88 提到 94（80→92→94→100 收尾紧凑）。
+//
+// 【isChina 时下载源策略 —— 不按延迟重排】
+//   见 `#stepProbe` 顶部注释。核心：`getDefaultArchiveUrls` 已在 isChina 时
+//   把 `baseUrls.china` 排在 `baseUrls.official` 前，直接保留配置顺序即可；
+//   不再用 `sortByLatency` 覆盖用户意图 —— 因为 probe 测不出 GitHub 的
+//   "可达但不稳定"（限速 / 中途断流 / IPv6 换节点等），重排反而会把用户
+//   带到"看着快、实际失败"的国外源。
 
 import { extractArchive } from "$libs/loader/archive.js";
 import { download, type DownloadSource } from "$libs/loader/downloader.js";
@@ -462,7 +469,45 @@ export class Pipeline {
         this.#checkWindowsPathLength(rootDir, engineId);
     }
 
-    /** 候选源测速 + 排序；存到 context.orderedUrls。 */
+    /**
+     * 候选源测速 + 排序；存到 context.orderedUrls。
+     *
+     * ── isChina 时的策略：严格保留配置顺序，不按延迟重排 ────────────
+     *
+     * 前提：`SpecEngine.getDefaultArchiveUrls` 在 isChina 时已经返回
+     * `[baseUrls.china..., baseUrls.official...]` —— `official` 作为兜底。
+     * 这是"用户意图"的编码：**isChina ⇒ 国内镜像优先**。
+     *
+     * 历史实现无条件 `sortByLatency(probed)` 重排，只要 GitHub probe
+     * 延迟略低于国内镜像，GitHub 就会被提到首位。而 probe 只能测
+     * "**瞬时 HEAD 延迟**"，测不出 GitHub 的"**可达但不稳定**"：
+     *   - 大文件下载触发限速 / 中途断流；
+     *   - IPv6 路由抖动；
+     *   - DNS 轮询换节点后落到慢的边缘；
+     *   - 带宽压制（前几百 KB 很快，后续掉速）。
+     * 这些在 probe 阶段完全不可见 —— 于是用户在 isChina 下"看着走
+     * 了快源，实际失败或走了 ghproxy"，且不明白为什么。
+     *
+     * 因此改为：
+     *   - **isChina=true**：`orderedUrls = [...urls]`，**不重排**。
+     *     probe 仍然跑，但结果**只用于诊断日志**（可达性提示），
+     *     不影响顺序。顺序完全由 `getDefaultArchiveUrls` 决定
+     *     （国内在前、官方兜底）。
+     *   - **isChina=false**：保持原行为 —— 按 latency 排序。
+     *
+     * 【为什么不做"可达优先"重排（即使 isChina）】
+     *   若按"可达的排前面、不可达的排末尾"重排，那么当某个国内镜像
+     *   的 HEAD 临时抖动失败（CDN 边缘 5xx、1 次超时等）时，GitHub
+     *   会被提前 —— 这恰好违反"isChina 时国外源永远在最后"的产品
+     *   语义。相比之下，让 USTC 先试后快速失败（download 秒级
+     *   failthrough 到下一源），远比"被 GitHub 的不稳定下载流拖住"
+     *   好得多。
+     *
+     * 【probe 仍然跑的原因】
+     *   - 提供诊断：若所有源都不可达，能在下载前给用户一条 warn；
+     *   - 提供诊断：若只有部分源可达，能在日志里明示；
+     *   - 不改执行路径，不影响顺序 —— 纯粹的"观测动作"。
+     */
     async #stepProbe(context: PipelineContext): Promise<void> {
         const { engineId, handler, engineCfg, taskId, signal } = context;
         const defaultUrls = handler.getDefaultArchiveUrls(
@@ -484,36 +529,81 @@ export class Pipeline {
         safeReport(taskId, "downloading", message, 8);
 
         let orderedUrls = [...urls];
+
+        const isChina = stableConfig().get("isChina") === true;
+
         if (urls.length > 1) {
-            try {
-                const probed = await probeUrls(urls, {
-                    timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
-                    signal,
-                });
-                const sorted = sortByLatency(probed);
-                const reachable = sorted.filter(
-                    (r) => r.reachable && Boolean(r.url),
-                ).length;
-                const sortedUrls = sorted.map((r) => r.url);
-                if (sortedUrls.length > 0) orderedUrls = sortedUrls;
-                if (reachable === 0) {
+            if (isChina) {
+                // ── isChina：严格保留配置顺序 ──
+                //
+                // probe 仅用于诊断，无论其返回什么都**不**改 orderedUrls。
+                try {
+                    const probed = await probeUrls(urls, {
+                        timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
+                        signal,
+                    });
+                    const reachableCount = probed.filter(
+                        (r) => r.reachable && Boolean(r.url),
+                    ).length;
+                    if (reachableCount === 0) {
+                        Logger.warn(
+                            `[CodeRuntime] ${engineId} 候选下载源测速均不可达；` +
+                            `isChina=true 时保留配置顺序（国内镜像优先）直接尝试。` +
+                            `若下载失败请检查网络或镜像可达性。`,
+                        );
+                    } else if (reachableCount < probed.length) {
+                        Logger.warn(
+                            `[CodeRuntime] ${engineId} 候选下载源 ` +
+                            `${reachableCount}/${probed.length} 可达；` +
+                            `isChina=true 时保留配置顺序（不按延迟重排 —— ` +
+                            `GitHub 等国外源即便可达/低延迟也避免前置）。`,
+                        );
+                    }
+                } catch (error) {
                     Logger.warn(
-                        `[CodeRuntime] ${engineId} 候选下载源测速均不可达，保留全部源按配置顺序尝试。`,
-                    );
-                } else if (reachable < sorted.length) {
-                    Logger.warn(
-                        `[CodeRuntime] ${engineId} 候选下载源 ${reachable}/${sorted.length} 可达；不可达源保留在末尾作为兜底。`,
+                        `[CodeRuntime] ${engineId} 下载源测速失败：${errorMessage(error)}；` +
+                        `isChina=true 时保留配置顺序直接尝试。`,
                     );
                 }
-            } catch (error) {
-                Logger.warn(
-                    `[CodeRuntime] ${engineId} 下载源测速失败：${errorMessage(error)}；按配置顺序尝试。`,
-                );
+            } else {
+                // ── 非 isChina：保持原行为 —— probe + 按延迟排序 ──
+                try {
+                    const probed = await probeUrls(urls, {
+                        timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
+                        signal,
+                    });
+                    const sorted = sortByLatency(probed);
+                    const reachable = sorted.filter(
+                        (r) => r.reachable && Boolean(r.url),
+                    ).length;
+                    const sortedUrls = sorted.map((r) => r.url);
+                    if (sortedUrls.length > 0) orderedUrls = sortedUrls;
+                    if (reachable === 0) {
+                        Logger.warn(
+                            `[CodeRuntime] ${engineId} 候选下载源测速均不可达，保留全部源按配置顺序尝试。`,
+                        );
+                    } else if (reachable < sorted.length) {
+                        Logger.warn(
+                            `[CodeRuntime] ${engineId} 候选下载源 ${reachable}/${sorted.length} 可达；不可达源保留在末尾作为兜底。`,
+                        );
+                    }
+                } catch (error) {
+                    Logger.warn(
+                        `[CodeRuntime] ${engineId} 下载源测速失败：${errorMessage(error)}；按配置顺序尝试。`,
+                    );
+                }
             }
         }
         if (orderedUrls.length === 0) {
             throw new Error(`[${engineId}] 没有可用的下载源。`);
         }
+
+        Logger.log(
+            `[CodeRuntime] ${engineId} 下载源顺序（isChina=${isChina}）：` +
+            orderedUrls
+                .map((u, i) => `#${i}=${u}`)
+                .join("  "),
+        );
         context.orderedUrls = orderedUrls;
     }
 
