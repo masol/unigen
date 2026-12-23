@@ -9,7 +9,9 @@ export type {
     ToolSearchOutput
 } from './shared/api/agent.js'
 export type { ChatCommand, ChatCommandBase, CmdScope, GetCmdsInput, GetCmdsOutput } from './shared/api/cmds.js'
-export type { NormalResponse, RpcCallOptions, RpcRequest, SendMessagePayload, SendMessageResponse } from './shared/api/crpc.js'
+export type {
+    NormalResponse, QuerySendStatusPayload, QuerySendStatusResponse, RpcCallOptions, RpcRequest, SendMessagePayload, SendMessageResponse, SendMessageStatus
+} from './shared/api/crpc.js'
 export type { AppClient, NotifyContract } from './shared/api/index.js'
 export type { KbCollection, KbCollectionInput, KbDoc, KbDocStatus, KnowledgeBaseSearchItem } from './shared/api/kb.js'
 export type { BlueprintKind } from './shared/api/list.js'

@@ -6,7 +6,7 @@ import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
-import type { BuiltinTool } from "@app/main/types";
+import type { BuiltinTool, SendMessageResponse } from "@app/main/types";
 import log from 'electron-log/renderer';
 import Logger from "electron-log/renderer.js";
 import pTimeout, { TimeoutError } from "p-timeout";
@@ -39,6 +39,7 @@ import {
     repairIdleMessages,
     restoreRunningMessages,
 } from "./msg/recovery";
+import type { PendingSend, SendMessageStatus } from "./msg/sendqueue";
 import { applyStreamEvent } from "./msg/stream";
 import { buildSessionTitle } from "./msg/title";
 import type {
@@ -221,6 +222,28 @@ class MessageStore {
 
     #runsBySession = new Map<string, RunState>();
     #runsBySeq = new Map<number, RunState>();
+
+    /**
+     * crpc_sendmessage 的待执行队列（按 sessionId 分组）。
+     *
+     * 语义：
+     *   - 仅存在于 renderer 内存中（不持久化）；每次应用启动时为清空状态；
+     *   - 每个 session 一个 FIFO 队列，顺序按入队先后；
+     *   - 执行时机：当前该 session 的 run（含自动续写）自然结束后，由
+     *     #run finally 内的 #dequeuePendingForSession + #startPendingRound
+     *     触发；
+     *   - 未被执行的队列会一直等待，直到目标 session 有空闲时机。
+     */
+    #pendingQueue = new Map<string, PendingSend[]>();
+
+    /**
+     * 已执行的 sendmessage 任务 messageId 集合（用于 querySendStatus 的
+     * "executed" 状态回查）。
+     *
+     * 采用 Set + 简单 FIFO 容量裁剪策略：超出 MAX_EXECUTED_SEND_IDS 时，
+     * 依据 Set 迭代顺序删除最早入集合的一项（重插会刷新"最近使用"顺序）。
+     */
+    #executedSendIds = new Set<string>();
 
     /**
      * stream.ts 纯函数的副作用集合。
@@ -548,6 +571,136 @@ class MessageStore {
      */
     toggleCommandsVisible() {
         this.commandsVisible = !this.commandsVisible;
+    }
+
+    // ── Sendmessage queue (crpc) ─────────────────────────────────
+    /**
+     * 该 session 是否处于任务中（含自动续写）。
+     *
+     * 只读判断，供 dispatch 层的"入队 or 立即执行"决策；不触碰运行态。
+     */
+    isSessionRunning(sessionId: string): boolean {
+        return this.#runsBySession.has(sessionId);
+    }
+
+    /**
+     * 把一个待执行的发送任务加入指定 session 的队列。
+     *
+     * 返回值为该任务在当前 session 队列中的既有任务数量（即前方已有多少）。
+     * 用于 crpc_sendmessage 响应中的 queuePosition。
+     */
+    enqueuePending(pending: PendingSend): number {
+        const list = this.#pendingQueue.get(pending.sessionId) ?? [];
+        const positionBefore = list.length;
+        list.push(pending);
+        this.#pendingQueue.set(pending.sessionId, list);
+        return positionBefore;
+    }
+
+    /**
+     * 立即执行一个待执行的发送任务（对应 crpc_sendmessage 在目标 session
+     * 空闲时的分支）。
+     *
+     * 前置：目标 session 当前未处于任务中；若目标 session 不是 active 会话，
+     * 这里会先切换（session:changed hook 触发 reload，await 完成后继续）。
+     * 切换期间若目标 session 抢占进入 running（极罕见竞态），回退到入队。
+     *
+     * 流程：
+     *   1. 若必要，切换到目标会话；
+     *   2. 构造 user 消息（预分配的 messageId），追加到当前 messages；
+     *   3. fire-and-forget 触发 AIResponse（不阻塞到 run 结束）；
+     *   4. 立即返回 SendMessageResponse（queuePosition=0）。
+     */
+    async executePendingNow(
+        pending: PendingSend,
+    ): Promise<SendMessageResponse> {
+        const { sessionId: sid, messageId, content, files, mode } = pending;
+
+        if (sid !== sessionStore.activeSessionId) {
+            await sessionStore.setActiveSession(sid);
+        }
+
+        // 防御：切换/await 期间目标 session 可能已被其它路径占用运行态，
+        // 此时回退到入队以避免并发 run。
+        if (this.#runsBySession.has(sid)) {
+            const queuePosition = this.enqueuePending(pending);
+            return { id: messageId, sessionId: sid, queuePosition };
+        }
+
+        const userMsg: ChatMessage = {
+            sessionId: sid,
+            id: messageId,
+            role: "user",
+            content,
+            files,
+            timestamp: Date.now(),
+            mode,
+        };
+        this.messages = [...this.messages, userMsg];
+        sessionStore.updMessageCount(1, sid);
+        this.#recordExecuted(messageId);
+
+        // fire-and-forget：AIResponse 内部包含完整 run 生命周期，
+        // 调用方不应阻塞到 run 结束；失败由 AIResponse 内部转为 error message。
+        this.AIResponse(userMsg, mode).catch(Logger.error);
+
+        return { id: messageId, sessionId: sid, queuePosition: 0 };
+    }
+
+    /**
+     * 查询 crpc_sendmessage 的任务状态。
+     *
+     * - "queued"    ：仍在对应会话的 pendingQueue 中等待；
+     * - "executed"  ：已创建对应的 user 消息（内存记录 / active messages 反查）；
+     * - "not_found" ：两边都查不到（可能已删除、跨应用重启，或 id 有误）。
+     *
+     * 说明：`#executedSendIds` 覆盖"本应用生命周期"内的执行记录；跨越重启
+     * 后依赖 active messages 反查（仅 active session 可查）。若长期要支持
+     * "重启后仍可查"，需要扩展持久化。
+     */
+    querySendStatus(sessionId: string, messageId: string): SendMessageStatus {
+        if (!sessionId || !messageId) return "not_found";
+
+        const queue = this.#pendingQueue.get(sessionId);
+        if (queue?.some((p) => p.messageId === messageId)) {
+            return "queued";
+        }
+
+        if (this.#executedSendIds.has(messageId)) {
+            return "executed";
+        }
+
+        if (sessionStore.activeSessionId === sessionId) {
+            const msg = findMessageIn(this.messages, messageId);
+            if (msg) return "executed";
+        }
+
+        return "not_found";
+    }
+
+    #dequeuePendingForSession(sessionId: string): PendingSend | null {
+        const list = this.#pendingQueue.get(sessionId);
+        if (!list || list.length === 0) return null;
+        const next = list.shift();
+        if (!next) return null;
+        if (list.length === 0) {
+            this.#pendingQueue.delete(sessionId);
+        }
+        return next;
+    }
+
+    #recordExecuted(messageId: string): void {
+        // 先 delete 再 add，保证 Set 的迭代顺序反映"最近使用"语义，
+        // 供容量裁剪时删除最旧条目使用。
+        this.#executedSendIds.delete(messageId);
+        this.#executedSendIds.add(messageId);
+        const MAX_EXECUTED_SEND_IDS = 1000;
+        if (this.#executedSendIds.size > MAX_EXECUTED_SEND_IDS) {
+            const oldest = this.#executedSendIds.values().next().value;
+            if (oldest !== undefined) {
+                this.#executedSendIds.delete(oldest);
+            }
+        }
     }
 
     // ── Interject ───────────────────────────────────────────────
@@ -1001,20 +1154,28 @@ class MessageStore {
             if (nextContent) {
                 this.#startAutoRound(state, nextContent);
             } else {
-                sessionStore.setSessionRunning(sessionId, false);
+                // 自动续写已结束，检查该 session 是否有待执行的发送任务。
+                // 有则直接接续（保持队列串行语义）；无才进入"结束流程"
+                // （清除 running 标记 + IM 回声 + 通知）。
+                const nextPending = this.#dequeuePendingForSession(sessionId);
+                if (nextPending) {
+                    this.#startPendingRound(state, nextPending);
+                } else {
+                    sessionStore.setSessionRunning(sessionId, false);
 
-                if (sessionStore.activeSessionId === sessionId) {
-                    this.#syncRunStateForActive();
+                    if (sessionStore.activeSessionId === sessionId) {
+                        this.#syncRunStateForActive();
+                    }
+
+                    // ── 通道回声 ──
+                    // 不再自动续写且当前项目绑定了在线通道时，把最终 AI 回复推回通道。
+                    // 最佳努力、不阻塞 run 收尾；内部完整 try/catch。
+                    // 触发判定由 #dispatchReplyToChannel 内部完成
+                    // （先 channelsStore.isLinkedLoggedInAgentDir 门禁）。
+                    void this.#dispatchReplyToChannel(state);
+
+                    this.#notifyChatEnd(sessionId);
                 }
-
-                // ── 通道回声 ──
-                // 不再自动续写且当前项目绑定了在线通道时，把最终 AI 回复推回通道。
-                // 最佳努力、不阻塞 run 收尾；内部完整 try/catch。
-                // 触发判定由 #dispatchReplyToChannel 内部完成
-                // （先 channelsStore.isLinkedLoggedInAgentDir 门禁）。
-                void this.#dispatchReplyToChannel(state);
-
-                this.#notifyChatEnd(sessionId);
             }
         }
     }
@@ -1039,26 +1200,26 @@ class MessageStore {
     }
 
     /**
- * 把本次 run 的最后一条 AI 回复推回绑定的 IM 通道。
- *
- * 触发条件（全部满足才发送）：
- *   1. 当前打开的项目路径非空；
- *   2. 该路径存在「已关联 + 已登录」的通道（由 channelsStore 判定）；
- *   3. 本次 run 产生了「有 content 的非 error」的 assistant 消息；
- *   4. assistant.content trim 之后非空。
- *
- * 约定：
- *   - content 先经 `md2text` 转为纯文本（当前实现原文返回，后续可替换为
- *     实际 markdown 转换）；
- *   - `assistant.files` 为绝对路径数组，逐个作为附件传给通道；
- *   - 任何异常仅记录日志，不影响主流程（通道回声属最佳努力）。
- *
- * 注意：
- *   - `state.messages` 在 run 结束后仍指向该 session 的消息数组（见
- *     RunState.messages 注释），因此即使跑完 run 后用户切走 session，
- *     也能取到本次 run 的消息；
- *   - 不修改 `state` 的其它字段，纯读。
- */
+     * 把本次 run 的最后一条 AI 回复推回绑定的 IM 通道。
+     *
+     * 触发条件（全部满足才发送）：
+     *   1. 当前打开的项目路径非空；
+     *   2. 该路径存在「已关联 + 已登录」的通道（由 channelsStore 判定）；
+     *   3. 本次 run 产生了「有 content 的非 error」的 assistant 消息；
+     *   4. assistant.content trim 之后非空。
+     *
+     * 约定：
+     *   - content 先经 `md2text` 转为纯文本（当前实现原文返回，后续可替换为
+     *     实际 markdown 转换）；
+     *   - `assistant.files` 为绝对路径数组，逐个作为附件传给通道；
+     *   - 任何异常仅记录日志，不影响主流程（通道回声属最佳努力）。
+     *
+     * 注意：
+     *   - `state.messages` 在 run 结束后仍指向该 session 的消息数组（见
+     *     RunState.messages 注释），因此即使跑完 run 后用户切走 session，
+     *     也能取到本次 run 的消息；
+     *   - 不修改 `state` 的其它字段，纯读。
+     */
     async #dispatchReplyToChannel(state: RunState): Promise<void> {
         try {
             const projectPath = projectStore.path;
@@ -1172,6 +1333,107 @@ class MessageStore {
             })
             .catch((err) => {
                 Logger.error("[MessageStore] auto round failed", err);
+                if (this.#runsBySession.get(sid) === state) {
+                    this.#runsBySession.delete(sid);
+                    this.#runsBySeq.delete(state.seq);
+                    sessionStore.setSessionRunning(sid, false);
+                    if (sessionStore.activeSessionId === sid) {
+                        this.#syncRunStateForActive();
+                    }
+                    this.#notifyChatEnd(sid);
+                }
+            });
+    }
+
+    /**
+     * 从 pendingQueue 取出的一条任务启动新一轮 run。
+     *
+     * 与 #startAutoRound 的区别：
+     *   - 消息内容与 messageId 来自 PendingSend（预先分配），不是自动续写 runtime；
+     *   - tools / skills / mode 沿用入队时的 capture 快照；
+     *   - auto 配置按 prevState 结束时的 session 重新读取（若该 session 仍启用
+     *     自动续写，则本轮也会走 auto 逻辑）。
+     *
+     * 与 #startAutoRound 共同的语义：
+     *   - 创建新的 RunState，注册到 #runsBySession / #runsBySeq；
+     *   - 设置 session running 标记；
+     *   - fire-and-forget 启动 run，失败回落清理与 notify。
+     *
+     * 说明：pending 任务与 auto 续写是两条独立路径；二者交替运行直到都不再触发，
+     * 才进入"结束流程"（清运行态 + IM 回声 + 通知）。
+     */
+    #startPendingRound(prevState: RunState, pending: PendingSend): void {
+        const sid = pending.sessionId;
+
+        // prevState.messages 指向的就是该 session 完整的消息数组。
+        const messages = prevState.messages ?? this.messages;
+
+        const userMsg: ChatMessage = {
+            sessionId: sid,
+            id: pending.messageId,
+            role: "user",
+            content: pending.content,
+            files: pending.files,
+            timestamp: Date.now(),
+            mode: pending.mode,
+        };
+        messages.push(userMsg);
+        sessionStore.updMessageCount(1, sid);
+        this.#recordExecuted(pending.messageId);
+
+        const session = sessionStore.sessions.find((s) => s.id === sid);
+        const completion = readAutoTaskConfig(session?.extra).completion;
+        const autoRuntime = buildAutoRuntime(
+            completion,
+            pending.mode,
+            pending.tools,
+            pending.skills,
+            messages,
+        );
+
+        const state: RunState = {
+            seq: this.#nextSeq++,
+            sessionId: sid,
+            controller: new AbortController(),
+            promise: null,
+            deferred: createDeferred(),
+            activeAssistantId: null,
+            aborting: false,
+            messages,
+            auto: autoRuntime,
+            appendUserContent: shouldAppendFirstUserContent(autoRuntime),
+            lastAssistantId: null,
+            unassociatedErrors: [],
+            localAssistantMessageCreated: false,
+            autoBlocked: false,
+        };
+
+        this.#runsBySession.set(sid, state);
+        this.#runsBySeq.set(state.seq, state);
+        sessionStore.setSessionRunning(sid, true);
+
+        if (sessionStore.activeSessionId === sid) {
+            this.isAborting = false;
+            this.setLoading(true);
+        }
+
+        const run = this.#run(
+            state,
+            userMsg,
+            pending.mode,
+            pending.tools,
+            pending.skills,
+        );
+        state.promise = run;
+
+        void run
+            .finally(() => {
+                if (state.promise === run) {
+                    state.promise = null;
+                }
+            })
+            .catch((err) => {
+                Logger.error("[MessageStore] pending round failed", err);
                 if (this.#runsBySession.get(sid) === state) {
                     this.#runsBySession.delete(sid);
                     this.#runsBySeq.delete(state.seq);
