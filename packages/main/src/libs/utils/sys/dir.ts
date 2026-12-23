@@ -34,6 +34,11 @@ export function lanceGlobalDir(...parts: string[]): string {
     return join(dataPath, "lance", ...parts);
 }
 
+export function userDataDir(...parts: string[]): string {
+    const dataPath = app.getPath("userData");
+    return join(dataPath, ...parts);
+}
+
 /**
  * 返回lance_models目录下的文件。
  * @returns 

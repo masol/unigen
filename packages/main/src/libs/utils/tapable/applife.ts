@@ -2,6 +2,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { ChannelManagerService } from '$libs/channels/api.js';
 import type { CodeRuntimeService } from '$libs/coderuntime/types.js';
+import type { CronerService } from '$libs/croner/api.js';
 import type { McpRouteService } from '$libs/mcp/api.js';
 import type { PackageService } from '$libs/packages/api.js';
 import type { EmbedSwitchPayload } from '$libs/searchsrv/embedding/embedding-manager.ts';
@@ -44,6 +45,8 @@ import { AsyncParallelHook } from './hookable.js';
  *   避免直接 import `$libs/channels/manager` 的实现；
  *   从而打断 `UnigenModule → channels/manager → store → ... → UnigenModule`
  *   这类可能出现的循环依赖。
+ * - `croner`：croner 后台调度服务。结构与 `channels` 同构；对外契约见
+ *   `$libs/croner/api.ts` 的 `CronerService`（纯类型，运行时零依赖）。
  */
 class AppLife {
     /**
@@ -254,6 +257,45 @@ class AppLife {
         this._channels = service;
     }
 
+    /**
+     * Croner 服务注册位（依赖注入）。
+     *
+     * 对外契约：`CronerService`（见 `$libs/croner/api.ts`）。
+     * 该接口是**纯类型**，运行时零依赖，因此在本文件里对它做 `import type`
+     * 不会引入新的循环边。
+     *
+     * 注：`init()` 不在 `CronerService` 接口上 —— 它属于启动编排的
+     * 内部细节，由 `UnigenModule` 直接持有 `CronerManager` 实例调用。
+     * 运行时使用方只通过本 getter 拿 `CronerService`（`start` / `stop` / CRUD）。
+     */
+    private _croner: CronerService | null = null;
+
+    /**
+     * 读取 croner 服务。
+     *
+     * 未注入时抛错，与其它服务的行为对齐。
+     */
+    public get croner(): CronerService {
+        const service = this._croner;
+        if (!service) {
+            throw new Error(
+                '[AppLife] croner 尚未注入；应在启动编排中调用 ' +
+                '`appLife.setCroner(...)` 传入一个 `CronerService` 实现。',
+            );
+        }
+        return service;
+    }
+
+    /**
+     * 注入 croner 服务。由应用启动编排调用。
+     *
+     * 不提供清空方法：进程生命周期内应始终有可用的 croner 服务；
+     * 若测试需要重置，直接操作 `_croner` 即可（测试专用）。
+     */
+    public setCroner(service: CronerService) {
+        this._croner = service;
+    }
+
     public init(app: App, timeoutMs: number = 30000): void {
         if (this.isInitialized) return;
         this.isInitialized = true;
@@ -281,7 +323,7 @@ class AppLife {
                 if (err?.name === 'TimeoutError') {
                     Logger.error(`[AppLife] 退出清理超时 (${timeoutMs}ms)`);
                 } else {
-                    Logger.error(`[AppLife] 退出钩子执行出错:`, err);
+                    Logger.error(`[AppLife] 退出清理钩子执行出错:`, err);
                 }
             } finally {
                 this.isCleanedUp = true;

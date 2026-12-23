@@ -19,8 +19,8 @@
 import { projectManager } from '$libs/project/manager.js';
 import { configService } from '$libs/store/index.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
-import { crpc_call } from '$libs/utils/ui/crpc.js';
-import { sendMessagePayloadSchema } from '$types/shared/api/crpc.js';
+import { crpc_sendmessage } from '$libs/utils/ui/crpc-shortcuts.js';
+import { SendMessagePayload, sendMessagePayloadSchema } from '$types/shared/api/crpc.js';
 import type {
     ChannelIncomingEnvelope,
     ChannelOutgoingEnvelope,
@@ -120,7 +120,7 @@ export async function dispatchMessage(
             return;
         }
 
-        let payload;
+        let payload: SendMessagePayload;
         try {
             payload = sendMessagePayloadSchema.parse({
                 content,
@@ -141,10 +141,7 @@ export async function dispatchMessage(
         }
 
         try {
-            const result = await crpc_call<unknown>(project, {
-                methodName: 'sendmessage',
-                payload,
-            });
+            const result = await crpc_sendmessage(project, payload);
 
             if (
                 !result ||

@@ -5,6 +5,7 @@ import { ChannelManager } from '$libs/channels/index.js';
 import { globalCmd } from '$libs/cmd/index.js';
 import { CodeRuntimeManager } from '$libs/coderuntime/manager/index.js';
 import { STARTUP_TASK_ID } from '$libs/const.js';
+import { CronerManager } from '$libs/croner/index.js';
 import { syncMcpCatalogFromDataCenter } from '$libs/mcp/catalog/store.js';
 import { McpRoute } from '$libs/mcp/index.js';
 import { bootMcpTools } from '$libs/mcp/sync.js';
@@ -95,6 +96,10 @@ class UnigenModule implements AppModule {
         // 通道管理器的注册**必须**在 `appLife.channels.init()` 之前完成；
         // 该实例本身是惰性的——`init()` 才会读配置、扫描并启动通道。
         appLife.setChannels(new ChannelManager())
+        // croner：构造即完成注册；真正读盘（`croner.init()`）在下方启动编排中执行，
+        // 注意 `init()` 只读盘不调度，`start()` 由使用方（UI/启动编排）显式调用。
+        const croner = new CronerManager();
+        appLife.setCroner(croner);
         setupEvthandle()
 
         // initGlobalToolDB 内部已做完整容错：
@@ -146,10 +151,14 @@ class UnigenModule implements AppModule {
             tooldbPromise,
             checkAndUpdateIsChina(),
             appLife.packages.init(),
+            // croner：只从 `userData/croner.json` 加载条目到内存，**不启动调度**；
+            // 后续 `start()` 由使用方（UI / 启动编排）显式调用。
+            // 若配置文件损坏，实现已做容错（返回空列表 + 日志），不会拖崩启动链。
+            croner.init(),
         ]);
         configService().oTel = telemetryService;
 
-        // 抵达「检索数据库已就绪」这一步；把降级警告合并在本次 report 里发送。
+        //        // 抵达「检索数据库已就绪」这一步；把降级警告合并在本次 report 里发送。
         // warnings 是增量语义：客户端按 warning.id 去重累积，不会重复展示。
         report(
             STARTUP_TASK_ID,

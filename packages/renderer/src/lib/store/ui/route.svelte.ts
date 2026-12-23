@@ -17,7 +17,9 @@ import PacEditor from '../../../route/page/pac/editor.svelte';
 import ChannelSetting from '../../../route/page/settings/channels/channels.svelte';
 import CodeRuntimePanel from '../../../route/page/settings/code-runtime/CodeRuntimePanel.svelte';
 import CommandSetting from '../../../route/page/settings/commands/ExternalHelpManager.svelte';
+import CronerSetting from '../../../route/page/settings/croner/croner.svelte';
 import DevSetting from "../../../route/page/settings/develops/DevSettingsPanel.svelte";
+import EndpointSetting from '../../../route/page/settings/endpoint/endpoint.svelte';
 import EnvironmentDetail from '../../../route/page/settings/environments/EnvironmentDetail.svelte';
 import EnvironmentsPanel from '../../../route/page/settings/environments/EnvironmentsPanel.svelte';
 import GeneralSetting from "../../../route/page/settings/general/general.svelte";
@@ -69,6 +71,8 @@ class RouterStore {
         "/settings/environments/:id": EnvironmentDetail,
         "/settings/develops": DevSetting,
         "/settings/keybindings": Keybindings,
+        "/settings/schedule": CronerSetting,
+        "/settings/endpoint": EndpointSetting,
         "/settings/projectype": ProjectTypeManager,
         "/settings/commands": CommandSetting,
         "/settings/secrets": SecretSetting,

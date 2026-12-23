@@ -8,6 +8,7 @@ import agent from './common/agent.js';
 import config from './common/cfg.js';
 import channels from "./common/channels.js";
 import code from './common/code.js';
+import croner from './common/croner.js';
 import mcp from './common/mcp.js';
 import nlp from './common/nlp.js';
 import prjtype from './common/prjtype.js';
@@ -32,6 +33,7 @@ const appRouter = os
         mcp,
         nlp,
         channels,
+        croner,
     });
 
 export type AppRouter = typeof appRouter;

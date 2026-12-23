@@ -50,6 +50,7 @@
     "ai": "^7.0.181",
     "apache-arrow": "^18.1.0",
     "better-sqlite3": "^13.2.0",
+    "croner": "^11.2.0",
     "dayjs": "^1.11.23",
     "dingtalk-stream": "^2.1.6-beta.1",
     "drizzle-orm": "^0.45.2",

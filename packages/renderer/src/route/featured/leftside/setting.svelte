@@ -6,15 +6,18 @@
   import autoAnimate from "@formkit/auto-animate";
   import { location, push } from "@keenmate/svelte-spa-router";
   import {
+    IconApi,
     IconApps,
     IconBooks,
     IconBrain,
     IconChevronDown,
+    IconClock,
     IconCloud,
     IconCodePlus,
     IconDeviceDesktopCog,
     IconDeviceMobileMessage,
     IconFolders,
+    IconHeartHandshake,
     IconKey,
     IconKeyboard,
     IconLifebuoy,
@@ -141,14 +144,6 @@
           keywords: ["commands", "外援", "外援团队"],
         },
         {
-          id: "channels",
-          label: "聊天工具",
-          description: "管理关联的聊天工具",
-          icon: IconDeviceMobileMessage,
-          path: "channels",
-          keywords: ["channels", "im", "聊天工具"],
-        },
-        {
           id: "develops",
           label: "开发(普通用户忽略)",
           description: "管理AI的内存与动态代码",
@@ -247,6 +242,41 @@
         },
       ],
     },
+
+    {
+      id: "interactive",
+      label: "交互",
+      icon: IconHeartHandshake,
+      items: [
+        {
+          id: "channels",
+          label: "聊天工具",
+          description: "管理关联的聊天工具",
+          icon: IconDeviceMobileMessage,
+          path: "channels",
+          keywords: ["channels", "im", "聊天工具"],
+        },
+        {
+          id: "schedule",
+          label: "定时任务",
+          description: "定时启动指定团队",
+          icon: IconClock,
+          path: "schedule",
+          // 由 environments store 模块底部注册（参见 LongTaskStore.register）
+          longTaskKey: "environments",
+          keywords: ["schedule", "autotime", "time", "cron", "定时"],
+        },
+        {
+          id: "endpoint",
+          label: "模型端点",
+          description: "将指定项目包装为模型",
+          icon: IconApi,
+          path: "endpoint",
+          keywords: ["endpoint", "cloud", "服务", "Openai", "模型"],
+        },
+      ],
+    },
+
     {
       id: "api",
       label: "AI 能力",

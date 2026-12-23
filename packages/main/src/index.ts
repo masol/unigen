@@ -120,5 +120,6 @@ export async function initApp(initConfig: AppInitConfig) {
     appLife.bootstrapped.resolve();
     // 此时开始channels初始化，以允许操作项目。
     appLife.channels.init().catch(Logger.error)
+    appLife.croner.start().catch(Logger.error)
   }
 }

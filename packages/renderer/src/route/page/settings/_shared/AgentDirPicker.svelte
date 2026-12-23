@@ -1,12 +1,21 @@
-<!-- packages/renderer/src/route/page/settings/channels/AgentDirPicker.svelte -->
+<!-- packages/renderer/src/route/page/settings/_shared/AgentDirPicker.svelte -->
 <!--
-  通道的 Agent 目录（= 与通路通信的项目）选择器。
+  Agent 目录（= 与目标项目通信的目录）选择器（channels / croner 共用）。
 
   - 触发器：显示当前项目名（basename），有值时提供 X 清除；
-  - 下拉：搜索框 + recents 列表（已剔除其它通道占用的路径）+「选择项目…」；
+  - 下拉：搜索框 + recents 列表（已剔除 other 调用方占用的路径）+「选择项目…」；
   - 搜索：PinyinFuseSearch，支持中文 / 拼音 / 首字母；
   - 菜单用 `position: fixed`（外层 ScrollArea 会裁剪 absolute 菜单），
     滚动 / 缩放 / 点击外部 / Esc 一律关闭，不做复杂位置追踪。
+
+  API 契约：
+    value        —— 当前 agentDir（空串表示未设置）
+    excludePaths —— 其它占用方已选路径，在候选列表中剔除（默认 []，即不剔除）
+    onCommit     —— 选定或清除时回调；空串代表清除
+    onPickProject —— 点击「选择项目…」时回调
+
+  channels 传入自己的 excludePaths 以避免多通道共用同一项目；
+  croner 不传（= 允许不同条目使用相同项目，按需方语义）。
 -->
 <script lang="ts">
   import { RuntimeIcon } from "$lib/components/runtimeicon";
@@ -24,7 +33,7 @@
   type Props = {
     /** 当前 agentDir（空串表示未设置）。 */
     value?: string;
-    /** 其它通道已占用的目录：列表里剔除，避免重复。 */
+    /** 其它占用方已占用的目录：列表里剔除，避免重复。 */
     excludePaths?: string[];
     disabled?: boolean;
     /** 选定或清除目录时回调；空串代表清除。 */
@@ -58,7 +67,7 @@
     return parts[parts.length - 1] || path;
   }
 
-  // recents 中剔除其它通道已占用的路径
+  // recents 中剔除其它占用的路径
   const candidates = $derived(
     recentProjectsStore.projects.filter((p) => !excludePaths.includes(p.path)),
   );
