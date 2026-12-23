@@ -259,7 +259,7 @@
         {
           id: "schedule",
           label: "定时任务",
-          description: "定时启动指定团队",
+          description: "定时让指定团队工作",
           icon: IconClock,
           path: "schedule",
           // 由 environments store 模块底部注册（参见 LongTaskStore.register）
