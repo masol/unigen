@@ -1,5 +1,6 @@
 import { STARTUP_TASK_ID } from '$libs/const.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
+import { app } from 'electron';
 import Logger from 'electron-log/main.js';
 import { complete, fail, report } from './libs/utils/task-progress.js';
 import { createModuleRunner } from './ModuleRunner.js';
@@ -8,6 +9,7 @@ import { autoUpdater } from './modules/AutoUpdater.js';
 import { allowInternalOrigins } from './modules/BlockNotAllowdOrigins.js';
 import { allowExternalUrls } from './modules/ExternalUrls.js';
 import { hardwareAccelerationMode } from './modules/HardwareAccelerationModule.js';
+import { jumpListModule } from './modules/JumpListModule.js';
 import { loggerModule } from './modules/LoggerModule.js';
 import { orpcModule } from './modules/OrpcModule.js';
 import { pingMeUpModule } from './modules/PingMeUpModule.js';
@@ -59,6 +61,9 @@ export async function initApp(initConfig: AppInitConfig) {
   // 而不是直接把主进程带走。
   installProcessErrorGuards();
 
+  app.setName('unigen');
+  app.setAppUserModelId('top.lizt.unigen')
+
   // 使得xz-compat禁止自动安装解压模块。
   process.env.LZMA_NATIVE_DISABLE = '1';
   try {
@@ -74,6 +79,7 @@ export async function initApp(initConfig: AppInitConfig) {
       .init(orpcModule())
       .init(protocalModule())
       .init(hardwareAccelerationMode())
+      .init(jumpListModule())
       .init(createWindowManagerModule({ initConfig, openDevTools: import.meta.env.DEV }))
       // pingmeup 初始化紧邻 WindowManager：两者都是"用户可见的 UI 能力"，
       // 且 terminateAppOnLastWindowClose 依赖 pingmeup 已初始化这一前置事实
