@@ -9,6 +9,9 @@
 //     `linked`，与主进程语义一一对应。
 //
 // v12：新增 QQ 机器人目录项。
+//
+// v13：微信文案更新 —— 提醒用户该通道的 session 无法续签
+//      （微信 iLink 无 refresh token），最长约 24 小时后必须重扫。
 
 import type {
     ChannelLoginMethod,
@@ -27,7 +30,7 @@ export const CHANNEL_CATALOG: readonly ChannelCatalogEntry[] = [
     {
         type: 'wechat',
         name: '微信',
-        description: '微信机器人通道，支持文本 / 图文消息收发。',
+        description: '微信机器人通道，最长24小时自动取关。',
         loginMethod: 'qr',
         icon: 'IconBrandWechat',
     },

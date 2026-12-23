@@ -25,6 +25,7 @@ eligible = linked && agentDir.trim().length > 0
 - `orpc.setAgentDir`（agentDir 变或清空）
 - `orpc.cancelLogin`（用户取消扫码）
 - `event` 收到 `login.state === 'authenticated'`（扫码成功）
+- `event` 收到 `credentials-missing`（凭据已不可用 → linked 写回 false）
 
 ## 重新关联（扫码）流程
 
@@ -42,12 +43,32 @@ eligible = linked && agentDir.trim().length > 0
 ## 关键禁忌
 
 - **❌ 禁止从业务侧把 `linked` 写回 `false`**（除「显式解除关联」功能）
-  - `login.state === 'expired'` 是运行期事件，**不改 `linked`**
+  - `login.state === 'expired'` 是**二维码过期**事件（用户扫码超时），**不改 `linked`**
+  - `credentials-missing` 是**凭据失效**事件（`session:expired` / storageDir 空），
+    **必须**写回 `linked=false`（`event` 层已实现，幂等）
 - **❌ 不要把 `cancelLogin` 当「停止」用**：它内部 `stop + reconcile`；
   若配置 `eligible`，会立即把通道拉起来
 - **❌ 不要在 `qrLoginURL` 里用 `reconcile` 做前置 stop**：同样会拉起
 - **`start(type)` 内含 `isEligible` 检查**：不 eligible 时静默 return（不 throw）
 - **`IChannel` 不感知 `linked / agentDir`**：状态由 `event` / `manager` 层决策
+
+## 关于微信 session 过期（无 refresh token）
+
+微信 iLink Bot 的会话 token 有效期由微信服务端决定（约 24h 或更短）。
+`@wechatbot/wechatbot` 会 emit `session:expired`（`ret: -14`）。
+
+- **`autoRelogin: true`（SDK 默认）** —— SDK 内部 `Cleared all stored
+credentials and state` 后自动跑一遍 QR 流程。**我们不用**（会造成 auth
+  死循环）——`WeChatChannel` 只在用户主动扫码路径（`getLoginQr` 触发，
+  `loginInProgress=true`）启用 `autoRelogin`。
+- **`autoRelogin: false`** —— SDK 只 `emit session:expired` + 停 polling，
+  **不动 storageDir**（凭据文件仍在磁盘，但 token 已死 = 不可用）。
+  `WeChatChannel` 收到 `session:expired` 后 dispatch `credentials-missing`
+  → `event` 层写 `linked=false` → next `reconcile` 时 `isEligible=false`
+  → UI 展示「未关联」，引导用户重新扫码。
+
+**微信无 refresh token 机制** —— 会话过期必须重新扫码，任何 SDK 都无法绕过。
+`session:restored` 事件是「从磁盘复用上次凭据」（进程重启时），**不是续期**。
 
 ## 添加新通道（type）
 

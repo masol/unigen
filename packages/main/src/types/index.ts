@@ -19,9 +19,7 @@ export type { RunnerParam } from './shared/api/runner.js'
 export type { IndexActivity, IndexActivityPhase, IndexStatusSnapshot } from "./shared/api/searchsrv.js"
 export type { SkillSearchItem } from './shared/api/skill.js'
 export type { FileFilterPreset } from './shared/api/sys.js'
-export type {
-    ChannelConfig, ChannelErrorEvent, ChannelLoginEvent, ChannelLoginMethod, ChannelQrEvent, ChannelRuntimeInfo, ChannelType
-} from "./shared/channels.js"
+export type { ChannelConfig, ChannelErrorEvent, ChannelLoginEvent, ChannelLoginMethod, ChannelQrEvent, ChannelRuntimeInfo, ChannelStatusKind, ChannelType } from "./shared/channels.js"
 export type * from './shared/chat.js'
 export type { McpConnectionTestResult, McpProcessBroadcastPayload, McpProcessPoolStats, McpPromptInfo, McpResourceInfo, McpServerConfig, McpServiceBroadcastPayload, McpServiceStats, McpToolInfo, McpTransport } from './shared/mcp.js'
 export type { Model, ModelOption, ModelTags, Provider, ProviderProtocol } from './shared/model.js'

@@ -14,7 +14,7 @@
  *
  * "loggedIn" = **当前运行时是否真正在会话中**（volatile，仅存在于
  *          `ChannelRuntimeInfo` 里）。取决于 SDK 会话是否存活，凭据
- *         过期时是 false。**绝不**持久化。
+ *          过期时是 false。**绝不**持久化。
  *
  * 用户在「关联中途按取消」的场景：
  *   - `linked` 已为 true → 取消不等于「从来未关联」，只是放弃当前这次
@@ -23,6 +23,11 @@
  *
  * 业务侧禁止主动置 `linked = false`：只有在「用户显式解除关联」
  * （未来功能）时，才由 UI 触发 `unlink` 过程写 false。
+ *
+ * ⚠ 例外：`credentials-missing` 事件（凭据被磁盘清空）——
+ *   见 `ChannelEvent` 的 `credentials-missing` 分支。此时 `linked=true`
+ *   已经与磁盘实际不符（SDK 在 `session:expired` 后会主动清 storageDir），
+ *   写回 `linked=false` 是纠正事实、而非"业务侧凭主观判断"篡改。
  *
  * ── 与 Agent 的通信协议 ──────────────────────────────────────────────
  *
@@ -222,4 +227,20 @@ export type ChannelEvent =
         | 'authenticated';
         retry?: boolean;
     }
-    | { kind: 'error'; error: string };
+    | { kind: 'error'; error: string }
+    /**
+     * 凭据已丢失（storageDir 空）——由 channel 在 `start()` 时检测到
+     * 并派发。
+     *
+     * 场景：SDK 在 `session:expired` 时主动清空 storageDir（微信 SDK 的
+     * 内置自愈行为）。此时持久的 `linked=true` 已经与磁盘实际不符。
+     *
+     * event 层处理：
+     *   1) `linked=false` 写回 config（**保留 agentDir**）；
+     *   2) 广播 `channel:error`，提示用户"重新扫码关联"。
+     *
+     * 语义：这是「凭据被磁盘清空」这一**事实**的纠正信号，不是
+     *   业务侧主观把 `linked` 置 false。除"用户显式解除关联"外，
+     *   这是唯一会写 `linked=false` 的合法路径。
+     */
+    | { kind: 'credentials-missing'; reason?: string };

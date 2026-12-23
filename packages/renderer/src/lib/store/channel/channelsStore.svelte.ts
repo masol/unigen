@@ -1,8 +1,9 @@
 // packages/renderer/src/route/page/settings/channels/channelsStore.svelte.ts
 //
-// 通道设置页专用 Store（v11）。
+// 通道设置页专用 Store（v13）。
 //
-// 字段：`linked`（持久）/ `loggedIn`（runtime）/ `agentDir`（持久）。
+// 字段：`linked`（持久）/ `loggedIn`（runtime）/ `agentDir`（持久）/
+//       `status`（runtime 完整状态，v13 新增）。
 // 语义：见 main/types/shared/channels.ts 文件头。
 //
 // ── 真相源定位（v11） ───────────────────────────────────────────────
@@ -40,7 +41,7 @@
 //   - 新增 `runningItems` 派生,定死"运行中"的判定依据（`status ∈
 //     {running, starting}`），供状态条消费。
 //
-// ── v11 变更（本文件） ──────────────────────────────────────────────
+// ── v11 变更 ────────────────────────────────────────────────────────
 //
 //   - 构造函数不再自动 attach / hydrate；新增公开 `initialize()`，
 //     由应用在运行环境就绪后、任意 UI 进入前调用一次；
@@ -49,13 +50,47 @@
 //   - 事件订阅与基线同步顺序固定为：先 attach，再拉快照；
 //   - 新增 `sendReplyByAgentDir`：对外暴露"按 agentDir 向对应通道回声"的
 //     能力；供 messageStore 在 run 结束时推送最终 AI 回复。
+//
+// ── v13 变更 ────────────────────────────────────────────────────────
+//
+//   - `ChannelItem` 新增 `status: ChannelStatusKind` 字段 —— UI 组件
+//     由此可精确区分 `starting` / `running` / `stopped` / `error`，
+//     解决"从未启动直接跳变到已启动"的中间态缺失问题（v12 及以前
+//     只能读 `loggedIn` 布尔，而 `starting` 期间 `loggedIn=false`）。
+//   - 新增 `channel:login` 事件订阅（此前 **renderer 只订阅了
+//     `channel:status`，`channel:login` 事件被静默丢弃**）：
+//       - 主进程 `notifyLogin('scanned')` → 广播 `channel:login`
+//         `state='scanned'` —— UI 据此灰化二维码，给予用户"已扫码"
+//         视觉反馈（微信 / 钉钉都会发）；
+//       - 主进程 `notifyLogin('authenticated')` / `'expired'` 同步记录。
+//   - 新增 `loginStateByType` state + `getLoginState(type)` 方法：
+//     按 type 记录该 type 最近一次 login 事件的 `state`；UI 通过
+//     `getLoginState(loginType)` 读取当前 dialog 的登录状态。
+//   - 新增 `startingItems` 派生：只含 `status === 'starting'` 的通道，
+//     供 UI 若需精确渲染"启动中..."文案使用。
+//   - `startLogin` / `closeLogin` 会在切换 / 关闭 dialog 时清空对应
+//     type 的 `loginStateByType` —— 避免上一次 dialog 的残留状态污染。
+//
+//   为什么 `channel:login` 只在 `loginType === payload.type` 时记录：
+//     微信 SDK 的 `session:expired`（runtime 会话过期）也会走
+//     `notifyLogin('expired')` 广播 `channel:login state='expired'` ——
+//     这是**运行期事件**，与 dialog 中"二维码过期"不同场景。若不加
+//     `loginType` 过滤，会污染当前 dialog 的状态展示。通过"只在
+//     dialog 对该 type 打开时记录"这一约定，两个语义自然分离。
+//
+//   为什么 `runningItems` 保持不变（仍含 `starting`）：
+//     状态条（`ChannelRunningIndicator`）消费它，语义是"这个通道被
+//     启动了"，`starting` 属于该范畴。若要精确区分"启动中"和"运行中"，
+//     UI 组件读 `item.status` 即可 —— 不需要改变聚合视图。
 
 import { configStore } from '$lib/store/config.svelte';
 import { safeApi } from '$lib/utils/api';
 import evtbus from '$lib/utils/evtbus';
 import { PinyinFuseSearch } from '$lib/utils/fuse';
 import type {
+    ChannelLoginEvent,
     ChannelRuntimeInfo,
+    ChannelStatusKind,
     ChannelType,
 } from '@app/main/types';
 import log from 'electron-log/renderer';
@@ -77,13 +112,45 @@ export interface ChannelItem extends ChannelCatalogEntry {
     loggedIn: boolean;
     /** 用户选定的项目目录；空字符串表示未设置。 */
     agentDir: string;
+    /**
+     * 完整运行态（v13 新增）：`stopped` / `starting` / `running` / `error`。
+     *
+     * UI 组件应基于此字段而非 `loggedIn` 布尔来展示状态：
+     *   - `stopped`  → "未启动"
+     *   - `starting` → "启动中..."（**v13 之前无法表达**）
+     *   - `running`  → "运行中"
+     *   - `error`    → "异常 / 需重新关联"（配合 `linked` 可进一步细分：
+     *                   `linked=false` → "重新扫码关联"，
+     *                   `linked=true`  → "连接错误"）
+     *
+     * 若 runtime 尚未到达（首次启动，`runtimeByType` 无该 type 数据），
+     * 默认 `'stopped'`。
+     */
+    status: ChannelStatusKind;
 }
 
 class ChannelsStore {
     readonly catalog = CHANNEL_CATALOG;
 
-    /** 主进程广播过来的 runtime 快照表（type → status），用于见到 loggedIn。 */
+    /** 主进程广播过来的 runtime 快照表（type → status），用于见到 loggedIn / status。 */
     private runtimeByType: Record<string, ChannelRuntimeInfo> = $state({});
+
+    /**
+     * 各 type 最近一次 `channel:login` 事件的 state（v13 新增）。
+     *
+     * 用途：UI 展示"已扫码 / 二维码过期 / 已认证"等即时反馈 ——
+     *   典型场景是扫码 dialog 中，收到 `scanned` 后灰化二维码。
+     *
+     * 生命周期：
+     *   - `startLogin(type)` 时清空该 type 的条目（干净起点）；
+     *   - dialog 打开期间，主进程的 `login` 事件依次到达并被记录；
+     *   - `closeLogin()` 时清空该 type 的条目。
+     *
+     * 记录过滤：**仅当 `loginType === payload.type` 时记录**（见文件头
+     *   v13 说明）。避免 runtime `session:expired` 事件污染 dialog。
+     */
+    private loginStateByType: Record<string, ChannelLoginEvent['state']> =
+        $state({});
 
     /** 事件订阅幂等保护；全局单例只挂一次。 */
     #attached = false;
@@ -101,6 +168,7 @@ class ChannelsStore {
                 linked: found?.linked ?? false,
                 loggedIn: rt?.loggedIn ?? false,
                 agentDir: found?.agentDir ?? '',
+                status: rt?.status ?? 'stopped',
             };
         }),
     );
@@ -123,6 +191,17 @@ class ChannelsStore {
             const rt = this.runtimeByType[item.type];
             return rt?.status === 'running' || rt?.status === 'starting';
         }),
+    );
+
+    /**
+     * 只包含「启动中」的通道（`status === 'starting'`，v13 新增）。
+     *
+     * 与 `runningItems` 的关系：`startingItems ⊂ runningItems`。
+     *   - 状态条若想区分"启动中"和"运行中"，用 `startingItems` 过滤；
+     *   - 卡片若想看单个通道状态，读 `item.status` 直接判定。
+     */
+    startingItems: ChannelItem[] = $derived(
+        this.items.filter((item) => item.status === 'starting'),
     );
 
     searchQuery = $state('');
@@ -218,9 +297,35 @@ class ChannelsStore {
         if (this.#attached) return;
 
         evtbus.on('channel:status', (info) => {
+            log.debug(
+                `[channelsStore] channel:status type=${info.type} ` +
+                `status=${info.status} loggedIn=${info.loggedIn}`,
+            );
             this.runtimeByType = {
                 ...this.runtimeByType,
                 [info.type]: info,
+            };
+        });
+
+        // v13 新增：订阅 channel:login 事件。此前 renderer 只订阅
+        // channel:status，channel:login 事件被静默丢弃 —— UI 看不到
+        // "已扫码" / "二维码过期" / "已认证"，扫码 dialog 缺乏中间
+        // 反馈的根源。
+        evtbus.on('channel:login', (payload: ChannelLoginEvent) => {
+            log.debug(
+                `[channelsStore] channel:login type=${payload.type} ` +
+                `state=${payload.state} retry=${payload.retry ?? false} ` +
+                `currentLoginType=${this.loginType}`,
+            );
+
+            // 只在 dialog 对该 type 打开时记录 —— 见文件头 v13 说明：
+            // runtime session:expired 也会广播 login state='expired'，
+            // 那是运行期事件，不该污染 dialog 的登录状态。
+            if (this.loginType !== payload.type) return;
+
+            this.loginStateByType = {
+                ...this.loginStateByType,
+                [payload.type]: payload.state,
             };
         });
 
@@ -251,7 +356,16 @@ class ChannelsStore {
      */
     private async syncRuntimeSnapshot(): Promise<void> {
         try {
-            const snap = await safeApi().channels.getRunningSnapshot();
+            const snap: ChannelRuntimeInfo[] = await safeApi().channels.getRunningSnapshot();
+
+            log.debug(
+                `[channelsStore] syncRuntimeSnapshot len=${snap?.length ?? 0}` +
+                (snap && snap.length > 0
+                    ? ` types=` +
+                    snap.map((s) => `${s.type}:${s.status}`).join(',')
+                    : ''),
+            );
+
             if (!snap || snap.length === 0) return;
 
             let changed = false;
@@ -360,13 +474,52 @@ class ChannelsStore {
      *   - 若配置仍 eligible，`reconcile` 会立即把通道拉起来，
      *     导致后续 `qrLoginURL` 的 `getLoginQr` 因「当前会话运行中」被拒；
      *   - 现在前置 stop 由主进程 `qrLoginURL` 内部处理（裸 stop）。
+     *
+     * v13：同时清空该 type 的 `loginStateByType` —— 每次打开 dialog
+     *      从干净状态开始，避免上一次的 scanned/expired 残留污染。
      */
     startLogin(type: ChannelType): void {
         this.loginType = type;
+        if (this.loginStateByType[type] !== undefined) {
+            const next = { ...this.loginStateByType };
+            delete next[type];
+            this.loginStateByType = next;
+        }
     }
 
+    /**
+     * 关闭关联弹窗。
+     *
+     * v13：清空该 type 的 `loginStateByType` —— 下一次打开 dialog 时
+     *      从干净状态开始。
+     */
     closeLogin(): void {
+        if (
+            this.loginType !== null &&
+            this.loginStateByType[this.loginType] !== undefined
+        ) {
+            const next = { ...this.loginStateByType };
+            delete next[this.loginType];
+            this.loginStateByType = next;
+        }
         this.loginType = null;
+    }
+
+    /**
+     * 读取某通道当前（最近一次）login 事件的 state（v13 新增）。
+     *
+     * UI 消费示例（扫码 dialog 内）：
+     *   - `getLoginState('wechat') === 'scanned'` → 灰化二维码 + 提示
+     *     "已扫码，请在手机确认"；
+     *   - `=== 'expired'` → 提示"二维码已过期，请重新扫码"；
+     *   - `=== 'authenticated'` → 关闭 dialog、刷新卡片；
+     *   - `=== 'need-code'` → 展示 PIN 输入框（微信用到）。
+     *
+     * 返回 `null` 表示该 type 尚无 login 事件记录（刚从 startLogin 打开
+     *   dialog / 或事件尚未到达）。
+     */
+    getLoginState(type: ChannelType): ChannelLoginEvent['state'] | null {
+        return this.loginStateByType[type] ?? null;
     }
 
     async setAgentDir(type: ChannelType, value: string): Promise<void> {

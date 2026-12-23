@@ -2,6 +2,7 @@
   "name": "unigen",
   "description": "film generator",
   "version": "0.1.1",
+  "productName": "unigen",
   "type": "module",
   "license": "FSL-1.1-MIT",
   "author": {

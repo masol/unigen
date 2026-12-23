@@ -1,6 +1,6 @@
 // packages/main/src/libs/channels/providers/wechat/channel.ts
 /**
- * 微信通道实现（基于 `@wechatbot/wechatbot`）—— v8。
+ * 微信通道实现（基于 `@wechatbot/wechatbot`）—— v9。
  *
  * 状态字段命名（v7 修正）：
  *   - `loggedIn`（易失）：当前是否在有效会话中；
@@ -8,12 +8,14 @@
  *   - `linked`（持久化，在 ChannelConfig 里）：曾经成功过。
  *     **`IChannel` 内部不感知它**；只有 `event/index.ts::dispatchEvent`
  *     在 `login.authenticated` 事件时写 `linked = true`。
+ *     例外：`credentials-missing` 事件（见下文）—— 检测到磁盘凭据
+ *     已经不可用时，让 event 层写回 `linked=false`。
  *
  * 事件语义（v7）：
- *   - `bot.on('login')`        → loggedIn=true，notifyLogin('authenticated')
- *   - `bot.on('session:restored')` → loggedIn=true，notifyLogin('authenticated')
- *   - `bot.on('session:expired')` → loggedIn=false，notifyLogin('expired')
- *     ⚠ dispatchEvent 收 expired **不写持久化 linked**
+ *   - `bot.on('login')`        → loggedIn=true，status=running，notifyLogin('authenticated')
+ *   - `bot.on('session:restored')` → loggedIn=true，status=running，notifyLogin('authenticated')
+ *   - `bot.on('session:expired')` → loggedIn=false，status=error，notifyLogin('expired')
+ *     + dispatch credentials-missing（非主动扫码途中）
  *   - `bot.on('error')`         → 广播 error
  *
  * v8 变更：
@@ -28,6 +30,33 @@
  *   - 尽最大努力保证 `handleIncoming` 本身同步返回：实际处理流程
  *     `processIncoming` 是 async 的，但由 `void` 触发（不阻塞 SDK
  *     的 message 处理回调）。
+ *
+ * 凭据丢失自愈（v9 新增）：
+ *
+ *   微信 iLink 协议**没有 refresh token 机制**（SDK 文档确认）——session
+ *   过期后必须重新扫码。SDK 的行为是：
+ *
+ *     autoRelogin=true  （默认）→ session:expired 时 SDK 自己
+ *       `Cleared all stored credentials and state` + 起新 QR 流程
+ *       （这就是历史上 auth 死循环的来源，我们已经把 autoRelogin 改为
+ *        仅在"用户主动扫码"路径启用）。
+ *
+ *     autoRelogin=false → session:expired 时 SDK 只**停 polling**，
+ *       emit 事件，**不动 storageDir**（凭据文件仍在磁盘上，但 token
+ *       已失效 = 不可用）。
+ *
+ *   无论哪种配置，都会出现「linked=true 但凭据实际不可用」的失真：
+ *     - autoRelogin=true：storageDir 被 SDK 清空；
+ *     - autoRelogin=false：文件还在但 token 已死，重启后 `bot.run()`
+ *       → `login()` auto-skip → poll 立刻 -14 expired → 死循环。
+ *
+ *   本文件的两道防线：
+ *     1) `start()` 前置 `hasStoredCredentials()` 检查 —— storageDir 空
+ *        直接 throw（除非本次是 `getLoginQr` 主动扫码路径
+ *        `loginInProgress=true`）；
+ *     2) 检测到凭据**不可用**（storageDir 空 / `session:expired` 且非主动
+ *        扫码途）时 `dispatchEvent('credentials-missing')` —— 让 event
+ *        层写回 `linked=false`，UI 正确展示"未关联"并给出重扫入口。
  */
 
 import { channelAgentDir } from '$libs/utils/sys/dir.js';
@@ -91,6 +120,20 @@ export class WeChatChannel implements IChannel {
 
     private pendingQrLogin?: Promise<string>;
 
+    /**
+     * 本次 `start()` 是否由「用户主动扫码（`getLoginQr`）」触发。
+     *
+     * ⚠ 关键语义：决定给 SDK 传 `autoRelogin`。正常启动路径
+     * （应用启动 / `setAgentDir` 后 `reconcile→start`）必须是 false；
+     * 否则当凭据不可恢复时，SDK 的 `session:expired` poller 会
+     * 不断触发新一轮扫码 —— 日志已确认这是 auth 死循环的来源。
+     *
+     * 也用于 `start()` 的 `hasStoredCredentials` 检查：
+     *   `getLoginQr` 路径必然 storageDir 空（backup 后清空），
+     *   跳过检查才允许 SDK 进入 QR 流程。
+     */
+    private loginInProgress = false;
+
     /** 重新关联期间旧凭据备份目录（见文件头）。 */
     private loginBackupDir?: string;
 
@@ -129,11 +172,52 @@ export class WeChatChannel implements IChannel {
             await ensureDir(outboxDir);
             await mkdir(this.storageDir, { recursive: true });
 
+            // ⚠ 凭据存在性前置检查（见 hasStoredCredentials 注释）。
+            //
+            //   - 用户主动扫码路径（loginInProgress=true）：跳过检查，
+            //     允许空 storageDir 走 QR（getLoginQr 里刚 backup +
+            //     清空过 storageDir）。
+            //   - 其它路径（应用启动 / setAgentDir → reconcile → start）：
+            //     storageDir 空时直接 throw，不进 SDK 隐式扫码 ——
+            //     用户没点「关联新账号」不该扫码。
+            if (!this.loginInProgress) {
+                const hasCreds = await this.hasStoredCredentials();
+                Logger.debug(
+                    `[channels:wechat:${this.type}] start(): ` +
+                    `hasStoredCredentials=${hasCreds} ` +
+                    `(loginInProgress=false)`,
+                );
+                if (!hasCreds) {
+                    // 派发 credentials-missing：让 event 层写 linked=false。
+                    // 否则 linked=true 会反复触发 reconcile → start → throw
+                    // 的死循环，且 UI 一直显示"已关联"但实际用不了。
+                    this.notifyCredentialsMissing(
+                        '通道凭据已丢失（storageDir 已空），请重新扫码关联',
+                    );
+                    throw new Error(
+                        '通道凭据已丢失（storageDir 已空），请重新扫码关联',
+                    );
+                }
+            }
+
+            // ⚠ 只有「用户主动扫码」路径（getLoginQr 已置位）才允许
+            //   SDK 走 autoRelogin。其它路径：storageDir 有凭据就恢复
+            //   session；恢复失败直接让 bot.run() reject，由下面的
+            //   catch 收敛为 error —— 不再自愈成扫码循环。
+            const autoRelogin = this.loginInProgress;
+
+            Logger.debug(
+                `[channels:wechat:${this.type}] start(): ` +
+                `autoRelogin=${autoRelogin} ` +
+                `(loginInProgress=${this.loginInProgress}, ` +
+                `status=${this.status})`,
+            );
+
             const bot = new WeChatBot({
                 storage: 'file',
                 storageDir: this.storageDir,
                 logLevel: 'info',
-                autoRelogin: true,
+                autoRelogin,
                 botAgent: UnigenBotAgent,
                 messageCacheSize: DEFAULT_MESSAGE_CACHE_SIZE,
                 loginCallbacks: this.buildLoginCallbacks(),
@@ -145,15 +229,43 @@ export class WeChatChannel implements IChannel {
                 .run()
                 .then(() => {
                     if (this.bot !== bot) return;
+                    Logger.debug(
+                        `[channels:wechat:${this.type}] bot.run() resolved：` +
+                        `loggedIn=${this.loggedIn} status=${this.status}`,
+                    );
+                    // ⚠ bot.run() 正常 resolve ≠ session 活着。
+                    //
+                    //   - stop() 触发的 resolve：this.bot 已被置 null，
+                    //     上面 `if (this.bot !== bot) return;` 已跳过。
+                    //   - session:expired（autoRelogin=false）触发的
+                    //     resolve：SDK 只是**停 polling**，run()/start()
+                    //     会正常 resolve。此时 loggedIn 已由 session:expired
+                    //     handler 置 false。**不能**把 status 翻回 running
+                    //     —— 否则 UI 会从"会话过期"瞬间变回"正在运行"。
+                    if (!this.loggedIn) {
+                        if (this.status !== 'error') {
+                            this.status = 'error';
+                            this.error =
+                                this.error ??
+                                '会话已过期，需要重新扫码关联';
+                            this.emitStatus();
+                        }
+                        return;
+                    }
                     this.status = 'running';
-                    this.startedAt = Date.now();
+                    this.startedAt = this.startedAt ?? Date.now();
                     this.emitStatus();
                     this.startOutboxPolling();
                 })
                 .catch((e: unknown) => {
                     if (this.bot !== bot) return;
+                    const message =
+                        e instanceof Error ? e.message : String(e);
+                    Logger.debug(
+                        `[channels:wechat:${this.type}] bot.run() rejected：${message}`,
+                    );
                     this.status = 'error';
-                    this.error = e instanceof Error ? e.message : String(e);
+                    this.error = message;
                     this.emitStatus();
                     Logger.error(
                         `[channels:wechat:${this.type}] run() 失败：`,
@@ -163,6 +275,12 @@ export class WeChatChannel implements IChannel {
         } catch (e) {
             this.status = 'error';
             this.error = e instanceof Error ? e.message : String(e);
+            Logger.debug(
+                `[channels:wechat:${this.type}] start() 失败：${this.error}`,
+            );
+            // 无论如何，start() 失败后 loginInProgress 应清零
+            // —— 防止下次 start 意外跳过凭据检查。
+            this.loginInProgress = false;
             this.emitStatus();
             throw e;
         }
@@ -173,6 +291,7 @@ export class WeChatChannel implements IChannel {
 
         this.status = 'stopped';
         this.loggedIn = false;
+        this.loginInProgress = false;
         this.emitStatus();
 
         this.lastQrUrl = undefined;
@@ -205,6 +324,34 @@ export class WeChatChannel implements IChannel {
         await this.restoreBackupIfAny();
     }
 
+    /**
+     * storageDir 是否还有可用凭据（= 目录非空）。
+     *
+     * ⚠ SDK 会在 `session:expired` 时把 storageDir 里的会话文件清掉
+     *   （autoRelogin=true 模式，日志 `Cleared all stored credentials
+     *   and state`）。此时 `linked=true` 仍在 config 里，但
+     *   `bot.run()` 一旦被调起来会直接进入 QR 流程 —— 用户没主动
+     *   点「关联新账号」却看到大量 `[auth] Requesting QR code`，
+     *   这是不预期的。
+     *
+     * 注意：**autoRelogin=false 时 SDK 不会清 storageDir**，凭据文件
+     *   还在磁盘上但 token 已失效 —— 这种情况由 `session:expired` 的
+     *   `notifyCredentialsMissing` 处理，本函数兜不住（文件非空）。
+     *   两条路径互为正交保险。
+     *
+     *   由于 `IChannel` 不感知 `linked`（README 约定），本方法在
+     *   storageDir 层面做"到底有没有凭据"的磁盘检查，阻断
+     *   隐式扫码。
+     */
+    private async hasStoredCredentials(): Promise<boolean> {
+        try {
+            const entries = await readdir(this.storageDir);
+            return entries.length > 0;
+        } catch {
+            return false;
+        }
+    }
+
     // ── 登录 ────────────────────────────────────────────────
 
     async getLoginQr(): Promise<string> {
@@ -213,25 +360,35 @@ export class WeChatChannel implements IChannel {
             throw new Error('当前会话运行中，请先停止通道再重新关联');
         }
 
-        // 重新关联场景：若 storageDir 已有旧凭据，先备份 + 清空，
-        // 强制 SDK 走「扫码」而非「会话恢复」。
-        await this.backupStorageBeforeRelogin();
+        // 置位：本次 start() 允许 SDK 走 autoRelogin + 空 storageDir 也
+        // 跳过凭据检查（backup 之后 storageDir 本来就是空的）。
+        this.loginInProgress = true;
 
-        if (!this.bot) {
-            await this.start();
+        try {
+            // 重新关联场景：若 storageDir 已有旧凭据，先备份 + 清空，
+            // 强制 SDK 走「扫码」而非「会话恢复」。
+            await this.backupStorageBeforeRelogin();
+
+            if (!this.bot) {
+                await this.start();
+            }
+            if (!this.bot) throw new Error('通道启动失败，无法获取二维码');
+
+            const pending = this.pendingQrLogin;
+            if (pending) return pending;
+
+            const p = this.createQrWaiter();
+            this.pendingQrLogin = p;
+            p.then(
+                () => this.resetPendingQrLogin(),
+                () => this.resetPendingQrLogin(),
+            );
+            return p;
+        } catch (e) {
+            // start()/backup 抛错，清掉 flag 避免污染后续正常 start。
+            this.loginInProgress = false;
+            throw e;
         }
-        if (!this.bot) throw new Error('通道启动失败，无法获取二维码');
-
-        const pending = this.pendingQrLogin;
-        if (pending) return pending;
-
-        const p = this.createQrWaiter();
-        this.pendingQrLogin = p;
-        p.then(
-            () => this.resetPendingQrLogin(),
-            () => this.resetPendingQrLogin(),
-        );
-        return p;
     }
 
     private resetPendingQrLogin(err?: Error): void {
@@ -421,7 +578,18 @@ export class WeChatChannel implements IChannel {
         bot.onMessage((msg) => this.handleIncoming(msg));
 
         bot.on('login', (creds) => {
+            Logger.debug(
+                `[channels:wechat:${this.type}] event login：` +
+                `accountId=${creds?.accountId}`,
+            );
+            this.loginInProgress = false;
             this.loggedIn = true;
+            // ⚠ status 从 starting → running 的**唯一**入口（login 事件）。
+            //   之前这里只置 loggedIn 没改 status，导致 status 永远停在
+            //   starting；UI 通过 `starting ∈ runningItems` 把它误展示
+            //   为"运行中"，用户描述"从未启动直接跳变到已启动"就是从这来的。
+            this.status = 'running';
+            this.startedAt = this.startedAt ?? Date.now();
             this.accountId = creds?.accountId;
             this.emitStatus();
             this.resetPendingQrLogin();
@@ -430,19 +598,66 @@ export class WeChatChannel implements IChannel {
         });
 
         bot.on('session:restored', (creds) => {
+            Logger.debug(
+                `[channels:wechat:${this.type}] event session:restored：` +
+                `accountId=${creds?.accountId}`,
+            );
+            this.loginInProgress = false;
             this.loggedIn = true;
+            this.status = 'running';
+            this.startedAt = this.startedAt ?? Date.now();
             this.accountId = creds?.accountId;
             this.emitStatus();
             this.resetPendingQrLogin();
             this.notifyLogin('authenticated');
         });
 
-        bot.on('session:expired', () => {
-            // 只影响易失 loggedIn；linked 在 config 层保持 true（下次启动还能救）
+        bot.on('session:expired', (...args: unknown[]) => {
+            // ⚠ 捕获触发前的 loginInProgress：若此刻为 true，说明用户的
+            //   「扫码关联」流程还没走完（SDK 在扫码时旧会话的残留 poll
+            //   也可能 -14）。这种情况**不**把 linked 写回 false ——
+            //   用户正在做正确的事，别误伤。
+            const wasScanning = this.loginInProgress;
+
+            Logger.debug(
+                `[channels:wechat:${this.type}] event session:expired：` +
+                `wasScanning=${wasScanning} args=` +
+                JSON.stringify(args).slice(0, 200),
+            );
+
+            this.loginInProgress = false;
             this.loggedIn = false;
             this.accountId = undefined;
+
+            // 非主动扫码途中：会话确实已失效 —— status 直接转 error，
+            // 不等 .then()（bot.run() 在 autoRelogin=false 时会正常
+            // resolve，但那时再设置会有短暂闪烁；直接设置更稳）。
+            if (!wasScanning) {
+                this.status = 'error';
+                this.error = '微信会话已过期，需要重新扫码关联';
+            }
+
             this.emitStatus();
             this.notifyLogin('expired');
+
+            // ⚠ 微信 iLink 协议无 refresh token（SDK 文档确认）——
+            //   session:expired 必须重新扫码才能恢复。
+            //
+            //   此时凭据文件还在磁盘上（autoRelogin=false 时 SDK 不清
+            //   storageDir），但已**不可用**。若不清 linked，下次
+            //   reconcile → start → hasStoredCredentials=true →
+            //   bot.run() → login() auto-skip → poll 立刻 -14 → 死循环，
+            //   且 UI 一直显示"已关联"→ 用户找不到重扫入口。
+            //
+            //   处理：dispatch credentials-missing → event 层写
+            //   linked=false → isEligible 收敛为 false → 用户在下一次
+            //   reconcile 时不再被 start；UI 显示"未关联"，点
+            //   "关联新账号" 走 QR 即可恢复。
+            if (!wasScanning) {
+                this.notifyCredentialsMissing(
+                    '微信会话已过期，需要重新扫码关联',
+                );
+            }
         });
 
         bot.on('error', (err) => {
@@ -750,6 +965,10 @@ export class WeChatChannel implements IChannel {
     // ── 事件上报 ────────────────────────────────────────────
 
     private emitStatus(): void {
+        Logger.debug(
+            `[channels:wechat:${this.type}] emitStatus status=${this.status} ` +
+            `loggedIn=${this.loggedIn}`,
+        );
         void dispatchEvent(this.type, {
             kind: 'status',
             runtime: this.getRuntimeInfo(),
@@ -773,5 +992,27 @@ export class WeChatChannel implements IChannel {
 
     private notifyError(message: string): void {
         void dispatchEvent(this.type, { kind: 'error', error: message });
+    }
+
+    /**
+     * 派发 credentials-missing 事件（linked → false 的自愈信号）。
+     *
+     * 时机：
+     *   1) `start()` 检测到 storageDir 为空、无法用 SDK 恢复 session；
+     *   2) `session:expired`（非用户主动扫码途中）—— 微信 iLink 的
+     *      session token 已失效（ret=-14），凭据文件虽在但不可用，
+     *      且微信协议无 refresh token 机制（SDK 文档明确），必须
+     *      重新扫码。
+     *
+     * event 层会把 `linked` 写回 false 并广播 channel:error。
+     *
+     * `void`（fire-and-forget）与其它 notifyXxx 一致；dispatchEvent 内部
+     * 的 setLinked 是同步的，throw 到外层时 linked 已经 false。
+     */
+    private notifyCredentialsMissing(reason: string): void {
+        void dispatchEvent(this.type, {
+            kind: 'credentials-missing',
+            reason,
+        });
     }
 }

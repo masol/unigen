@@ -4,7 +4,7 @@
  *
  * 与 `messages/index.ts::dispatchMessage` 的分工：
  *   - `dispatchMessage`：入站消息业务（envelope 级语义）；
- *   - `dispatchEvent`：控制事件（status / qr / login / error）。
+ *   - `dispatchEvent`：控制事件（status / qr / login / error / credentials-missing）。
  *
  * ⚠ `linked`（持久化）语义 —— 见 `types/shared/channels.ts` 文件头。
  *
@@ -15,8 +15,12 @@
  *   成功），不会自废武功。
  *
  * 唯一把 `linked` 从 false → true 的地方：`login.state === 'authenticated'`
- * （用户真的扫上了）。**没有**任何地方把 `linked` 从 true → false
- * （除非未来实现「主动解除关联」业务）。
+ * （用户真的扫上了）。
+ *
+ * 唯一把 `linked` 从 true → false 的地方（除未来"显式解除关联"业务）：
+ *   `credentials-missing` —— channel 检测到 storageDir 已被清空（SDK 在
+ *   session:expired 后会主动清凭据），此时 linked=true 已经与磁盘实际不
+ *   符，写回 false 是纠正事实。
  *
  * v9：`login.authenticated` 写 `linked=true` 后主动 `reconcile` ——
  *   扫码成功后通道内部已 `running`（`getLoginQr` 里 `start()` → `bot.run()`）；
@@ -64,7 +68,7 @@ export async function dispatchEvent(
                 };
                 broadcast({ name: 'channel:login', srcId: -1, payload });
 
-                // 唯一写 linked 的位置：真扫上了。
+                // 唯一写 linked=true 的位置：真扫上了。
                 // 其他 state（scanned / expired / need-code）不动 linked。
                 if (event.state === 'authenticated') {
                     setLinked(type, true);
@@ -101,6 +105,37 @@ export async function dispatchEvent(
                 broadcast({ name: 'channel:error', srcId: -1, payload });
                 break;
             }
+            case 'credentials-missing': {
+                // 凭据已丢失（storageDir 空）：语义上等价于"从未关联"
+                // —— 因为磁盘上已经没有可用于恢复 session 的东西了。
+                //
+                // 幂等：linked 已经是 false 时忽略（避免重复 dispatch
+                // 刷屏，比如 session:expired 反复触发时）。
+                const prev = configService().getChannel(type);
+                if (prev?.linked !== true) {
+                    Logger.debug(
+                        `[channels:event] ${type} credentials-missing：` +
+                        `linked 已是 false，忽略`,
+                    );
+                    break;
+                }
+
+                setLinked(type, false);
+
+                const payload: ChannelErrorEvent = {
+                    type,
+                    error:
+                        event.reason ??
+                        '通道凭据已丢失，请重新扫码关联',
+                };
+                broadcast({ name: 'channel:error', srcId: -1, payload });
+
+                Logger.info(
+                    `[channels:event] ${type} credentials-missing：` +
+                    `已写 linked=false，等待用户重新关联`,
+                );
+                break;
+            }
         }
     } catch (e) {
         Logger.error(
@@ -110,7 +145,7 @@ export async function dispatchEvent(
     }
 }
 
-/** 持久化 linked=true（保留已有的 agentDir 字段）。 */
+/** 持久化 linked 状态（保留已有的 agentDir 字段）。 */
 function setLinked(type: ChannelType, linked: boolean): void {
     try {
         const prev = configService().getChannel(type);

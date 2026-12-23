@@ -1,10 +1,3 @@
-<!-- packages/renderer/src/route/page/settings/channels/ChannelLoginDialog.svelte -->
-<!--
-  通道账号**关联**弹窗（二维码扫描）。v7：
-    - 收到 `channel:login state='expired'` 时**不**假设 linked 被清；
-      linked 语义见 types/shared/channels.ts 文件头。
-    - 其余 UI 状态机保持原样。
--->
 <script lang="ts">
   import * as QRCode from "$lib/components/ui/qr-code";
   import { cancelLogin, qrLoginURL } from "$lib/store/channel/channelsApi";
@@ -33,6 +26,13 @@
     | "need-code"
     | "authenticated"
     | "error";
+
+  /**
+   * 二维码画布边长（px）。
+   * 外层容器为 `size-64`（256px），QR 与之等大以填满并保持居中；
+   * 若调整容器尺寸，此常量需同步，否则会再次退化为“左上角一小块”。
+   */
+  const QR_SIZE = 256;
 
   let {
     type,
@@ -134,6 +134,9 @@
   async function handleCancel() {
     try {
       await cancelLogin(type);
+    } catch (err) {
+      // 取消失败不应阻塞关闭，否则弹窗会卡死
+      console.error("cancelLogin failed", err);
     } finally {
       onClose();
     }
@@ -170,13 +173,13 @@
 >
   <div
     tabindex="-1"
-    class="flex w-85 max-w-[90vw] flex-col gap-4 rounded-2xl bg-background p-6 shadow-xl ring-1 ring-border/50"
+    class="flex w-104 max-w-[92vw] flex-col gap-5 rounded-2xl bg-background p-6 shadow-xl ring-1 ring-border/50"
     onclick={(e) => e.stopPropagation()}
     role="presentation"
     aria-labelledby="login-dialog-title"
   >
     <div class="flex items-center justify-between gap-2">
-      <h2 id="login-dialog-title" class="text-sm font-medium text-foreground">
+      <h2 id="login-dialog-title" class="text-base font-medium text-foreground">
         关联{channelName}
       </h2>
       <button
@@ -189,9 +192,9 @@
       </button>
     </div>
 
-    <div class="flex flex-col items-center gap-3">
+    <div class="flex flex-col items-center gap-4">
       <div
-        class="flex size-52 items-center justify-center rounded-xl bg-muted/30"
+        class="flex size-72 items-center justify-center rounded-xl bg-muted/30"
       >
         {#if loginState === "loading"}
           <IconLoader2
@@ -200,18 +203,26 @@
             class="animate-spin text-muted-foreground"
           />
         {:else if (loginState === "qr" || loginState === "scanned") && qrUrl}
-          <div class="relative rounded-lg bg-white p-2">
-            <QRCode.Root value={qrUrl} />
+          <div class="relative overflow-hidden rounded-lg bg-white p-3">
+            <div
+              class={[
+                "flex size-64 items-center justify-center transition-all duration-300 [&_svg]:size-full",
+                showQrOverlay && "grayscale opacity-50",
+              ]}
+            >
+              <QRCode.Root value={qrUrl} size={QR_SIZE} />
+            </div>
+
             {#if showQrOverlay}
               <div
-                class="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-lg bg-background/95"
+                class="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/80 backdrop-blur-[2px]"
               >
-                <IconCircleCheck
-                  size={36}
-                  stroke={1.5}
-                  class="text-green-600"
+                <IconLoader2
+                  size={40}
+                  stroke={2}
+                  class="animate-spin text-primary"
                 />
-                <p class="text-xs text-foreground">已扫描，等待确认</p>
+                <p class="text-xs font-medium text-foreground">正在处理…</p>
               </div>
             {/if}
           </div>
@@ -233,8 +244,9 @@
       </div>
 
       <p
+        role="status"
         class={[
-          "text-center text-xs leading-relaxed",
+          "text-center text-sm leading-relaxed",
           loginState === "authenticated"
             ? "text-green-600"
             : loginState === "error"
