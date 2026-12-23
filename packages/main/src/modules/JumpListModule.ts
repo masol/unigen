@@ -7,7 +7,7 @@ import { FOCUS_WINDOW_ARG_PREFIX } from './WindowManager.js';
 /** 窗口标题在 JumpList 中显示的最大长度（按 code point 计数）。 */
 const MAX_TITLE_LENGTH = 40;
 
-const DEFAULT_APP_TITLE = 'Unige';
+const DEFAULT_APP_TITLE = 'Unigen';
 
 /** Splash / agent 等内部窗口不进 JumpList。 */
 function isInternalWindow(win: BrowserWindow): boolean {
