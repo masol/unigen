@@ -15,6 +15,7 @@ import { toast } from "svelte-sonner";
 import { configStore } from "../config.svelte";
 import type { ChatMessage, ChatStreamEvent } from "./chat.types";
 import { modelConfigStore } from "./model-config.store.svelte";
+import { normalizeApproval, type ApprovalId } from "./msg/approval";
 import {
     appendPassivePrompt,
     buildAutoRuntime,
@@ -52,6 +53,7 @@ import { readAutoTaskConfig } from "./sess/session.types";
 import { sessionStore } from "./session.store.svelte";
 
 export type { BuiltinTool } from "@app/main/types";
+export type { ApprovalId } from "./msg/approval";
 export type { SelectedItem } from "./msg/types";
 
 const RUNCOMMAND_END_TIMEOUT_MS = 24 * 60 * 60 * 1000; // 1 day
@@ -82,12 +84,6 @@ class MessageStore {
 
         /**
          * 服务器裁决「被标记为 cmd 的用户消息不再是命令」。
-         *
-         * 客户端在发送前会把疑似命令的用户消息标 `mode: "cmd"`；
-         * 服务器若判定不是命令，会带 seq + msgId 下发该事件。
-         * 校验 seq **以及** msgId，双重防线：
-         *   - seq 必须仍是当前活跃 run；
-         *   - 必须命中当前会话消息中的同 id 消息，防止会话切换窗口内错写。
          */
         evtbus.on("runcommand-noty", (payload) => {
             if (payload.type !== "not-command") return;
@@ -105,10 +101,8 @@ class MessageStore {
 
             if (!target) return;
             if (target.role !== "user") return;
-            // 只对曾经被标记为 cmd 的消息生效，避免错误事件误改普通消息
             if (target.mode !== "cmd") return;
 
-            // 服务器裁决为普通消息 —— 清空 mode，让渲染层走普通样式
             target.mode = null;
         });
 
@@ -117,11 +111,15 @@ class MessageStore {
             this.#syncRunStateForActive();
         });
         hooks.hook("project:loaded", async () => {
-            await this.#loadSelectedFromProject();
+            await Promise.all([
+                this.#loadSelectedFromProject(),
+                this.#loadApprovalFromProject(),
+            ]);
         });
         hooks.hook("project:closed", async () => {
             this.selectedTools = [];
             this.selectedSkills = [];
+            this.#resetApproval();
         });
     }
 
@@ -142,13 +140,32 @@ class MessageStore {
 
     /**
      * 全局命令类消息（mode === "cmd"）显示开关。
-     * 与 tracesVisible 并列控制；隐藏后 minimap 也应跳过命令消息。
      */
     commandsVisible = $state(true);
 
     selectedTools = $state<SelectedItem[]>([]);
     selectedSkills = $state<SelectedItem[]>([]);
     builtinTools = $state<BuiltinTool[]>([]);
+
+    /**
+     * 项目级权限（真源：project.approval）。
+     *
+     * 命名与后端 PERMITTYPE 枚举对齐；值域见 `msg/approval.ts` 的 ApprovalId。
+     * 生命周期：
+     *   - project:loaded → 读 project.get("approval")，normalize 后写入；
+     *   - project:closed → 重置为 default；
+     *   - 用户切换 → 走 setApproval() 完成持久化 + 本地更新；
+     *   - UI（PermissionPicker）只消耗此状态，不直接触碰 safeApi。
+     */
+    approval = $state<ApprovalId>("default");
+
+    /**
+     * 权限加载态：project:loaded 期间为 true。
+     *
+     * 用于 PermissionPicker 显示"正在读取当前项目的权限"的 spinner，
+     * 避免 UI 短暂展示上一个项目的残留值造成误解。
+     */
+    approvalLoading = $state(false);
 
     hasMessages = $derived(this.messages.length > 0);
     lastMessage = $derived(
@@ -159,31 +176,11 @@ class MessageStore {
 
     /**
      * 活跃 agent 节点的「当前上下文占用」实时态。
-     *
-     * key: agent trace nodeId (UUID)；value: { lastUsage?, contextLimit? }
-     *
-     * 由 msg/stream.ts 的 message.usage（带 traceId）驱动；供 TraceNode 的
-     * circular-progress 环使用。
-     *
-     * 生命周期：
-     *   - 随 message.usage 事件实时更新；
-     *   - trace.end 后由 UI 用 node.status 门控不再展示（记录保留，UUID 不冲突）；
-     *   - 不持久化（DB 中只存 agent 最终 usage，历史回放直接读 node.usage 即可）。
      */
     agentLiveUsage = $state<Record<string, AgentLiveUsage>>({});
 
     /**
      * 插话草稿（按 traceId 存放，一份 / 目标 agent）。
-     *
-     * key 用 traceId 而非 messageId:traceId：
-     *   - traceId 是全局唯一 UUID，不会跨会话串味；
-     *   - 会话切换时主动清理（见 reload），避免"切回来还能看到上次插话"的
-     *     认知偏差。
-     *
-     * 之所以放 store：
-     *   - 弹窗关闭 / 重开时保留编辑内容；
-     *   - 工具 / 技能选择面板（PickerMenu）需要绑定到这里，保持与主输入区
-     *     一致的"选择与输入分离"语义。
      */
     interjectDrafts = $state<Record<string, InterjectDraft>>({});
 
@@ -194,13 +191,6 @@ class MessageStore {
         return `${messageId}:${traceId}`;
     }
 
-    /**
-     * 显式暴露给 UI 的"该 agent 是否仍在运行"查询。
-     *
-     * 之所以不直接暴露运行中的 runState，是因为它是一个 **立即失效** 的
-     * 私有结构（run 一结束就删除）。UI 需要在点击发送瞬间判断，因此
-     * 这里只暴露"能 / 不能"这一最终语义。
-     */
     isAgentRunning(messageId: string, traceId: string): boolean {
         const msg = findMessageIn(this.messages, messageId);
         if (!msg) return false;
@@ -210,51 +200,27 @@ class MessageStore {
     }
 
     // ── Internals ───────────────────────────────────────────────
-    /**
-     * 上一次 reload() 完成时的 sessionId。
-     *
-     * 用来感知"会话切换"——只有 sid 变化时才清理一次 interjectDrafts，
-     * 避免同会话内的键盘级 reload 也叫"切换"。
-     */
     #lastReloadedSid: string | null = null;
 
     #nextSeq = 1;
 
+    /**
+     * approval 加载的对战 token：取"最新 seq 的请求"作为权威结果。
+     *
+     * 场景：
+     *   - 切项目时 project.get("approval") 是异步的；若用户在旧请求返回前
+     *     又切到下一个项目（或 project:closed 后又 loaded），旧请求的结果
+     *     必须被丢弃，否则会写回过期值。
+     *   - #resetApproval 递增该 seq，把进行中的 load 直接作废。
+     */
+    #approvalLoadSeq = 0;
+
     #runsBySession = new Map<string, RunState>();
     #runsBySeq = new Map<number, RunState>();
 
-    /**
-     * crpc_sendmessage 的待执行队列（按 sessionId 分组）。
-     *
-     * 语义：
-     *   - 仅存在于 renderer 内存中（不持久化）；每次应用启动时为清空状态；
-     *   - 每个 session 一个 FIFO 队列，顺序按入队先后；
-     *   - 执行时机：当前该 session 的 run（含自动续写）自然结束后，由
-     *     #run finally 内的 #dequeuePendingForSession + #startPendingRound
-     *     触发；
-     *   - 未被执行的队列会一直等待，直到目标 session 有空闲时机。
-     */
     #pendingQueue = new Map<string, PendingSend[]>();
-
-    /**
-     * 已执行的 sendmessage 任务 messageId 集合（用于 querySendStatus 的
-     * "executed" 状态回查）。
-     *
-     * 采用 Set + 简单 FIFO 容量裁剪策略：超出 MAX_EXECUTED_SEND_IDS 时，
-     * 依据 Set 迭代顺序删除最早入集合的一项（重插会刷新"最近使用"顺序）。
-     */
     #executedSendIds = new Set<string>();
 
-    /**
-     * stream.ts 纯函数的副作用集合。
-     *
-     * 之所以放在类内部而非模块顶层：
-     *   - `updateAgentLiveUsage` 需要写 `this.agentLiveUsage` —— 依赖实例；
-     *   - 但 loop 反向依赖（streamSide 引用 sessionStore，sessionStore 的 hooks
-     *     又回调 messageStore）在模块顶层很容易踩 "used before declaration"；
-     *     放入实例内由 `#runsBySession` 等字段按「Public state → Internals」
-     *     声明顺序自然规避。
-     */
     #side: StreamSideEffects = {
         bumpMessageCount: (delta, sid) =>
             sessionStore.updMessageCount(delta, sid),
@@ -310,6 +276,69 @@ class MessageStore {
                 err,
             );
         }
+    }
+
+    /**
+     * 读取当前项目 approval（真源 storage）并写入 state。
+     *
+     * 调用时机：project:loaded hook（每次项目打开 / 切换都会触发）。
+     * 语义：
+     *   - 若项目未打开（理论不可达，防御）→ 强制回落 default；
+     *   - 通过 seq 判定，避免切换项目时旧请求晚到覆盖新值；
+     *   - 任意失败回落 default，同时记日志，不阻塞加载流程。
+     */
+    async #loadApprovalFromProject(): Promise<void> {
+        if (!projectStore.opened) {
+            this.approval = "default";
+            this.approvalLoading = false;
+            return;
+        }
+
+        const seq = ++this.#approvalLoadSeq;
+        this.approvalLoading = true;
+        try {
+            const stored = await safeApi().project.get("approval");
+            if (seq !== this.#approvalLoadSeq) return;
+            this.approval = normalizeApproval(stored);
+        } catch (err) {
+            if (seq !== this.#approvalLoadSeq) return;
+            Logger.error("[MessageStore] load approval failed", err);
+            this.approval = "default";
+        } finally {
+            if (seq === this.#approvalLoadSeq) {
+                this.approvalLoading = false;
+            }
+        }
+    }
+
+    /**
+     * project:closed 时使用：把 approval 重置回 default。
+     *
+     * 递增 seq 让进行中的 load 失效，避免"关闭项目瞬间旧 load 完成并写回旧值"
+     * 这种鬼故事。
+     */
+    #resetApproval(): void {
+        this.#approvalLoadSeq++;
+        this.approval = "default";
+        this.approvalLoading = false;
+    }
+
+    /**
+     * 用户切换权限 → 持久化 + 本地更新。
+     *
+     * 顺序：先 set 后更新本地 —— 若 set 抛错，本地保持原值，避免 UI 与后端真值
+     * 漂移；错误由调用方（PermissionPicker）转成 toast。
+     *
+     * 幂等：next === 当前值直接短路，避免无意义 Io。
+     *
+     * 并发安全：UI 层在 saving 期间会禁用按钮，正常不会连续调用；
+     * 若外部路径并发调用（未来扩展），行为等价于"最后调用者胜" —— 与
+     * project.set 的语义一致，不做超出 UI 层保护之外的额外序列化。
+     */
+    async setApproval(next: ApprovalId): Promise<void> {
+        if (next === this.approval) return;
+        await safeApi().project.set({ key: "approval", value: next });
+        this.approval = next;
     }
 
     #parseSelectedItems(value: unknown): SelectedItem[] {
@@ -374,20 +403,12 @@ class MessageStore {
             liveSnapshot = runState.messages
         }
 
-        // 会话切换：跨会话的插话草稿一律作废。
-        // 判断依据是"新的 sid 和上一次 reload 的 sid 不同"，
-        // 同会话内的软 reload（切回来 / 手动刷新）不清，保留编辑语义。
         if (sid && sid !== this.#lastReloadedSid) {
             this.interjectDrafts = {};
         }
         this.#lastReloadedSid = sid ?? null;
 
         this.messages = []
-        // log.debug('[MessageStore] reload() called', {
-        //     sid,
-        //     running,
-        //     liveSnapshot: liveSnapshot.length,
-        // })
         this.isReloading = true
 
         try {
@@ -529,8 +550,6 @@ class MessageStore {
             role: "user",
             content: newContent ?? target.content,
             files: target.files ?? [],
-            // 保留原消息的 mode：重新执行时必须沿用"命令/普通消息"意图，
-            // 由用户在原始输入内容不变时保持相同语义。
             mode: target.mode ?? null,
         });
 
@@ -565,30 +584,15 @@ class MessageStore {
         this.tracesVisible = !this.tracesVisible;
     }
 
-    /**
-     * 切换命令类消息（mode === "cmd"）的全局显隐。
-     * 与 tracesVisible 语义并列；只影响渲染，不影响数据。
-     */
     toggleCommandsVisible() {
         this.commandsVisible = !this.commandsVisible;
     }
 
     // ── Sendmessage queue (crpc) ─────────────────────────────────
-    /**
-     * 该 session 是否处于任务中（含自动续写）。
-     *
-     * 只读判断，供 dispatch 层的"入队 or 立即执行"决策；不触碰运行态。
-     */
     isSessionRunning(sessionId: string): boolean {
         return this.#runsBySession.has(sessionId);
     }
 
-    /**
-     * 把一个待执行的发送任务加入指定 session 的队列。
-     *
-     * 返回值为该任务在当前 session 队列中的既有任务数量（即前方已有多少）。
-     * 用于 crpc_sendmessage 响应中的 queuePosition。
-     */
     enqueuePending(pending: PendingSend): number {
         const list = this.#pendingQueue.get(pending.sessionId) ?? [];
         const positionBefore = list.length;
@@ -597,20 +601,6 @@ class MessageStore {
         return positionBefore;
     }
 
-    /**
-     * 立即执行一个待执行的发送任务（对应 crpc_sendmessage 在目标 session
-     * 空闲时的分支）。
-     *
-     * 前置：目标 session 当前未处于任务中；若目标 session 不是 active 会话，
-     * 这里会先切换（session:changed hook 触发 reload，await 完成后继续）。
-     * 切换期间若目标 session 抢占进入 running（极罕见竞态），回退到入队。
-     *
-     * 流程：
-     *   1. 若必要，切换到目标会话；
-     *   2. 构造 user 消息（预分配的 messageId），追加到当前 messages；
-     *   3. fire-and-forget 触发 AIResponse（不阻塞到 run 结束）；
-     *   4. 立即返回 SendMessageResponse（queuePosition=0）。
-     */
     async executePendingNow(
         pending: PendingSend,
     ): Promise<SendMessageResponse> {
@@ -620,8 +610,6 @@ class MessageStore {
             await sessionStore.setActiveSession(sid);
         }
 
-        // 防御：切换/await 期间目标 session 可能已被其它路径占用运行态，
-        // 此时回退到入队以避免并发 run。
         if (this.#runsBySession.has(sid)) {
             const queuePosition = this.enqueuePending(pending);
             return { id: messageId, sessionId: sid, queuePosition };
@@ -640,24 +628,11 @@ class MessageStore {
         sessionStore.updMessageCount(1, sid);
         this.#recordExecuted(messageId);
 
-        // fire-and-forget：AIResponse 内部包含完整 run 生命周期，
-        // 调用方不应阻塞到 run 结束；失败由 AIResponse 内部转为 error message。
         this.AIResponse(userMsg, mode).catch(Logger.error);
 
         return { id: messageId, sessionId: sid, queuePosition: 0 };
     }
 
-    /**
-     * 查询 crpc_sendmessage 的任务状态。
-     *
-     * - "queued"    ：仍在对应会话的 pendingQueue 中等待；
-     * - "executed"  ：已创建对应的 user 消息（内存记录 / active messages 反查）；
-     * - "not_found" ：两边都查不到（可能已删除、跨应用重启，或 id 有误）。
-     *
-     * 说明：`#executedSendIds` 覆盖"本应用生命周期"内的执行记录；跨越重启
-     * 后依赖 active messages 反查（仅 active session 可查）。若长期要支持
-     * "重启后仍可查"，需要扩展持久化。
-     */
     querySendStatus(sessionId: string, messageId: string): SendMessageStatus {
         if (!sessionId || !messageId) return "not_found";
 
@@ -690,8 +665,6 @@ class MessageStore {
     }
 
     #recordExecuted(messageId: string): void {
-        // 先 delete 再 add，保证 Set 的迭代顺序反映"最近使用"语义，
-        // 供容量裁剪时删除最旧条目使用。
         this.#executedSendIds.delete(messageId);
         this.#executedSendIds.add(messageId);
         const MAX_EXECUTED_SEND_IDS = 1000;
@@ -704,13 +677,6 @@ class MessageStore {
     }
 
     // ── Interject ───────────────────────────────────────────────
-    /**
-     * 从 traceId 反查所属 messageId。
-     *
-     * 契约：
-     *   - 返回 undefined 表示该 traceId 已不在当前 messages 中；
-     *   - 只读，不触碰运行态，UI 由 launcher 侧调用时使用。
-     */
     findMessageIdByTraceNodeId(traceId: string): string | undefined {
         if (!traceId) return undefined;
         for (const msg of this.messages) {
@@ -722,19 +688,6 @@ class MessageStore {
         return undefined;
     }
 
-    /**
-     * 该 agent 当前是否可插话。
-     *
-     * 判据：
-     *   - 有匹配的 trace 节点；
-     *   - kind === "agent"；
-     *   - status === "running"（不要求 streaming：见 TraceNode 侧注释）。
-     *
-     * 之所以不用 `streaming` 再叠加一次：
-     *   - message.end / trace.end 都会置终态，forceEndTraces 兜底；
-     *   - 子 agent 常见 "trace.start 后立刻跟 trace.detail.delta 或直接 end"
-     *     的紧凑形态，若 strict 依赖 streaming 会导致短暂窗口里图标不出现。
-     */
     isAgentInterjectable(traceId: string): boolean {
         const messageId = this.findMessageIdByTraceNodeId(traceId);
         if (!messageId) return false;
@@ -743,16 +696,6 @@ class MessageStore {
         return node.kind === "agent" && node.status === "running";
     }
 
-    /**
-     * 获取指定 traceId 的 agent 展示名。
-     *
-     * 用于 UI（插话对话框标题等）让用户看清"打断的是哪一个 agent"。
-     * 语义与 `isAgentInterjectable` 平行：
-     *   - 优先 node.agent.name（真实 agent 名，语义清晰）；
-     *   - 回退 node.title（部分老协议节点只填 title 而不填 agent.name）；
-     *   - 找不到 / 非 agent 节点 / 全都空 → 返回 undefined
-     *     （由调用方决定是否在 UI 里呈现名字）。
-     */
     getAgentDisplayName(traceId: string): string | undefined {
         const messageId = this.findMessageIdByTraceNodeId(traceId);
         if (!messageId) return undefined;
@@ -763,40 +706,16 @@ class MessageStore {
         return node.title?.trim() || undefined;
     }
 
-    /**
-     * 保存一份插话草稿。
-     *
-     * 之所以拆成独立 setter（而不是让 UI 直接操作 interjectDrafts）：
-     *   - 未来可能要知道"保存时机"做持久化 / 上报；
-     *   - 只有 store 有权改内部数据结构，UI 走 setter 是清晰契约。
-     */
     setInterjectDraft(draft: InterjectDraft): void {
         if (!draft.traceId) return;
         this.interjectDrafts[draft.traceId] = draft;
     }
 
-    /**
-     * 清除某条草稿（成功提交后由 #doInterject 内部调用）。
-     */
     clearInterjectDraft(traceId: string): void {
         if (!traceId) return;
         delete this.interjectDrafts[traceId];
     }
 
-    /**
-     * 提交插话。
-     *
-     * 完整职责：
-     *   1. 校验 draft（canSubmitDraft）；
-     *   2. 通过 traceId 反查 messageId；
-     *   3. 通过 #runsBySession 反查 runState 以获取 seqId；
-     *   4. 校验 agent 是否仍在运行（isAgentInterjectable + runState 活）；
-     *   5. buildPayload → dispatchInterject；
-     *   6. 成功清草稿 + toast.success；失败 toast.error + 保留草稿。
-     *
-     * 返回 true 表示对话框可以关闭（成功）；
-     * 返回 false 表示保留对话框（失败 / 校验未通过）。
-     */
     async interject(draft: InterjectDraft): Promise<boolean> {
         if (!canSubmitDraft(draft)) {
             toast.warning("请至少填写插话内容、附加文件，或勾选固定指令");
@@ -856,8 +775,6 @@ class MessageStore {
             const title = await buildSessionTitle(this.messages, userMessage);
             if (!title) return;
 
-            // autoTitle 只能作用于当前 active session。
-            // 如果标题生成期间用户已切换会话，则避免把标题写到错误的会话上。
             if (sessionStore.activeSessionId !== sessionId) return;
 
             sessionStore.autoTitle(sessionId, title);
@@ -919,7 +836,6 @@ class MessageStore {
             .map((e) => (typeof e === "string" ? e.trim() : ""))
             .filter((e) => e.length > 0);
 
-        // 用户主动终止且没有任何错误信息时，不把“未收到 AI 回复”当成异常。
         if (state.controller.signal.aborted && errors.length === 0) {
             return;
         }
@@ -1001,7 +917,6 @@ class MessageStore {
         this.isAborting = false;
         this.setLoading(true);
 
-        // 如果model-config尚未保存，立即保存之。
         if (modelConfigStore.isSchedule()) {
             await modelConfigStore.flush();
         }
@@ -1154,9 +1069,6 @@ class MessageStore {
             if (nextContent) {
                 this.#startAutoRound(state, nextContent);
             } else {
-                // 自动续写已结束，检查该 session 是否有待执行的发送任务。
-                // 有则直接接续（保持队列串行语义）；无才进入"结束流程"
-                // （清除 running 标记 + IM 回声 + 通知）。
                 const nextPending = this.#dequeuePendingForSession(sessionId);
                 if (nextPending) {
                     this.#startPendingRound(state, nextPending);
@@ -1167,11 +1079,6 @@ class MessageStore {
                         this.#syncRunStateForActive();
                     }
 
-                    // ── 通道回声 ──
-                    // 不再自动续写且当前项目绑定了在线通道时，把最终 AI 回复推回通道。
-                    // 最佳努力、不阻塞 run 收尾；内部完整 try/catch。
-                    // 触发判定由 #dispatchReplyToChannel 内部完成
-                    // （先 channelsStore.isLinkedLoggedInAgentDir 门禁）。
                     void this.#dispatchReplyToChannel(state);
 
                     this.#notifyChatEnd(sessionId);
@@ -1199,33 +1106,11 @@ class MessageStore {
         return decideAutoContinue(state.auto, assistant);
     }
 
-    /**
-     * 把本次 run 的最后一条 AI 回复推回绑定的 IM 通道。
-     *
-     * 触发条件（全部满足才发送）：
-     *   1. 当前打开的项目路径非空；
-     *   2. 该路径存在「已关联 + 已登录」的通道（由 channelsStore 判定）；
-     *   3. 本次 run 产生了「有 content 的非 error」的 assistant 消息；
-     *   4. assistant.content trim 之后非空。
-     *
-     * 约定：
-     *   - content 先经 `md2text` 转为纯文本（当前实现原文返回，后续可替换为
-     *     实际 markdown 转换）；
-     *   - `assistant.files` 为绝对路径数组，逐个作为附件传给通道；
-     *   - 任何异常仅记录日志，不影响主流程（通道回声属最佳努力）。
-     *
-     * 注意：
-     *   - `state.messages` 在 run 结束后仍指向该 session 的消息数组（见
-     *     RunState.messages 注释），因此即使跑完 run 后用户切走 session，
-     *     也能取到本次 run 的消息；
-     *   - 不修改 `state` 的其它字段，纯读。
-     */
     async #dispatchReplyToChannel(state: RunState): Promise<void> {
         try {
             const projectPath = projectStore.path;
             if (!projectPath) return;
 
-            // 门禁：仅当该 agentDir 存在「已关联 + 已登录」的通道才走回声。
             if (!channelsStore.isLinkedLoggedInAgentDir(projectPath)) return;
 
             const messageSource = state.messages ?? this.messages;
@@ -1282,7 +1167,6 @@ class MessageStore {
             role: "user",
             content,
             timestamp: Date.now(),
-            // 自动续写轮次的消息不是用户主动发出的命令，始终保持普通消息语义。-- 这不对，但是自动续写在命令模式下好像无用？
             mode: null,
         };
 
@@ -1345,27 +1229,9 @@ class MessageStore {
             });
     }
 
-    /**
-     * 从 pendingQueue 取出的一条任务启动新一轮 run。
-     *
-     * 与 #startAutoRound 的区别：
-     *   - 消息内容与 messageId 来自 PendingSend（预先分配），不是自动续写 runtime；
-     *   - tools / skills / mode 沿用入队时的 capture 快照；
-     *   - auto 配置按 prevState 结束时的 session 重新读取（若该 session 仍启用
-     *     自动续写，则本轮也会走 auto 逻辑）。
-     *
-     * 与 #startAutoRound 共同的语义：
-     *   - 创建新的 RunState，注册到 #runsBySession / #runsBySeq；
-     *   - 设置 session running 标记；
-     *   - fire-and-forget 启动 run，失败回落清理与 notify。
-     *
-     * 说明：pending 任务与 auto 续写是两条独立路径；二者交替运行直到都不再触发，
-     * 才进入"结束流程"（清运行态 + IM 回声 + 通知）。
-     */
     #startPendingRound(prevState: RunState, pending: PendingSend): void {
         const sid = pending.sessionId;
 
-        // prevState.messages 指向的就是该 session 完整的消息数组。
         const messages = prevState.messages ?? this.messages;
 
         const userMsg: ChatMessage = {
@@ -1490,7 +1356,6 @@ class MessageStore {
             if (!sess || !sess.title) return;
             const doSwitch = await safeApi().project.notify_user({
                 msg: `任务已结束：${sess.title || ""}`,
-                // current: sessionId === sessionStore.activeSessionId
             });
             if (doSwitch === true) {
                 await sessionStore.setActiveSession(sessionId);

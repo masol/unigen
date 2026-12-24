@@ -1,14 +1,23 @@
 <!-- packages/renderer/src/route/page/fallback/workbench/chat-input/PermissionPicker.svelte -->
 <!--
   权限选择器 · 四级权限 · 前三级静默切换 · 第四级（全部权限）需确认
-  值来源：safeApi().project.get("approval") / safeApi().project.set("approval", value)
-  注意：PERMISSION_LEVELS 的 id 需与主进程 PERMITTYPE 枚举值保持一致；
-  若后端枚举不同，仅需修改此常量中的 id。
-  非严格匹配任何 id 的值一律按 default 处理（仅展示与交互层面，不回写存储）。
+
+  真源：messageStore.approval（项目级，随项目切换在 project:loaded 时自动刷新、
+  project:closed 时回落 default；持久化由 messageStore.setApproval 完成）。
+
+  本组件只负责：
+    - 展示当前权限（含 loading / saving 反馈）；
+    - 收集用户选择并转交 messageStore.setApproval；
+    - 第四级"全部权限"的风险二次确认流程（UI 语义层）。
+
+  权限定义与后端 PERMITTYPE 枚举对齐（APPROVAL_IDS 见 store 层）；
+  本文件的 PERMISSION_META 通过 Record<ApprovalId, ...> 强制补齐任意 id 对应的
+  label / description / icon / color —— 新增级别时缺条目由编译期兜底。
 -->
 <script lang="ts">
+  import { messageStore } from "$lib/store/local/msg.svelte";
+  import { APPROVAL_IDS, type ApprovalId } from "$lib/store/local/msg/approval";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
-  import { safeApi } from "$lib/utils/api";
   import {
     IconAlertTriangle,
     IconCheck,
@@ -17,86 +26,82 @@
     IconLock,
     IconSettings,
   } from "@tabler/icons-svelte";
-  import { onMount } from "svelte";
-
-  // 原文件未包含 safeApi 的导入来源；请沿用项目现有方式导入或全局注入。
-  // import { safeApi } from "……";
+  import { toast } from "svelte-sonner";
 
   /**
-   * 四级权限定义。
-   * id 需与主进程 PERMITTYPE 的持久化值一致。
+   * 各级别的 UI 元数据。
+   * 用 Record<ApprovalId, ...> 强制完整性 —— 以后在 APPROVAL_IDS 里加新级别时，
+   * 若忘在本表补条目，会有编译期 TS 错误。
    */
-  const PERMISSION_LEVELS = [
+  const PERMISSION_META: Record<
+    ApprovalId,
     {
-      id: "default",
+      label: string;
+      description: string;
+      icon: typeof IconLock;
+      color: string;
+    }
+  > = {
+    default: {
       label: "默认权限",
       description: "仅允许 AI 写入项目路径（可读取全部路径）",
       icon: IconLock,
       color: "text-muted-foreground",
     },
-    {
-      id: "config",
+    config: {
       label: "配置权限",
       description: "包含默认权限，并允许 AI 自行配置 unigen",
       icon: IconSettings,
       color: "text-primary",
     },
-    {
-      id: "code",
+    code: {
       label: "代码权限",
       description: "包含配置权限，并允许 AI 自行创建并执行代码",
       icon: IconCode,
       color: "text-amber-500",
     },
-    {
-      id: "all",
+    all: {
       label: "全部权限",
       description: "放行 AI 的全部要求，存在安全风险",
       icon: IconAlertTriangle,
       color: "text-destructive",
     },
-  ] as const;
+  };
 
-  type PermissionLevel = (typeof PERMISSION_LEVELS)[number];
-  type PermissionId = PermissionLevel["id"];
-
-  const DEFAULT_PERMISSION: PermissionId = "default";
-
-  function normalizePermission(value: unknown): PermissionId {
-    if (typeof value !== "string") return DEFAULT_PERMISSION;
-
-    return (
-      PERMISSION_LEVELS.find((level) => level.id === value)?.id ??
-      DEFAULT_PERMISSION
-    );
-  }
+  /** 供模板遍历的展示列表：id 顺序由 APPROVAL_IDS 统一控制。 */
+  const PERMISSION_LEVELS = APPROVAL_IDS.map((id) => ({
+    id,
+    ...PERMISSION_META[id],
+  }));
 
   let {
     disabled = false,
-    onChange = () => {},
   }: {
     disabled?: boolean;
-    /** 用户选择新的权限级别并成功持久化后触发；value 已规范化为合法 id */
-    onChange?: (value: string) => void;
   } = $props();
 
   let open = $state(false);
   let container = $state<HTMLDivElement>();
-  let permission = $state<PermissionId>(DEFAULT_PERMISSION);
-  let loading = $state(true);
   let saving = $state(false);
 
-  /** 当前值对应的级别；permission 已规范化，因此这里一定命中 */
-  let current = $derived(
-    PERMISSION_LEVELS.find((level) => level.id === permission) ??
-      PERMISSION_LEVELS[0],
-  );
+  /** 真源：由 messageStore 持有，组件只读。 */
+  let permission = $derived(messageStore.approval);
 
+  /** project:loaded 期间为 true（切项目后短暂加载中）。 */
+  let loading = $derived(messageStore.approvalLoading);
+
+  /** 当前权限对应的展示元数据（含 id）。 */
+  let current = $derived({
+    id: permission,
+    ...PERMISSION_META[permission],
+  });
+
+  /** 任何"不可交互"信号：外部 disabled / 数据加载中 / 正在保存。 */
   let isDisabled = $derived(disabled || loading || saving);
 
-  /** 第四级时按钮 hover 使用危险色，其余使用普通强调色 */
+  /** 第四级时按钮 hover 使用危险色，其余使用普通强调色。 */
   let buttonHoverClass = $derived(
-    current.id === "all"
+    permission === "all"
       ? "hover:bg-destructive/10 hover:text-destructive"
       : "hover:bg-accent hover:text-foreground",
   );
@@ -109,25 +114,9 @@
         : `权限：${current.label}`,
   );
 
-  onMount(() => {
-    let cancelled = false;
-
-    (async () => {
-      const stored = await safeApi().project.get("approval");
-      if (cancelled) return;
-
-      permission = normalizePermission(stored);
-      loading = false;
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  });
-
   // disabled / loading / saving 时立即收起菜单
   $effect(() => {
-    if (disabled || loading || saving) open = false;
+    if (isDisabled) open = false;
   });
 
   // 外部点击关闭
@@ -168,30 +157,30 @@
     return () => window.removeEventListener("keydown", onKeydown);
   });
 
-  async function persistPermission(next: PermissionId) {
+  async function persistPermission(next: ApprovalId) {
     if (next === permission) return;
-
     saving = true;
-    await safeApi().project.set({
-      key: "approval",
-      value: next,
-    });
-    permission = next;
-    saving = false;
-    onChange(next);
+    try {
+      await messageStore.setApproval(next);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`权限设置保存失败：${msg}`);
+    } finally {
+      saving = false;
+    }
   }
 
-  async function handleSelect(level: PermissionLevel) {
+  async function handleSelect(id: ApprovalId) {
     if (isDisabled) return;
 
-    // 点击当前规范化后的级别：仅关闭菜单
-    if (level.id === permission) {
+    // 当前级别：仅关闭菜单
+    if (id === permission) {
       open = false;
       return;
     }
 
     // 第四级：需要用户确认
-    if (level.id === "all") {
+    if (id === "all") {
       open = false;
       const ok = await confirmStore.request({
         title: "AI团队的来源可信吗？",
@@ -213,13 +202,13 @@
         size: "xl6",
       });
       if (!ok) return;
-      await persistPermission(level.id);
+      await persistPermission("all");
       return;
     }
 
     // 前三级别：静默切换
     open = false;
-    await persistPermission(level.id);
+    await persistPermission(id);
   }
 </script>
 
@@ -246,19 +235,19 @@
       ></span>
     {/if}
 
-    {#if current.id === "default"}
+    {#if permission === "default"}
       <IconLock
         size={16}
         stroke={1.5}
         class="{current.color} opacity-70 transition-opacity group-hover:opacity-100"
       />
-    {:else if current.id === "config"}
+    {:else if permission === "config"}
       <IconSettings
         size={16}
         stroke={1.5}
         class="{current.color} opacity-70 transition-opacity group-hover:opacity-100"
       />
-    {:else if current.id === "code"}
+    {:else if permission === "code"}
       <IconCode
         size={16}
         stroke={1.5}
@@ -292,13 +281,13 @@
           <button
             type="button"
             disabled={saving}
-            onclick={() => handleSelect(level)}
+            onclick={() => handleSelect(level.id)}
             class="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
           >
             <span
               class="mt-0.5 flex size-4 shrink-0 items-center justify-center"
             >
-              {#if current.id === level.id}
+              {#if permission === level.id}
                 <span
                   class="flex size-4 items-center justify-center rounded-full bg-primary text-primary-foreground"
                 >

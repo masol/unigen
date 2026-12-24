@@ -76,6 +76,15 @@
   let aborting = $derived(messageStore.isAborting);
   let deleting = $derived(messageStore.isDeleting);
   let disabled = $derived(sending || reloading || deleting);
+
+  /**
+   * 权限按钮的禁用条件独立于「发送」：
+   *  - `sending` 表示 AI 正在生成，用户此刻调整权限以影响后续轮次是合理诉求；
+   *  - 仅在 `reloading` / `deleting` 这类会话级阻塞操作期间短暂禁用，
+   *    避免写到错误的项目上下文。
+   */
+  let permissionDisabled = $derived(reloading || deleting);
+
   let slashDisabled = $derived(disabled || !hasCommands);
   let slashTitle = $derived(!hasCommands ? "当前团队未提供外援" : "外援");
   let canSend = $derived(hasContent && !disabled);
@@ -581,12 +590,14 @@
       />
 
       <div class="flex items-center gap-1.5">
-        <PermissionPicker
-          {disabled}
-          onChange={(value) => {
-            void configStore.setConfig("permit", value);
-          }}
-        />
+        <!--
+          权限按钮以 project.approval 为唯一真源（messageStore 内部管理，
+          随 project:loaded / project:closed 自动重载 / 重置）。
+          PermissionPicker 通过 messageStore.setApproval 完成持久化 —— 这里
+          不再有 configStore.setConfig("permit", ...) 的历史残留。
+          permissionDisabled 不含 sending：发送后仍可调整权限，作为下一轮生效。
+        -->
+        <PermissionPicker disabled={permissionDisabled} />
 
         <Button
           size="sm"
