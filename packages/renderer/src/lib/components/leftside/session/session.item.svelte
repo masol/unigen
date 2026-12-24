@@ -14,10 +14,8 @@
   import {
     IconBolt,
     IconCheck,
-    IconClock,
     IconDotsVertical,
     IconEdit,
-    IconFilter,
     IconLoader2,
     IconPin,
     IconProgress,
@@ -379,24 +377,6 @@
             {#if completionEnabled}
               <IconCheck class="size-3.5 text-primary" stroke={2} />
             {/if}
-          </DropdownMenu.Item>
-          <DropdownMenu.Item disabled class="gap-2 text-xs">
-            <IconClock class="size-3.5" stroke={1.5} />
-            <span class="flex-1">定时任务</span>
-            <span
-              class="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              即将推出
-            </span>
-          </DropdownMenu.Item>
-          <DropdownMenu.Item disabled class="gap-2 text-xs">
-            <IconFilter class="size-3.5" stroke={1.5} />
-            <span class="flex-1">条件任务</span>
-            <span
-              class="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
-            >
-              即将推出
-            </span>
           </DropdownMenu.Item>
         </DropdownMenu.Group>
 

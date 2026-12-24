@@ -202,7 +202,7 @@
     <div class="min-w-0 space-y-0.5">
       <h2 class="text-lg font-medium leading-tight">自动续写</h2>
       <p class="text-sm text-muted-foreground">
-        模型输出被截断时自动发送续写请求
+        输出中断会自动接着写，适合线路不稳或输出长度超出限制。
       </p>
     </div>
   </div>
