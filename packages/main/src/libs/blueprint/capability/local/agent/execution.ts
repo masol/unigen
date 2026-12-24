@@ -21,10 +21,7 @@ import { resolveEffectiveSettings, resolveModelOptions } from "../settings.js";
 import { renderPrompts } from "../template.js";
 import { nextSeq } from "../traceid.js";
 import type { CompiledPacAgent, JsonValue } from "../type.js";
-import {
-    ATTACHMENT_READ_TOOL_NAME,
-    createAttachmentMarkdownTool,
-} from "./attachments.js";
+import { buildAttachmentUserParts } from "./attachments.js";
 import { MessageDeltaBuffer } from "./buffer.js";
 import { createToolCallbacks } from "./callbacks.js";
 import { explainModelError } from "./errors.js";
@@ -216,20 +213,6 @@ export async function executeAgent(
         isRoot ? ctx.skills : undefined,
     );
 
-    // 仅主 agent 注入动态附件读取工具。子 agent 不注入。
-    if (isRoot) {
-        const attachmentTool = createAttachmentMarkdownTool(ctx);
-        if (attachmentTool) {
-            if (tools[ATTACHMENT_READ_TOOL_NAME]) {
-                Logger.error(
-                    `[PAC] 主 agent 已存在同名工具 ${ATTACHMENT_READ_TOOL_NAME}，跳过动态附件工具注入`,
-                );
-            } else {
-                tools[ATTACHMENT_READ_TOOL_NAME] = attachmentTool;
-            }
-        }
-    }
-
     // ── 插话辅助：确保 notify_user 与插话追加的工具在 tools 上 ──
     //
     // 插话的 `extraTools` 由 applyInterject 从本次认领的 payload 中提取，
@@ -295,7 +278,33 @@ export async function executeAgent(
     const { system, user: userText } = await renderPrompts(
         compiled, ctx, state, inputs, effectiveDefaults, isRoot, allowBodyFallback,
     );
-    const userMessage: ModelMessage = { role: "user", content: userText };
+
+    // 用户上传附件直接嵌入 user message 的多模态 content：
+    //
+    // 为什么不再用 "read_attachment" 工具：
+    //   在 AI SDK 7 / 多数 provider（尤其 OpenAI 兼容协议）下，工具结果中的
+    //   媒体无法保证透传（`role: "tool"` 内容一般仅支持文本；媒体可能被
+    //   stringify 成 base64 文本或丢失）。而 user message 是视觉输入的通用
+    //   入口；语义上"用户给了什么，模型就应直接看到什么"。
+    //
+    // 作用域：
+    //   - 仅根 agent 处理附件（子 agent 的输入由父 agent 通过结构化 inputs
+    //     显式传递，不存在 ctx.files 语义）。
+    //   - 附件通过 fileMarkdownToolDef 的 execute + toModelOutput 链路转换，
+    //     结果直接作为 user content 的 TextPart / FilePart。
+    //
+    // 布局：userText 非空时放在首位（"请看这张图：…" + [FilePart]）；
+    //       userText 为空且仅有附件时不放空 text part（避免部分 provider 拒绝
+    //       空 text content）。
+    const attachmentParts = isRoot ? await buildAttachmentUserParts(ctx) : [];
+    const userMessage: ModelMessage = attachmentParts.length > 0
+        ? {
+            role: "user",
+            content: userText.length > 0
+                ? [{ type: "text", text: userText }, ...attachmentParts]
+                : attachmentParts,
+        }
+        : { role: "user", content: userText };
 
     const prior = isRoot
         ? await loadPriorMessages(
@@ -315,7 +324,8 @@ export async function executeAgent(
         `(isRoot=${isRoot}, tools=${Object.keys(tools).length}, shouldStream=${shouldStream}, ` +
         `reasoning=${settings.reasoning}, history=${prior.length}, ` +
         `maxSteps=${settings.maxSteps}, timeout=${JSON.stringify(settings.timeout)}, ` +
-        `persist=${persist}, mode=${persistMode ?? "normal"})` +
+        `persist=${persist}, mode=${persistMode ?? "normal"}, ` +
+        `attachments=${attachmentParts.length})` +
         `useTemplate=${settings.useTemplate}`,
         { inputs },
     );
