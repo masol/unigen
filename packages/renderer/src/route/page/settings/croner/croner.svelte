@@ -73,7 +73,7 @@
     try {
       const removed = await cronerStore.remove(entry.id);
       if (removed) {
-        toast.success("定时任务已删除");
+        // toast.success("定时任务已删除");
       } else {
         toast.warning("定时任务已不存在（可能被其他窗口删除）");
       }
