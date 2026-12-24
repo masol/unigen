@@ -4,45 +4,94 @@
   import { ScrollArea } from "$lib/components/ui/scroll-area";
   import { Separator } from "$lib/components/ui/separator";
   import { cronerStore } from "$lib/store/croner/cronerStore.svelte";
+  import { confirmStore } from "$lib/store/ui/confirm.svelte";
   import { dialogStore } from "$lib/store/ui/dialog.svelte";
+  import { evtbus } from "$lib/utils/evtbus";
   import type { CronerEntry } from "@app/main/types";
   import autoAnimate from "@formkit/auto-animate";
   import { IconClock } from "@tabler/icons-svelte";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { toast } from "svelte-sonner";
   import CronerCard from "./CronerCard.svelte";
   import CronerEditDialog from "./CronerEditDialog.svelte";
   import CronerEmptyState from "./CronerEmptyState.svelte";
   import CronerHeader from "./CronerHeader.svelte";
   import CronerSearchBar from "./CronerSearchBar.svelte";
 
-  onMount(() => {
-    // 每次进入页面拉一次基线 —— 避免其它窗口修改 croner.json 后本窗口滞留旧数据。
+  /**
+   * 主进程 croner 条目变化的订阅处理函数 —— 只在页面打开时监听，
+   * 收到后主动调用 cronerStore.refresh() 全量拉取最新快照。
+   *
+   * 之所以做成"事件 → 全量 refresh"而非"事件携带 data → 增量 patch"：
+   *   - 事件只是轻量信号（CRUD / 自动停用 / once 触发后停用 都会发出），
+   *     服务端并没有义务在事件里带完整条目；
+   *   - renderer 与 main 已存在一次 RPC 往返，多一次 list() 只是很小的成本；
+   *   - 避免事件与 RPC 返回的结果乱序导致内存状态分裂。
+   *
+   * 参考上一轮：mutationVersion / refreshSeq 会在并发 refresh 时丢弃过期结果，
+   * 这里直接调即可。
+   */
+  function handleCronerChanged(): void {
     void cronerStore.refresh();
+  }
+
+  onMount(() => {
+    void cronerStore.refresh();
+    evtbus.on("croner:changed", handleCronerChanged);
+  });
+
+  onDestroy(() => {
+    evtbus.off("croner:changed", handleCronerChanged);
   });
 
   /**
    * 打开「新建 / 编辑定时任务」对话框。
-   *
-   *   - entry === null → 新建
-   *   - entry 存在     → 编辑该条目
-   *
-   * IO（cronerStore.create / update / remove）在对话框内部完成；其成功时会
-   * 走 `onClose` 关闭并把结果交回；取消（点「取消」/ Esc / backdrop）返回
-   * null。这里我们目前不需要使用结果（store 已是真相源），因此可以 `await`
-   * 到完成即可 —— 若未来需要埋点 / 转跳 / 刷其它视图，可从此 result 分派。
+   *    - entry === null → 新建
+   *    - entry 存在     → 编辑该条目
    */
   async function openEdit(entry: CronerEntry | null) {
     await dialogStore.safeShow(CronerEditDialog, { entry }, { size: "xl6" });
   }
+
+  /**
+   * 删除条目：先 confirmStore.request 二次确认（title / message / destructive），
+   * 用户确认（`ok === true`）再调 cronerStore.remove 落到主进程。
+   *
+   * 文案里带上条目名（空则「未命名」），方便用户在多个任务里确认目标。
+   */
+  async function handleDelete(entry: CronerEntry): Promise<void> {
+    const displayName = entry.name?.trim() || "未命名";
+    const ok = await confirmStore.request({
+      title: "确认删除",
+      message: `确定要删除定时任务「${displayName}」吗？删除后不可恢复。`,
+      destructive: true,
+      confirmLabel: "删除",
+      cancelLabel: "取消",
+    });
+    if (!ok) return;
+
+    try {
+      const removed = await cronerStore.remove(entry.id);
+      if (removed) {
+        toast.success("定时任务已删除");
+      } else {
+        toast.warning("定时任务已不存在（可能被其他窗口删除）");
+      }
+    } catch (err) {
+      toast.error(
+        `删除失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
 </script>
 
 <div class="flex h-full w-full flex-col overflow-hidden bg-background">
-  <CronerHeader />
+  <CronerHeader onCreate={() => void openEdit(null)} />
 
   <div class="min-h-0 flex-1">
     <ScrollArea class="h-full">
       <div class="space-y-8 px-8 py-8 lg:px-12">
-        <CronerSearchBar onCreate={() => void openEdit(null)} />
+        <CronerSearchBar />
 
         <Separator />
 
@@ -86,6 +135,7 @@
                   void cronerStore.setAgentDir(entry.id, dir)}
                 onPickProject={() => void cronerStore.pickProject(entry.id)}
                 onToggleEnabled={() => void cronerStore.toggleEnabled(entry.id)}
+                onDelete={() => void handleDelete(entry)}
               />
             {/each}
           </div>

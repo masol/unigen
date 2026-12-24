@@ -458,6 +458,50 @@ export function scheduleToFormData(
 // ----------------------------------------------------------------------
 
 /**
+ * 判断 schedule 是否「当前不可运行」，返回人类可读的原因；可运行返回 null。
+ *
+ * 与服务端 `hasFutureTrigger()` 语义**对齐**（但更保守：仅覆盖能纯前端判定
+ * 的"必然不可运行"场景）。服务端始终是最终权威 —— 客户端判定只用于：
+ *   - 在用户点「启用」时**即时**给出视觉反馈（toast），不用先绕一次 RPC；
+ *   - 编辑对话框 submit 后，若回执意外 `enabled=false`，也能给出原因。
+ *
+ * 判定范围（与服务端 `hasFutureTrigger` 一致）：
+ *   - `once`：时间戳必须晚于 now，且在 [startAt, stopAt] 内；
+ *   - `cron`：stopAt 已过期 → 必然无法触发（croner 的 nextRun 返回 null）。
+ *     （其他 cron 语义，例如"2 月 30 日"这类永不命中的表达式，客户端判不
+ *      出来，留给服务端 —— 这也是为什么 toggleEnabled 还需要在收到服务端
+ *      回执后**再检查一次** `result.enabled`。）
+ *
+ * @param now 当前时间戳（毫秒）；默认 `Date.now()`，便于单元测试注入。
+ */
+export function detectUnrunnableReason(
+    schedule: CronerSchedule,
+    startAt?: number,
+    stopAt?: number,
+    now: number = Date.now(),
+): string | null {
+    if (schedule.kind === 'once') {
+        if (!Number.isFinite(schedule.at)) {
+            return '单次执行时间无效';
+        }
+        if (schedule.at <= now) return '单次执行时间已过';
+        if (startAt !== undefined && schedule.at < startAt) {
+            return '单次执行时间早于生效日期';
+        }
+        if (stopAt !== undefined && schedule.at > stopAt) {
+            return '单次执行时间晚于过期日期';
+        }
+        return null;
+    }
+
+    // cron：仅判定「stopAt 已过期」这种必然不会触发的场景。
+    if (stopAt !== undefined && stopAt <= now) {
+        return '有效期已过期';
+    }
+    return null;
+}
+
+/**
  * 把 `CronerSchedule` 转成简短的可读字符串，用于卡片展示。
  *
  * 输出示例：
@@ -562,4 +606,52 @@ export function isExpressibleSchedule(schedule: CronerSchedule): boolean {
     if (!domWildcard && monthWildcard && dowWildcard) return true;
     if (!domWildcard && !monthWildcard && dowWildcard) return true;
     return false;
+}
+
+// ----------------------------------------------------------------------
+// 卡片图标 kind（UI 侧）
+// ----------------------------------------------------------------------
+
+/**
+ * 用于卡片图标的调度语义归类。
+ *
+ * 与 `ScheduleKind` 的区别：多一个 `custom` 分支 —— 手改 croner.json 写入
+ * 的、无法按标准周期归类的 cron pattern 落到 `custom`（UI 用通用时钟图标）。
+ */
+export type ScheduleIconKind =
+    | 'interval'
+    | 'once'
+    | 'daily'
+    | 'weekly'
+    | 'monthly'
+    | 'yearly'
+    | 'custom';
+
+/**
+ * 把 schedule 归类到 UI 图标 kind。
+ *
+ * 与 `describeSchedule` / `isExpressibleSchedule` 的判定流程保持一致：
+ *   - once         → once
+ *   - 每 N 小时     → interval
+ *   - 其余按 dom / month / dow 通配语法归类
+ *   - 无法归类      → custom
+ */
+export function scheduleIconKind(schedule: CronerSchedule): ScheduleIconKind {
+    if (schedule.kind === 'once') return 'once';
+    if (detectInterval(schedule) !== null) return 'interval';
+
+    const p = schedule.pattern;
+    const hour = singleValue(p.hour);
+    const minute = singleValue(p.minute);
+    if (hour === null || minute === null) return 'custom';
+
+    const domWildcard = isWildcard(p.dayOfMonth);
+    const monthWildcard = isWildcard(p.month);
+    const dowWildcard = isWildcard(p.dayOfWeek);
+
+    if (domWildcard && monthWildcard && dowWildcard) return 'daily';
+    if (domWildcard && monthWildcard && !dowWildcard) return 'weekly';
+    if (!domWildcard && monthWildcard && dowWildcard) return 'monthly';
+    if (!domWildcard && !monthWildcard && dowWildcard) return 'yearly';
+    return 'custom';
 }

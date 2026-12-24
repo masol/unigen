@@ -1,22 +1,25 @@
 <!-- packages/renderer/src/route/page/settings/croner/CronerSearchBar.svelte -->
+<!--
+  改动：
+    - 「新建」按钮已上移到 CronerHeader（右上方）。
+    - 「清除」按钮保留，但语义收窄为「只清搜索词」（`clearSearch()`）：
+      启用筛选有各自的清除入口（Header chip 的 X），二者不打架。
+    - 「清除」的显示条件从 `isFiltering`（综合过滤）改为 `hasSearch`（只搜
+      索）—— 避免仅启用筛选生效时这里也显示「清除」但点击没反应。
+    - 过滤后的已启用数量改用 store 的 `isActive()`，与「已启用」展示语义
+      保持一致（没有目标项目的不算已启用）。
+-->
 <script lang="ts">
-  import { Button } from "$lib/components/ui/button";
   import { cronerStore } from "$lib/store/croner/cronerStore.svelte";
-  import { IconFilterOff, IconPlus } from "@tabler/icons-svelte";
+  import { IconFilterOff } from "@tabler/icons-svelte";
   import SearchBar from "../_shared/SearchBar.svelte";
 
-  let {
-    onCreate,
-  }: {
-    /** 点击「新建」按钮时的回调。 */
-    onCreate?: () => void;
-  } = $props();
-
+  const hasSearch = $derived(cronerStore.searchQuery.trim() !== "");
   const totalCount = $derived(cronerStore.items.length);
   const enabledCount = $derived(cronerStore.enabledCount);
   const filteredCount = $derived(cronerStore.filtered.length);
   const filteredEnabledCount = $derived(
-    cronerStore.filtered.filter((item) => item.enabled).length,
+    cronerStore.filtered.filter((item) => cronerStore.isActive(item)).length,
   );
 </script>
 
@@ -34,24 +37,15 @@
         type="button"
         class={[
           "flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors duration-200 hover:text-foreground",
-          !cronerStore.isFiltering && "invisible",
+          !hasSearch && "invisible",
         ]}
-        onclick={() => cronerStore.clearFilters()}
+        onclick={() => cronerStore.clearSearch()}
         aria-label="清除搜索"
         title="清除搜索"
       >
         <IconFilterOff size={12} stroke={1.5} />
         清除
       </button>
-
-      <Button
-        class="gap-2 rounded-xl"
-        onclick={() => onCreate?.()}
-        type="button"
-      >
-        <IconPlus size={16} stroke={1.5} />
-        新建
-      </Button>
     </div>
   </div>
 

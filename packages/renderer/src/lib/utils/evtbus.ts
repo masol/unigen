@@ -1,4 +1,4 @@
-// evtbus.ts
+// packages/renderer/src/lib/utils/evtbus.ts
 import type {
     AppConfig,
     ChannelErrorEvent,
@@ -50,6 +50,20 @@ export type Events = {
     "channel:qr": ChannelQrEvent;
     "channel:login": ChannelLoginEvent;
     "channel:error": ChannelErrorEvent;
+
+    // ── 定时任务子系统 ─────────────────────────────────────
+    /**
+     * 主进程 croner 条目发生变化（CRUD / 自动停用 / once 触发后停用）。
+     *
+     * 只作为「数据可能已变」的轻量信号 —— 监听方应该重新调用
+     * `cronerStore.refresh()` 才能拿到一致快照。payload 里的 id / ids
+     * 只用于埋点 / 需要定向刷新时使用，当前页面只做全量 refresh。
+     */
+    "croner:changed": {
+        reason: string;
+        id?: string;
+        ids?: string[];
+    };
 };
 
 export type EventNameType = keyof Events;

@@ -1,5 +1,6 @@
 // packages/main/src/libs/croner/index.ts
 import { projectManager } from '$libs/project/manager.js';
+import { broadcast } from '$libs/utils/rpcevt.js';
 import { userDataDir } from '$libs/utils/sys/dir.js';
 import { crpc_sendmessage } from '$libs/utils/ui/crpc-shortcuts.js';
 import {
@@ -33,14 +34,20 @@ import type { CronerService } from './api.js';
  *
  * 生命周期约定：
  *   - `init()` 只从 `userDataDir('croner.json')` 加载配置并缓存到内存，**不启动调度**；
- *   - `start()` 按 `enabled && agentDir.trim() !== ''` 建立 Cron 实例；
+ *   - `start()` 按 `enabled && agentDir.trim() !== '' && schedule 有未来触发时间`
+ *     建立 Cron 实例；
  *   - `stop()` 停止全部调度，但条目列表与 `initialized` 标志保留，可再次 `start()`；
  *   - CRUD：**先落盘成功、再提交内存**，保证内存/磁盘不出现半提交状态；
  *   - 已 `start()` 时，CRUD 会**增量维护**对应 job（仅当影响调度结构的字段变化时重建）。
+ *   - 条目状态变化后通过 `croner:changed` 广播给 renderer，由已打开的设置页刷新列表。
  *
  * 触发流程（与 `channels/messages/index.ts` 同构）：
  *   `ensureProjectByPath(agentDir)` → 构造 `SendMessagePayload` → `crpc_sendmessage`。
  *   各阶段拆分为独立的 try/catch，触发失败不向上抛，避免 Croner 侧出现未捕获异常。
+ *
+ * 写盘串行：
+ *   CRUD / `disableEntries` 都走 `enqueueWrite()` 串行队列。原因见该方法的注释 ——
+ *   并发写时后写覆盖先写会丢条目。
  */
 
 /**
@@ -66,6 +73,29 @@ type CronerOptions = {
     startAt?: Date | string;
     stopAt?: Date | string;
 };
+
+/** 主进程 → renderer 的条目变化事件名；与 evtbus 中的事件名保持一致。 */
+const CRONER_CHANGED_EVENT = 'croner:changed';
+
+type CronerChangedPayload = {
+    reason: string;
+    id?: string;
+    ids?: string[];
+};
+
+/**
+ * 通知所有窗口：croner 条目状态发生变化。
+ *
+ * 页面只在定时任务设置页打开时监听；收到后重新拉取列表。payload 目前只用于
+ * 调试/埋点，页面不依赖其具体内容。
+ */
+function notifyCronerChanged(payload: CronerChangedPayload): void {
+    broadcast({
+        name: CRONER_CHANGED_EVENT,
+        srcId: -1,
+        payload,
+    });
+}
 
 /** 配置文件路径；复用 `userDataDir` 以对齐项目的目录约定。 */
 function configFilePath(): string {
@@ -107,6 +137,27 @@ function patternToCronString(p: CronerCronPattern): string {
         parts.push(fieldToCronExpr(p.year));
     }
     return parts.join(' ');
+}
+
+/** 按条目构造传给 croner 的 options。 */
+function buildCronerOptions(
+    entry: CronerEntry,
+    catchFn?: (err: unknown) => void,
+): CronerOptions {
+    const options: CronerOptions = {
+        protect: true,
+        unref: true,
+    };
+    if (catchFn) {
+        options.catch = catchFn;
+    }
+    if (entry.startAt !== undefined) {
+        options.startAt = new Date(entry.startAt);
+    }
+    if (entry.stopAt !== undefined) {
+        options.stopAt = new Date(entry.stopAt);
+    }
+    return options;
 }
 
 /**
@@ -223,6 +274,44 @@ export class CronerManager implements CronerService {
     private started = false;
 
     /**
+     * 写盘串行队列。
+     *
+     * 为什么需要：`create / update / remove / disableEntries` 都是
+     * 「读当前 `this.entries` → 拼下一版 → `await writeConfigFile(next)` →
+     *  提交内存」的三段式。若两个操作并发，二者都基于同一旧状态拼出 `next`，
+     * 后写的那份会覆盖先写的 → 条目丢失。
+     *
+     * 用一个 Promise 队列把「写盘 + 提交内存」串行化。仅阻塞同类写入；
+     * 与调度执行（job callback）无关 —— 触发时读的是 `this.entries`（内存
+     * 已提交的最新值），不受此锁影响。
+     */
+    private writeQueue: Promise<void> = Promise.resolve();
+
+    /**
+     * 将一段会「读 latest entries → 写盘 → 提交内存」的任务按调用顺序排队。
+     *
+     * 约定：task 内部**不要**再嵌套调用 `enqueueWrite`（会死锁）—— 现有四个
+     * 调用方（create / update / remove / disableEntries）都满足该约定。
+     *
+     * 任一 task 抛错时 `release()` 依然执行（finally），队列不会卡死。
+     */
+    private enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
+        const prev = this.writeQueue;
+        let release!: () => void;
+        this.writeQueue = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        return (async (): Promise<T> => {
+            await prev;
+            try {
+                return await task();
+            } finally {
+                release();
+            }
+        })();
+    }
+
+    /**
      * 从磁盘加载配置；**不启动调度**。幂等。
      *
      * 刻意不在 `CronerService` 接口上：它是启动编排方（`UnigenModule`）的事，
@@ -243,11 +332,15 @@ export class CronerManager implements CronerService {
             await this.init();
         }
 
+        // 自动停用无目标项目 / 已过期 once / 永远无法触发的 cron，并持久化
+        const ineligible = await this.disableIneligibleEntries('start');
+
         this.started = true;
         for (const entry of this.entries) {
-            if (entry.enabled && entry.agentDir.trim()) {
-                this.schedule(entry.id);
-            }
+            if (!entry.enabled || entry.agentDir.trim() === '') continue;
+            // 若自动停用落盘失败，仍不要为无效条目建 job
+            if (ineligible.has(entry.id)) continue;
+            this.schedule(entry.id);
         }
         Logger.info(`[croner] 已启动，活跃 job 数：${this.jobs.size}`);
     }
@@ -284,26 +377,30 @@ export class CronerManager implements CronerService {
         assertScheduleValid(input.schedule);
         assertRangeValid(input);
 
-        const entry: CronerEntry = {
-            id: randomUUID(),
-            name: input.name,
-            enabled: input.enabled,
-            schedule: input.schedule,
-            agentDir: input.agentDir,
-            message: input.message,
-            startAt: input.startAt,
-            stopAt: input.stopAt,
-        };
+        return await this.enqueueWrite(async () => {
+            let entry: CronerEntry = {
+                id: randomUUID(),
+                name: input.name,
+                enabled: input.enabled,
+                schedule: input.schedule,
+                agentDir: input.agentDir,
+                message: input.message,
+                startAt: input.startAt,
+                stopAt: input.stopAt,
+            };
+            entry = this.normalizeEnabled(entry);
 
-        const next = [...this.entries, entry];
-        // 先落盘成功、再提交内存：失败时不会产生"仅内存有、磁盘无"的半提交状态
-        await writeConfigFile(next);
-        this.entries = next;
+            const next = [...this.entries, entry];
+            // 先落盘成功、再提交内存：失败时不会产生"仅内存有、磁盘无"的半提交状态
+            await writeConfigFile(next);
+            this.entries = next;
 
-        if (this.started && entry.enabled && entry.agentDir.trim()) {
-            this.schedule(entry.id);
-        }
-        return { ...entry };
+            if (this.started && entry.enabled) {
+                this.schedule(entry.id);
+            }
+            notifyCronerChanged({ reason: 'create', id: entry.id });
+            return { ...entry };
+        });
     }
 
     async update(input: CronerEntry): Promise<CronerEntry | null> {
@@ -311,70 +408,79 @@ export class CronerManager implements CronerService {
         assertScheduleValid(input.schedule);
         assertRangeValid(input);
 
-        const idx = this.entries.findIndex((e) => e.id === input.id);
-        if (idx < 0) return null;
+        return await this.enqueueWrite(
+            async (): Promise<CronerEntry | null> => {
+                const idx = this.entries.findIndex((e) => e.id === input.id);
+                if (idx < 0) return null;
 
-        const prev = this.entries[idx];
-        const updated: CronerEntry = {
-            id: prev.id,
-            name: input.name,
-            enabled: input.enabled,
-            schedule: input.schedule,
-            agentDir: input.agentDir,
-            message: input.message,
-            startAt: input.startAt,
-            stopAt: input.stopAt,
-        };
+                const prev = this.entries[idx];
+                let updated: CronerEntry = {
+                    id: prev.id,
+                    name: input.name,
+                    enabled: input.enabled,
+                    schedule: input.schedule,
+                    agentDir: input.agentDir,
+                    message: input.message,
+                    startAt: input.startAt,
+                    stopAt: input.stopAt,
+                };
+                updated = this.normalizeEnabled(updated);
 
-        const next = [...this.entries];
-        next[idx] = updated;
-        await writeConfigFile(next);
-        this.entries = next;
+                const next = [...this.entries];
+                next[idx] = updated;
+                await writeConfigFile(next);
+                this.entries = next;
 
-        if (this.started) {
-            // 只有"影响调度结构"的字段变化才重建 job：
-            //   - schedule：调度频率 / 单次时间变化，必须重建；
-            //   - startAt / stopAt：有效期变化，必须重建（croner 据此决定触发窗口）；
-            //   - enabled：启用/禁用决定了是否要存在 job；
-            //   - agentDir：空 / 非空切换影响"是否应存在 job"；值变换也便于下次触发命中新路径。
-            // 无需重建的字段：
-            //   - message：触发回调通过 `findEntry(id)` 拿最新条目再读；
-            //   - name：纯展示字段，不参与调度/触发。
-            const scheduleChanged =
-                JSON.stringify(prev.schedule) !==
-                JSON.stringify(updated.schedule);
-            const rangeChanged =
-                prev.startAt !== updated.startAt ||
-                prev.stopAt !== updated.stopAt;
-            const needReschedule =
-                scheduleChanged ||
-                rangeChanged ||
-                prev.enabled !== updated.enabled ||
-                prev.agentDir !== updated.agentDir;
+                if (this.started) {
+                    // 只有"影响调度结构"的字段变化才重建 job：
+                    //   - schedule：调度频率 / 单次时间变化，必须重建；
+                    //   - startAt / stopAt：有效期变化，必须重建（croner 据此决定触发窗口）；
+                    //   - enabled：启用/禁用决定了是否要存在 job；
+                    //   - agentDir：空 / 非空切换影响"是否应存在 job"；值变换也便于下次触发命中新路径。
+                    // 无需重建的字段：
+                    //   - message：触发回调通过 `findEntry(id)` 拿最新条目再读；
+                    //   - name：纯展示字段，不参与调度/触发。
+                    const scheduleChanged =
+                        JSON.stringify(prev.schedule) !==
+                        JSON.stringify(updated.schedule);
+                    const rangeChanged =
+                        prev.startAt !== updated.startAt ||
+                        prev.stopAt !== updated.stopAt;
+                    const needReschedule =
+                        scheduleChanged ||
+                        rangeChanged ||
+                        prev.enabled !== updated.enabled ||
+                        prev.agentDir !== updated.agentDir;
 
-            if (needReschedule) {
-                this.unschedule(updated.id);
-                if (updated.enabled && updated.agentDir.trim()) {
-                    this.schedule(updated.id);
+                    if (needReschedule) {
+                        this.unschedule(updated.id);
+                        if (updated.enabled) {
+                            this.schedule(updated.id);
+                        }
+                    }
                 }
-            }
-        }
-        return { ...updated };
+                notifyCronerChanged({ reason: 'update', id: updated.id });
+                return { ...updated };
+            },
+        );
     }
 
     async remove(id: string): Promise<boolean> {
         await this.ensureInitialized();
-        const idx = this.entries.findIndex((e) => e.id === id);
-        if (idx < 0) return false;
+        return await this.enqueueWrite(async () => {
+            const idx = this.entries.findIndex((e) => e.id === id);
+            if (idx < 0) return false;
 
-        const next = this.entries.filter((e) => e.id !== id);
-        await writeConfigFile(next);
-        this.entries = next;
+            const next = this.entries.filter((e) => e.id !== id);
+            await writeConfigFile(next);
+            this.entries = next;
 
-        if (this.started) {
-            this.unschedule(id);
-        }
-        return true;
+            if (this.started) {
+                this.unschedule(id);
+            }
+            notifyCronerChanged({ reason: 'remove', id });
+            return true;
+        });
     }
 
     // ------------------------------------------------------------------
@@ -391,6 +497,160 @@ export class CronerManager implements CronerService {
     }
 
     /**
+     * 条目是否处于「可运行的最低条件」：
+     *   - enabled=true；
+     *   - agentDir 非空；
+     *   - schedule 在 now 之后仍有触发机会。
+     */
+    private isEntryRunnable(
+        entry: CronerEntry,
+        now = Date.now(),
+    ): boolean {
+        if (!entry.enabled) return false;
+        if (entry.agentDir.trim() === '') return false;
+        return this.hasFutureTrigger(entry, now);
+    }
+
+    /**
+     * 规范化 enabled：不能运行但仍被标为 enabled 的条目自动置为 false。
+     * 仅改内存对象，落盘由调用方完成。
+     */
+    private normalizeEnabled(
+        entry: CronerEntry,
+        now = Date.now(),
+    ): CronerEntry {
+        if (!entry.enabled) return entry;
+        if (this.isEntryRunnable(entry, now)) return entry;
+        return { ...entry, enabled: false };
+    }
+
+    /**
+     * 判断 schedule 在 now 之后是否还有触发机会。
+     *
+     * - `once`：触发时间必须晚于 now，且落在 [startAt, stopAt] 内；
+     * - `cron`：用临时 Cron 实例查询 `nextRun()`；null 表示永远不会有下一次触发
+     *   （例如每年 2 月 30 日、或 stopAt 已过期）。
+     */
+    private hasFutureTrigger(
+        entry: CronerEntry,
+        now = Date.now(),
+    ): boolean {
+        if (entry.schedule.kind === 'once') {
+            const at = entry.schedule.at;
+            if (!Number.isFinite(at) || at <= now) return false;
+            if (entry.startAt !== undefined && at < entry.startAt) return false;
+            if (entry.stopAt !== undefined && at > entry.stopAt) return false;
+            return true;
+        }
+
+        let job: Cron | null = null;
+        try {
+            const options = buildCronerOptions(entry);
+            job = new Cron(
+                patternToCronString(entry.schedule.pattern),
+                options,
+                () => { },
+            );
+            const next = job.nextRun();
+            return next instanceof Date && !Number.isNaN(next.getTime());
+        } catch (e) {
+            Logger.warn(
+                `[croner] 判定未来触发时间失败 id=${entry.id}：` +
+                `${e instanceof Error ? e.message : String(e)}`,
+            );
+            return false;
+        } finally {
+            if (job) {
+                try {
+                    job.stop();
+                } catch (e) {
+                    Logger.warn(
+                        `[croner] 停止临时 job 失败 id=${entry.id}：` +
+                        `${e instanceof Error ? e.message : String(e)}`,
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * 扫描并停用所有 enabled 但已不可运行的条目，持久化并广播。
+     *
+     * 返回值是本次判定为不可运行的 id 集合。即使落盘失败，调用方也可据此
+     * 避免为无效条目创建 job。
+     */
+    private async disableIneligibleEntries(
+        reason: string,
+    ): Promise<Set<string>> {
+        const now = Date.now();
+        const ineligible = new Set<string>();
+
+        for (const entry of this.entries) {
+            if (entry.enabled && !this.isEntryRunnable(entry, now)) {
+                ineligible.add(entry.id);
+            }
+        }
+
+        if (ineligible.size > 0) {
+            try {
+                await this.disableEntries(ineligible, reason);
+            } catch (e) {
+                Logger.error(
+                    `[croner] 自动停用无效条目失败（${reason}）：` +
+                    `${e instanceof Error ? e.message : String(e)}`,
+                );
+            }
+        }
+
+        return ineligible;
+    }
+
+    /**
+     * 将指定 id 中仍为 enabled=true 的条目置为 false，先落盘再提交内存，
+     * 停止对应 job，并广播变化。
+     *
+     * 走 `enqueueWrite` 串行 —— 否则与并发的 create/update/remove 会互相
+     * 覆盖。`idSet` 的判空在 task 外，避免空操作也排队；task 内重新读
+     * `this.entries`，确保看到最新的（已在前面排队的任务提交过的）状态。
+     */
+    private async disableEntries(
+        ids: Iterable<string>,
+        reason: string,
+    ): Promise<boolean> {
+        const idSet = new Set(ids);
+        if (idSet.size === 0) return false;
+
+        return await this.enqueueWrite(async () => {
+            const disabledIds: string[] = [];
+            const next = this.entries.map((entry) => {
+                if (!idSet.has(entry.id) || !entry.enabled) return entry;
+                disabledIds.push(entry.id);
+                return { ...entry, enabled: false };
+            });
+
+            if (disabledIds.length === 0) return false;
+
+            // 先落盘、再提交内存，避免内存/磁盘不一致。若落盘失败直接向
+            // 上抛，由调用方决定如何记录；内存维持原样。
+            await writeConfigFile(next);
+            this.entries = next;
+
+            // 落盘成功后立即停止对应 job，防止 croner 下一个 tick 命中已
+            // 停用条目。
+            for (const id of disabledIds) {
+                this.unschedule(id);
+            }
+
+            notifyCronerChanged({
+                reason,
+                id: disabledIds.length === 1 ? disabledIds[0] : undefined,
+                ids: disabledIds,
+            });
+            return true;
+        });
+    }
+
+    /**
      * 为指定 id 创建并登记 Cron 实例；已存在则先 `unschedule`。
      *
      * 关键选项：
@@ -399,38 +659,47 @@ export class CronerManager implements CronerService {
      *   - `startAt` / `stopAt`：有效期范围（由 croner 判定是否触发）；
      *   - `catch`       ：Croner 侧的异常兜底，避免任何异步逃逸影响调度循环。
      *
-     * 说明：`once` 模式使用 croner 的 Date 触发方式（一次性），
-     * 若触发时刻落在 `[startAt, stopAt]` 之外则由 croner 判定不触发。
+     * 额外兜底：
+     *   - 入口处再做一次 `isEntryRunnable()` —— 上层调用方可能传入尚可
+     *     运行但调用瞬间恰好过期的条目，避免建立"永不触发"的 job；
+     *   - `once` 模式触发后，croner 会自动停止该 job，但我们还要把条目
+     *     的 `enabled` 置为 false 并落盘（否则设置页里会出现「已启用但
+     *     已执行完成」的误导状态）。
      */
     private schedule(id: string): void {
         const entry = this.findEntry(id);
         if (!entry) return;
 
+        if (!this.isEntryRunnable(entry)) {
+            Logger.warn(`[croner] 条目 ${id} 不可运行，跳过调度`);
+            return;
+        }
+
         this.unschedule(id);
 
         try {
-            const options: CronerOptions = {
-                protect: true,
-                unref: true,
-                catch: (err: unknown) => {
-                    Logger.error(
-                        `[croner] 触发器异常 id=${id}：` +
-                        `${err instanceof Error ? err.message : String(err)}`,
-                    );
-                },
-            };
-            if (entry.startAt !== undefined) {
-                options.startAt = new Date(entry.startAt);
-            }
-            if (entry.stopAt !== undefined) {
-                options.stopAt = new Date(entry.stopAt);
-            }
+            const options = buildCronerOptions(entry, (err: unknown) => {
+                Logger.error(
+                    `[croner] 触发器异常 id=${id}：` +
+                    `${err instanceof Error ? err.message : String(err)}`,
+                );
+            });
 
-            // 通过 id 拿最新条目：message 可能在不重建 job 的情况下被改
+            // 通过 id 拿最新条目：message 可能在不重建 job 的情况下被改。
             const callback = () => {
                 const latest = this.findEntry(id);
-                if (latest) {
-                    void this.triggerEntry(latest);
+                if (!latest) return;
+                void this.triggerEntry(latest);
+
+                // once 模式：croner 内部会在触发后停止该 job；为了让
+                // 持久态与 UI 一致，这里主动置 enabled=false 并落盘。
+                if (latest.schedule.kind === 'once') {
+                    void this.disableEntries([id], 'once-fired').catch((e) => {
+                        Logger.error(
+                            `[croner] once 触发后停用失败 id=${id}：` +
+                            `${e instanceof Error ? e.message : String(e)}`,
+                        );
+                    });
                 }
             };
 

@@ -1,8 +1,8 @@
 <!-- packages/renderer/src/route/page/settings/croner/CronerEmptyState.svelte -->
 <!--
-  只表达「过滤后无匹配」这一场景；
-  「真·空数据」（还没创建任何任务）的空态由页面内联处理
-  （需要引导用户点「新建」按钮，而按钮在 SearchBar 里，不在本组件的作用域）。
+  只表达「过滤后无匹配」这一场景；「真·空数据」由页面内联处理。
+  文案用「筛选」而非「搜索关键词」—— 空态现在可能来自 enabled 筛选，
+  不再只是搜索词问题。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -24,11 +24,11 @@
 
   <div class="space-y-2 text-center">
     <h3 class="text-lg font-medium">未找到匹配的定时任务</h3>
-    <p class="text-sm text-muted-foreground">尝试更换搜索关键词</p>
+    <p class="text-sm text-muted-foreground">尝试调整筛选条件或搜索关键词</p>
   </div>
 
   <Button class="gap-2 rounded-xl" onclick={() => onAction?.()}>
     <IconFilterOff size={16} stroke={1.5} />
-    清除搜索
+    清除筛选
   </Button>
 </div>

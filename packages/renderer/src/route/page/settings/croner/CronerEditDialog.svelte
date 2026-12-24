@@ -16,6 +16,11 @@
     - `isDirty` 记录"表单是否偏离初始值" —— 编辑时若什么都没改，「确定」
       也是禁用；新建场景视为 dirty（新内容即新变化）。
     - 两者合流为 `canSubmit`，直接驱动按钮 disabled 状态。
+
+  启用语义：
+    - 新建默认 enabled=false —— 新条目还没有 agentDir，没有目录就启用会造成
+      "已启动但不会触发"的误导状态；
+    - 编辑时只有已有 agentDir 才沿用原 enabled，否则强制 false。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -53,7 +58,15 @@
   let { entry = null, onClose, onCancel }: Props = $props();
 
   const isEdit = $derived(entry !== null && entry !== undefined);
-  const enabled = $derived(entry?.enabled ?? true);
+
+  /**
+   * 新建默认不启用：新条目还没有 agentDir（目标项目在卡片上选），
+   * 没有目录就启用会让服务端 / UI 出现「已启动但不会触发」的误导状态。
+   * 编辑时若已有目录才沿用原 enabled；无目录则强制 false。
+   */
+  const enabled = $derived(
+    entry != null && entry.agentDir.trim() !== "" ? entry.enabled : false,
+  );
 
   /**
    * 手改 croner.json 写入了本 UI 无法还原的 pattern（如 "hour:[1,5,9]"）：
@@ -185,10 +198,25 @@
           toast.error("定时任务已不存在（可能被其他窗口删除），请关闭对话框");
           return;
         }
-        toast.success("定时任务已更新");
       } else {
         result = await cronerStore.create(payload);
-        toast.success("定时任务已创建");
+      }
+
+      // 若用户意图启用、但服务端 `normalizeEnabled()` 将该条目降级为
+      // enabled=false（例如用户把「单次」时间改成了过去、或把有效期改成
+      // 已过期），必须给视觉反馈 —— 避免用户以为按下去就启用了，实则停用。
+      const intentEnabled = payload.enabled;
+      const downgraded = intentEnabled && !result.enabled;
+
+      // if (isEdit) {
+      //   toast.success("定时任务已更新");
+      // } else {
+      //   toast.success("定时任务已创建");
+      // }
+      if (downgraded) {
+        toast.warning(
+          "当前调度在未来不会触发（单次已过期 / 有效期已过 / 无未来触发时机），任务已自动停用",
+        );
       }
 
       // 成功 → 关闭对话框并交回结果
