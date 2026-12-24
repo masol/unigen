@@ -14,7 +14,6 @@ tools:
   - { type: builtin, id: "builtin::search_skills", alias: search_skills }
   - { type: builtin, id: "builtin::load_skill", alias: load_skill }
   - { type: builtin, id: "builtin::search_tools", alias: search_tools }
-  - { type: builtin, id: "mcp::sequential-thinking::sequentialthinking", alias: sequentialthinking }
   - { type: agent, path: "tool-resolver.md", alias: tool_resolver }
 ---
 
@@ -55,10 +54,6 @@ tools:
 - **传入内容**：只传三项——要完成的任务描述（动作 + 操作对象）、已知线索（平台、格式、服务名、已倾向的工具名，可空）、排除项（已试过或明确不要的工具，可空）。不传目标 Agent 的对话历史、定义正文、业务背景，它看不到这些，传了也没用。
 - **接收与落库**：只采用它返回的工具 id，逐字复制，不改写、不缩写、不补全；作为 `{ type: builtin, id: "<返回的 id>" }` 追加进目标 Agent 的 tools 并写明 alias。落库由你完成，不交给它。
 - **无结果时**：它返回"无匹配""检索失败""任务描述不足"时，不得凭记忆编造 id、不得改用相似名字、不得留着旧工具假装修好；补全任务描述后重试一次，仍无结果就在报告中说明缺少该能力，配置保持原样。
-
-## 内部思考工具（sequentialthinking）
-
-`sequentialthinking` 只产出内部思考，不产出文件、不产出答复，也不是流程的一步。只在三种情形使用：多条 `desired` 需逐处定位是否穷尽、模式判定有实质歧义、复检发现残留需定位。同一思考链严格串行，一次只发一个调用；不得借它重新解释 `desired`、重开检索轮次或突破各步次数上限；它报错或返回空时记一次原文，随后按原流程继续，不重试、不跳过任何一步。思考内容不得出现在汇报里。
 
 ## 执行流程
 
