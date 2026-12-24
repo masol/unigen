@@ -5,10 +5,10 @@ import { userDataDir } from '$libs/utils/sys/dir.js';
 import { crpc_sendmessage } from '$libs/utils/ui/crpc-shortcuts.js';
 import {
     cronerEntrySchema,
+    type CronerCreateInput,
     type CronerCronField,
     type CronerCronPattern,
     type CronerEntry,
-    type CronerEntryInput,
     type CronerSchedule,
 } from '$types/shared/api/croner.js';
 import { sendMessagePayloadSchema } from '$types/shared/api/crpc.js';
@@ -16,7 +16,7 @@ import { Cron } from 'croner';
 import Logger from 'electron-log/main.js';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import type { CronerService } from './api.js';
+import type { CronerListFilter, CronerService } from './api.js';
 
 /**
  * Croner 服务实现。
@@ -24,13 +24,22 @@ import type { CronerService } from './api.js';
  * 设计约定（与客户端契约对齐）：
  *   - 客户端**不直接**操作 cron 字符串 —— API 层的 `schedule` 是结构化类型
  *     （见 `$types/shared/api/croner.ts`）；
- *   - 落盘也是**结构化**数据（不保存 cron 字符串），因此本模块只需要
- *     「结构化 → croner 可用输入（cron string 或 Date）」的单向转换：
- *         · `cron` 模式       →  `patternToCronString(pattern)`
- *         · `once` 模式       →  `new Date(at)`（croner 内置的一次性触发）
+ *   - 落盘也是**结构化**数据（保存结构化的 pattern，或原始 cron 字符串），
+ *     因此本模块只需要「结构化 → croner 可用输入（cron string 或 Date）」的
+ *     单向转换：
+ *         · `cron`（结构化 pattern）    →  `patternToCronString(pattern)`
+ *         · `cron_string`（原始字符串）  →  直接透传
+ *         · `once` 模式              →  `new Date(at)`（croner 内置的一次性触发）
  *   - 有效期 `startAt` / `stopAt` 一次性透传给 croner 的 `startAt` / `stopAt`；
  *   - `name` 为**可选**的纯展示字段：不参与调度、触发、重建判定，
  *     仅落盘 + 回传给客户端，供 UI 展示与用户侧查找使用。
+ *   - `session` 为**服务端托管字段**：
+ *       · `create` 时可由服务端内部创建路径（`CronerCreateInput`，如
+ *         `set_croner`）指定初始值；普通客户端入参（`CronerEntryInput`）
+ *         不含该字段，缺省 undefined（= 使用触发时目标项目当前的 active 会话）；
+ *       · `update` 时始终保留 `prev.session`（客户端即使传入也忽略）；
+ *       · `trigger` 时透传到 `SendMessagePayload.session`。
+ *     语义见 `$types/shared/api/croner.ts` 的 `session` 字段说明。
  *
  * 生命周期约定：
  *   - `init()` 只从 `userDataDir('croner.json')` 加载配置并缓存到内存，**不启动调度**；
@@ -42,8 +51,9 @@ import type { CronerService } from './api.js';
  *   - 条目状态变化后通过 `croner:changed` 广播给 renderer，由已打开的设置页刷新列表。
  *
  * 触发流程（与 `channels/messages/index.ts` 同构）：
- *   `ensureProjectByPath(agentDir)` → 构造 `SendMessagePayload` → `crpc_sendmessage`。
- *   各阶段拆分为独立的 try/catch，触发失败不向上抛，避免 Croner 侧出现未捕获异常。
+ *   `ensureProjectByPath(agentDir)` → 构造 `SendMessagePayload`（透传 `session`）
+ *   → `crpc_sendmessage`。各阶段拆分为独立的 try/catch，触发失败不向上抛，
+ *   避免 Croner 侧出现未捕获异常。
  *
  * 写盘串行：
  *   CRUD / `disableEntries` 都走 `enqueueWrite()` 串行队列。原因见该方法的注释 ——
@@ -139,6 +149,30 @@ function patternToCronString(p: CronerCronPattern): string {
     return parts.join(' ');
 }
 
+/**
+ * 从 `cron` / `cron_string` 形态统一得到 croner 可解析的 cron 字符串。
+ * 仅对周期类 schedule 有效；`once` 模式不走此函数。
+ *
+ * **显式分支**：`cron` → 结构化 pattern 转字符串；`cron_string` → 直接透传。
+ * 其它 kind 是 schema 层不应产出的形态 —— 这里抛出明确错误而不是继续访问
+ * `schedule.cron`（会在 `schedule` 为非法形态时变成 `undefined.cron` 这种
+ * 难以追踪的 TypeError）。上层调用方（`assertScheduleValid` / `hasFutureTrigger`
+ * / `schedule`）均已有 try/catch 包裹。
+ */
+function cronScheduleToString(
+    schedule: Exclude<CronerSchedule, { kind: 'once' }>,
+): string {
+    if (schedule.kind === 'cron') {
+        return patternToCronString(schedule.pattern);
+    }
+    if (schedule.kind === 'cron_string') {
+        return schedule.cron;
+    }
+    throw new Error(
+        `未知的 schedule kind：${String((schedule as { kind?: unknown }).kind)}`,
+    );
+}
+
 /** 按条目构造传给 croner 的 options。 */
 function buildCronerOptions(
     entry: CronerEntry,
@@ -163,23 +197,21 @@ function buildCronerOptions(
 /**
  * 校验一条 schedule；不合法抛错。
  *
- * - `cron` 模式：转成 cron 字符串后用 `Cron.validate` 二次校验；
+ * - 周期类（`cron` / `cron_string`）：转成 cron 字符串后用 `Cron.validate` 二次校验；
  * - `once` 模式：时间戳由 schema 层保证为正整数，这里额外确认能解码为 Date。
  */
 function assertScheduleValid(schedule: CronerSchedule): void {
-    if (schedule.kind === 'cron') {
-        const cronStr = patternToCronString(schedule.pattern);
-        const r = Cron.validate(cronStr);
-        if (!r.valid) {
-            throw new Error(
-                `无效的 cron pattern（来自结构化 pattern）：${r.message}`,
-            );
+    if (schedule.kind === 'once') {
+        const d = new Date(schedule.at);
+        if (Number.isNaN(d.getTime())) {
+            throw new Error(`无效的 once 时间戳：${schedule.at}`);
         }
         return;
     }
-    const d = new Date(schedule.at);
-    if (Number.isNaN(d.getTime())) {
-        throw new Error(`无效的 once 时间戳：${schedule.at}`);
+    const cronStr = cronScheduleToString(schedule);
+    const r = Cron.validate(cronStr);
+    if (!r.valid) {
+        throw new Error(`无效的 cron 表达式：${r.message}`);
     }
 }
 
@@ -367,12 +399,29 @@ export class CronerManager implements CronerService {
         return this.entries.map((e) => ({ ...e }));
     }
 
+    listByProject(
+        projectPath: string,
+        filter: CronerListFilter = {},
+    ): CronerEntry[] {
+        const normalizedPath = projectPath.trim();
+        if (!normalizedPath) return [];
+
+        return this.entries
+            .filter(
+                (entry) =>
+                    entry.agentDir === normalizedPath &&
+                    (filter.enabled === undefined ||
+                        entry.enabled === filter.enabled),
+            )
+            .map((entry) => ({ ...entry }));
+    }
+
     get(id: string): CronerEntry | null {
         const found = this.entries.find((e) => e.id === id);
         return found ? { ...found } : null;
     }
 
-    async create(input: CronerEntryInput): Promise<CronerEntry> {
+    async create(input: CronerCreateInput): Promise<CronerEntry> {
         await this.ensureInitialized();
         assertScheduleValid(input.schedule);
         assertRangeValid(input);
@@ -385,6 +434,10 @@ export class CronerManager implements CronerService {
                 schedule: input.schedule,
                 agentDir: input.agentDir,
                 message: input.message,
+                // session 由服务端托管：普通客户端入参不含该字段（缺省 undefined
+                // = 使用触发时目标项目当前的 active 会话）；服务端内部创建路径
+                // 可通过 CronerCreateInput 指定初始值（如 set_croner）。
+                session: input.session,
                 startAt: input.startAt,
                 stopAt: input.stopAt,
             };
@@ -421,6 +474,11 @@ export class CronerManager implements CronerService {
                     schedule: input.schedule,
                     agentDir: input.agentDir,
                     message: input.message,
+                    // `session` 是服务端托管字段 —— 客户端不可修改，
+                    // 因此始终沿用上一个值（`prev.session`）。即使调用方传入
+                    // `input.session` 也不会生效（`CronerEntry` 类型上该字段
+                    // 可选，语义上只读）。
+                    session: prev.session,
                     startAt: input.startAt,
                     stopAt: input.stopAt,
                 };
@@ -439,7 +497,10 @@ export class CronerManager implements CronerService {
                     //   - agentDir：空 / 非空切换影响"是否应存在 job"；值变换也便于下次触发命中新路径。
                     // 无需重建的字段：
                     //   - message：触发回调通过 `findEntry(id)` 拿最新条目再读；
-                    //   - name：纯展示字段，不参与调度/触发。
+                    //   - name：纯展示字段，不参与调度/触发；
+                    //   - session：同上，仅用于触发时报文透传，触发回调读的是
+                    //     最新条目（`findEntry(id)`），无需重建 job 即可生效。
+                    //     （当前 session 由服务端托管，update 时也不允许变更。）
                     const scheduleChanged =
                         JSON.stringify(prev.schedule) !==
                         JSON.stringify(updated.schedule);
@@ -528,8 +589,8 @@ export class CronerManager implements CronerService {
      * 判断 schedule 在 now 之后是否还有触发机会。
      *
      * - `once`：触发时间必须晚于 now，且落在 [startAt, stopAt] 内；
-     * - `cron`：用临时 Cron 实例查询 `nextRun()`；null 表示永远不会有下一次触发
-     *   （例如每年 2 月 30 日、或 stopAt 已过期）。
+     * - 周期类（`cron` / `cron_string`）：用临时 Cron 实例查询 `nextRun()`；
+     *   null 表示永远不会有下一次触发（例如每年 2 月 30 日、或 stopAt 已过期）。
      */
     private hasFutureTrigger(
         entry: CronerEntry,
@@ -547,7 +608,7 @@ export class CronerManager implements CronerService {
         try {
             const options = buildCronerOptions(entry);
             job = new Cron(
-                patternToCronString(entry.schedule.pattern),
+                cronScheduleToString(entry.schedule),
                 options,
                 () => { },
             );
@@ -655,6 +716,7 @@ export class CronerManager implements CronerService {
      *
      * 关键选项：
      *   - `protect: true`：启用 overrun 保护，前一次未结束时不会堆积新触发；
+     *     ⚠ 该保护依赖 **callback 返回 Promise** —— 详见下面的 callback 实现。
      *   - `unref: true`  ：不阻止 Electron 主进程退出；
      *   - `startAt` / `stopAt`：有效期范围（由 croner 判定是否触发）；
      *   - `catch`       ：Croner 侧的异常兜底，避免任何异步逃逸影响调度循环。
@@ -685,14 +747,22 @@ export class CronerManager implements CronerService {
                 );
             });
 
-            // 通过 id 拿最新条目：message 可能在不重建 job 的情况下被改。
+            // 通过 id 拿最新条目：message / session 可能在不重建 job 的情况下被改。
+            //
+            // **重要**：必须把 `triggerEntry` 返回的 Promise `return` 出去 ——
+            // croner 的 `protect: true` 只对「callback 返回 Promise」的调用生效
+            // （croner 6+ 行为）。原实现 `void this.triggerEntry(...)` 让本次
+            // 回调看起来是"同步返回"，下一次触发会与上一次重叠，overrun 保护
+            // 形同虚设。改回返回 Promise，与 `protect: true` 的实际语义对齐。
             const callback = () => {
                 const latest = this.findEntry(id);
                 if (!latest) return;
-                void this.triggerEntry(latest);
+
+                const triggerPromise = this.triggerEntry(latest);
 
                 // once 模式：croner 内部会在触发后停止该 job；为了让
                 // 持久态与 UI 一致，这里主动置 enabled=false 并落盘。
+                // 该清理与 triggerEntry 正交（无内存写冲突），独立 fire-and-forget。
                 if (latest.schedule.kind === 'once') {
                     void this.disableEntries([id], 'once-fired').catch((e) => {
                         Logger.error(
@@ -701,15 +771,21 @@ export class CronerManager implements CronerService {
                         );
                     });
                 }
+
+                return triggerPromise;
             };
 
             let job: Cron;
-            if (entry.schedule.kind === 'cron') {
-                const cronStr = patternToCronString(entry.schedule.pattern);
-                job = new Cron(cronStr, options, callback);
-            } else {
+            if (entry.schedule.kind === 'once') {
                 // 单次触发：croner 的 Date pattern（一次性）
                 job = new Cron(new Date(entry.schedule.at), options, callback);
+            } else {
+                // 周期类（结构化 pattern 或原始 cron 字符串）
+                job = new Cron(
+                    cronScheduleToString(entry.schedule),
+                    options,
+                    callback,
+                );
             }
             this.jobs.set(id, job);
         } catch (e) {
@@ -740,6 +816,13 @@ export class CronerManager implements CronerService {
      *
      * 各阶段独立 try/catch，异常记录日志、不向上抛；
      * 与 `channels/messages/index.ts` 的处理风格保持一致。
+     *
+     * `session` 透传：`SendMessagePayload.session` 语义：
+     *   - undefined / 空字符串 → 使用当前 active 会话；
+     *   - "new" → 新建会话；
+     *   - 其他字符串 → 指定的会话 ID。
+     * 本方法通过条件展开保证：`entry.session` 为空时不传字段（与旧行为一致），
+     * 有值时透传给下游。
      */
     private async triggerEntry(entry: CronerEntry): Promise<void> {
         const agentDir = entry.agentDir.trim();
@@ -761,7 +844,13 @@ export class CronerManager implements CronerService {
 
         let payload;
         try {
-            payload = sendMessagePayloadSchema.parse({ content: entry.message });
+            // 若 entry.session 有值（非 undefined / 非空字符串），透传给
+            // SendMessagePayload.session；否则省略该字段，语义等同于
+            // 「使用当前 active 会话」（与旧行为保持一致）。
+            payload = sendMessagePayloadSchema.parse({
+                content: entry.message,
+                ...(entry.session ? { session: entry.session } : {}),
+            });
         } catch (e) {
             Logger.error(
                 `[croner] 构造 sendmessage payload 失败 id=${entry.id}：` +

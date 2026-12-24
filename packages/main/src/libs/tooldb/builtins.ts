@@ -7,6 +7,9 @@ import { installAgentTool } from "./tools/context/index.js";
 import { selfContextTool } from "./tools/context/info.js";
 import { reloadAgentTool } from "./tools/context/reload.js";
 import { runAgentTool } from "./tools/context/run.js";
+import { listCronerTool } from "./tools/croner/list.js";
+import { rmCronerTool } from "./tools/croner/rm.js";
+import { setCronerTool } from "./tools/croner/set.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
 import { copyTool } from "./tools/fs/copy.js";
 import { diffTool } from "./tools/fs/diff.js";
@@ -173,5 +176,9 @@ export function getBuiltinTools(
         systemOverviewTool,
         gpuInfoTool,
         systemStorageProcessesTool,
+        // croner:
+        rmCronerTool,
+        listCronerTool,
+        setCronerTool,
     ] as ToolDefinition<unknown, unknown>[];
 }

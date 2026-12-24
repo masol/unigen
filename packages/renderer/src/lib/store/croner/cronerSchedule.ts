@@ -13,6 +13,18 @@
 // 刻意**不支持** WorkBuddy 中的 "每双周"：cron 的 `dayOfWeek` 只是"周内某天"，
 // 无法表达 14 天周期；近似表达式会写出"跑得出但不期望"的配置。
 // 若确需支持，应扩展 `CronerCronPattern`（如加 `weekOffset`）后再加分支。
+//
+// **关于 `cron_string` 类型**：
+//   服务端契约里 `CronerSchedule` 除了 `once` 和结构化 `cron` 之外，还有第三种
+//   形态 `cron_string`（原始 cron 表达式）。它可能来自：
+//     · LLM 通过工具设置的原始 cron；
+//     · 用户手改 croner.json；
+//     · 未来版本新增的可表达但 UI 暂不能结构化的形态。
+//   本文件的**所有**四处函数（`describeSchedule`、`isExpressibleSchedule`、
+//   `scheduleToFormData`、`scheduleIconKind`）都必须显式处理 `cron_string`，
+//   否则会走 `schedule.pattern` 解引用 `undefined` → 渲染层整个崩掉。
+//   这是一类**可用于破坏界面打开**的缺陷 —— 后续新增 schedule kind 时务必
+//   一一对应补分支。
 
 import type {
     CronerCronField,
@@ -308,6 +320,11 @@ export function formDataToSchedule(
  *   - 目标字段仅 hour，day / month / dow 全通配；
  *   - minute 必须为 0，second 若存在必须为 [0]；
  *   - hour === '*' 视为 N=1；否则必须是 [0, N, 2N, ...]，且 N 整除 24。
+ *
+ * 注意：`cron_string` 会在此直接返回 null（`kind !== 'cron'` 判定）。
+ * 因此 `detectInterval` 自身对 `cron_string` 是安全的 —— 但**调用方**在
+ * 它返回 null 之后不能再触碰 `schedule.pattern`，否则会 crash。这是本次
+ * 修复的核心约束。
  */
 function detectInterval(schedule: CronerSchedule): number | null {
     if (schedule.kind !== 'cron') return null;
@@ -350,6 +367,14 @@ function detectInterval(schedule: CronerSchedule): number | null {
  * 回退到 `defaultScheduleFormData()` —— 打开对话框仍是合法表单；
  * 与 `CronerEditDialog` 的 `isExpressibleSchedule()` 检查配合，UI 上会
  * 提示"保存后会覆盖原调度"，避免用户在不知情下丢失自定义表达式。
+ *
+ * **必须校验 `schedule.kind`**：若传入 `cron_string` 而我们直接访问
+ * `schedule.pattern`，会在运行时读到 `undefined` → 抛 `Cannot read
+ * properties of undefined (reading 'minute')` → 渲染层整个崩掉。这是
+ * 曾经出过实际事故的路径（详见文件顶部注释）。
+ *
+ * 严格的判别联合窄化后（`schedule.kind !== 'cron'` 早退），后续
+ * `schedule.pattern` 的类型才成立。
  */
 export function scheduleToFormData(
     schedule: CronerSchedule,
@@ -365,6 +390,14 @@ export function scheduleToFormData(
             hour,
             minute,
         };
+    }
+
+    // `cron_string`：原始 cron 表达式 —— 本 UI 无法结构化还原，回退默认值。
+    // 也顺带挡住后续 `schedule.pattern` 的类型窄化路径（TS 类型上
+    // `CronerSchedule` 是判别联合，narrow 后会走到 `cron` 分支）。
+    // 编辑对话框会通过 `isExpressibleSchedule` 拦下并展示警告。
+    if (schedule.kind !== 'cron') {
+        return fallback;
     }
 
     const intervalStep = detectInterval(schedule);
@@ -467,10 +500,14 @@ export function scheduleToFormData(
  *
  * 判定范围（与服务端 `hasFutureTrigger` 一致）：
  *   - `once`：时间戳必须晚于 now，且在 [startAt, stopAt] 内；
- *   - `cron`：stopAt 已过期 → 必然无法触发（croner 的 nextRun 返回 null）。
- *     （其他 cron 语义，例如"2 月 30 日"这类永不命中的表达式，客户端判不
- *      出来，留给服务端 —— 这也是为什么 toggleEnabled 还需要在收到服务端
- *      回执后**再检查一次** `result.enabled`。）
+ *   - `cron` / `cron_string`：stopAt 已过期 → 必然无法触发（croner 的
+ *     nextRun 返回 null）。（其他 cron 语义，例如"2 月 30 日"这类永不命中
+ *     的表达式，客户端判不出来，留给服务端 —— 这也是为什么 toggleEnabled
+ *     还需要在收到服务端回执后**再检查一次** `result.enabled`。）
+ *
+ * **恰好对 `cron_string` 安全**：本函数对 `cron_string` 不做 `schedule.pattern`
+ * 访问（只判 stopAt）—— 因此 `cron_string` 走这条路径不会崩溃。这是设计上
+ * 有意为之：不能因判不出来就误伤。
  *
  * @param now 当前时间戳（毫秒）；默认 `Date.now()`，便于单元测试注入。
  */
@@ -494,7 +531,7 @@ export function detectUnrunnableReason(
         return null;
     }
 
-    // cron：仅判定「stopAt 已过期」这种必然不会触发的场景。
+    // cron / cron_string：仅判定「stopAt 已过期」这种必然不会触发的场景。
     if (stopAt !== undefined && stopAt <= now) {
         return '有效期已过期';
     }
@@ -505,17 +542,29 @@ export function detectUnrunnableReason(
  * 把 `CronerSchedule` 转成简短的可读字符串，用于卡片展示。
  *
  * 输出示例：
- *   - once     → "2030-03-01 08:30 单次执行"
- *   - interval → "每 6 小时" / "每小时"
- *   - daily    → "每天 08:30"
- *   - weekly   → "每周 周一、周三 08:30"
- *   - monthly  → "每月 1、15 日 08:30"
- *   - yearly   → "每年 1、3 月 1、15 日 08:30"
- *   - 其他     → "自定义调度"
+ *   - once        → "2030-03-01 08:30 单次执行"
+ *   - interval    → "每 6 小时" / "每小时"
+ *   - daily       → "每天 08:30"
+ *   - weekly      → "每周 周一、周三 08:30"
+ *   - monthly     → "每月 1、15 日 08:30"
+ *   - yearly      → "每年 1、3 月 1、15 日 08:30"
+ *   - cron_string → 返回原始 cron 表达式（如 "*\/5 * * * * "）
+    * - 其他        → "自定义调度"
+        *
+ * ** 必须处理`cron_string` **：否则会走 `schedule.pattern` 读`undefined.hour`
+    * → 渲染层崩溃（曾出过事故）。空字符串也退化到"自定义调度"，避免卡片
+        * 显示空白。
  */
 export function describeSchedule(schedule: CronerSchedule): string {
     if (schedule.kind === 'once') {
         return `${formatDateTime(new Date(schedule.at))} 单次执行`;
+    }
+
+    if (schedule.kind !== 'cron') {
+        // `cron_string` —— 返回原始 cron 表达式。
+        // card 侧以 `font-mono` 渲染 + title 展示完整值，用户能看出是 cron 语法。
+        // 空字符串时退化到"自定义调度"，避免卡片显示空白。
+        return schedule.cron || '自定义调度';
     }
 
     const interval = detectInterval(schedule);
@@ -587,9 +636,15 @@ export function describeSchedule(schedule: CronerSchedule): string {
  *
  * 注意最小化原则：任何不能还原的形态都必须返回 false，
  * 否则会出现"无警告地丢失用户的自定义表达式"。
+ *
+ * **必须处理 `cron_string`**：它永远是 lossy 的（UI 不能结构化表达原始 cron
+ * 字符串），必须返回 false，让编辑对话框弹出警告。
  */
 export function isExpressibleSchedule(schedule: CronerSchedule): boolean {
     if (schedule.kind === 'once') return true;
+    // `cron_string` 永远无法被本 UI 完整表达 —— 明确返回 false。
+    if (schedule.kind !== 'cron') return false;
+
     if (detectInterval(schedule) !== null) return true;
 
     const p = schedule.pattern;
@@ -617,6 +672,9 @@ export function isExpressibleSchedule(schedule: CronerSchedule): boolean {
  *
  * 与 `ScheduleKind` 的区别：多一个 `custom` 分支 —— 手改 croner.json 写入
  * 的、无法按标准周期归类的 cron pattern 落到 `custom`（UI 用通用时钟图标）。
+ *
+ * 以及 `cron_string` —— 我们从字符串无法归类（需要解析 cron 表达式），
+ * 一律归到 `custom`。
  */
 export type ScheduleIconKind =
     | 'interval'
@@ -632,12 +690,21 @@ export type ScheduleIconKind =
  *
  * 与 `describeSchedule` / `isExpressibleSchedule` 的判定流程保持一致：
  *   - once         → once
+ *   - cron_string  → custom
  *   - 每 N 小时     → interval
  *   - 其余按 dom / month / dow 通配语法归类
  *   - 无法归类      → custom
+ *
+ * **必须处理 `cron_string`**：曾因未处理此 kind 直接访问 `schedule.pattern`
+ * 读到 `undefined` → 在 `CronerCard.svelte` 的 `$derived` 里抛
+ * `Cannot read properties of undefined (reading 'hour')`、使整个设置页
+ * 无法渲染（本次修复针对的实际报错）。
  */
 export function scheduleIconKind(schedule: CronerSchedule): ScheduleIconKind {
     if (schedule.kind === 'once') return 'once';
+    // `cron_string` —— 无法从字符串反推语义，归到 custom。
+    if (schedule.kind !== 'cron') return 'custom';
+
     if (detectInterval(schedule) !== null) return 'interval';
 
     const p = schedule.pattern;

@@ -7,6 +7,9 @@
     3. 名称回退「未命名」；使用 block + w-full + truncate，并设置 min-w-16。
     4. 「已启用」的显示条件收紧为 enabled && agentDir 非空；无目录时点击
        状态按钮只聚焦项目选择器，不申请启动。
+    5. 副文本区新增只读 `session` 徽章：用 `·` 与调度摘要并排一行，
+       schedule 优先截断、徽章恒可见；hover 展示完整 session 值，
+       不可交互、不抢焦点。
 -->
 <script lang="ts">
   import {
@@ -30,6 +33,7 @@
   } from "@tabler/icons-svelte";
   import { toast } from "svelte-sonner";
   import AgentDirPicker from "../_shared/AgentDirPicker.svelte";
+  import CronerSessionBadge from "./CronerSessionBadge.svelte";
 
   let {
     entry,
@@ -224,6 +228,14 @@
         - `min-w-16 flex-1` 给名称区域一个最小宽度并吸收剩余空间；
         - 名称 `block w-full truncate`，短名 / 长名切换时占位宽度稳定；
         - 过长名称在自身宽度内省略，不会挤压左侧按钮或右侧项目选择器。
+
+      副文本区行（本次新增 session 徽章）：
+        - `flex min-w-0` 作为容器 —— `min-w-0` 是必须的，否则内部
+          truncate 不生效（flex 项默认 `min-width: auto`）；
+        - 调度摘要 `min-w-0 flex-1 truncate`：**优先被截断**，保证徽章恒稳；
+        - `·` 分隔符用 `aria-hidden`：仅是视觉分隔，不该被读屏器读出；
+        - `CronerSessionBadge shrink-0` 只读、不可交互、不抢焦点，
+          hover 时通过 title 展示完整 session 值（见组件自身注释）。
     -->
     <div class="min-w-16 flex-1">
       <span
@@ -236,10 +248,17 @@
         {title}
       </span>
 
-      <!-- 副文本：仅调度摘要。message 太长，不再出示。 -->
-      <p class="truncate text-xs text-muted-foreground" title={scheduleText}>
-        <span class="font-mono">{scheduleText}</span>
-      </p>
+      <div
+        class="flex min-w-0 items-center gap-x-1.5 text-xs text-muted-foreground"
+      >
+        <span class="min-w-0 flex-1 truncate font-mono" title={scheduleText}>
+          {scheduleText}
+        </span>
+        <span class="shrink-0 text-muted-foreground/30" aria-hidden="true">
+          ·
+        </span>
+        <CronerSessionBadge session={entry.session} class="shrink-0" />
+      </div>
     </div>
 
     <!-- 项目选择器：包一层 div 以便上面 focusPicker() 精确聚焦到它的 trigger -->

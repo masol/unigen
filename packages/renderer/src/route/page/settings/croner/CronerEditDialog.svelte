@@ -21,6 +21,14 @@
     - 新建默认 enabled=false —— 新条目还没有 agentDir，没有目录就启用会造成
       "已启动但不会触发"的误导状态；
     - 编辑时只有已有 agentDir 才沿用原 enabled，否则强制 false。
+
+  `cron_string`（原始 cron 表达式）处理：
+    - `isExpressibleSchedule` 对 `cron_string` 恒为 false → `isLossyEdit=true`
+      → 展示警告。
+    - 但表单只能接管到 `defaultScheduleFormData`（`scheduleToFormData` 的回退
+      分支），因此在警告里额外展示**原始 cron 字符串**，让用户知道保存后会
+      丢的是什么。否则 a "保存后将覆盖原调度" 没带具体值 —— 用户无从得知
+      原调度是什么，反悔时也没有恢复依据。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -69,7 +77,8 @@
   );
 
   /**
-   * 手改 croner.json 写入了本 UI 无法还原的 pattern（如 "hour:[1,5,9]"）：
+   * 手改 croner.json 写入了本 UI 无法还原的 pattern（如 "hour:[1,5,9]"），
+   * 或原条目就是 `cron_string`（LLM 通过工具设置的原始 cron）：
    * 保存会覆盖原调度 —— 给用户在表单上方一条明确警告。
    *
    * 注意：它只依赖创建对话框时传入的 `entry`，在对话框生命周期内是静态的，
@@ -77,6 +86,18 @@
    */
   const isLossyEdit = $derived(
     isEdit && entry ? !isExpressibleSchedule(entry.schedule) : false,
+  );
+
+  /**
+   * 若原条目是 `cron_string`（原始 cron 表达式，本 UI 无法结构化表达），
+   * 将其原值暴露出来 —— 让用户在"保存将覆盖原调度"的警告下看到具体会丢什么。
+   *
+   * 这个字段只在 `isLossyEdit` 时为真且属于 `cron_string` 时才有值；
+   * 若用户是通过手改 croner.json 引入的非常规 `cron` pattern，此处为 `null`
+   * （那种情况下没有"单一字符串"可展示；建议用户改回 croner.json 自行记录）。
+   */
+  const rawCronString = $derived(
+    entry && entry.schedule.kind === "cron_string" ? entry.schedule.cron : null,
   );
 
   // ── 初始快照（用于 isDirty 比较） ──
@@ -208,11 +229,6 @@
       const intentEnabled = payload.enabled;
       const downgraded = intentEnabled && !result.enabled;
 
-      // if (isEdit) {
-      //   toast.success("定时任务已更新");
-      // } else {
-      //   toast.success("定时任务已创建");
-      // }
       if (downgraded) {
         toast.warning(
           "当前调度在未来不会触发（单次已过期 / 有效期已过 / 无未来触发时机），任务已自动停用",
@@ -258,10 +274,15 @@
       role="alert"
     >
       <IconAlertTriangle size={16} stroke={1.5} class="mt-0.5 shrink-0" />
-      <p>
-        该调度由自定义 cron
-        表达式生成，无法在本表单完整展示。保存后将覆盖原调度。
-      </p>
+      <div class="min-w-0 space-y-1">
+        <p>
+          该调度由自定义 cron
+          表达式生成，无法在本表单完整展示。保存后将覆盖原调度。
+        </p>
+        {#if rawCronString}
+          <p class="break-all font-mono">原表达式：{rawCronString}</p>
+        {/if}
+      </div>
     </div>
   {/if}
 
