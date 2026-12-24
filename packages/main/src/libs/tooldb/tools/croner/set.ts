@@ -8,6 +8,7 @@
 // - 推荐把重要上下文写入文件，并在 message 里提醒读取；
 // - project 可选、默认当前项目；跨项目时再传。
 
+import { tryBuildCronSchedule } from "$libs/croner/parse.js";
 import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import type { CronerEntry } from "$types/shared/api/croner.js";
@@ -21,16 +22,14 @@ const inputSchema = z
         project: z
             .string()
             .optional()
-            .describe("可选。默认当前项目；跨项目时再传。"),
-        name: z
-            .string()
-            .optional()
-            .describe("可选。展示名称，方便后续 list_croner 识别用途。"),
+            .describe("可选；默认当前项目，跨项目时传。"),
+        name: z.string().optional().describe("可选；展示名，便于 list_croner 识别。"),
         cron: z
             .string()
             .optional()
             .describe(
-                "cron 表达式（6/7 段式：秒 分 时 日 月 周 [年]）；与 at 二选一。",
+                "cron 表达式（5-7 段：秒 分 时 日 月 周 [年]；5 段省略秒）；与 at 二选一。" +
+                "支持 *、逗号列表、步长（*/5）、范围（1-5）等；简单语法可结构化编辑，复杂语法仅原样展示。",
             ),
         at: z
             .number()
@@ -54,20 +53,20 @@ const inputSchema = z
             .optional()
             .describe(
                 '默认 "new"（推荐）；' +
-                '传 "self" 使用当前会话；其他字符串按显式会话 ID 透传。',
+                '"self" 用当前会话；其他值按显式会话 ID。',
             ),
         startAt: z
             .number()
             .int()
             .positive()
             .optional()
-            .describe("可选。有效期开始（Unix epoch ms）；不填即立即生效。"),
+            .describe("可选；生效开始（Unix ms），不填立即生效。"),
         stopAt: z
             .number()
             .int()
             .positive()
             .optional()
-            .describe("可选。有效期结束（Unix epoch ms）；不填即永不过期。"),
+            .describe("可选；生效结束（Unix ms），不填永不过期。"),
     })
     .refine((v) => Boolean(v.cron) !== (v.at !== undefined), {
         message: "cron 与 at 必须二选一。",
@@ -120,8 +119,12 @@ export const setCronerTool: ToolDefinition<
         const resolvedSession =
             rawSession === "self" ? ctx.sessId : rawSession;
 
+        // 尝试把 cron 字符串结构化成 `CronerCronPattern` —— 让 UI 可以
+        // 编辑（不弹「无法在本表单完整展示」警告）；如果 cron 包含步长 /
+        // 范围 / L / W / # 等 `CronerCronPattern` 表达不了的语法，会退回
+        // `cron_string` 形态（可执行，但 UI 侧 lossy）。
         const schedule = cron !== undefined
-            ? ({ kind: "cron_string", cron } as const)
+            ? tryBuildCronSchedule(cron)
             : ({ kind: "once", at: at as number } as const);
 
         const entry = await appLife.croner.create({
