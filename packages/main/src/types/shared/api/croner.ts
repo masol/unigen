@@ -120,7 +120,7 @@ export const cronerEntrySchema = z.object({
         .int()
         .positive()
         .optional()
-        .describe('有效期结束（Unix epoch ms）；不填表示不过期'),
+        .describe('有效期结束（Unix epoch ms）；不填表示永不过期'),
 });
 
 export type CronerEntry = z.infer<typeof cronerEntrySchema>;

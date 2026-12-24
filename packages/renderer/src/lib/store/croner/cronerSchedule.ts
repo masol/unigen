@@ -171,14 +171,20 @@ function normalizeWeekday(d: number): number {
 // FormData <-> Schedule
 // ----------------------------------------------------------------------
 
-/** 默认表单数据（新建对话框初始状态）。 */
+/**
+ * 默认表单数据（新建对话框初始状态）。
+ *
+ * 时刻默认取**当前时刻** —— 新建一条"单次 / 每天 / 每周 / ……"时，用户第一
+ * 时间看到的时刻就是"现在"，比硬编码 09:00 更直观；且用户可直接在此基础
+ * 上做最小调整（对"每天此刻执行"这一常见诉求尤其顺手）。
+ */
 export function defaultScheduleFormData(): ScheduleFormData {
     const now = new Date();
     return {
         kind: 'daily',
         date: formatDate(now),
-        hour: 9,
-        minute: 0,
+        hour: now.getHours(),
+        minute: now.getMinutes(),
         weekdays: [1],
         days: [1],
         months: [1],

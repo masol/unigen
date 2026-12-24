@@ -11,23 +11,19 @@
 import type { CronerEntry } from "@app/main/types";
 
 /**
- * 对话框编辑 / 删除操作的**成功结果**。
+ * 对话框编辑操作的**成功结果**。
  *
- * 注意：`cronerStore` 的 create / update / remove 已在对话框内部完成
- * （见 CronerEditDialog 的 `submit()` / `performDelete()`）。返回值携带的
- * 信息主要用于：调用方埋点 / 未来若需要"成功后转跳 / 刷新"类行为。
+ * 注意：`cronerStore` 的 create / update 已在对话框内部完成
+ * （见 CronerEditDialog 的 `submit()`）。返回值携带的信息主要用于：
+ * 调用方埋点 / 未来若需要"成功后转跳 / 刷新"类行为。
  *
  * 取消路径**不进入**此类型：点「取消」/ Esc / backdrop 均走 `onCancel`
  * → `dialogStore.cancel` → `safeShow` 返回 `null`。
+ *
+ * 删除功能已从对话框里移除 —— 由外部（卡片侧，后续实现）承担。
  */
-export type CronerEditResult =
-    | {
-        /** 一次成功的保存；entry 是服务端返回的完整条目（含 id）。 */
-        action: "save";
-        entry: CronerEntry;
-    }
-    | {
-        /** 一次成功的删除；id 是被删除条目的 id。 */
-        action: "delete";
-        id: string;
-    };
+export type CronerEditResult = {
+    /** 一次成功的保存；entry 是服务端返回的完整条目（含 id）。 */
+    action: "save";
+    entry: CronerEntry;
+};
