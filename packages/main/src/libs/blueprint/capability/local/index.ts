@@ -132,6 +132,13 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   转成 user message 的多模态 content。对应地，buildAgentTool 走
  *   runSubAgent → runWithInputs 路径，不传 allowAttachment，由 executeAgent 的
  *   `?? isRoot` 兜底（子 agent 不注入父的附件）。
+ *
+ * **x-file 文件字段**（子 agent 的 schema 内）：
+ *   front matter.inputs 的顶层 properties 中，若标 `x-file: true`，编译期会由
+ *   `parseFileFields` 收集到 `compiled.fileFields`；运行期 executeAgent 会把
+ *   这些字段从 inputs 中**摘除**（`extractFileInputs`），让 `{{input}}` 保持
+ *   干净，同时把路径交给 `buildAttachmentUserPartsFromPaths` 转成 user message
+ *   多模态 content —— 模型直接"看到"文件内容，而不是看到路径字符串。
  */
 export class PACFunctor implements ICapaFunctor {
     private status: CompileStatus = "idle";
@@ -356,6 +363,10 @@ export {
     readFileContent, resolveContentPath,
     SETTING_VAR, SKILL_CONTENT_HELPER, STORAGE_HELPER, TOOL_DOC_VAR
 } from "./context/index.js";
+export {
+    extractFileInputs, parseFileFields,
+    type FileFieldSpec
+} from "./file-fields.js";
 export { loadExternalTools } from "./loader.js";
 export { connectLocalMcp, probeMcpMetadata, type LocalMcpClient } from "./mcp.js";
 export { buildToolDoc, jsonSchemaToZod } from "./schema.js";

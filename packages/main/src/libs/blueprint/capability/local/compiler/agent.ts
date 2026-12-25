@@ -4,6 +4,7 @@ import Logger from "electron-log/main.js";
 import { basename } from "node:path";
 import { z } from "zod";
 import { INPUT_VAR } from "../context/index.js";
+import { parseFileFields, type FileFieldSpec } from "../file-fields.js";
 import { buildToolDoc, jsonSchemaToZod, renderOutputSemantics } from "../schema.js";
 import { resolveOwnDefaults, resolveSettings } from "../settings.js";
 import type {
@@ -103,6 +104,14 @@ async function compileOne(
         ? null
         : (fm.outputs ? jsonSchemaToZod(fm.outputs, "outputs", sourcePath, true) : null);
 
+    // x-file 文件字段（v1 只扫顶层 properties）：从**原始** fm.inputs 读，
+    // 不走 zod 转换路径 —— `z.fromJSONSchema` 会忽略 vendor extension，
+    // 往返转换无法恢复 `x-file` 语义。根 agent 不参与（其输入不是结构化
+    // inputs，见上方"根 agent 不应声明 inputs"注释）。
+    const fileFields: readonly FileFieldSpec[] = isRoot
+        ? []
+        : parseFileFields(fm.inputs, `${relSrc} front matter.inputs`);
+
     // Stage 4: 工具引用。
     const taken = new Set<string>();
     const compileSubAgent = (segments: string[]) => compileFile(cc, segments, prj);
@@ -177,6 +186,7 @@ async function compileOne(
         userTemplateSource,
         inputSchema,
         outputSchema,
+        fileFields,
         toolRefs,
         toolDoc,
         ownDefaults,

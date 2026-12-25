@@ -17,6 +17,16 @@
     name: string;
     description: string;
     optional: boolean;
+    /**
+     * 对应原始 schema 的 `x-file: true` 扩展。
+     *
+     * 编译期据此把该字段视作文件路径：路径指向的文件会以附件形式注入
+     * 子 user message，LLM 看到的是文件本身而不是路径字符串
+     * （详见 `capability/local/compiler/readme.md` 的 x-file 章节）。
+     *
+     * 默认关闭 —— 只有用户显式打开时才写入 `x-file: true`。
+     */
+    file: boolean;
     originalSchema: Record<string, unknown> | null;
   };
 
@@ -130,6 +140,9 @@
             description:
               typeof schema.description === "string" ? schema.description : "",
             optional: !requiredSet.has(key),
+            // 严格判定：仅精确的布尔 `true` 才算开启。
+            // `"true"` / `1` 等意外值一律视为关闭，且不阻塞 UI 展示。
+            file: schema["x-file"] === true,
             originalSchema: cloneJson(schema),
           });
         } else {
@@ -276,6 +289,7 @@
         name: "",
         description: "",
         optional: false,
+        file: false,
         originalSchema: null,
       },
     ];
@@ -331,6 +345,14 @@
       schema.description = description;
     } else {
       delete schema.description;
+    }
+
+    // x-file 与 file 开关严格对应：开 → 写入 `x-file: true`；关 → 删除。
+    // 原始 schema 中其它 x-* 扩展字段不受影响（cloneJson 已保留）。
+    if (item.file) {
+      schema["x-file"] = true;
+    } else {
+      delete schema["x-file"];
     }
 
     return schema;
@@ -461,8 +483,7 @@
   <div class="space-y-1">
     <h2 class="text-base font-medium">调用时需要提供的信息</h2>
     <p class="text-sm text-muted-foreground leading-relaxed">
-      当本 Agent被
-      调用时，调用方按下面清单准备信息。
+      当本 Agent被 调用时，调用方按下面清单准备信息。
     </p>
   </div>
 
@@ -556,6 +577,21 @@
                 bind:value={item.description}
                 placeholder="说明这条信息是什么，调用方应该提供什么。例如：需要审查的代码片段。"
               ></textarea>
+
+              <div
+                class="space-y-1 rounded-lg border-border/40 bg-muted/20 px-2.5 py-2 text-muted-foreground"
+              >
+                <label class="flex items-center gap-2">
+                  <Switch
+                    checked={item.file}
+                    onCheckedChange={(checked) => {
+                      item.file = checked;
+                    }}
+                    aria-label="作为文件路径处理"
+                  />
+                  <span class="text-xs font-medium">文件路径：如果是图片、音频、视频等文件，请打开此项。</span>
+                </label>
+              </div>
             </div>
           {:else}
             <div class="space-y-2 rounded-xl border p-3 even:bg-muted/20">
@@ -564,8 +600,10 @@
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span
                       class="truncate font-mono text-sm font-medium"
-                      title={item.key}>{item.key}</span
+                      title={item.key}
                     >
+                      {item.key}
+                    </span>
                     <span
                       class="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
                     >
@@ -636,8 +674,8 @@
     >
       取消
     </Button>
-    <Button size="sm" class="rounded-xl" disabled={!hasChanges} onclick={save}
-      >保存</Button
-    >
+    <Button size="sm" class="rounded-xl" disabled={!hasChanges} onclick={save}>
+      保存
+    </Button>
   </div>
 </div>

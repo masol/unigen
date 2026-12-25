@@ -22,6 +22,16 @@ import type { ToolRef } from "./type.js";
  *
  * 依赖 zod >= 4.3.0 的原生 z.fromJSONSchema()。
  *
+ * **x-file 字段的处理策略**：
+ *   `z.fromJSONSchema()` 会忽略未知的 vendor extension（如 `x-file: true`），
+ *   字段仍按 `type: string` / `type: array + items.type: string` 走 zod 校验。
+ *   这是**有意为之**的：
+ *     - zod 校验只负责确保 LLM 传的是字符串（而不是 object / 数字等异类值）；
+ *     - "从 inputs 摘除 + 转附件" 由运行期 `executeAgent` 通过 `extractFileInputs`
+ *       完成，两者职责分离；
+ *     - 若未来想让 zod 校验层更"严格"（比如加 path 白名单 pattern），可由
+ *       schema 作者显式写 `pattern`，本函数不做隐式约束。
+ *
  * @param lenient 非严格模式。为 true 时解析失败不抛异常，返回宽松对象兜底。
  */
 export function jsonSchemaToZod(
@@ -108,6 +118,19 @@ export async function renderOutputSemantics(outputSchema: unknown): Promise<stri
  * 返回语义的两种展示方式:
  *   - 子 agent(LLM-backed):以"覆盖以下要点"方式列字段,返回是一段文本;
  *   - 非 LLM 工具(builtin / MCP / search):按字段列表展示,返回是结构化对象。
+ *
+ * **x-file 字段提示**：
+ *   若子 agent 的 `fileFields` 非空，`renderObjectFields` 会在工具目录的
+ *   "调用参数"列表里，为顶层匹配的字段追加「**文件路径**（相对项目根）」的
+ *   说明。原因：
+ *   编译期的 `jsonSchemaToZod` 转换会把 `x-file` vendor extension 丢弃，
+ *   上游 schema 转回 JSON 后已无该标记；只能从 `ref.agent.fileFields`
+ *   重放信息。这样调用方 LLM（父 agent）读 tool doc 时才能知道"这个字段
+ *   应该填文件路径，而不是文件内容文本"。
+ *
+ *   **只在顶层匹配**：`fileFields` 的值来自 `parseFileFields`（v1 只识别
+ *   顶层 properties），递归到嵌套对象后**不再传** fileFields，避免嵌套层
+ *   恰好同名的字段被误标。
  */
 export async function buildToolDoc(refs: ToolRef[]): Promise<string> {
     if (refs.length === 0) {
@@ -151,7 +174,15 @@ export async function buildToolDoc(refs: ToolRef[]): Promise<string> {
         if (probeFailed) {
             lines.push("**调用参数**:参数定义未知(编译期连接失败)。调用前请先尝试无参数调用或查阅外部文档。");
         } else {
-            const paramLines = renderObjectFields(await normalizeToJsonSchema(inSchema), 0, "input");
+            const paramLines = renderObjectFields(
+                await normalizeToJsonSchema(inSchema),
+                0,
+                "input",
+                // 子 agent 的 x-file 字段：从 ref.agent.fileFields 取名字，
+                // 在渲染结果后追加"**文件路径**（相对项目根）"提示 ——
+                // zod → JSON Schema 的往返路径会丢掉 x-file 标记。
+                isAgent ? ref.agent?.fileFields : undefined,
+            );
             if (paramLines.length > 0) {
                 lines.push("**调用参数**(作为单一对象传入,字段如下):");
                 lines.push("");
@@ -289,17 +320,40 @@ function typeExpr(schema: SchemaNode | null | undefined): string {
  *
  * - context "input":所有字段都标 必填/选填,帮助调用方 LLM 组装对象时不漏项
  * - context "output":必有字段只给类型,只对可选字段标 选填,减少噪音
+ *
+ * `fileFields`（可选）：当字段名出现在这套 file-fields 里时，在描述/后缀
+ * 位置追加"是文件路径"的显式提示。这是为了弥补 zod 转换丢失 `x-file`
+ * vendor extension 的信息损失——`jsonSchemaToZod` 只能保留类型信息，无法
+ * 保留 x-file 语义；tool doc 层通过 `ref.agent?.fileFields` 从编译产物
+ * 侧补回来。
+ *
+ * **只在当前层（顶层）查 fileFields**：递归到嵌套对象 / 数组 object 时，
+ * **不再传** fileFields —— v1 `parseFileFields` 只识别顶层 properties，
+ * 嵌套层即使有个字段恰好同名，也不应被误标为 file 字段。若未来 v1 升级
+ * 为支持嵌套 x-file，递归层需要相应传入子层匹配的 fileFields。
  */
 function renderObjectFields(
     schema: SchemaNode | null | undefined,
     indent: number,
     context: "input" | "output",
+    fileFields?: readonly { path: string[]; array: boolean }[],
 ): string[] {
     if (!schema || schema.type !== "object" || !schema.properties) return [];
 
     const required = new Set<string>(
         Array.isArray(schema.required) ? schema.required : [],
     );
+    // 用于快速判断"当前层字段是否为 x-file"；只匹配 path 长度 1 的 spec
+    // （v1 只支持顶层；嵌套 spec 不会出现在此）。
+    const fileFieldMap = new Map<string, boolean>();
+    if (fileFields) {
+        for (const spec of fileFields) {
+            if (spec.path.length === 1) {
+                fileFieldMap.set(spec.path[0], spec.array);
+            }
+        }
+    }
+
     const pad = "  ".repeat(indent);
     const out: string[] = [];
 
@@ -309,6 +363,7 @@ function renderObjectFields(
         const type = typeExpr(field);
         const desc = typeof field.description === "string" ? field.description.trim() : "";
         const isRequired = required.has(key);
+        const isFileField = fileFieldMap.has(key);
 
         const label =
             context === "input"
@@ -316,6 +371,12 @@ function renderObjectFields(
                 : isRequired
                     ? `(${type})`
                     : `(${type}, 选填)`;
+
+        // x-file 标注：只在 input 上下文里追加，因为 x-file 只对"调用方填什么"
+        // 有语义；output 上下文本身没有 x-file 参与编译。
+        const fileTag = isFileField && context === "input"
+            ? " — **文件路径**（相对项目根，本工具会自动读取文件内容，不要直接传文件内容文本）"
+            : "";
 
         const isObjectNest = field.type === "object" && !!field.properties;
         const isArrayOfObject =
@@ -326,15 +387,17 @@ function renderObjectFields(
 
         if (isObjectNest) {
             const suffix = desc ? `: ${desc},含:` : ",含:";
-            out.push(`${pad}- \`${key}\` ${label}${suffix}`);
+            out.push(`${pad}- \`${key}\` ${label}${fileTag}${suffix}`);
+            // **不传 fileFields**：嵌套同名 key 不应被误标为 x-file。
             out.push(...renderObjectFields(field, indent + 1, context));
         } else if (isArrayOfObject && field.items) {
             const suffix = desc ? `: ${desc},每项含:` : ",每项含:";
-            out.push(`${pad}- \`${key}\` ${label}${suffix}`);
+            out.push(`${pad}- \`${key}\` ${label}${fileTag}${suffix}`);
+            // 同上：不传 fileFields。
             out.push(...renderObjectFields(field.items, indent + 1, context));
         } else {
             const suffix = desc ? `: ${desc}` : "";
-            out.push(`${pad}- \`${key}\` ${label}${suffix}`);
+            out.push(`${pad}- \`${key}\` ${label}${fileTag}${suffix}`);
         }
     }
 

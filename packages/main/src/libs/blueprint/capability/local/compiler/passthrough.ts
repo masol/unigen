@@ -28,6 +28,8 @@ export function buildPassthroughAgent(prjType: string, base: string[]): Compiled
         userTemplateSource: "default",
         inputSchema: z.object({}),
         outputSchema: null,
+        // 直通 agent 无结构化 inputs（无 front matter）× 无 x-file 字段
+        fileFields: [],
         toolRefs: [],
         toolDoc: "_当前 agent 未声明任何工具。_",
         ownDefaults: Object.freeze({}),

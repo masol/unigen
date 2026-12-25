@@ -16,12 +16,17 @@ import type { ModelUsage } from "$types/shared/chat.js";
 import { isStepCount, ToolLoopAgent, type ModelMessage } from "ai";
 import Logger from "electron-log/main.js";
 import { getErrorMessage, isPlainObject, isString } from "radashi";
+import { extractFileInputs } from "../file-fields.js";
 import { loadExtraToolIds } from "../loader.js";
 import { resolveEffectiveSettings, resolveModelOptions } from "../settings.js";
 import { renderPrompts } from "../template.js";
 import { nextSeq } from "../traceid.js";
 import type { CompiledPacAgent, JsonValue } from "../type.js";
-import { buildAttachmentUserParts } from "./attachments.js";
+import {
+    buildAttachmentUserParts,
+    buildAttachmentUserPartsFromPaths,
+    type AttachmentUserPart,
+} from "./attachments.js";
 import { MessageDeltaBuffer } from "./buffer.js";
 import { createToolCallbacks } from "./callbacks.js";
 import { explainModelError } from "./errors.js";
@@ -107,6 +112,27 @@ export async function executeAgent(
         } else {
             inputs = parsed.data as Record<string, unknown>;
         }
+    }
+
+    // 1.5 x-file 文件字段处理（在 zod 校验**之后**、状态初始化偏前）：
+    //
+    //   - 校验先跑：zod 里 file 字段等价于 `z.string()` / `z.array(z.string())`，
+    //     能确保 LLM 传入的是字符串（而不是 object / 数字）；
+    //   - 摘除后置：从 inputs 里删掉这些字段并取出路径串数组 —— 确保：
+    //       (a) `{{input}}` / `{{inputs}}` 里看不到路径噪声（否则 LLM 会去
+    //           "读" 路径而非真正看文件）；
+    //       (b) `inputNodeId`（子 agent trace 的 input 节点）记录的 inputs 是
+    //           干净后的形态，避免暴露中间状态；
+    //   - 路径统一走 `buildAttachmentUserPartsFromPaths`（与 ctx.files 共用
+    //     processAttachments 内核），进 userMessage 的多模态 content。
+    //
+    // 空 fileFields 时（大多数 agent / 根 agent / 直通 agent）跳过——只是
+    // 一次数组 length 检查，零成本。
+    let fileInputPaths: string[] = [];
+    if (compiled.fileFields.length > 0) {
+        const extracted = extractFileInputs(inputs, compiled.fileFields);
+        inputs = extracted.inputs;
+        fileInputPaths = extracted.paths;
     }
 
     const effectiveDefaults: Record<string, JsonValue> = {
@@ -196,6 +222,9 @@ export async function executeAgent(
     );
 
     if (!isRoot) {
+        // 注意：这里传入的 `inputs` 已经是 extractFileInputs 摘除 x-file 之后的
+        // 干净版本 —— trace 的 input 节点记录的是 LLM 真正"留下"的输入，
+        // 不含文件路径噪声。
         agentCtx.inputNodeId = createInputNode(ctx, prjdb, state, agentTraceNodeId, inputs);
     }
 
@@ -296,7 +325,9 @@ export async function executeAgent(
     //       上下文是父 agent 的 ctx（runSubAgent 直接透传），父附件不应重复
     //       注入到"输入是结构化 JSON"的子 agent。
     //
-    // 因此：是否处理附件由 `options.allowAttachment ?? isRoot` 决定，由调用方声明。
+    // 因此：是否处理 ctx.files 附件由 `options.allowAttachment ?? isRoot` 决定，
+    // 由调用方声明；x-file 文件字段则与 isRoot / allowAttachment 无关——它
+    // 是**子 agent 自己的输入 schema** 声明的，只要 fileFields 非空就应注入。
     //
     // 附件通过 fileMarkdownToolDef 的 execute + toModelOutput 链路转换，
     // 结果直接作为 user content 的 TextPart / FilePart。
@@ -305,9 +336,16 @@ export async function executeAgent(
     //       userText 为空且仅有附件时不放空 text part（避免部分 provider 拒绝
     //       空 text content）。
     const allowAttachment = options.allowAttachment ?? isRoot;
-    const attachmentParts = allowAttachment
+    const ctxAttachmentParts = allowAttachment
         ? await buildAttachmentUserParts(ctx)
         : [];
+    const fileInputAttachmentParts = fileInputPaths.length > 0
+        ? await buildAttachmentUserPartsFromPaths(fileInputPaths, ctx)
+        : [];
+    const attachmentParts: AttachmentUserPart[] = [
+        ...ctxAttachmentParts,
+        ...fileInputAttachmentParts,
+    ];
     const userMessage: ModelMessage = attachmentParts.length > 0
         ? {
             role: "user",
@@ -336,7 +374,8 @@ export async function executeAgent(
         `reasoning=${settings.reasoning}, history=${prior.length}, ` +
         `maxSteps=${settings.maxSteps}, timeout=${JSON.stringify(settings.timeout)}, ` +
         `persist=${persist}, mode=${persistMode ?? "normal"}, ` +
-        `attachments=${attachmentParts.length})` +
+        `attachments=${attachmentParts.length}, ` +
+        `fileFields=${compiled.fileFields.length}/${fileInputPaths.length})` +
         `useTemplate=${settings.useTemplate}`,
         { inputs },
     );

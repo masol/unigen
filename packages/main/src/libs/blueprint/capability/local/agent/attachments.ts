@@ -15,6 +15,12 @@
 //   转换策略、base64 编码、file-part shape 与既有 read_file 工具完全一致。
 //
 // **与工具调用的唯一差异**：内联体积上限（见下方 USER_MESSAGE_MAX_*）。
+//
+// 两个入口（共用同一内核 processAttachments）：
+//   - `buildAttachmentUserParts(ctx)`          —— 从 `ctx.files` 读（用户上传 /
+//     run_agent 显式 files 参数）；
+//   - `buildAttachmentUserPartsFromPaths(paths, ctx)` —— 显式路径数组（x-file
+//     文件字段，子 agent schema 显式声明的文件输入）。
 
 import {
     fileMarkdownToolDef,
@@ -124,36 +130,15 @@ function collectAttachments(ctx: IRunnerContext): {
 }
 
 /**
- * 把 `ctx.files` 处理后的内容直接作为 user message 的 content parts。
+ * 附件列表处理的公共内核：对每个 attachment 走 `read_file` 的同一路径，返回
+ * 可直接嵌入 user message content 的 parts 数组。任何单个附件处理失败时
+ * 降级为一段文本说明，不阻断其它附件。
  *
- * 只供**根 agent** 使用：子 agent 的输入由父 agent 通过结构化 inputs 显式
- * 传递，不存在 `ctx.files` 语义。
- *
- * 处理链路：
- *   `fileMarkdownToolDef.execute({ path, convert: "smart" })` →
- *   `renderFileMarkdownToContentParts(output, { …USER_MESSAGE_MAX_* })` →
- *   parts 数组
- *
- * 与 read_file 工具调用的**唯一差异**是内联体积上限：user message 侧宽松
- * （见 `USER_MESSAGE_MAX_*` 注释）。
- *
- * 失败容错：单个附件读取/转换失败时降级为文本提示，不阻断其余附件。
- * 全部失败也不 throw——最差返回 []，由调用方决定如何处理。
+ * 不依赖 ctx：仅依赖 `attachment.absPath` 与 `attachment.fileName`。
  */
-export async function buildAttachmentUserParts(
-    ctx: IRunnerContext,
+async function processAttachments(
+    attachments: AttachmentInfo[],
 ): Promise<AttachmentUserPart[]> {
-    const { attachments, specialCount } = collectAttachments(ctx);
-
-    if (attachments.length === 0) {
-        if (specialCount > 0) {
-            Logger.debug(
-                `[PAC] 本次仅有 ${specialCount} 个 "::" 开头的内部附件，未处理`,
-            );
-        }
-        return [];
-    }
-
     const parts: AttachmentUserPart[] = [];
 
     for (const att of attachments) {
@@ -180,4 +165,86 @@ export async function buildAttachmentUserParts(
     }
 
     return parts;
+}
+
+/**
+ * `ctx.files` → user message 附件 parts（用户上传 / run_agent 显式 files 参数）。
+ *
+ * 供**根 agent** 或 `run_agent` 消费：调用方通过 `RunOptions.allowAttachment`
+ * 决定是否处理本入口（见 `executeAgent` 中 `allowAttachment` 的语义）。
+ */
+export async function buildAttachmentUserParts(
+    ctx: IRunnerContext,
+): Promise<AttachmentUserPart[]> {
+    const { attachments, specialCount } = collectAttachments(ctx);
+
+    if (attachments.length === 0) {
+        if (specialCount > 0) {
+            Logger.debug(
+                `[PAC] 本次仅有 ${specialCount} 个 "::" 开头的内部附件，未处理`,
+            );
+        }
+        return [];
+    }
+
+    return processAttachments(attachments);
+}
+
+/**
+ * 显式路径数组 → user message 附件 parts。
+ *
+ * 用于 `x-file` 文件字段（子 agent schema 显式声明的文件输入）。与
+ * `buildAttachmentUserParts` 复用同一处理内核：一次路径解析 + 一次
+ * `read_file` + 一次 content part 渲染，MIME / base64 / inline 上限策略
+ * 完全一致。
+ *
+ * 路径来源差异（安全性考量）：
+ * - `buildAttachmentUserParts` 读 `ctx.files`（用户上传 / run_agent 显式
+ *   files 参数）；
+ * - 本函数读 `fileInputPaths`（来自 schema x-file 字段，值是 LLM 通过
+ *   inputs 传入的路径字符串）——**不会绕过路径解析**：`resolveAttachmentPath`
+ *   对绝对路径放行、相对路径拼项目根，与原 `ctx.files` 行为一致。
+ *   （安全边界属于上层 schema 决策，不在本层加规则。若未来要对 LLM 传入的
+ *   路径设项目相对白名单，应在 `run_agent` 的 input schema 或
+ *   `scopeRunnerContext` 统一处理，以免与 read_file、fileContent 等其它
+ *   入口重复实现。）
+ *
+ * 空输入或全部无效时返回 `[]`；单个路径处理失败按 processAttachments 的
+ * 降级策略处理。
+ *
+ * **`::` 开头路径跳过**：与 `collectAttachments` 的语义保持一致 —— `::`
+ * 是内部标记（如 `::placeholder` 等），语义上不是用户文件路径。虽然 x-file
+ * 路径来自 LLM 输入、通常不应填 `::xxx`，但若 LLM 误填或构造出这种路径，
+ * 直接跳过（debug log）而非尝试读盘再 `ENOENT` 降级为文本，避免噪声。
+ */
+export async function buildAttachmentUserPartsFromPaths(
+    paths: readonly string[],
+    ctx: IRunnerContext,
+): Promise<AttachmentUserPart[]> {
+    if (paths.length === 0) return [];
+
+    const attachments: AttachmentInfo[] = [];
+    for (const rawPath of paths) {
+        if (typeof rawPath !== "string") continue;
+        const trimmed = rawPath.trim();
+        if (!trimmed) continue;
+
+        // `::` 开头路径为系统内部标记，跳过 —— 与 collectAttachments 一致。
+        if (trimmed.startsWith("::")) {
+            Logger.debug(
+                `[PAC] file 字段路径 "${trimmed}" 为系统内部标记，已跳过（buildAttachmentUserPartsFromPaths）`,
+            );
+            continue;
+        }
+
+        const absPath = resolveAttachmentPath(ctx, trimmed);
+        attachments.push({
+            rawPath: trimmed,
+            absPath,
+            fileName: getBaseName(trimmed) || trimmed,
+        });
+    }
+
+    if (attachments.length === 0) return [];
+    return processAttachments(attachments);
 }

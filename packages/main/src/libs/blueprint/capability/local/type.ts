@@ -19,6 +19,7 @@ import {
 import type { McpServerConfig } from "$types/shared/mcp.js";
 import type { Tool } from "ai";
 import { z } from "zod";
+import type { FileFieldSpec } from "./file-fields.js";
 
 /**
  * 设置相关的 schema 与类型真源位于 `$types/blueprint/settings.ts`;
@@ -147,6 +148,16 @@ export interface CompiledPacAgent {
 
     inputSchema: z.ZodObject<z.ZodRawShape>;
     outputSchema: z.ZodObject<z.ZodRawShape> | null;
+
+    /**
+     * `x-file: true` 标记的文件字段。编译期由 `parseFileFields` 生成（扫描
+     * front matter.inputs 的顶层 properties）；运行期由 `extractFileInputs`
+     * 消费，从 inputs 中剔除这些字段并把路径转成附件。
+     *
+     * 空数组表示该 agent 没有结构化文件输入；根 agent 恒为空数组（其输入
+     * 不是结构化 inputs，而是用户录入）。
+     */
+    fileFields: readonly FileFieldSpec[];
 
     toolRefs: ToolRef[];
     toolDoc: string;
