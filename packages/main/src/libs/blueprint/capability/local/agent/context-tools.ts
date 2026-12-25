@@ -196,9 +196,7 @@ async function attachSkillTool(
                 .min(1)
                 .optional()
                 .describe(
-                    "第二次调用时使用。首次只传 id，返回 Skill 正文；" +
-                    "当 Skill 正文/描述要求加载扩展文件时，以相同 id + 该扩展文件相对 Skill 目录的路径再次调用，" +
-                    "此时返回的是该扩展文件的 Markdown 内容（而非 Skill 正文）。",
+                    "Skill 目录内扩展文件的相对路径。传入时返回该扩展文件的 Markdown（而非 Skill 正文）。",
                 ),
         }),
         execute: async (input) => {
@@ -243,19 +241,19 @@ function buildSkillToolDescription(skills: ResolvedSkillRef[]): string {
     return [
         "加载本 agent 可用的 Skill。",
         "",
-        `本次可用 Skill ${skills.length} 个：`,
+        `本次可用 ${skills.length} 个：`,
         "",
         "| Skill id | 名称 | 描述 |",
         "| --- | --- | --- |",
         rows,
         "",
-        "调用规则：",
-        "- 当任务需要该 Skill 的具体步骤、约束、示例或完整说明时调用本工具。",
-        "- 参数 id 必须使用上表中的完整 Skill id，不要自行拼接或猜测。",
-        "- 一次只加载当前需要的 Skill，避免一次性加载全部正文。",
-        "- 首次调用只传 id，返回 Skill 正文。",
-        "- 若 Skill 正文/描述要求加载扩展文件，以相同 id 加 path 再次调用；path 是该扩展文件相对 Skill 目录的路径，此时返回该扩展文件的 Markdown 内容（而非 Skill 正文）。",
-        "- 返回内容是 Markdown，直接阅读理解后继续执行任务。",
+        "规则：",
+        "- 需要该 Skill 的具体步骤 / 约束 / 示例时调用。",
+        "- id 必须使用上表中的完整 id，不要拼接或猜测。",
+        "- 一次只加载当前需要的 Skill。",
+        "- 首次只传 id，返回 Skill 正文。",
+        "- 需要扩展文件时，以相同 id + path 再次调用（path 相对 Skill 目录）。",
+        "- 返回 Markdown，直接阅读理解。",
     ].join("\n");
 }
 
@@ -347,20 +345,15 @@ function buildKbToolDescription(entries: KbCatalogRow[]): string {
         .join("\n");
 
     return [
-        "检索本 agent 可用的知识库。",
-        "知识库存放用户专有/私有知识、事实、偏好、项目约束等；当回答需要这些背景信息时使用。",
+        "检索本 agent 可用的知识库（用户私有知识、事实、偏好、项目约束等；" +
+        "回答需要这些背景时使用）。",
         "",
-        `本次可用知识库 ${entries.length} 个：`,
+        `本次可用 ${entries.length} 个：`,
         "",
         "| 知识库 id | 名称 | 描述 |",
         "| --- | --- | --- |",
         rows,
         "",
-        "调用参数：",
-        "- `query`：自然语言查询，必填。",
-        "- `id`：可选。已知目标知识库时传入其 id，只检索该库；不确定时不要传，工具会在全部可用库中检索。",
-        `- \`limit\`：返回条数，可选，默认 ${KB_DEFAULT_LIMIT}，最大 ${KB_MAX_LIMIT}。`,
-        "",
-        "返回 JSON 数组，每项通常包含 kbId、kbName、chunkId、text、title、source、metadata 等字段。",
+        "返回 JSON 数组，每项通常含 kbId / kbName / chunkId / text / title / source / metadata。",
     ].join("\n");
 }

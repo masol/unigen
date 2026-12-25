@@ -18,15 +18,15 @@ const invokeInputSchema = z.object({
         .string()
         .min(1)
         .describe(
-            "工具 id，必须使用 search_tools / ensure_mcp 返回的**完整 id**，" +
-            "形如 builtin::xxx / mcp::serverId::xxx，不要用 name、llmName 代替，" +
-            "也不要自行拼接、简写或猜测 serverId；若 id 不存在，按失败提示最多重新发现一次。",
+            "search_tools / ensure_mcp 返回的完整 id" +
+            "（builtin::xxx / mcp::serverId::name），" +
+            "不要用 name / llmName 代替，也不可拼接或猜测 serverId；" +
+            "id 失效时按失败提示最多重新发现一次。",
         ),
     args: z
         .unknown()
         .describe(
-            "真实工具的入参。必须是符合工具发现结果中 " +
-            "invocation.inputSchema 的单个 JSON 对象；不要传字符串化 JSON。",
+            "单个 JSON 对象，必须符合 invocation.inputSchema；不要传字符串化 JSON。",
         ),
 });
 
@@ -127,26 +127,62 @@ function extractMcpErrorText(result: unknown): string {
     return "";
 }
 
+/**
+ * `getToolMeta` 的解析结果类型。用 ReturnType 推导而不是直接 import ToolMeta，
+ * 避免此文件对 `$libs/tooldb` 公开符号面产生额外依赖。
+ */
+type ResolvedToolMeta = NonNullable<Awaited<ReturnType<ToolDBFacade["getToolMeta"]>>>;
+
+/**
+ * 把 AI SDK 传进来的 `ToolCallOptions` **透传给被调用工具**。
+ *
+ * 为什么必须做这件事：
+ * - `invoke_tool` 是元工具，AI SDK 只会把 ToolCallOptions 交给
+ *   `invoke_tool.execute`；被它手动调起的 `run_agent`（以及 needs-context
+ *   的同类工具）不再处于 AI SDK 的调度循环中，**不会**自动收到 opts；
+ * - `run_agent.execute` 基于 `opts.toolCallId` 去 `lookupActiveToolTrace`
+ *   取父 trace 上下文；没有 toolCallId 就会走 `PacAgent.run` 的
+ *   `withoutTraceReport` 兜底 —— trace.* IPC 被屏蔽，客户端看不到子
+ *   agent 的思考 / 工具调用 / output；
+ * - 因此在 invoke_tool 这一层显式转发。
+ *
+ * 优先走 `meta.tool.execute(args, opts)`：AI SDK 的 Tool.execute 第二参数
+ * 就是 ToolCallOptions，直接调用可以保证 opts 一定被送到。只有 `meta.tool`
+ * 没有可调 execute 时才回退原有 `callRealTool` 路径（保留旧行为）。
+ */
+async function callRealToolForwardingOptions(
+    meta: ResolvedToolMeta,
+    args: unknown,
+    opts: unknown,
+): Promise<unknown> {
+    const tool = (meta as unknown as {
+        tool?: {
+            execute?: (input: unknown, options?: unknown) => unknown | Promise<unknown>;
+        };
+    }).tool;
+
+    if (tool && typeof tool.execute === "function") {
+        return await tool.execute(args, opts);
+    }
+
+    // 兜底：元数据上没有可调 execute 时保持原路径。
+    return await callRealTool(meta, args);
+}
+
 export function createInvokeToolDef(
     toolDB: ToolDBFacade,
 ): ToolDefinition<InvokeInput, InvokeExecuteOutput> {
     return {
         name: invokeToolName,
         description:
-            "调用由 search_tools / ensure_mcp 发现的具体工具。args 为 unknown，" +
-            "必须严格按照工具发现结果中的 invocation.inputSchema 组织；" +
-            "不要凭工具名猜测参数，不要把 args 传成字符串化 JSON。" +
-            "id 必须使用 search_tools / ensure_mcp 返回的完整 id" +
-            "（形如 builtin::xxx / mcp::serverId::name），不要用 name 或 llmName 代替。" +
-            "参数会先验证，失败时会尝试修复；仍失败会返回 issues，" +
-            "请据此重新组织 args 后再次调用 invoke_tool。" +
-            "若工具执行返回 ok:false 或 MCP 执行失败，请按返回的 error/hint 修正参数或调整策略，" +
-            "不要用相同参数重复提交。" +
-            "若 id 失效或找不到工具，最多重新发现一次：" +
-            "先 search_tools；若仍未命中且确实需要未安装的 MCP 能力，再 search_mcp → ensure_mcp 获取新的 id。" +
-            "拿到能覆盖目标的工具后立即 invoke_tool；不要在 invoke_tool/search_tools/search_mcp/ensure_mcp 之间循环。",
+            "调用 search_tools / ensure_mcp 返回的工具。" +
+            "id 必须是完整 id（builtin::xxx / mcp::serverId::name），不要用 name / llmName 代替。" +
+            "args 必须是符合 invocation.inputSchema 的单个 JSON 对象；不要传字符串化 JSON。" +
+            "失败时按返回的 issues / error / hint 修正后再试；不要用相同参数重复提交。" +
+            "id 失效时最多重新发现一次——先 search_tools；仍缺且需要未安装的 MCP 时再 search_mcp → ensure_mcp。" +
+            "发现可用工具后立即调用；不要在 invoke_tool / search_tools / search_mcp / ensure_mcp 之间循环。",
         inputSchema: invokeInputSchema,
-        execute: async ({ id, args }) => {
+        execute: async ({ id, args }, opts) => {
             const meta = await toolDB.getToolMeta(id);
             if (!meta) {
                 return {
@@ -206,7 +242,19 @@ export function createInvokeToolDef(
             }
 
             try {
-                const result = await callRealTool(meta, validation.value);
+                // 关键修复：把 AI SDK 传入的 ToolCallOptions（含 toolCallId）
+                // 透传给被调工具。run_agent 等元工具替身依赖 opts.toolCallId
+                // 反查 trace-context 注册表；丢掉了就会 fallback 到屏蔽
+                // trace.* IPC 的路径，客户端看不到子 agent 的思考/工具。
+                //
+                // 之前这里是直接 `callRealTool(meta, validation.value)`，
+                // 只传了 args，opts 被丢弃 —— 这就是「经 invoke_tool 调
+                // run_agent 时客户端拿不到 trace」的断链点。
+                const result = await callRealToolForwardingOptions(
+                    meta,
+                    validation.value,
+                    opts,
+                );
 
                 // MCP 工具在多条路径下报告失败：
                 //   1. 规范路径： { isError: true, content: [...] }

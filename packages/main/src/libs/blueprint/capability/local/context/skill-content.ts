@@ -149,8 +149,12 @@ function findReferenceExamples(skillDir: string): string[] {
  * 动态加载。因此在正文前显式给出规范 id 与真实 reference 路径示例，
  * 并明确“正文已注入，无需重复加载主体”。
  *
- * 说明使用英文，与 `load_skill` 工具描述语言保持一致，便于模型在工具
- * 调用语境下直接关联。
+ * 语言与 `load_skill` 工具描述保持英文一致，便于模型在工具调用语境下关联。
+ *
+ * **精简说明**：原版重复三处 "skill content is already injected"；
+ * 现在首句给出「已注入 + skill id」这唯一一句，随后立刻给 reference
+ * 加载范例（attach id / path 语义），不再赘述 path 语义（工具字段描述
+ * 已在 `load_locskill` 的 `path` 字段里明说）。
  */
 function buildSkillContentNotice(
     skillName: string,
@@ -163,11 +167,10 @@ function buildSkillContentNotice(
     });
 
     return [
-        "> **Skill content is already injected below.**",
-        `> This section is a static copy of the skill body for ${JSON.stringify(skillName)} (skill id: \`${skillId}\`).`,
-        "> Do **not** call `load_skill` only to load this skill body again; the body is already included below.",
-        `> If the body refers to extension or reference files, load them with \`load_skill\` using this same id and a path relative to the skill directory, for example: \`load_skill(${exampleArgs})\`.`,
-        "> The `path` must be relative to the skill directory; do not use an absolute path.",
+        `> **Skill "${skillName}" (id: \`${skillId}\`) is already injected below** — ` +
+        "no need to call `load_skill` for the body again.",
+        `> For extension/reference files, call \`load_skill\` with this same id ` +
+        `and a path relative to the skill directory, e.g. \`load_skill(${exampleArgs})\`.`,
         "",
         "---",
     ].join("\n");
