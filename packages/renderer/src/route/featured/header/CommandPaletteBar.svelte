@@ -17,6 +17,7 @@
     IconHome2,
     IconSearch,
   } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
   import { debounce } from "radashi";
   import { onMount, tick } from "svelte";
   import { quintOut } from "svelte/easing";
@@ -161,7 +162,7 @@
     close();
     const result = await commandCenter.execute(cmd.id);
     if (!result.success && result.error) {
-      console.error(`[CommandPalette] ${cmd.id} failed:`, result.error);
+      Logger.error(`[CommandPalette] ${cmd.id} failed:`, result.error);
     }
   }
 

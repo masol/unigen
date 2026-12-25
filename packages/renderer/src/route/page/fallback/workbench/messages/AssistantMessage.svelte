@@ -33,6 +33,7 @@
     IconTerminal2,
     IconTrash,
   } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
   import { toast } from "svelte-sonner";
   import TypingDots from "../TypingDots.svelte";
   import { confirmDeleteMessage } from "../confirm.svelte";
@@ -213,20 +214,18 @@
   /**
    * svelte:boundary 的 onerror 回调：把完整错误（含 stack）打到控制台。
    *
-   * 为什么必须显式 console.error 而不是只靠 fallback UI 里的文本：
+   * 为什么必须显式 Logger.error 而不是只靠 fallback UI 里的文本：
    *   - fallback 里的错误文本只有 `message`，没有 stack；
    *   - 一旦某次渲染被边界吞下（例如 addon 里 setAttribute 抛错），
    *     没有 stack 就很难定位究竟是哪一层组件出问题；
-   *   - console.error 会把 Error 对象原样输出，DevTools 可展开 stack。
+   *   - Logger.error 会把 Error 对象原样输出，DevTools 可展开 stack。
    */
   function onAgentTraceError(err: unknown): void {
-     
-    console.error("[AssistantMessage] AgentTrace render failed:", err);
+    Logger.error("[AssistantMessage] AgentTrace render failed:", err);
   }
 
   function onMarkdownError(err: unknown): void {
-     
-    console.error("[AssistantMessage] Markdown render failed:", err);
+    Logger.error("[AssistantMessage] Markdown render failed:", err);
   }
 </script>
 

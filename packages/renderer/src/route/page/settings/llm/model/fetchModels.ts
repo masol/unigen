@@ -1,6 +1,7 @@
 // fetchModels.ts
 import { api } from "$lib/utils/api";
 import type { ModelOption } from "$lib/utils/model/types";
+import Logger from "electron-log/renderer.js";
 import pMemoize, { pMemoizeClear } from 'p-memoize';
 
 // 最后一次有效调用后，延迟多久清空全部缓存。
@@ -8,7 +9,7 @@ const CACHE_CLEAR_DELAY_MS = 5 * 60 * 1000;
 
 async function fetchImpl(baseURL: string, apiKey: string): Promise<ModelOption[]> {
     const result = await api().system.listmodel({ baseURL, apiKey });
-    // console.log("result=", result);
+    // Logger.log("result=", result);
     return result as ModelOption[];
 }
 
@@ -33,7 +34,7 @@ function scheduleCacheClear(): void {
         try {
             pMemoizeClear(memoizedFetch);
         } catch (error) {
-            console.error("[fetchAvailableModels] 清空缓存失败:", error);
+            Logger.error("[fetchAvailableModels] 清空缓存失败:", error);
         }
     }, CACHE_CLEAR_DELAY_MS);
 }
@@ -64,7 +65,7 @@ export async function fetchAvailableModels(
         return await memoizedFetch(ctx.baseUrl, ctx.apiKey ?? "");
     } catch (error) {
         // 统一兜底：记录日志，返回空数组，绝不向外抛。
-        console.error("[fetchAvailableModels] 获取模型失败:", error, {
+        Logger.error("[fetchAvailableModels] 获取模型失败:", error, {
             baseUrl: ctx?.baseUrl,
         });
         return [];

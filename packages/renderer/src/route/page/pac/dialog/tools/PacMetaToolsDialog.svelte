@@ -11,6 +11,7 @@
     type McpCatalogItem,
   } from "$lib/utils/mcp-catalog";
   import type { PacFrontMatter, PacToolConfig } from "@app/main/types";
+  import Logger from "electron-log/renderer.js";
   import { onMount } from "svelte";
   import {
     buildArrayPatch,
@@ -353,7 +354,7 @@
       })
       .catch((err) => {
         if (disposed) return;
-        console.warn("[PacMetaToolsDialog] 加载 MCP 目录失败", err);
+        Logger.warn("[PacMetaToolsDialog] 加载 MCP 目录失败", err);
       });
 
     window.addEventListener("keydown", handleKeydown);

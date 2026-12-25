@@ -14,6 +14,7 @@
   } from "$lib/utils/mcp-catalog";
   import autoAnimate from "@formkit/auto-animate";
   import { IconChevronRight } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
   import { onMount } from "svelte";
   import { slide } from "svelte/transition";
   import PickerItemRow, { type PickerItem } from "./PickerItemRow.svelte";
@@ -367,7 +368,7 @@
       })
       .catch((err) => {
         if (disposed) return;
-        console.warn("[PickerMenu] 加载 MCP 目录失败", err);
+        Logger.warn("[PickerMenu] 加载 MCP 目录失败", err);
       });
 
     return () => {

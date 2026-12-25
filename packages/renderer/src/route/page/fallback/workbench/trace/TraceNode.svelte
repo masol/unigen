@@ -159,6 +159,7 @@
     IconRobot,
     IconTool,
   } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
   import { cubicOut } from "svelte/easing";
   import { tweened } from "svelte/motion";
   import { slide } from "svelte/transition";
@@ -448,14 +449,14 @@
    * 照常显示，避免整行消失。
    */
   function onDetailMarkdownError(err: unknown): void {
-    console.error("[TraceNode] detail markdown render failed:", err, {
+    Logger.error("[TraceNode] detail markdown render failed:", err, {
       nodeId: node.id,
       kind: node.kind,
     });
   }
 
   function onChildError(err: unknown, childId: string): void {
-    console.error("[TraceNode] child node render failed:", err, {
+    Logger.error("[TraceNode] child node render failed:", err, {
       parentId: node.id,
       childId,
     });

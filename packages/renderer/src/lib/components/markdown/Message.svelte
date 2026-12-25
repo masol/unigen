@@ -124,6 +124,7 @@
     KatexRenderer,
     markedKatex,
   } from "@humanspeak/svelte-markdown/extensions/katex";
+  import Logger from "electron-log/renderer";
   import { setContext } from "svelte";
   import Link from "./ext/Link.svelte";
   import Media from "./ext/Media.svelte";
@@ -332,6 +333,109 @@
       : 13,
   );
   let maxWidth = $derived(configStore.markdownMaxWidth);
+
+  // ── 渲染模式状态机 ─────────────────────────────────────────
+  // 病因：svelte-markdown 内部对 raw HTML token 走 `{...attrs}` 展开；
+  // 若 token 里解析出的 attribute name 是 `=`（典型触发：markdown 源码中
+  // 夹了 `<div =...>` 之类畸形 HTML），浏览器会以
+  //   InvalidCharacterError: Failed to execute 'setAttribute': '=' ...
+  // 打断 Svelte 5 的 effect flush，整棵 markdown 树无法渲染。
+  //
+  // 三态：
+  //   · "normal"  —— 正常渲染 message.content；
+  //   · "escaped" —— 用 escapeHtmlTags 转义源码中的 `<tag>` 后重试
+  //                  （UI 显示**黄色**警示：部分 HTML 已转义为文本）；
+  //   · "pre"     —— <pre> 纯文本兜底
+  //                  （UI 显示**红色**警示：渲染出错，已降级）。
+  //
+  // 状态切换：由 svelte:boundary 的 onerror 同步触发，`{#key mode}` 让
+  // boundary 在 mode 变化时重建，新 boundary 从新分支开始渲染。
+  // 收敛性：normal → escaped → pre；pre 只输出 <pre>，不再触发 onerror。
+  //
+  // 重置时机：message.content 变化 且 streaming 为 false 时，回到 normal
+  // （原错误可能不存在于新内容）。**streaming 期间不重置** —— content
+  // 每帧变化时会反复「normal 崩 → escaped → content 又变 → 重置 normal
+  // → 再崩」，形成可见的闪缩。
+  let mode = $state<"normal" | "escaped" | "pre">("normal");
+  let lastContent = "";
+
+  $effect(() => {
+    if (streaming) return;
+    if (message.content !== lastContent) {
+      lastContent = message.content;
+      mode = "normal";
+    }
+  });
+
+  function handleBoundaryError(err: unknown): void {
+    if (mode === "normal") {
+      Logger.error(
+        "[MarkdownView] primary render failed, trying escaped:",
+        err,
+      );
+      mode = "escaped";
+    } else if (mode === "escaped") {
+      Logger.error(
+        "[MarkdownView] escaped render failed, falling back to pre:",
+        err,
+      );
+      mode = "pre";
+    } else {
+      // pre 分支只输出 <pre>，理论不再抛错；此处仅作防御性记录。
+      Logger.error("[MarkdownView] unexpected error in pre mode:", err);
+    }
+  }
+
+  /**
+   * 将 markdown 源码中 non-code 部分的 `<tag>` / `</tag>` 转义为 `&lt;...`，
+   * 让 svelte-markdown 不再把它们当 raw HTML token 解析。
+   *
+   * 约束：
+   *   - 保留 fenced code block（``` 或 ~~~ 开头，独立闭合）内的原始字符，
+   *     否则代码块里的 `<` 会错误显示为 `&lt;`；
+   *   - inline code（`...`）暂不跳过 —— 极少数场景（inline code 内包含
+   *     `<` 且正好落在内容里）会显示为 `&lt;`，属于可接受的降级；
+   *   - 只转义 `<` 后面紧跟 `/` 或字母（真正的 tag 开头）情形；纯文本里的
+   *     `<`（例如 `a < b`、`<-`）保持原样。
+   */
+  function escapeHtmlTags(source: string): string {
+    const lines = (source ?? "").split("\n");
+    const out: string[] = [];
+    let inFence = false;
+    let fenceChar = "";
+    let fenceLen = 0;
+
+    for (const line of lines) {
+      if (!inFence) {
+        const m = line.match(/^(\s*)(`{3,}|~{3,})/);
+        if (m && m[2]) {
+          inFence = true;
+          fenceChar = m[2].charAt(0);
+          fenceLen = m[2].length;
+          out.push(line);
+          continue;
+        }
+        // 转义真实 tag 开头；不动 `a < b` 这类纯文本。
+        out.push(line.replace(/<(?=[a-zA-Z/])/g, "&lt;"));
+      } else {
+        out.push(line);
+        // 关闭围栏判定：整行只由同一 fence 字符组成，且长度 ≥ 起始长度。
+        const trimmed = line.trim();
+        if (
+          trimmed.length >= fenceLen &&
+          trimmed.charAt(0) === fenceChar &&
+          trimmed === fenceChar.repeat(trimmed.length)
+        ) {
+          inFence = false;
+        }
+      }
+    }
+
+    return out.join("\n");
+  }
+
+  // escaped 分支单独缓存 —— 避免每次渲染都对整段 content 重跑转义。
+  let escapedContent = $derived(escapeHtmlTags(message.content));
 </script>
 
 <div
@@ -349,12 +453,58 @@
   style:max-width={maxWidth > 0 ? `${maxWidth}px` : "none"}
   style:--md-code-size={`${codeSize}px`}
 >
-  <SvelteMarkdown
-    source={message.content}
-    {renderers}
-    {extensions}
-    {streaming}
-  />
+  <!--
+    三态渲染 + 状态机：
+      · normal   → 原样渲染 message.content；
+      · escaped  → 黄色警示 + escaped 源码（.HTML 被转义为文本，但结构保留）；
+      · pre      → 红色警示 + <pre> 纯文本。
+    外层 #key 强制 boundary 在 mode 切换时重建：
+      mode 变化时，`<svelte:boundary>` 连同其下所有内容一起销毁并新建，
+      新 boundary 直接进入 mode 对应的分支，不会残留在 failed 状态。
+    failed snippet 只作为占位（onerror 已同步切换 mode），避免错误继续向上冒泡。
+  -->
+  {#key mode}
+    <svelte:boundary onerror={handleBoundaryError}>
+      {#if mode === "normal"}
+        <SvelteMarkdown
+          source={message.content}
+          {renderers}
+          {extensions}
+          {streaming}
+        />
+      {:else if mode === "escaped"}
+        <div
+          role="status"
+          class="mb-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs leading-relaxed text-amber-700 dark:text-amber-300"
+        >
+          部分 HTML 已转义为文本。内容准确，可复制。
+        </div>
+        <SvelteMarkdown
+          source={escapedContent}
+          {renderers}
+          {extensions}
+          {streaming}
+        />
+      {:else}
+        <div class="space-y-2">
+          <div
+            role="alert"
+            class="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive"
+          >
+            渲染出错，已降级。内容准确，可复制。
+          </div>
+          <pre
+            class="whitespace-pre-wrap wrap-break-word rounded-md border border-border/40 bg-muted/30 p-3 font-mono text-xs leading-relaxed text-foreground select-text">{message.content}</pre>
+        </div>
+      {/if}
+      {#snippet failed()}
+        <!--
+          占位：真正的降级动作已由 onerror 里的 mode 切换 + 外层 #key 重建完成。
+          这里必须给一个 failed snippet 才能让 boundary "消费"错误、不向上冒泡。
+        -->
+      {/snippet}
+    </svelte:boundary>
+  {/key}
   {#if streaming && !error}
     <span
       class="ml-0.5 inline-block h-4 w-0.5 translate-y-0.5 animate-pulse bg-primary align-middle"

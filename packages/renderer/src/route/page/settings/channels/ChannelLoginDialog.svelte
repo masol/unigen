@@ -16,6 +16,7 @@
     IconLoader2,
     IconX,
   } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
   import { onMount } from "svelte";
 
   type LoginState =
@@ -136,7 +137,7 @@
       await cancelLogin(type);
     } catch (err) {
       // 取消失败不应阻塞关闭，否则弹窗会卡死
-      console.error("cancelLogin failed", err);
+      Logger.error("cancelLogin failed", err);
     } finally {
       onClose();
     }

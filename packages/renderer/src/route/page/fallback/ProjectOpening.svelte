@@ -4,6 +4,7 @@
     type TaskSnapshot,
   } from "$lib/store/task-progress.svelte";
   import { IconLoader2 } from "@tabler/icons-svelte";
+  import Logger from "electron-log/renderer.js";
 
   type Props = {
     mode: "open" | "new";
@@ -32,7 +33,7 @@
   // 它们才是"打开变慢"的真正原因。init() 幂等，防御式调用一次。
   $effect(() => {
     taskProgressStore.init().catch((err) => {
-      console.debug("[ProjectOpening] taskProgressStore.init() failed", err);
+      Logger.debug("[ProjectOpening] taskProgressStore.init() failed", err);
     });
   });
 
