@@ -6,7 +6,13 @@ import { projectStore } from "$lib/store/project.svelte";
 import { safeApi } from "$lib/utils/api";
 import evtbus from "$lib/utils/evtbus";
 import { hooks } from "$lib/utils/hook";
-import type { BuiltinTool, SendMessageResponse } from "@app/main/types";
+import type {
+    BuiltinTool,
+    QueryMsgQueueItem,
+    QueryMsgQueuePayload,
+    QueryMsgQueueResponse,
+    SendMessageResponse,
+} from "@app/main/types";
 import log from 'electron-log/renderer';
 import Logger from "electron-log/renderer.js";
 import pTimeout, { TimeoutError } from "p-timeout";
@@ -633,9 +639,65 @@ class MessageStore {
         return { id: messageId, sessionId: sid, queuePosition: 0 };
     }
 
-    querySendStatus(sessionId: string, messageId: string): SendMessageStatus {
-        if (!sessionId || !messageId) return "not_found";
+    /**
+     * 查询指定会话（或当前 active 会话）的消息队列；可额外查询某条消息状态。
+     *
+     * 行为：
+     *   - payload.sessionId 空/省略 → 使用 sessionStore.activeSessionId；
+     *   - 无 active session 且未指定 sessionId → 抛错（调用方自行处理）；
+     *   - payload.messageId 提供 → 额外回填该消息在目标会话下的状态。
+     *
+     * 状态判定：
+     *   "queued"   → 尚在目标会话的 pendingQueue 中等待；
+     *   "executed" → 已执行（命中全局 executed 集合 / active session 的
+     *                当前 messages / 目标会话当前 runState.messages）；
+     *   "not_found" → 三者皆不命中。
+     *
+     * 备注：`#executedSendIds` 为有限容量 LRU（1000 条），极旧消息可能滚出
+     * 从而落入 not_found —— 属于既有设计的权衡，本次重构不动。
+     */
+    queryMsgQueue(payload: QueryMsgQueuePayload): QueryMsgQueueResponse {
+        const target =
+            payload.sessionId?.trim() || sessionStore.activeSessionId;
+        if (!target) {
+            throw new Error(
+                "querymsgqueue: 没有可用的会话（active session 为空，且未指定 sessionId）",
+            );
+        }
 
+        const queue = this.#pendingQueue.get(target) ?? [];
+        const queueItems: QueryMsgQueueItem[] = queue.map((p, idx) => ({
+            messageId: p.messageId,
+            content: p.content,
+            files: [...p.files],
+            mode: p.mode,
+            position: idx,
+        }));
+
+        const response: QueryMsgQueueResponse = {
+            sessionId: target,
+            queue: queueItems,
+            queueLength: queueItems.length,
+        };
+
+        const queriedMessageId = payload.messageId?.trim();
+        if (queriedMessageId) {
+            response.messageStatus = {
+                messageId: queriedMessageId,
+                status: this.#queryMessageStatusInSession(
+                    target,
+                    queriedMessageId,
+                ),
+            };
+        }
+
+        return response;
+    }
+
+    #queryMessageStatusInSession(
+        sessionId: string,
+        messageId: string,
+    ): SendMessageStatus {
         const queue = this.#pendingQueue.get(sessionId);
         if (queue?.some((p) => p.messageId === messageId)) {
             return "queued";
@@ -648,6 +710,14 @@ class MessageStore {
         if (sessionStore.activeSessionId === sessionId) {
             const msg = findMessageIn(this.messages, messageId);
             if (msg) return "executed";
+        }
+
+        // 非活跃但仍在运行的会话：runState.messages 是内存权威快照；
+        // 若请求时恰在切换窗口（DB 落盘尚未跟进），从这里兜底可避免误报
+        // not_found。
+        const runState = this.#runsBySession.get(sessionId);
+        if (runState?.messages && findMessageIn(runState.messages, messageId)) {
+            return "executed";
         }
 
         return "not_found";

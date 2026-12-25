@@ -13,9 +13,7 @@ export type {
     CronerCronField,
     CronerCronPattern, CronerEntry, CronerEntryInput, CronerSchedule
 } from './shared/api/croner.js'
-export type {
-    NormalResponse, QuerySendStatusPayload, QuerySendStatusResponse, RpcCallOptions, RpcRequest, SendMessagePayload, SendMessageResponse, SendMessageStatus
-} from './shared/api/crpc.js'
+export type { NormalResponse, QueryMsgQueueItem, QueryMsgQueuePayload, QueryMsgQueueResponse, RpcCallOptions, RpcRequest, SendMessagePayload, SendMessageResponse, SendMessageStatus } from './shared/api/crpc.js'
 export type { AppClient, NotifyContract } from './shared/api/index.js'
 export type { KbCollection, KbCollectionInput, KbDoc, KbDocStatus, KnowledgeBaseSearchItem } from './shared/api/kb.js'
 export type { BlueprintKind } from './shared/api/list.js'

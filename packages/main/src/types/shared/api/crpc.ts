@@ -51,7 +51,7 @@ export type SendMessagePayload = z.infer<typeof sendMessagePayloadSchema>;
  *
  * - id：新建 user 消息的 id。**无论立即执行还是入队，都会提前分配**，
  *   后续实际创建 message 时复用；调用方可据此在返回后按 id 查询状态。
- * - sessionId：该消息所属会话（用于 `querysendstatus` 等后续查询）。
+ * - sessionId：该消息所属会话（用于 `querymsgqueue` 等后续查询）。
  * - queuePosition：该请求前方尚未执行的任务数。
  *   立即执行时为 0；入队时等于目标会话队列中排在它之前的请求数。
  */
@@ -65,8 +65,8 @@ export type SendMessageResponse = {
  * `sendmessage` 任务状态枚举。
  *
  * 属于"跨进程共享语义"，刻意放在这里而不是 renderer 私有模块里：
- *   - main 侧需要通过 `querysendstatus` 拿到并做判断；
- *   - renderer 侧 `messageStore.querySendStatus` 返回同类型，加一个
+ *   - main 侧需要通过 `querymsgqueue` 拿到并做判断；
+ *   - renderer 侧 `messageStore.queryMsgQueue` 返回同类型，加一个
  *     re-export 即可避免两边漂移。
  *
  * 语义：
@@ -77,24 +77,62 @@ export type SendMessageResponse = {
 export type SendMessageStatus = "executed" | "queued" | "not_found";
 
 /**
- * `querysendstatus` 请求 payload。
+ * `querymsgqueue` 请求 payload。
  *
- * 对应用户在 `sendmessage` 返回后，按 (sessionId, messageId) 轮询该任务的
- * 状态；payload 两个字段都必须非空。
+ * 语义：
+ *   - sessionId 省略/空 → 使用当前 active 会话；
+ *   - messageId 省略 → 只返回该会话的队列；
+ *   - messageId 提供 → 额外回填该消息的状态（见 `messageStatus`）。
  */
-export const querySendStatusPayloadSchema = z.object({
-    sessionId: z.string().min(1).describe("目标会话 id"),
-    messageId: z.string().min(1).describe("目标 user 消息 id"),
+export const queryMsgQueuePayloadSchema = z.object({
+    sessionId: z
+        .string()
+        .optional()
+        .describe("目标会话 id；省略或空字符串表示当前 active 会话"),
+    messageId: z
+        .string()
+        .optional()
+        .describe("可选。传入则额外返回该消息的状态"),
 });
 
-export type QuerySendStatusPayload = z.infer<typeof querySendStatusPayloadSchema>;
+export type QueryMsgQueuePayload = z.infer<typeof queryMsgQueuePayloadSchema>;
 
 /**
- * `querysendstatus` 响应。
+ * 队列中的一条消息（按执行顺序排列）。
  *
- * 只返回状态本身（不重复 id / sessionId），由调用方自行持有入参即可对照。
- * 若希望响应自带 echo（便于并发轮询时对齐），可扩展字段，但当前实现保持最小。
+ * 这是 `PendingSend` 的对外投影：不暴露 tools / skills 快照等内部调度
+ * 细节（调用方关心的是"谁在排队 / 内容是什么"，而不是怎么送）。
  */
-export type QuerySendStatusResponse = {
+export type QueryMsgQueueItem = {
+    /** 预分配的消息 id（sendmessage 时即返回） */
+    messageId: string;
+    /** 用户消息内容（完整，命令消息保留前导 '/'） */
+    content: string;
+    /** 随消息发送的文件路径列表 */
+    files: string[];
+    /** 命令消息标记；null 表示普通消息 */
+    mode: "cmd" | null;
+    /** 在队列中的位置（0-based，0 为最先执行） */
+    position: number;
+};
+
+/** 若请求携带 messageId，回填该消息在目标会话下的状态。 */
+export type QueryMsgQueueMessageStatus = {
+    messageId: string;
     status: SendMessageStatus;
+};
+
+/**
+ * `querymsgqueue` 响应。
+ *
+ * - sessionId：实际解析到的会话 id —— 请求省略 sessionId 时即当前 active 会话；
+ * - queue：该会话下排队中的消息（按执行顺序）；已执行的不在队列中；
+ * - queueLength：等价于 queue.length，便于直接读取；
+ * - messageStatus：仅当请求携带 messageId 时才出现。
+ */
+export type QueryMsgQueueResponse = {
+    sessionId: string;
+    queue: QueryMsgQueueItem[];
+    queueLength: number;
+    messageStatus?: QueryMsgQueueMessageStatus;
 };

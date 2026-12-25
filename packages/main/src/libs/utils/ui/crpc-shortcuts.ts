@@ -2,8 +2,8 @@ import type { IProjectContext } from "$libs/project/type.js";
 import {
     NormalResponse,
     PingResponse,
-    QuerySendStatusPayload,
-    QuerySendStatusResponse,
+    QueryMsgQueuePayload,
+    QueryMsgQueueResponse,
     RpcCallOptions,
     SendMessagePayload,
     SendMessageResponse,
@@ -16,7 +16,7 @@ import {
 export const CRPC_METHOD_PING = "ping" as const;
 export const CRPC_METHOD_OPENPROJECT = "openproject" as const;
 export const CRPC_METHOD_SENDMESSAGE = "sendmessage" as const;
-export const CRPC_METHOD_QUERYSENDSTATUS = "querysendstatus" as const;
+export const CRPC_METHOD_QUERYMSGQUEUE = "querymsgqueue" as const;
 
 /**
  * 按方法名发起一次通用 RPC 调用（快捷入口）。
@@ -95,27 +95,26 @@ export function crpc_sendmessage(
 }
 
 /**
- * `querysendstatus` 快捷调用。
+ * `querymsgqueue` 快捷调用。
  *
- * 由 main 侧发起，按 (sessionId, messageId) 查询一条 sendmessage 请求的状态：
- *   - "executed" ：已创建 user 消息（已实际执行）；
- *   - "queued"   ：仍在目标会话的 pendingQueue 中等待；
- *   - "not_found"：两边都查不到。
+ * 由 main 侧发起，按 session（省略为当前 active session）查询消息队列；
+ * 若额外传入 messageId，则一并回填该消息在目标会话下的状态。
  *
  * 建议搭配 sendmessage 返回的 (id, sessionId) 使用：
  *   const r = await crpc_sendmessage(prj, {...});
- *   const { status } = await crpc_querysendstatus(prj, {
+ *   const res = await crpc_querymsgqueue(prj, {
  *     sessionId: r.sessionId, messageId: r.id,
  *   });
+ *   res.messageStatus?.status; // "executed" | "queued" | "not_found"
  */
-export function crpc_querysendstatus(
+export function crpc_querymsgqueue(
     prj: IProjectContext,
-    payload: QuerySendStatusPayload,
+    payload: QueryMsgQueuePayload,
     timeout?: number,
-): Promise<QuerySendStatusResponse> {
-    return crpc_callNamed<QuerySendStatusResponse>(
+): Promise<QueryMsgQueueResponse> {
+    return crpc_callNamed<QueryMsgQueueResponse>(
         prj,
-        CRPC_METHOD_QUERYSENDSTATUS,
+        CRPC_METHOD_QUERYMSGQUEUE,
         payload,
         {
             timeoutMs: timeout,

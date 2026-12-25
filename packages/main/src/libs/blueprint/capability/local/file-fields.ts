@@ -21,6 +21,14 @@
 //        转成 user message 的多模态 content——模型"直接看到"文件内容，
 //        行为等价于用户上传。
 //
+// **string 兼容（"UI 只允许 file 的情况"）**：
+//   某些图形界面只允许用户选**一个**文件（`<input type="file">` 无
+//   `multiple`，或只有一个文本输入框），无法直接产出 `string[]`；用户
+//   可能把多个路径用换行符拼进同一条字符串。为兼容这种场景，**无论字段
+//   声明为单文件还是文件数组**，只要 `extractFileInputs` 收到的值是
+//   string，就按行拆分（`/\r?\n/`）→ trim → 滤空行，作为路径数组加入。
+//   单行 string 拆分后仍是单路径，行为与既有逻辑完全等价。
+//
 // 只限制在顶层字段：
 //   为简化实现与避免过度设计，v1 只处理顶层 `properties` 中的字段
 //   （path.length === 1）。嵌套对象里的 x-file 暂不生效（若未来需要，
@@ -42,6 +50,13 @@
 //   `x-file: true` 会被忽略、字段仍按 `type: string` / `array<string>`
 //   校验；这样 zod 校验阶段**仍能校验 LLM 传的是字符串**（而不是任意
 //   类型），同时运行期再从 inputs 中摘除字段 —— 两个阶段各自职责清晰。
+//
+//   **已知副作用（保留容忍）**：`array: true` 字段收到 string 时 zod
+//   会先报"类型不符"的 warn（信息性日志，不影响功能——`inputs` 保留原值
+//   后由 extractFileInputs 的 string 预处理兜住）。若想彻底消除这条
+//   warn，需要在 zod 校验前把 array 字段的 string 预转为数组（见
+//   execution.ts），本次刻意不改：改动扩散面更大、且需重建 ZodObject
+//   的 shape（有丢失 metadata / refinements 的风险）。
 //
 // run_agent 边界（重要）：
 //   run_agent 的 user_message 是**纯文本**，经 `scopeRunnerContext` 落到
@@ -242,14 +257,24 @@ export function parseFileFields(
  *     然能提取（保证附件不丢失）。extractFileInputs 本身不依赖 zod 的
  *     结果，是纯函数。
  *
+ * **string 预处理（核心逻辑）**：
+ *   收到**字符串**值（与 `array` 标志无关）时，先做：
+ *
+ *       split(/\r?\n/) → trim 每一项 → 过滤空行 → 逐项作为路径加入
+ *
+ *   这是为兼容"图形界面只允许 file（一次一个）"的场景：UI 无法直接
+ *   产出 `string[]`，传入的是单个字符串（可能用换行符表达多路径）。
+ *   单行 string 经拆分后仍是单路径，与既有语义**完全等价**；`array: false`
+ *   字段收到多行时记一条 warn 但不拒绝（宽容处理为多文件）。
+ *
  * **返回值**：
  *   - `inputs`：移除 fileFields 之后的新对象（不 mutate 原对象）；
  *   - `paths`：提取到的全部路径（字符串数组），顺序：先按 spec 顺序、
- *     再按字段内数组顺序。
+ *     再按字段内数组顺序 / 行内顺序。
  *
- * 若某个 spec 对应的字段在 inputs 中不存在，或类型不符（LLM 传错），
- * 记 warn 并跳过，不阻断整个流程（同时**仍从 result 中删除该 key**，保证
- * `{{input}}` 干净）。
+ * 若某个 spec 对应的字段在 inputs 中不存在，或类型不符（既不是 string 也
+ * 不是预期数组），记 warn 并跳过，不阻断整个流程（同时**仍从 result 中
+ * 删除该 key**，保证 `{{input}}` 干净）。
  *
  * 只支持 `path.length === 1`（顶层）；v1 不处理嵌套。
  */
@@ -278,10 +303,54 @@ export function extractFileInputs(
         // 无论值有效与否，均从 inputs 中删除（让 `{{input}}` 干净）。
         delete result[key];
 
+        // ── 统一 string 预处理（核心改进）─────────────────────────────
+        //
+        // 需求："如果传入了 x-file，并且是一个 string，需要预处理 —— 按行
+        //       拆分、trim、移除空行，剩下的作为文件数组加入。以应对图形
+        //       界面下只允许 file 的情况。"
+        //
+        // 处理流程：
+        //   - split:  /(\r?\n)/ 兼容 Windows / Unix / 混合换行；
+        //   - trim:   去掉每行首尾空白（UI 输入框常见前导/尾随空格）；
+        //   - filter: 过滤空行（连续换行 / 尾随换行 / 全空白行）；
+        //   - push:   逐条作为路径加入。
+        //
+        // 无论是单文件字段（array=false）还是文件数组字段（array=true），
+        // 只要收到 string 都走这条统一路径 —— 前者保持"单行仍是单路径"
+        // 语义不变；后者把"UI 只允许框形式"的 string 兜成数组。
+        if (typeof raw === "string") {
+            const lines = raw
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0);
+
+            if (lines.length === 0) {
+                Logger.warn(
+                    `[PAC][file-fields] 字段 "${key}" 收到空字符串（或全为空白行），已忽略`,
+                );
+                continue;
+            }
+
+            if (!spec.array && lines.length > 1) {
+                // 单文件字段却收到多行 —— 属于"用户以多行表达多文件"的
+                // 兼容场景，按需求统一处理为多路径，同时记 warn 让语义
+                // 透明（schema 说单个、实际多个）。
+                Logger.warn(
+                    `[PAC][file-fields] 字段 "${key}" 声明为单个文件路径，` +
+                    `但传入 ${lines.length} 行字符串；已按需求预处理为多文件（每行一条）`,
+                );
+            }
+
+            for (const p of lines) paths.push(p);
+            continue;
+        }
+
+        // ── 数组字段的非 string 分支（保留既有逻辑）───────────────────
         if (spec.array) {
             if (!Array.isArray(raw)) {
                 Logger.warn(
-                    `[PAC][file-fields] 字段 "${key}" 声明为文件数组，但实际值不是数组，已忽略`,
+                    `[PAC][file-fields] 字段 "${key}" 声明为文件数组，` +
+                    `但实际值既不是数组也不是字符串，已忽略`,
                 );
                 continue;
             }
@@ -290,20 +359,18 @@ export function extractFileInputs(
                     paths.push(item.trim());
                 } else {
                     Logger.warn(
-                        `[PAC][file-fields] 字段 "${key}" 的数组包含非字符串项，已忽略该项`,
+                        `[PAC][file-fields] 字段 "${key}" 的数组包含非字符串项或空字符串，已忽略该项`,
                     );
                 }
             }
             continue;
         }
 
-        if (typeof raw !== "string" || raw.trim().length === 0) {
-            Logger.warn(
-                `[PAC][file-fields] 字段 "${key}" 声明为单个文件路径，但实际值不是字符串，已忽略`,
-            );
-            continue;
-        }
-        paths.push(raw.trim());
+        // ── 单文件字段收到非 string（string 已在上面分支消费）───────────
+        Logger.warn(
+            `[PAC][file-fields] 字段 "${key}" 声明为单个文件路径，` +
+            `但实际值不是字符串，已忽略`,
+        );
     }
 
     return { inputs: result, paths };
