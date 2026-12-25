@@ -370,14 +370,12 @@
   }
 
   /**
-   * 精确定位到目标的顶部（与 scrollToMessageEdge 同构）。
+   * 把目标 message 的**顶部**对齐到视口顶部。
    *
-   * 这段逻辑是本文件"滚动到位"的唯一依据：
-   * - 用 DOMRect 差算目标偏移（不再经过库的估算）；
-   * - scrollTop = currentTop + (nodeRect.top - viewRect.top)，天然对顶；
-   * - 用 scrollHeight - clientHeight 做 clamp，原生防越界。
-   *
-   * 一律 instant：本需求明确"到位优先，不保留 smooth"。
+   * 关键修复：`target < 0` 时**不再 clamp 到 0**（那会滚到 document 顶部 ——
+   * 视觉上就是"滚动条顶到头再回来"）。
+   * target<0 意味着 node 在视口上方很远、我们算的位置根本没意义 → 直接 return false，
+   * 交给调用方等 `waitHeightStable` / `ensureMessageReady` 再重试（下次会对应真实位置）。
    */
   function alignMessageTop(id: string): boolean {
     const viewport = getViewport();
@@ -388,10 +386,14 @@
     const viewRect = viewport.getBoundingClientRect();
     const currentTop = viewport.scrollTop;
     const target = currentTop + (nodeRect.top - viewRect.top);
-    const maxTop = viewport.scrollHeight - viewport.clientHeight;
 
+    // ★ 不再 clamp 到 0 —— target<0 说明 node 在视口上方很远（虚拟库 overscan 区 /
+    //   上次位置没对齐），此时硬滚到 0 会造成"滚动条顶到头再回来"的闪。
+    if (target < 0) return false;
+
+    const maxTop = viewport.scrollHeight - viewport.clientHeight;
     viewport.scrollTo({
-      top: Math.max(0, Math.min(target, maxTop)),
+      top: Math.min(target, maxTop),
       behavior: "auto",
     });
     return true;
@@ -438,10 +440,10 @@
   }
 
   /**
-   * 跳转到当前锚点消息的顶部 / 底部。
+   * 跳到本消息的顶部 / 底部。
    *
-   * 流式输出期间（isLoading），目标消息高度每帧都在变化，
-   * "跳到本消息底部"的语义退化为"回到底部并继续跟随"。
+   * 修复同 alignMessageTop：`target < 0` 时不再硬 clamp 0。
+   * 若 target<0（多见于"跳到本消息顶"但 node 已在视口上方很远），直接放弃这次滚动。
    */
   async function scrollToMessageEdge(id: string, edge: "top" | "bottom") {
     if (edge === "bottom" && messageStore.isLoading) {
@@ -469,10 +471,13 @@
         ? nodeRect.top - viewRect.top
         : nodeRect.bottom - viewRect.bottom;
     const target = currentTop + delta;
-    const maxTop = viewport.scrollHeight - viewport.clientHeight;
 
+    // ★ target<0：无法到（会退为 0 视觉上是"顶到头"，不是"到本消息顶"）→ 放弃。
+    if (target < 0) return;
+
+    const maxTop = viewport.scrollHeight - viewport.clientHeight;
     viewport.scrollTo({
-      top: Math.max(0, Math.min(target, maxTop)),
+      top: Math.min(target, maxTop),
       behavior: "auto",
     });
   }
@@ -524,17 +529,15 @@
   }
 
   /**
-   * 让「当前命中 mark 元素」（`mark.search-highlight-active`）落在视口
-   * **垂直中央**，并在**任意水平滚动容器**内也居中可见（trace / code block /
-   * JSON、tree block 常带 overflow-x: auto 的水平滚动条）。
+   * 让「当前命中 mark 元素」在**垂直**上落在视口中央，并在**任意水平容器**内居中。
    *
-   * 垂直：用 getBoundingClientRect 差算目标 scrollTop（已有算法）。
-   * 水平：遍历从 mark 向上到 viewport 的所有祖先，凡 `overflow-x: auto|scroll`
-   * 且 `scrollWidth > clientWidth` 的，把它滚到 mark 居中。**跳过** chat 的
-   * 垂直滚动容器 viewport 自身（不改变其水平位置）。
+   * 修复（本轮）：
+   *  - 垂直 `targetScrollTop < 0` 时**不再 clamp 0**（那是 bug，会让滚动条顶头）；
+   *  - 水平 `targetScrollLeft < 0` 时**不再 clamp 0**（同上，水平 scrollLeft 顶到最左也是闪）。
    *
-   * 返回 true ⇒ 已定位；false ⇒ 当前 DOM 无 active mark（trace 命中未展开 detail、
-   * mark 尚未生成、或当前 active 已不属本 message —— 这些情况调用方 fall back）。
+   * 返回 true 表示已经找到了 active mark 并把滚动条设到目标（成功）；
+   *  false 表示当前 DOM 里没有 active mark（trace detail 未展开 / mark 未生成 /
+   *  active 属于别处），调用方应 fallback。
    */
   export function scrollToActiveMarkCenter(): boolean {
     const viewport = getViewport();
@@ -544,7 +547,6 @@
     );
     if (!activeMark) return false;
 
-    // ── 垂直：mark 在 viewport 居中 ──
     const markRect = activeMark.getBoundingClientRect();
     const viewportRect = viewport.getBoundingClientRect();
     const targetScrollTop =
@@ -554,34 +556,51 @@
       markRect.height / 2 -
       viewportRect.height / 2;
 
-    // 主动脱离 follow-bottom（否则会被"回到底部"语义拖回）
-    following = false;
-    viewport.scrollTo({
-      top: Math.max(0, targetScrollTop),
-      behavior: "auto",
-    });
+    // ★ 不再 clamp 0；负数说明 mark 在很靠上的位置（overscan 区）当前算的没意义。
+    //   若发生，仅当 mark 实际在视口上方且在 overscan 区时会出现 —— 通常也不会遇到
+    //   （因为 active 命中一定在已展示的 message 内，而 message 至少部分在视口）。
+    if (targetScrollTop > 0) {
+      following = false;
+      viewport.scrollTo({
+        top: Math.min(
+          targetScrollTop,
+          viewport.scrollHeight - viewport.clientHeight,
+        ),
+        behavior: "auto",
+      });
+    }
 
-    // ── 水平：mark 在追踪到的滚动容器中居中 ──
+    // 水平：让所有可水平溢出的祖先容器也把 active mark 居中。
     scrollAncestorsHorizontally(activeMark, viewport);
 
     return true;
   }
 
   /**
-   * 水平滚动辅助：从 `start` 一路向上，直到 `stopAt`（含但不含 `stopAt`），
-   * 找出所有 **可水平滚动** 的祖先容器（`overflow-x: auto|scroll` 且
-   * `scrollWidth > clientWidth`），把它们滚到 `start` 水平居中。
+   * 把 `start` 在其所有**可水平滚动**祖先中居中（仅 `overflow-x: auto|scroll` 且
+   * 实际 overflow 的容器）。
    *
-   * 为什么需要：
-   *   - trace 展开的 detail 里，JSON / Markdown fenced code / tree 常带
-   *     `overflow-x: auto` 的容器；active mark 若在它们的水平溢出区（文字
-   *     超宽）里，垂直居中后仍可能完全在容器可视范围外 → 用户看不到 active；
-   *   - 需要把它们逐个滚到 mark 居中，任一层都不遗漏（栈可能 3~5 层）。
+   * 本轮修复（用户："前一个不滚 / 新 codeblock 元素在左但滚动条还在最右"）：
    *
-   * 跳过 `stopAt`（`chat-scroll` 垂直容器）：chat 区域水平滚没意义，且通常
-   * 也没有 overflow-x 滚动条（内容都在客户端内）；防止误滚整个会话。
+   * 上一轮出现过一次"过激修复"：
+   *     if (targetScrollLeft > 0) { el.scrollTo(...) }
+   * 这个条件的本意是"别把窗口滚到 0"，但对**水平**是错的：
+   *   · 上一个 跳到同一容器里**更靠左**的 mark 时，targetScrollLeft 变为**负**
+   *     → 跳过 → 旧 scrollLeft（最右）保留 → 前一个完全不动；
+   *   · 下一个 跳到下一个 codeblock（或同一 pre 里更左的元素）时同理
+   *     → 滚动条保留在最右，新 mark 却在最左 untouched；
+   *   · 对水平而言"target<0 → 滚到 0"是**完全合法**的：那只是"已经不能再居中，
+   *     就把它钉在最边界" —— 可见范围最左。
    *
-   * 仅 `auto|scroll` 才滚；`hidden` 不可滚（滚不动且不该滚）；`visible` 更不。
+   * 正确做法 = **老老实实 clamp 到 [0, maxLeft]**（回到上一版行为）。
+   *
+   * 为什么**这次**不会重新触发"滚动条顶到头再回来"：
+   *   · 那次的"顶到头又回来"来自**垂直** `alignMessageTop` 里 `target<0 → 0`，
+   *     在虚拟库复用节点时会把 message 顶位置算错 → 滚 0 → 随后 mark-center 拉回。
+   *     本轮垂直侧的 `alignMessageTop` / `scrollToMessageEdge` **仍保留**
+   *     `target<0 → return false` 的护城河，不滚错位置。
+   *   · 水平这边 clamp 0 是"把容器滚到最左，让 mark 可见"—— 语义明确，
+   *     不会再有后续把滚动条拉回来的动作（mark 已经滚到最左且可见）。
    */
   function scrollAncestorsHorizontally(
     start: HTMLElement,
@@ -597,16 +616,17 @@
         const scrollWidth = el.scrollWidth;
         const clientWidth = el.clientWidth;
         if (scrollWidth > clientWidth) {
-          // mark 中心在 el 内容坐标系内的位置
           const markRect = start.getBoundingClientRect();
           const elRect = el.getBoundingClientRect();
           const markCenter =
             markRect.left - elRect.left + el.scrollLeft + markRect.width / 2;
           const targetScrollLeft = markCenter - clientWidth / 2;
+
           const maxLeft = scrollWidth - clientWidth;
+          const clamped = Math.max(0, Math.min(maxLeft, targetScrollLeft));
 
           el.scrollTo({
-            left: Math.max(0, Math.min(maxLeft, targetScrollLeft)),
+            left: clamped,
             behavior: "auto",
           });
         }

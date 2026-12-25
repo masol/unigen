@@ -146,12 +146,21 @@
           - Ctrl/Cmd+F 由 Workbench 的全局键盘处理器转发（这里只处理点击）
       -->
       {#if hasMessages}
+        <!--
+          search button · 本轮修改：
+            - 去掉 `disabled={busy}` —— 用户期望"AI 正在生成（streaming）时也能搜"
+              `busy` 含 isLoading；去掉后，streaming 时点它一样能开关搜索。
+              （`.isReloading` / `.isDeleting` 期间 SearchBar 也照常可开关，只是短暂可能
+              看不到 hits —— 但不会崩，也不影响其它按钮行为。为简：全不禁。）
+            - 顺手把 title 里硬编码的 "Ctrl/Cmd+F" 改为通用文案 —— 用户热键可配
+              (chat.search)，硬编码会误导。
+            其它按钮（命令显隐、思考显隐、全折叠、清空）仍保留 `disabled={busy}` 不动。
+        -->
         <Button
           variant="ghost"
           size="icon"
           onclick={() => searchStore.toggle()}
-          disabled={busy}
-          title="搜索对话（Ctrl/Cmd+F）"
+          title="搜索对话"
           aria-label="搜索对话"
           aria-pressed={searchOpen}
           class={[

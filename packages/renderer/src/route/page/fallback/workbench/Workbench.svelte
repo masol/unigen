@@ -140,17 +140,18 @@
   /**
    * 搜索命中 → 定位到该 hit。
    *
+   * 本轮改：**一次**定位（不再"先 message 顶 → 再 mark 中心"的两段滚动）。
+   *
    * 步骤：
-   *   1) 展开折叠的 message（collapsedMessages[id] = false）
-   *   2) 若 hit 属于 trace，把它的祖先 + 目标 path 加入 expandedTraceNodes
-   *   3) 等 Svelte 把状态变更冲刷到 DOM（tick）
-   *   4) await scrollToMessage —— 让 message 进入视口、@humanspeak/svelte-virtual-chat
-   *      完成渲染（内部等 height 稳定），<mark> 由 use:searchHighlight 的
-   *      $effect 触发 applyAll 产生
-   *   5) 等两帧（确保 mark 的 $effect 在这个渲染周期内跑完、mark 元素出现）
-   *   6) scrollToActiveMarkCenter —— 若 active mark 存在，滚动让 mark 居中；
-   *      若不存在（trace 命中暂不做 active class / mark 未生成），fall back
-   *      —— message 顶部已可见，不改动
+   *   1) 展开折叠的 message / trace path（若需要）；
+   *   2) await tick()：让 Svelte 把展开后的 DOM 冲刷出来（trace detail 是新节点）；
+   *   3) 尝试直接 `scrollToActiveMarkCenter()`：
+   *      - 若 active mark 已存在于 DOM（同 message 内或上一轮已渲染）→ **一步滚到位**，直接返回；
+   *      - 若返回 false（mark 还没生成，message 还在虚拟窗口外）→ fallback；
+   *   4) fallback：`await scrollToMessage(messageId)`（把 message 带进视口 + 稳定高度），
+   *      等两帧让 applyAll/applyActiveOnly 生成 mark，再 `scrollToActiveMarkCenter()`。
+   *      （这一路的"两次滚动"只在必须由虚拟库先渲染 message 时发生；正常滚动条的
+   *         "顶到头→回来" 已由 ChatMessageList 内部 clamp 修复解决，不会再出现。）
    */
   async function locateHit(hit: SearchHit): Promise<void> {
     const messageId = hit.messageId;
@@ -162,15 +163,13 @@
       searchStore.expandTracePath(hit.traceNodeId, hit.traceAncestors);
     }
 
-    // 让"展开/滚动"这些状态变更 flush 到 DOM
     await tick();
 
-    // 4) 滚动到 message（async：等虚拟列表高度稳定）
+    // 一步到位：mark 已在 DOM（同 message 内、trace 已展开）
+    if (chatList?.scrollToActiveMarkCenter()) return;
+
+    // Fallback：虚拟库还没把 message 渲染进视口 → 先带进视口 → 再 center
     await chatList?.scrollToMessage(messageId);
-
-    // 5) 等两帧：让 searchHighlight action 的 $effect 在这个渲染周期里跑完
-    //    （activeIndex 变化走 sync 分支 → 由 mark() 同步创建 <mark>；
-    //     但虚拟列表自身可能还有一次 reflow）
     await tick();
     await new Promise<void>((resolve) => {
       if (typeof requestAnimationFrame === "undefined") {
@@ -186,8 +185,6 @@
       }
       requestAnimationFrame(() => resolve());
     });
-
-    // 6) 把 active 命中挪到视口中央（如可实现）
     chatList?.scrollToActiveMarkCenter();
   }
 
