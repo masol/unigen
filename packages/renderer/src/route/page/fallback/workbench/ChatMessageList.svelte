@@ -283,22 +283,22 @@
    * 对已渲染消息也可能基于"高度未测量完"的估算值去对位——都会导致
    * 我们看到的"停在中部 / 不到位"。
    */
-  function nudgeViewportToRatio(id: string) {
-    const viewport = getViewport();
-    const msgs = visibleMessages;
-    if (!viewport || msgs.length === 0) return;
+  // function nudgeViewportToRatio(id: string) {
+  //   const viewport = getViewport();
+  //   const msgs = visibleMessages;
+  //   if (!viewport || msgs.length === 0) return;
 
-    const idx = msgs.findIndex((m) => m.id === id);
-    if (idx < 0) return;
+  //   const idx = msgs.findIndex((m) => m.id === id);
+  //   if (idx < 0) return;
 
-    const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-    if (maxTop === 0) return;
+  //   const maxTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+  //   if (maxTop === 0) return;
 
-    const ratio = msgs.length > 1 ? idx / (msgs.length - 1) : 0;
-    const target = Math.max(0, Math.min(maxTop, ratio * maxTop));
+  //   const ratio = msgs.length > 1 ? idx / (msgs.length - 1) : 0;
+  //   const target = Math.max(0, Math.min(maxTop, ratio * maxTop));
 
-    viewport.scrollTo({ top: target, behavior: "auto" });
-  }
+  //   viewport.scrollTo({ top: target, behavior: "auto" });
+  // }
 
   function nextFrame(): Promise<void> {
     return new Promise((resolve) => {
@@ -311,21 +311,27 @@
   }
 
   /**
-   * 等到目标 DOM 高度在连续若干帧内稳定，才认为"库已完成测量"。
+   * 等目标元素的高度在连续若干帧内稳定（库已完成 measure）。
    *
-   * 返回 null 表示超时仍未稳定；调用方仍可强制对齐（用当前测得高度）。
+   * 本轮改：不再在循环里"反复 nudgeViewportToRatio"——那种纠偏在虚拟窗口边缘
+   * 会造成肉眼可见的"抖一下、弹回来"。改为：仅在**首次**发现目标丢失时
+   * 用库自己的 `chat.scrollToMessage` 推一次（其内部走 height cache），
+   * 之后不再重复误操作 —— 若仍丢失，等外层 timeout 后由返回 null 交由外层处理。
    */
   async function waitHeightStable(id: string): Promise<HTMLElement | null> {
     const start = Date.now();
     let lastHeight = -1;
     let stableCount = 0;
+    let rescued = false;
 
     for (let i = 0; i < SCROLL_SETTLE_MAX_FRAMES; i++) {
       await nextFrame();
       const el = isMessageRendered(id);
       if (!el) {
-        // 期间被新推送消息挤出窗口 → 重新 nudge 一次
-        nudgeViewportToRatio(id);
+        if (!rescued) {
+          rescued = true;
+          chat?.scrollToMessage(id, { smooth: false });
+        }
         lastHeight = -1;
         stableCount = 0;
         continue;
@@ -344,12 +350,20 @@
   }
 
   /**
-   * 确保目标消息已渲染 + 高度稳定，返回其 DOM 元素；不可达则 null。
+   * 确保目标渲染 + 高度稳定。
+   *
+   * 本轮改：用库自己的 `chat.scrollToMessage` 作为"进入视口"的 nudge，而不是
+   * 本地 `nudgeViewportToRatio`（按 message 序号比例估算）—— 后者在
+   * 「trace 展开后 message 高度剧变」或长 message 上估算极不准，反复纠偏导致
+   * 视觉抖动。库内部有 height cache（ResizeObserver 更新），对比例的估算更准。
+   *
+   * 无多余 nudge（不再像之前那样"发现 not rendered 就再 nudge"），一次到位 +
+   * 等 height stable 后再由 alignMessageTop 做精确对顶。
    */
   async function ensureMessageReady(id: string): Promise<HTMLElement | null> {
     const existing = isMessageRendered(id);
     if (!existing) {
-      nudgeViewportToRatio(id);
+      chat?.scrollToMessage(id, { smooth: false });
       await nextFrame();
     }
     return waitHeightStable(id);
@@ -404,13 +418,14 @@
   /**
    * 从 minimap 或全站搜索跳转到指定消息。主动脱离 follow-bottom。
    *
-   * 导出：供外部（Workbench 搜索导航）调用，见 `export`。
-   * 参数 id 为消息 ID（`ChatMessage.id`）。
+   * 本轮改为 async：内部 `scrollToMessageSettled` 本已 await 高度稳定，
+   * 上位调用（Workbench.locateHit）需 `await` 后再做定位后处理（如居中）。
+   * 对既有同步调用方（minimap.onSelect）视为 fire-and-forget，不影响行为。
    */
-  export function scrollToMessage(id: string) {
+  export async function scrollToMessage(id: string): Promise<void> {
     if (!chat) return;
     following = false;
-    void scrollToMessageSettled(id);
+    await scrollToMessageSettled(id);
   }
 
   /**
@@ -508,6 +523,98 @@
     return true;
   }
 
+  /**
+   * 让「当前命中 mark 元素」（`mark.search-highlight-active`）落在视口
+   * **垂直中央**，并在**任意水平滚动容器**内也居中可见（trace / code block /
+   * JSON、tree block 常带 overflow-x: auto 的水平滚动条）。
+   *
+   * 垂直：用 getBoundingClientRect 差算目标 scrollTop（已有算法）。
+   * 水平：遍历从 mark 向上到 viewport 的所有祖先，凡 `overflow-x: auto|scroll`
+   * 且 `scrollWidth > clientWidth` 的，把它滚到 mark 居中。**跳过** chat 的
+   * 垂直滚动容器 viewport 自身（不改变其水平位置）。
+   *
+   * 返回 true ⇒ 已定位；false ⇒ 当前 DOM 无 active mark（trace 命中未展开 detail、
+   * mark 尚未生成、或当前 active 已不属本 message —— 这些情况调用方 fall back）。
+   */
+  export function scrollToActiveMarkCenter(): boolean {
+    const viewport = getViewport();
+    if (!viewport) return false;
+    const activeMark = viewport.querySelector<HTMLElement>(
+      "mark.search-highlight-active",
+    );
+    if (!activeMark) return false;
+
+    // ── 垂直：mark 在 viewport 居中 ──
+    const markRect = activeMark.getBoundingClientRect();
+    const viewportRect = viewport.getBoundingClientRect();
+    const targetScrollTop =
+      viewport.scrollTop +
+      markRect.top -
+      viewportRect.top +
+      markRect.height / 2 -
+      viewportRect.height / 2;
+
+    // 主动脱离 follow-bottom（否则会被"回到底部"语义拖回）
+    following = false;
+    viewport.scrollTo({
+      top: Math.max(0, targetScrollTop),
+      behavior: "auto",
+    });
+
+    // ── 水平：mark 在追踪到的滚动容器中居中 ──
+    scrollAncestorsHorizontally(activeMark, viewport);
+
+    return true;
+  }
+
+  /**
+   * 水平滚动辅助：从 `start` 一路向上，直到 `stopAt`（含但不含 `stopAt`），
+   * 找出所有 **可水平滚动** 的祖先容器（`overflow-x: auto|scroll` 且
+   * `scrollWidth > clientWidth`），把它们滚到 `start` 水平居中。
+   *
+   * 为什么需要：
+   *   - trace 展开的 detail 里，JSON / Markdown fenced code / tree 常带
+   *     `overflow-x: auto` 的容器；active mark 若在它们的水平溢出区（文字
+   *     超宽）里，垂直居中后仍可能完全在容器可视范围外 → 用户看不到 active；
+   *   - 需要把它们逐个滚到 mark 居中，任一层都不遗漏（栈可能 3~5 层）。
+   *
+   * 跳过 `stopAt`（`chat-scroll` 垂直容器）：chat 区域水平滚没意义，且通常
+   * 也没有 overflow-x 滚动条（内容都在客户端内）；防止误滚整个会话。
+   *
+   * 仅 `auto|scroll` 才滚；`hidden` 不可滚（滚不动且不该滚）；`visible` 更不。
+   */
+  function scrollAncestorsHorizontally(
+    start: HTMLElement,
+    stopAt: HTMLElement,
+  ): void {
+    if (typeof window === "undefined") return;
+
+    let el: HTMLElement | null = start.parentElement;
+    while (el && el !== stopAt && el !== document.body) {
+      const cs = window.getComputedStyle(el);
+      const ox = cs.overflowX;
+      if (ox === "auto" || ox === "scroll") {
+        const scrollWidth = el.scrollWidth;
+        const clientWidth = el.clientWidth;
+        if (scrollWidth > clientWidth) {
+          // mark 中心在 el 内容坐标系内的位置
+          const markRect = start.getBoundingClientRect();
+          const elRect = el.getBoundingClientRect();
+          const markCenter =
+            markRect.left - elRect.left + el.scrollLeft + markRect.width / 2;
+          const targetScrollLeft = markCenter - clientWidth / 2;
+          const maxLeft = scrollWidth - clientWidth;
+
+          el.scrollTo({
+            left: Math.max(0, Math.min(maxLeft, targetScrollLeft)),
+            behavior: "auto",
+          });
+        }
+      }
+      el = el.parentElement;
+    }
+  }
+
   function errorText(err: unknown): string {
     if (err instanceof Error) return err.message;
     if (typeof err === "string") return err;
@@ -544,7 +651,11 @@
           class="px-4 py-3 sm:px-6 lg:px-8"
           data-message-id={message.id}
           data-search-role={message.role}
-          use:searchHighlight
+          use:searchHighlight={{
+            id: message.id,
+            content: message.content ?? "",
+            role: message.role,
+          }}
         >
           <svelte:boundary>
             {#if message.role === "user"}
@@ -588,7 +699,7 @@
     {visibleMessages}
     visible={showMinimap}
     {activeId}
-    onSelect={scrollToMessage}
+    onSelect={(id) => void scrollToMessage(id)}
   />
 
   {#if longMessageId}

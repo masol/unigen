@@ -21,6 +21,14 @@
   定位锚点：父层 WorkbenchHeader 已有 `relative`，本组件以 `absolute inset-0` 覆盖
   header 内容（含左侧团队标题 + 右侧 toolbar）。这让"搜索状态"成为强焦点模态，
   与 Cherry Studio 等搜索条体验一致。
+
+  ✨ 本轮修复（2025-01 高亮不显示 bug）：
+    - 原 `background-color: hsl(var(--primary) / 0.32)` 在本项目的 OKLCH 主题下
+      是 IACVT（`--primary` 是 `oklch(...)` 不是 HSL 三元组），整条声明被丢弃 →
+      `background-color` 退化为 `transparent` → 覆盖 UA 默认 `<mark>` 黄底 →
+      用户"计数命中、DOM 里有 7 个 mark、但视觉上什么都没有"的根因。
+    - 改为 amber-400 @ 70%（+ hover 到 amber-300），是搜索高亮的语义标准色，
+      双主题可见，不依赖 --primary 的语法形态。
 -->
 <script lang="ts">
   import { searchStore } from "$lib/store/local/search.svelte";
@@ -251,21 +259,34 @@
 <style>
   /*
     advanced-mark.js 在 DOM 里生成的 <mark> 元素通过 `.search-highlight` 类被标记。
-    这里的 :global(...) 因为 <mark> 不是本组件模板的元素，必须穿透 Svelte 的
-    作用域样式。
+    `:global(...)` 穿透 Svelte 作用域样式。
 
-    颜色选型：用主色的低透明度（32%）做底；
-      - light/dark 都是可读的，不引入额外 token；
-      - 使用 box-shadow 而非 border 避免"看起来像输入框"；
-      - padding 0 / border-radius 2px 让高亮跟随文本而非折断整行。
+    两级视觉：
+      · `.search-highlight`        —— 所有命中的普通高亮（amber-400 @ 70%）
+      · `.search-highlight-active` —— 当前命中（next/prev 指向的那一个），加 amber-500
+        深底 + outline 描边，双主题一眼可辨。
+
+    ⚠ 请注意：**没有 transition**。
+      - 高亮语义是"瞬时的"（搜索命中、导航切换），不需要 120ms 的"渐现"；
+      - 之前的 `transition: background-color 120ms ease-out;` 会让滚动时虚拟库
+        重建 <mark> 元素的过程带上"半透明→实色"的 120ms 过渡帧 → 视觉上就是
+        用户反馈的"滚动时一点闪";
+      - 去掉后 mark 的"从无到有"、"非 active → active"全部一刀切瞬时切换，干脆利落。
   */
   :global(mark.search-highlight) {
-    background-color: hsl(var(--primary) / 0.32);
-    color: inherit;
+    background-color: rgb(250 204 21 / 0.7);
+    color: #1a1a1a;
     padding: 0;
     border-radius: 2px;
   }
   :global(mark.search-highlight:hover) {
-    background-color: hsl(var(--primary) / 0.5);
+    background-color: rgb(253 224 71 / 0.95);
+  }
+  :global(mark.search-highlight.search-highlight-active) {
+    background-color: rgb(249 115 22 / 0.95);
+    color: #1a1a1a;
+    outline: 2px solid rgb(234 88 12 / 1);
+    outline-offset: 1px;
+    border-radius: 2px;
   }
 </style>

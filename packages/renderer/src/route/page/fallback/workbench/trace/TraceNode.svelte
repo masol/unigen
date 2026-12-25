@@ -665,7 +665,7 @@
           · fallback（<pre>）→ 同样是容器后代，仍可 mark。
         这样"命中 detail"就始终有 DOM 可挂。
     -->
-    <div class="mt-1" data-search-trace-detail>
+    <div class="mt-1" data-search-trace-detail data-trace-node-id={node.id}>
       <!--
         局部 boundary：detail 内 markdown 渲染失败时降级为 <pre> 纯文本 ——
         思考过程原文依然可读。

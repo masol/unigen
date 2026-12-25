@@ -2,8 +2,6 @@
 
 @import "katex/dist/katex.min.css";
 
-@source "../../main/knowledge/video/type.json";
-
 @import "tw-animate-css";
 
 @import "shadcn-svelte/tailwind.css";

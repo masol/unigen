@@ -141,35 +141,54 @@
    * 搜索命中 → 定位到该 hit。
    *
    * 步骤：
-   *   1) 展开折叠的 message（`collapsedMessages[id] = false`）—— 否则
-   *      content 不在 DOM、也无从议论高亮；
-   *   2) 若 hit 属于 trace，把它的祖先 + 目标 path 加入
-   *      `searchStore.expandedTraceNodes` —— 否则 detail 不在 DOM；
-   *   3) 等一个 tick，让上面两步的状态变更冲刷到 DOM（Svelte batch）；
-   *   4) 调 `chatList.scrollToMessage(id)` 滚动到位（内部会等高度稳定）；
-   *   5) 翻转 `following = false`：这次是"跟着 hit 走"，脱离 follow-bottom。
+   *   1) 展开折叠的 message（collapsedMessages[id] = false）
+   *   2) 若 hit 属于 trace，把它的祖先 + 目标 path 加入 expandedTraceNodes
+   *   3) 等 Svelte 把状态变更冲刷到 DOM（tick）
+   *   4) await scrollToMessage —— 让 message 进入视口、@humanspeak/svelte-virtual-chat
+   *      完成渲染（内部等 height 稳定），<mark> 由 use:searchHighlight 的
+   *      $effect 触发 applyAll 产生
+   *   5) 等两帧（确保 mark 的 $effect 在这个渲染周期内跑完、mark 元素出现）
+   *   6) scrollToActiveMarkCenter —— 若 active mark 存在，滚动让 mark 居中；
+   *      若不存在（trace 命中暂不做 active class / mark 未生成），fall back
+   *      —— message 顶部已可见，不改动
    */
   async function locateHit(hit: SearchHit): Promise<void> {
     const messageId = hit.messageId;
 
-    // 1) 展开 message（collapsedMessages 是扁平的 {[id]:true}，写 false
-    //    是有效且可控的；它不影响"全部展开/折叠"这套布尔语义）。
     if (messageStore.collapsedMessages[messageId] === true) {
       messageStore.collapsedMessages[messageId] = false;
     }
-
-    // 2) 展开 trace 路径
     if (hit.kind === "trace" && hit.traceNodeId) {
       searchStore.expandTracePath(hit.traceNodeId, hit.traceAncestors);
     }
 
-    // 3) 让 Svelte 把上面的状态变更 flush 到 DOM
+    // 让"展开/滚动"这些状态变更 flush 到 DOM
     await tick();
 
-    // 4) 滚动（scrollToMessage 是 export 出来的方法，见 ChatMessageList）
-    chatList?.scrollToMessage(messageId);
+    // 4) 滚动到 message（async：等虚拟列表高度稳定）
+    await chatList?.scrollToMessage(messageId);
 
-    // 5) 脱离 follow-bottom（scrollToMessage 内部也置 following = false）
+    // 5) 等两帧：让 searchHighlight action 的 $effect 在这个渲染周期里跑完
+    //    （activeIndex 变化走 sync 分支 → 由 mark() 同步创建 <mark>；
+    //     但虚拟列表自身可能还有一次 reflow）
+    await tick();
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === "undefined") {
+        resolve();
+        return;
+      }
+      requestAnimationFrame(() => resolve());
+    });
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === "undefined") {
+        resolve();
+        return;
+      }
+      requestAnimationFrame(() => resolve());
+    });
+
+    // 6) 把 active 命中挪到视口中央（如可实现）
+    chatList?.scrollToActiveMarkCenter();
   }
 
   /**
