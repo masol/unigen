@@ -120,14 +120,6 @@
           ],
         },
         {
-          id: "keybindings",
-          label: "快捷键",
-          description: "自定义键盘绑定",
-          icon: IconKeyboard,
-          path: "keybindings",
-          keywords: ["shortcut", "热键", "绑定", "快捷方式"],
-        },
-        {
           id: "project-types",
           label: "团队模板",
           description: "管理可用团队模板",
@@ -142,6 +134,14 @@
           icon: IconLifebuoy,
           path: "commands",
           keywords: ["commands", "外援", "外援团队"],
+        },
+        {
+          id: "keybindings",
+          label: "快捷键",
+          description: "自定义键盘绑定",
+          icon: IconKeyboard,
+          path: "keybindings",
+          keywords: ["shortcut", "热键", "绑定", "快捷方式"],
         },
         {
           id: "develops",

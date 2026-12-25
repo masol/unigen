@@ -143,6 +143,15 @@ export const builtins: CommandDescriptor[] = [
         handler: beginChat,
     },
     {
+        id: 'chat.search',
+        label: '搜索当前会话',
+        category: 'Chat',
+        description: '在当前会话内容中搜索（局部热键）',
+        local: true,
+        // 占位：实际触发在 Workbench 的 window keydown → ChatMessageList.openSearch()
+        handler: () => { /* noop */ },
+    },
+    {
         id: 'chat.newsession',
         label: '新建会话',
         category: 'Chat',

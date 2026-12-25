@@ -63,15 +63,28 @@ export class KeybindConfig {
     }
 
     /**
-     * 清空全部热键，并立即落盘。
+     * 重置全部热键到主进程维护的默认方案。
      *
-     * 与其它绑定编辑操作不同，"清空"属于敏感动作，不能依赖 debounce
-     * （500ms）——若用户在落盘前关闭应用或进程崩溃，会丢失清空结果。
+     * 这是敏感动作，不走 debounce：由主进程 RPC 同步落盘并广播 cfg:set，
+     * 成功后同步本地绑定，避免应用崩溃时丢失重置结果。
      */
-    clearBindings(): void {
-        this.#keybindings = {};
-        hotkeys.unbind();
-        void this.saveBindings();
+    async resetToDefaults(): Promise<void> {
+        try {
+            const defaults = await api().config.resetKeybindings();
+            this.onKeybindingUpdate(defaults);
+        } catch (err) {
+            const resetError = err instanceof Error ? err.message : String(err);
+            Logger.error('[ConfigStore] resetToDefaults() failed', err);
+            toast.error(resetError);
+        }
+    }
+
+    /**
+     * 获取主进程维护的默认快捷键方案。
+     * 返回值是深拷贝，调用方可以安全展示或比较。
+     */
+    async getDefaultBindings(): Promise<Record<string, string[]>> {
+        return api().config.getDefaultKeybindings();
     }
 
     /**

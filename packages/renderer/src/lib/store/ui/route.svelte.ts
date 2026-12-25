@@ -24,7 +24,7 @@ import EnvironmentDetail from '../../../route/page/settings/environments/Environ
 import EnvironmentsPanel from '../../../route/page/settings/environments/EnvironmentsPanel.svelte';
 import GeneralSetting from "../../../route/page/settings/general/general.svelte";
 import KbSetting from '../../../route/page/settings/kb/kb.svelte';
-import Keybindings from '../../../route/page/settings/Keybindings.svelte';
+import Keybindings from '../../../route/page/settings/keybindings/KeybindingsPage.svelte';
 import LLMSetting from "../../../route/page/settings/llm/llm.svelte";
 import MCPSetting from '../../../route/page/settings/mcp/mcp.svelte';
 import ProjectTypeManager from '../../../route/page/settings/project-type/ProjectTypeManager.svelte';

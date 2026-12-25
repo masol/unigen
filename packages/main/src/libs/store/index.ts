@@ -198,7 +198,7 @@ function prepareConfigFile(): Partial<AppConfig> {
  *   **不** 绑定任何热键，避免对普通用户产生干扰。
  * - 使用 `ctrl+` 前缀的通用组合，与 hotkeys-js 命名兼容（`return`/`plus` 等）。
  * - 是否写入仅在 `keybindings` 为 undefined 时发生（见 ensureDefaultKeybindings）；
- *   用户后续清空或自定义，不会在重启时被重置。
+ *   用户后续自定义或重置，不会在每次启动时被无条件覆盖。
  */
 const DEFAULT_KEYBINDINGS: Record<string, string[]> = {
     // 顶部命令面板（CommandPaletteBar 内部消费，local 命令）
@@ -207,6 +207,8 @@ const DEFAULT_KEYBINDINGS: Record<string, string[]> = {
     'chat.send': ['ctrl+return'],
     "chat.newsession": ["ctrl+n"],
     "chat.begin": ["ctrl+b"],
+    // 当前会话内搜索（Workbench / ChatMessageList 内部消费，local 命令）
+    "chat.search": ["ctrl+f"],
     // 主题循环切换
     'appearance.toggleDarkMode': ['ctrl+shift+l'],
     'appearance.showSession': ['ctrl+e'],
@@ -218,6 +220,17 @@ const DEFAULT_KEYBINDINGS: Record<string, string[]> = {
     'project.open': ['ctrl+shift+o'],
     'project.create': ['ctrl+shift+n'],
 };
+
+function cloneKeybindings(
+    bindings: Record<string, string[]>,
+): Record<string, string[]> {
+    return Object.fromEntries(
+        Object.entries(bindings).map(([commandId, combos]) => [
+            commandId,
+            [...combos],
+        ]),
+    );
+}
 
 /**
  * 动态默认值：依赖运行时环境（如 userData 路径），
@@ -284,13 +297,32 @@ class ConfigService {
      * 注意：
      * - 依赖 `configSchema` 中 `keybindings` **不设置 `default`**，
      *   否则默认值会被提前写入，导致该方法永远不会生效。
-     * - 用户显式清空（写入 `{}`）后不会再次被重置。
+     * - 用户显式自定义或重置后，不会再次被无条件覆盖。
      */
     private ensureDefaultKeybindings(): void {
         const current = this.store.get('keybindings');
         if (current === undefined || current === null) {
-            this.store.set('keybindings', DEFAULT_KEYBINDINGS);
+            this.store.set('keybindings', cloneKeybindings(DEFAULT_KEYBINDINGS));
         }
+    }
+
+    /**
+     * 获取默认快捷键方案的深拷贝。
+     * 返回副本而不是内部常量，避免调用方意外修改默认值。
+     */
+    getDefaultKeybindings(): Record<string, string[]> {
+        return cloneKeybindings(DEFAULT_KEYBINDINGS);
+    }
+
+    /**
+     * 将快捷键重置为默认方案。
+     * 通过统一 `set('keybindings', ...)` 路径落盘并广播 `cfg:set`。
+     * 返回重置后的绑定，便于 RPC 调用方同步本地状态。
+     */
+    resetKeybindingsToDefaults(): Record<string, string[]> {
+        const defaults = this.getDefaultKeybindings();
+        this.set('keybindings', defaults);
+        return defaults;
     }
 
     private getFieldSchema(key: keyof AppConfig): z.ZodTypeAny | undefined {

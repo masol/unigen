@@ -62,6 +62,25 @@ const set = os
         return true
     })
 
+/**
+ * 获取默认快捷键方案（深拷贝）。
+ * 客户端可据此展示默认值，或自行执行重置逻辑。
+ */
+const getDefaultKeybindings = os
+    .output(z.record(z.string(), z.array(z.string())))
+    .handler(async () => {
+        return configService().getDefaultKeybindings()
+    })
+
+/**
+ * 重置快捷键为默认方案。
+ * 主进程负责落盘并广播 cfg:set，返回重置后的完整绑定。
+ */
+const resetKeybindings = os
+    .output(z.record(z.string(), z.array(z.string())))
+    .handler(async () => {
+        return configService().resetKeybindingsToDefaults()
+    })
 
 /**
  * 获取最近任务列表
@@ -218,6 +237,8 @@ export default {
     setAll,
     get,
     set,
+    getDefaultKeybindings,
+    resetKeybindings,
     useDark,
     recents,
     getMcpServer,
