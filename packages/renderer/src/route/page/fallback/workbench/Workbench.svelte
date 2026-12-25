@@ -4,10 +4,13 @@
   import { Button } from "$lib/components/ui/button";
   import { configStore } from "$lib/store/config.svelte";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import type { SearchHit } from "$lib/store/local/search.svelte";
+  import { searchStore } from "$lib/store/local/search.svelte";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import { eventToCombo } from "$lib/utils/commands/keycode";
   import { detectCommand } from "$lib/utils/str";
   import type { ChatCommandBase as ChatCommand } from "@app/main/types";
+  import { tick } from "svelte";
   import { toast } from "svelte-sonner";
   import { fade } from "svelte/transition";
   import { ChatInput } from "./chat-input";
@@ -73,11 +76,29 @@
    *
    * 约束：
    * 1. 已被子组件（ChatInput 的 textarea）preventDefault 的事件不再处理；
-   * 2. 落在 input / textarea / contenteditable 的事件直接放行；
-   * 3. 录制模式由 `matchCommand` 内部短路。
+   * 2. **搜索快捷键（Ctrl/Cmd+F）要在 isEditableTarget 检查之前**处理 ——
+   *    用户在输入框里按 Ctrl+F 通常期望"打开搜索"而不是浏览器默认搜索；
+   *    ChatInput 的 textarea 没有为 Ctrl+F 注册热键，所以会冒泡到这里；
+   * 3. 落在 input / textarea / contenteditable 的事件：放行给浏览器 / 控件；
+   * 4. 录制模式由 `matchCommand` 内部短路。
    */
   function handleGlobalKeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return;
+
+    // Ctrl/Cmd+F：打开搜索（若已有内容）。若已打开：不重复 toggle，focus 由
+    // SearchBar 自己的 effect 处理即可（用户已聚焦在 input 上时无需再动）。
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "f"
+    ) {
+      if (!messageStore.hasMessages) return;
+      event.preventDefault();
+      if (!searchStore.isOpen) searchStore.open();
+      return;
+    }
+
     if (isEditableTarget(event.target)) return;
 
     for (const cmdId of LOCAL_SHORTCUT_IDS) {
@@ -99,6 +120,86 @@
   $effect(() => {
     if (!messageStore.isReloading) return;
     blurActive();
+  });
+
+  /**
+   * 搜索命中 → 定位到该 hit。
+   *
+   * 步骤：
+   *   1) 展开折叠的 message（`collapsedMessages[id] = false`）—— 否则
+   *      content 不在 DOM、也无从议论高亮；
+   *   2) 若 hit 属于 trace，把它的祖先 + 目标 path 加入
+   *      `searchStore.expandedTraceNodes` —— 否则 detail 不在 DOM；
+   *   3) 等一个 tick，让上面两步的状态变更冲刷到 DOM（Svelte batch）；
+   *   4) 调 `chatList.scrollToMessage(id)` 滚动到位（内部会等高度稳定）；
+   *   5) 翻转 `following = false`：这次是"跟着 hit 走"，脱离 follow-bottom。
+   */
+  async function locateHit(hit: SearchHit): Promise<void> {
+    const messageId = hit.messageId;
+
+    // 1) 展开 message（collapsedMessages 是扁平的 {[id]:true}，写 false
+    //    是有效且可控的；它不影响"全部展开/折叠"这套布尔语义）。
+    if (messageStore.collapsedMessages[messageId] === true) {
+      messageStore.collapsedMessages[messageId] = false;
+    }
+
+    // 2) 展开 trace 路径
+    if (hit.kind === "trace" && hit.traceNodeId) {
+      searchStore.expandTracePath(hit.traceNodeId, hit.traceAncestors);
+    }
+
+    // 3) 让 Svelte 把上面的状态变更 flush 到 DOM
+    await tick();
+
+    // 4) 滚动（scrollToMessage 是 export 出来的方法，见 ChatMessageList）
+    chatList?.scrollToMessage(messageId);
+
+    // 5) 脱离 follow-bottom（scrollToMessage 内部也置 following = false）
+  }
+
+  /**
+   * 搜索导航 effect：activeHit（内容）+ navigateTick（时间）双判据。
+   *
+   * 为何需要 navigateTick：
+   *   - 当 hitCount === 1 时，next/prev 都会把 validActiveIndex 归一为 0，
+   *     activeHit 对象本身没变（同一 hit）；用 activeHit 判断"是否变化"会漏掉；
+   *   - 用 navigateTick 递增作为"用户明确请求导航"信号 —— 只要点 next/prev
+   *     就再次执行 locateHit（哪怕定位到同一 hit，也回滚到该 hit 的顶部）。
+   *
+   * 为何 `prevHitKey` 需要：
+   *   - store 内部 activeHit 是 `$derived`，对象引用可能在每次 hits 重算时
+   *     平替（同一 hit 本质）。对比 `activeHit` 引用不可靠。
+   *   - 用 "messageId + kind + traceNodeId + offset" 做 key 更稳。
+   *   - 但需要注意：命中数量变化导致"同一个 key，但物理上换了一条 hit" ——
+   *     此时 activeHit 的指向已变（同 key）也应当滚动到其新位置，所以我们
+   *     同时依赖 navigateTick 与 hitKey，任一变化就触发。
+   */
+  let prevHitKey: string | null = null;
+  let prevNaviTick = 0;
+
+  $effect(() => {
+    const hit = searchStore.activeHit;
+    const naviTick = searchStore.navigateTick;
+
+    if (!hit) {
+      prevHitKey = null;
+      prevNaviTick = naviTick;
+      return;
+    }
+
+    const key = `${hit.messageId}|${hit.kind}|${hit.traceNodeId ?? ""}|${hit.offset}`;
+    const hitChanged = key !== prevHitKey;
+    const naviChanged = naviTick !== prevNaviTick;
+
+    prevHitKey = key;
+    prevNaviTick = naviTick;
+
+    if (!hitChanged && !naviChanged) return;
+
+    // 不要 await（$effect 回调不能 async），走 void Promise 路径
+    void locateHit(hit).catch((err) => {
+      console.warn("[Workbench] locateHit failed", err);
+    });
   });
 
   /**

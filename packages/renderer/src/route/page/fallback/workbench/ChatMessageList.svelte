@@ -6,6 +6,13 @@
     scrollspy / 复制当前消息 的唯一消息来源；
   - 过滤只基于 messageStore.commandsVisible 与 message.mode === "cmd"，
     不改变原始数据；commandsVisible 恢复后立即重新计算。
+
+  搜索高亮：
+  - 外层 div 挂 `use:searchHighlight`（每 renderMessage 一份）；
+  - action 消费 searchStore 的 query/options，并对本消息内已渲染的
+    `[data-search-content]` 与 `[data-search-trace-detail]` 执行 advanced-mark.js；
+  - 数据层的"命中列表"由 search.svelte.ts 在真源（messageStore.messages）上
+    算出来，与 DOM 解耦 —— 避免虚拟滚动 / 折叠导致漏算或漏亮。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -21,6 +28,7 @@
   import AssistantMessage from "./messages/AssistantMessage.svelte";
   import EmptyState from "./messages/EmptyState.svelte";
   import UserMessage from "./messages/UserMessage.svelte";
+  import { searchHighlight } from "./search/search-highlight.svelte";
 
   let chat: ReturnType<typeof SvelteVirtualChat> | undefined = $state();
   let wrapperEl = $state<HTMLElement>();
@@ -394,9 +402,12 @@
   }
 
   /**
-   * 从 minimap 跳转到指定消息。主动脱离 follow-bottom。
+   * 从 minimap 或全站搜索跳转到指定消息。主动脱离 follow-bottom。
+   *
+   * 导出：供外部（Workbench 搜索导航）调用，见 `export`。
+   * 参数 id 为消息 ID（`ChatMessage.id`）。
    */
-  function scrollToMessage(id: string) {
+  export function scrollToMessage(id: string) {
     if (!chat) return;
     following = false;
     void scrollToMessageSettled(id);
@@ -529,7 +540,11 @@
       }}
     >
       {#snippet renderMessage(message, _index)}
-        <div class="px-4 py-3 sm:px-6 lg:px-8" data-message-id={message.id}>
+        <div
+          class="px-4 py-3 sm:px-6 lg:px-8"
+          data-message-id={message.id}
+          use:searchHighlight
+        >
           <svelte:boundary>
             {#if message.role === "user"}
               <div class="flex justify-end pl-10 sm:pl-20 md:pl-32">
@@ -624,9 +639,7 @@
         size="icon"
         onclick={jumpToBottom}
         class="pointer-events-auto relative size-10 rounded-full border border-border/50 opacity-60 shadow-lg backdrop-blur-sm transition-all duration-200 hover:-translate-y-1 hover:opacity-100 hover:shadow-xl focus-visible:opacity-100 active:scale-95"
-        aria-label={messageStore.isLoading
-          ? "任务中，回到底部"
-          : "回到底部"}
+        aria-label={messageStore.isLoading ? "任务中，回到底部" : "回到底部"}
         aria-live={messageStore.isLoading ? "polite" : undefined}
         title={messageStore.isLoading ? "任务中 · 回到底部" : "回到底部"}
       >

@@ -147,6 +147,7 @@
   import { hasTraceChildren } from "$lib/store/local/chat.guards";
   import type { TraceNode } from "$lib/store/local/chat.types";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { searchStore } from "$lib/store/local/search.svelte";
   import {
     IconAlertTriangle,
     IconArrowUpRight,
@@ -220,11 +221,23 @@
    *   且该节点有子节点时，才自动展开，以显示 trace 骨架；
    * - 子节点自身同样受 autoExpand 门控，但一旦消息开始输出正文或思考结束，
    *   autoExpand 变为 false，未被用户手动操作过的节点将全部收起；
-   * - 用户显式操作（userOpen）优先于自动策略。
+   * - 用户显式操作（userOpen）优先于自动策略；
+   * - **搜索命中路径（searchForcedOpen）**：搜索导航到该节点或其后代时，
+   *   由 searchStore.expandTracePath 把本节点（及祖先链）加入 expandedTraceNodes。
+   *   此标志参与 open 计算，但 userOpen 仍然优先 —— 用户手动折叠过的节点
+   *   不会被 search 强制再次展开（尊重用户意图）。
+   *
+   * 优先级：userOpen ?? (autoOpen || searchForcedOpen)
+   *   · userOpen 为 undefined → 用 autoOpen / searchForcedOpen；
+   *   · userOpen 为 false     → 用户已手动折叠，搜索不覆盖；
+   *   · userOpen 为 true      → 用户已手动展开，保持。
    */
   let userOpen = $state<boolean | undefined>(undefined);
   let autoOpen = $derived(autoExpand && hasChildren);
-  let open = $derived(userOpen ?? autoOpen);
+  let searchForcedOpen = $derived(
+    searchStore.expandedTraceNodes[node.id] === true,
+  );
+  let open = $derived(userOpen ?? (autoOpen || searchForcedOpen));
 
   // ── Usage（模型累计用量 · 徽章）──────────────────────────────
   // 协议：agent 节点结束时由 trace.end.patch.usage 下发；
@@ -641,7 +654,18 @@
 
 {#snippet detailContent()}
   {#if hasDetail}
-    <div class="mt-1">
+    <!--
+      data-search-trace-detail：
+        advanced-mark.js 高亮的 DOM 锚点（当 searchStore.includeTraces=true 时，
+        searchHighlight action 会在 [data-search-trace-detail] 容器上 mark）。
+
+        该属性必须落在**包裹 boundary 的外层 div**上：
+          · svelte:boundary 不产生 DOM wrapper；
+          · 正常渲染 → 容器内是 MarkdownView 输出，advanced-mark 遍历其文本节点；
+          · fallback（<pre>）→ 同样是容器后代，仍可 mark。
+        这样"命中 detail"就始终有 DOM 可挂。
+    -->
+    <div class="mt-1" data-search-trace-detail>
       <!--
         局部 boundary：detail 内 markdown 渲染失败时降级为 <pre> 纯文本 ——
         思考过程原文依然可读。

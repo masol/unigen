@@ -1,4 +1,4 @@
-<!-- 工作台头部：任务信息 + 当前对话操作 toolbar（目录 / 命令显隐 / 思考显隐 / 自动续写 / 收起全部 / 清空） -->
+<!-- 工作台头部：任务信息 + 当前对话操作 toolbar（搜索 / 目录 / 命令显隐 / 思考显隐 / 自动续写 / 收起全部 / 清空） -->
 <script lang="ts">
   import ProjectTypeEditorDialog, {
     type ProjectTypeMeta,
@@ -6,6 +6,7 @@
   import { RuntimeIcon } from "$lib/components/runtimeicon";
   import { Button } from "$lib/components/ui/button";
   import { messageStore } from "$lib/store/local/msg.svelte";
+  import { searchStore } from "$lib/store/local/search.svelte";
   import { hasAnyAutoTask } from "$lib/store/local/sess/session.types";
   import { sessionStore } from "$lib/store/local/session.store.svelte";
   import { projectStore } from "$lib/store/project.svelte";
@@ -20,9 +21,11 @@
     IconFolderOpen,
     IconMessage2Off,
     IconPencil,
+    IconSearch,
     IconTerminal2,
     IconTrash,
   } from "@tabler/icons-svelte";
+  import SearchBar from "./search/SearchBar.svelte";
 
   let { onClear = () => {} }: { onClear?: () => void } = $props();
 
@@ -72,6 +75,7 @@
   );
   let tracesVisible = $derived(messageStore.tracesVisible);
   let commandsVisible = $derived(messageStore.commandsVisible);
+  let searchOpen = $derived(searchStore.isOpen);
 
   let allCollapsed = $derived.by(() => {
     const msgs = messageStore.messages;
@@ -91,7 +95,9 @@
   }
 </script>
 
-<header class="shrink-0 border-b border-border/50 bg-card/50 backdrop-blur-sm">
+<header
+  class="relative shrink-0 border-b border-border/50 bg-card/50 backdrop-blur-sm"
+>
   <div class="flex items-center justify-between gap-4 px-4 py-3 sm:px-6">
     <!-- 左：图标（点击编辑团队模板）+ 任务名 + 详情 -->
     <div class="flex min-w-0 items-center gap-3">
@@ -133,6 +139,36 @@
 
     <!-- 右：当前对话操作 toolbar（icon-only） -->
     <div class="flex shrink-0 items-center gap-0.5">
+      <!--
+        搜索按钮 · 置于 toolbar 首位
+          - 仅在 hasMessages 时出现（空会话没有可搜索的内容，显示会误导）
+          - 搜索打开时：背景强化（primary/10），与 SearchBar 状态一致
+          - Ctrl/Cmd+F 由 Workbench 的全局键盘处理器转发（这里只处理点击）
+      -->
+      {#if hasMessages}
+        <Button
+          variant="ghost"
+          size="icon"
+          onclick={() => searchStore.toggle()}
+          disabled={busy}
+          title="搜索对话（Ctrl/Cmd+F）"
+          aria-label="搜索对话"
+          aria-pressed={searchOpen}
+          class={[
+            "group size-8 rounded-lg transition-all duration-200 active:scale-90",
+            searchOpen
+              ? "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary"
+              : "text-muted-foreground hover:bg-accent hover:text-foreground active:bg-accent/80",
+          ].join(" ")}
+        >
+          <IconSearch
+            size={16}
+            stroke={1.5}
+            class="transition-transform duration-200 group-active:scale-110"
+          />
+        </Button>
+      {/if}
+
       <!-- 自动续写入口：点击直接打开对话框；已启用时高亮 + 右上角小圆点 -->
       <Button
         variant="ghost"
@@ -278,4 +314,13 @@
       {/if}
     </div>
   </div>
+
+  <!--
+    搜索栏以 absolute inset-0 覆盖整个 header。
+    header 需 `relative`（本组件 div 已加 relative），确保 SearchBar 的
+    `absolute inset-0` 以 header 为锚点。
+  -->
+  {#if searchOpen}
+    <SearchBar />
+  {/if}
 </header>

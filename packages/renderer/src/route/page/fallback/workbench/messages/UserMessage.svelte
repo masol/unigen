@@ -176,12 +176,17 @@
   }
 </script>
 
-{#snippet inlineSaveButton({ save }: { save: () => void })}
+{#snippet inlineSaveButton({
+  save,
+}: {
+  save?: () => void;
+  props?: Record<string, unknown>;
+})}
   <Button
     type="button"
     size="sm"
     class="h-7 rounded-lg px-2 text-xs"
-    onclick={save}
+    onclick={() => save?.()}
     disabled={messageStore.isLoading || deleting}
   >
     {#if messageStore.isLoading}
@@ -194,13 +199,18 @@
   </Button>
 {/snippet}
 
-{#snippet inlineCancelButton({ cancel }: { cancel: () => void })}
+{#snippet inlineCancelButton({
+  cancel,
+}: {
+  cancel?: () => void;
+  props?: Record<string, unknown>;
+})}
   <Button
     type="button"
     variant="outline"
     size="sm"
     class="h-7 rounded-lg px-2 text-xs"
-    onclick={cancel}
+    onclick={() => cancel?.()}
     disabled={messageStore.isLoading || deleting}
   >
     取消

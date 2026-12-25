@@ -421,11 +421,19 @@
     {/if}
 
     {#if hasContent}
-      <div class={bubbleClass}>
-        <!--
-          局部 boundary：markdown 渲染失败时降级为 <pre> 纯文本 —— 内容本身
-          （message.content）不丢，用户至少能看到 AI 说了什么。
-        -->
+      <!--
+        data-search-content：
+          搜索高亮（advanced-mark.js，由 ChatMessageList 的 use:searchHighlight
+          action 驱动）的 DOM 锚点。searchHighlight 在每条 message 容器上
+          querySelectorAll('[data-search-content]') 定位此 bubble，并对其内部的
+          文本节点 mark / markRegExp —— 因此该 data-attribute 必须落在
+          <MarkdownView> 的**外层**（bubble div），才能覆盖最终渲染出的全部文本。
+
+        boundary 包裹 MarkdownView：
+          局部 boundary 捕获 markdown 渲染错误，降级为 <pre> 纯文本；
+          由于 <pre> 也是 [data-search-content] 的后代，高亮仍可工作。
+      -->
+      <div class={bubbleClass} data-search-content>
         <svelte:boundary onerror={onMarkdownError}>
           <MarkdownView {message} streaming={message.streaming} />
           {#snippet failed(error)}
