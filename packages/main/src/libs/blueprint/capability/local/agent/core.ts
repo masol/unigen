@@ -140,6 +140,10 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
                     isRoot: runAsRoot,
                     stepPath: "1",
                     allowBodyFallback: options?.allowBodyFallback,
+                    // 附件开关按调用方策略透传：PACFunctor.run（root + run_agent 统一
+                    // 入口）会显式传 true；其它入口若不传则 executeAgent 走「?? isRoot」
+                    // 兜底（root 默认 true，sub-agent 默认 false）。
+                    allowAttachment: options?.allowAttachment,
                     parentTraceId: traceCtx?.parentTraceId,
                     // 快照透传：executeAgent 内部所有持久化都使用这同一个值，
                     // 不再从 ctx.mode 重算。
@@ -232,7 +236,7 @@ export class PacAgent implements IPacAgent, IAgentExecutor {
      *   无从得知，造成「服务端读到 assistant 非 cmd / 客户端以为 assistant 是 cmd」
      *   的错位。
      * - 现在把 `mode` 作为**显式参数**传入（值来自 `PacAgent.run` 的一次快照），
-     *   并且调用链上所有持久化点（含 `execution.ts` 的 upsert 与 `finishMessage`）
+     *   并且调用链上所有持久化点（含 `execution.ts` 的 upsert 与 `   
      *   都使用同一快照，杜绝这类时序覆盖。
      *
      * 注意：本函数同时在 runWithInputs 的 fallback state 分支被调用。那个分支实际

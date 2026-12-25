@@ -125,6 +125,13 @@ export type CompileStatus = "idle" | "compiling" | "ready" | "failed";
  *   input.returnFullInfo 显式提供且为 true 时，通过改写 ctx.report 拦截本次 run
  *   产生的全部 trace 事件，组装为 transcript 格式的纯文本返回；不依赖持久化，
  *   persist=false 时也能在内存级收集。详见 agent/collector.ts。
+ *
+ *   input.files 显式提供时，会经 scopeRunnerContext 覆盖到作用域内 ctx.files；
+ *   本类是 root 与 run_agent 的统一入口，会**无条件**把 `allowAttachment` 传为
+ *   true，让 executeAgent 消费 scopedCtx.files —— 这样 run_agent 的附件也会被
+ *   转成 user message 的多模态 content。对应地，buildAgentTool 走
+ *   runSubAgent → runWithInputs 路径，不传 allowAttachment，由 executeAgent 的
+ *   `?? isRoot` 兜底（子 agent 不注入父的附件）。
  */
 export class PACFunctor implements ICapaFunctor {
     private status: CompileStatus = "idle";
@@ -293,6 +300,18 @@ export class PACFunctor implements ICapaFunctor {
 
             const result = await this.agent.run(scopedCtx, {
                 allowBodyFallback: input?.allowBodyFallback,
+                // **allowAttachment: true** 固定为真：
+                //
+                // PACFunctor.run 同时是 root agent 与 run_agent 子能力（isRoot=false）
+                // 的统一入口。二者的 scopedCtx.files 都是有语义的附件：
+                //   - root：`ctx.files`（用户上传）；
+                //   - run_agent：`CapaRunInput.files` 经 scopeRunnerContext 覆盖到
+                //     scopedCtx.files。
+                // 只看 isRoot 会让 run_agent 漏处理附件（这是历史 bug）。而
+                // buildAgentTool 子 agent 走 runSubAgent → runWithInputs 路径，
+                // 不传 allowAttachment，走 executeAgent 的 `?? isRoot` 兜底（false）
+                // 已经做到"父附件不重复注入到使用结构化 inputs 的子 agent"。
+                allowAttachment: true,
                 traceCtx,
                 traceSink: collector?.onEvent,
             });

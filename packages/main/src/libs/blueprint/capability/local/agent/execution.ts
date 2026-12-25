@@ -288,15 +288,26 @@ export async function executeAgent(
     //   入口；语义上"用户给了什么，模型就应直接看到什么"。
     //
     // 作用域：
-    //   - 仅根 agent 处理附件（子 agent 的输入由父 agent 通过结构化 inputs
-    //     显式传递，不存在 ctx.files 语义）。
-    //   - 附件通过 fileMarkdownToolDef 的 execute + toModelOutput 链路转换，
-    //     结果直接作为 user content 的 TextPart / FilePart。
+    //   **不能只看 isRoot** —— 有三条路径复用同一个 executeAgent：
+    //     - 根 agent（isRoot=true）：用户上传的 ctx.files；
+    //     - run_agent 派出的子能力（isRoot=false，但 allowAttachment=true）：
+    //       经 scopeRunnerContext 覆盖到 ctx.files 的 CapaRunInput.files；
+    //     - buildAgentTool 子 agent（isRoot=false，allowAttachment 未传 → false）：
+    //       上下文是父 agent 的 ctx（runSubAgent 直接透传），父附件不应重复
+    //       注入到"输入是结构化 JSON"的子 agent。
+    //
+    // 因此：是否处理附件由 `options.allowAttachment ?? isRoot` 决定，由调用方声明。
+    //
+    // 附件通过 fileMarkdownToolDef 的 execute + toModelOutput 链路转换，
+    // 结果直接作为 user content 的 TextPart / FilePart。
     //
     // 布局：userText 非空时放在首位（"请看这张图：…" + [FilePart]）；
     //       userText 为空且仅有附件时不放空 text part（避免部分 provider 拒绝
     //       空 text content）。
-    const attachmentParts = isRoot ? await buildAttachmentUserParts(ctx) : [];
+    const allowAttachment = options.allowAttachment ?? isRoot;
+    const attachmentParts = allowAttachment
+        ? await buildAttachmentUserParts(ctx)
+        : [];
     const userMessage: ModelMessage = attachmentParts.length > 0
         ? {
             role: "user",

@@ -80,7 +80,7 @@ export interface PacRunState {
     modelInfo?: { providerId: string; modelId: string };
     /** 每个 agent 的 thinking 状态（按 agentTraceNodeId / UUID 索引） */
     thinkingStates: Map<string, AgentThinkingState>;
-    /** 内部语义键 → UUID 的注册表（每次 run 独立实例） */
+    /** 内部语义键 → UUID 的注册表（每次 run 独立 instance） */
     idRegistry: TraceIdRegistry;
     /**
      * 子 agent 的内存级历史，按 compiled.id 索引。
@@ -108,12 +108,32 @@ export interface RunOptions {
     stepPath?: string;
     parentTraceId?: string;
     /**
-    * `_BI_input` 是否允许使用 ctx.cmd.body 作为回退。
-    *
-    * 未提供时默认取 `isRoot`（root 读 body；sub-agent 只读 inputs 以避免幽灵上下文）。
-    * 提供时以本字段为准，典型用途见 CapaRunInput.allowBodyFallback。
-    */
+     * `_BI_input` 是否允许使用 ctx.cmd.body 作为回退。
+     *
+     * 未提供时默认取 `isRoot`（root 读 body；sub-agent 只读 inputs 以避免幽灵上下文）。
+     * 提供时以本字段为准，典型用途见 CapaRunInput.allowBodyFallback。
+     */
     allowBodyFallback?: boolean;
+    /**
+     * 是否将 `ctx.files` 中非 "::" 开头的附件转换为 user message 的多模态
+     * content（TextPart / FilePart）。
+     *
+     * 语义分类（**关键** —— 不能只看 isRoot 判断）：
+     *   - 根 agent：`ctx.files` 是用户上传的附件，必须注入；
+     *   - run_agent 子 agent：`ctx.files` 来自 `CapaRunInput.files`（经
+     *     `scopeRunnerContext` 覆盖），是 LLM 显式传给的"这次运行的附件"，
+     *     也要注入（它的 `isRoot` 恒为 false，只看 isRoot 会漏掉）；
+     *   - buildAgentTool 子 agent：`ctx` 是父 agent 的 ctx（`runSubAgent` 直
+     *     接透传，路径不经过 scope），`ctx.files` 是父的附件，注入会重复并
+     *     浪费上下文 —— **不该注入**（它的输入是结构化 JSON inputs，通过
+     *     JSON 与 user 模板表达）。
+     *
+     * 默认：`options.allowAttachment ?? isRoot`（root → true，子 agent → false）。
+     * 调用方：
+     *   - `PACFunctor.run`（承载 root 与 run_agent）→ 显式传 true；
+     *   - `buildAgentTool → runSubAgent → runWithInputs` → 不传，走默认 false。
+     */
+    allowAttachment?: boolean;
     /**
      * 由 tool.execute 内部拉起的能力（典型是 run_cap）复用父 trace 树所需的上下文。
      *
@@ -225,9 +245,9 @@ export interface IAgentExecutor {
  *
  * 当前形状只含 `text` 与 `usage`：
  *   - `text`  —— 最终回复正文（子 agent 会作为工具返回值传递；根 agent 仅
- *               用作 message.end 的 content / finishMessage 的正文）；
+ *                用作 message.end 的 content / finishMessage 的正文）；
  *   - `usage` —— AI SDK v7 原生的 `LanguageModelUsage`，未做内部扁平化，
- *               透传后由 `finishAgentTrace` 写入 trace 节点的 `usage`。
+ *                透传后由 `finishAgentTrace` 写入 trace 节点的 `usage`。
  */
 export interface ExecutionResult {
     text: string;
