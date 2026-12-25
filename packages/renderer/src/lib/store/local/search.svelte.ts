@@ -20,6 +20,13 @@
 //     detail 不会渲染 → 也无从 mark）。TraceNode 读取此 map 参与自己的 open 计算。
 //
 // 说明：该 store 不触碰 DOM / 组件，不引入 advanced-mark，保持「纯状态」边界。
+//
+// 角色过滤（includeUserMessages）：
+//   - 用户消息的搜索行为与助手消息独立 —— 「搜索用户消息」是一个开关（默认关闭）。
+//   - 数据层（本文件）与 DOM 层（search-highlight.svelte.ts）**必须同口径**：
+//     · 本文件在 collectSearchHits 里对 role === "user" 且开关关闭时**整条跳过**；
+//     · search-highlight 依据外层容器 data-search-role 做同样判断；
+//     · 切开关时 hits / DOM 同步刷新，不会出现"计数命中高亮不亮"的不一致。
 
 import { hooks } from "$lib/utils/hook";
 import { hasTraceChildren } from "./chat.guards";
@@ -31,6 +38,11 @@ export interface SearchOptions {
     useRegex: boolean;
     wholeWord: boolean;
     includeTraces: boolean;
+    /**
+     * 是否将用户消息（role === "user"）纳入搜索。
+     * 默认关闭 —— 用户消息通常是提问，噪声大；开启后与助手消息一起被搜索/高亮。
+     */
+    includeUserMessages: boolean;
 }
 
 export const DEFAULT_SEARCH_OPTIONS: SearchOptions = {
@@ -38,6 +50,7 @@ export const DEFAULT_SEARCH_OPTIONS: SearchOptions = {
     useRegex: false,
     wholeWord: false,
     includeTraces: false,
+    includeUserMessages: false,
 };
 
 export type SearchHitKind = "content" | "trace";
@@ -56,7 +69,6 @@ export interface SearchHit {
      */
     traceAncestors?: readonly string[];
 }
-
 
 // ── 正则构造与偏移收集 ────────────────────────────────────────────────
 
@@ -150,6 +162,11 @@ function collectOffsets(text: string, re: RegExp): number[] {
  * 注意：不做「跨 text node」匹配（如 content 里的内容跨多处 DOM 元素）。
  *   原因：数据层“拼成一大段”去搜与 DOM 层 advanced-mark（默认不 acrossElements）
  *   语义不一致；还原成单 text 匹配亦最贴近用户对"搜索词"的期望。
+ *
+ * 角色过滤：
+ *   - role === "user" 且 !opts.includeUserMessages → **整条跳过**（content 与
+ *     traces 一并不搜）。这与 search-highlight.svelte.ts 中按 data-search-role
+ *     跳过整条 DOM 的子树的判断一一对应，保证"数据 hit"与"DOM 高亮"一致。
  */
 export function collectSearchHits(
     messages: readonly ChatMessage[],
@@ -163,6 +180,9 @@ export function collectSearchHits(
 
     for (const m of messages) {
         if (!m) continue;
+
+        // 用户消息过滤（开关关闭时整条跳过，含 traces —— 与 DOM 层口径一致）。
+        if (m.role === "user" && !opts.includeUserMessages) continue;
 
         if (typeof m.content === "string" && m.content.length > 0) {
             for (const offset of collectOffsets(m.content, re)) {
@@ -219,6 +239,7 @@ class SearchStore {
     useRegex = $state(DEFAULT_SEARCH_OPTIONS.useRegex);
     wholeWord = $state(DEFAULT_SEARCH_OPTIONS.wholeWord);
     includeTraces = $state(DEFAULT_SEARCH_OPTIONS.includeTraces);
+    includeUserMessages = $state(DEFAULT_SEARCH_OPTIONS.includeUserMessages);
 
     /**
      * "用户想停在哪条"的 raw index；有效值由 validActiveIndex 归一化。
@@ -246,6 +267,7 @@ class SearchStore {
         useRegex: this.useRegex,
         wholeWord: this.wholeWord,
         includeTraces: this.includeTraces,
+        includeUserMessages: this.includeUserMessages,
     });
 
     /**
@@ -284,7 +306,6 @@ class SearchStore {
         if (!this.useRegex) return false;
         if (!this.query.trim()) return false;
         try {
-
             new RegExp(this.query);
             return false;
         } catch {
@@ -317,7 +338,7 @@ class SearchStore {
 
     /**
      * 完全重置（query + options + activeIndex + expandedTraceNodes），
-     * 通常由 SearchBar 的 × 按钮调用（关闭 + 清空）。
+     * 通常由 SearchBar 的 × 按钮 / 全局 ESC 调用（关闭 + 清空）。
      *
      * 之所以 × 要完全 reset（而非只 close）：
      *   —— store 跨项目共享，用户可能在项目 A 里设置了 caseSensitive / regex；
@@ -329,19 +350,24 @@ class SearchStore {
         this.useRegex = DEFAULT_SEARCH_OPTIONS.useRegex;
         this.wholeWord = DEFAULT_SEARCH_OPTIONS.wholeWord;
         this.includeTraces = DEFAULT_SEARCH_OPTIONS.includeTraces;
+        this.includeUserMessages = DEFAULT_SEARCH_OPTIONS.includeUserMessages;
         this.activeIndex = 0;
         this.expandedTraceNodes = {};
     }
 
     /**
-     * 只重置 4 个选项（不动 query），由"恢复默认设置"按钮调用。
-     * 用户可能想保留当前搜索词，只想把勾选项还原。
+     * 只重置全部选项（不动 query）。
+     *
+     * 历史：曾由 SearchBar 的「恢复默认设置」按钮调用；按需求该按钮已被移除。
+     * 方法保留为公共 API —— 若外部需要"仅还原选项保留查询词"的场景（例如将来
+     * 快捷键或右键菜单），可直接调用；若无此需求可在后续清理时一并删除。
      */
     resetOptions(): void {
         this.caseSensitive = DEFAULT_SEARCH_OPTIONS.caseSensitive;
         this.useRegex = DEFAULT_SEARCH_OPTIONS.useRegex;
         this.wholeWord = DEFAULT_SEARCH_OPTIONS.wholeWord;
         this.includeTraces = DEFAULT_SEARCH_OPTIONS.includeTraces;
+        this.includeUserMessages = DEFAULT_SEARCH_OPTIONS.includeUserMessages;
     }
 
     // ── 导航 ──

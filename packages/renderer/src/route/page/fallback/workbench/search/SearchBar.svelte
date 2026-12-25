@@ -6,14 +6,17 @@
 - 自动聚焦（首次打开 + 再次打开）
 - 计数显示「i / n」（无结果时显示「无结果」；正则有误时显示「正则无效」）
 - 上一处 / 下一处（Enter / Shift+Enter）
-- 大小写敏感 / 全字匹配 / 正则表达式 / 含 trace（四枚切换按钮）
-- 「恢复默认设置」（只清选项不动 query）
+- 大小写敏感 / 全字匹配 / 正则表达式 / 含 trace / 含用户消息（四+一枚切换按钮）
 - 「关闭」按钮（×：完全 reset + close）
 
   快捷键：
   - Enter         → 下一处
   - Shift + Enter → 上一处
   - Esc           → 关闭（等同 ×，会 reset）
+
+  备注：全局 Escape 关闭改由 Workbench 的全局键盘处理器负责（见 Workbench.svelte）；
+  input 内的 Esc 分支保留 —— 它只负责 input 聚焦时的快速响应，会 preventDefault 并把
+  冒泡挡在 defaultPrevented 判断上，不会重复触发。
 
   定位锚点：父层 WorkbenchHeader 已有 `relative`，本组件以 `absolute inset-0` 覆盖
   header 内容（含左侧团队标题 + 右侧 toolbar）。这让"搜索状态"成为强焦点模态，
@@ -27,9 +30,9 @@
     IconChevronUp,
     IconLetterCase,
     IconRegex,
-    IconRotate,
     IconSearch,
     IconTerminal2,
+    IconUser,
     IconX,
   } from "@tabler/icons-svelte";
 
@@ -113,6 +116,7 @@
     <IconSearch size={14} stroke={1.5} class="shrink-0 text-muted-foreground" />
     <input
       bind:this={inputEl}
+      id="search-input"
       type="text"
       value={searchStore.query}
       oninput={handleInput}
@@ -163,7 +167,7 @@
   <!-- 竖线分隔：把"导航"与"选项"分开 -->
   <div class="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true"></div>
 
-  <!-- 四枚选项 toggle -->
+  <!-- 五枚选项 toggle -->
   <div class="flex items-center gap-0.5">
     <button
       type="button"
@@ -213,18 +217,21 @@
     >
       <IconTerminal2 size={14} stroke={1.5} />
     </button>
+    <!-- 新增：用户消息搜索开关（默认不搜，与 includeTraces 并列独立） -->
+    <button
+      type="button"
+      onclick={() =>
+        (searchStore.includeUserMessages = !searchStore.includeUserMessages)}
+      aria-pressed={searchStore.includeUserMessages}
+      title="同时搜索用户消息（默认关闭）"
+      aria-label="同时搜索用户消息"
+      class="flex size-7 items-center justify-center rounded-md transition-colors {searchStore.includeUserMessages
+        ? 'bg-primary/15 text-primary'
+        : 'text-muted-foreground hover:bg-accent hover:text-foreground'}"
+    >
+      <IconUser size={14} stroke={1.5} />
+    </button>
   </div>
-
-  <!-- 恢复默认设置（仅清选项，不清 query） -->
-  <button
-    type="button"
-    onclick={() => searchStore.resetOptions()}
-    title="恢复默认设置（不影响当前查询词）"
-    aria-label="恢复默认设置"
-    class="flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-  >
-    <IconRotate size={14} stroke={1.5} />
-  </button>
 
   <!-- 竖线分隔：选项与"关闭" -->
   <div class="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true"></div>
@@ -247,7 +254,7 @@
     这里的 :global(...) 因为 <mark> 不是本组件模板的元素，必须穿透 Svelte 的
     作用域样式。
 
-    颜色选型：用主色的低透明度（30%）做底；
+    颜色选型：用主色的低透明度（32%）做底；
       - light/dark 都是可读的，不引入额外 token；
       - 使用 box-shadow 而非 border 避免"看起来像输入框"；
       - padding 0 / border-radius 2px 让高亮跟随文本而非折断整行。

@@ -11,6 +11,13 @@
   - 上述颜色在 light/dark 下都基于 --amber（Tailwind 内置调色板），
     不依赖自定义 token，可自动双模式适配。
   - 普通消息保持原样式，不引入任何额外交互负担。
+
+  data-search-content（搜索高亮锚点）：
+  - assistant 侧一直有这个属性；user 侧曾遗漏 → 全局搜索"在用户消息里搜不到高亮"。
+  - 现在补上：`search-highlight.svelte.ts` 的 `[data-search-content]` 查询即可
+    命中用户消息气泡。是否过滤用户消息，由上层 `searchStore.includeUserMessages`
+    配合 `ChatMessageList` 上的 `data-search-role="user"` 决定（避免和助手消息
+    共用一套搜索口径）。
 -->
 <script lang="ts">
   import { Button } from "$lib/components/ui/button";
@@ -424,10 +431,12 @@
       </Rename.Provider>
     </div>
   {:else if !collapsed}
+    <!-- 注意：此处新增 `data-search-content`，修复"用户消息无搜索高亮"的根因。 -->
     <div
       class={bubbleClass}
       style:font-size="{fontSize}px"
       style:line-height={lineHeight}
+      data-search-content
     >
       {#if isCommand}
         <!--

@@ -76,26 +76,41 @@
    *
    * 约束：
    * 1. 已被子组件（ChatInput 的 textarea）preventDefault 的事件不再处理；
-   * 2. **搜索快捷键（Ctrl/Cmd+F）要在 isEditableTarget 检查之前**处理 ——
-   *    用户在输入框里按 Ctrl+F 通常期望"打开搜索"而不是浏览器默认搜索；
-   *    ChatInput 的 textarea 没有为 Ctrl+F 注册热键，所以会冒泡到这里；
-   * 3. 落在 input / textarea / contenteditable 的事件：放行给浏览器 / 控件；
-   * 4. 录制模式由 `matchCommand` 内部短路。
+   * 2. **搜索热键（chat.search）要在 isEditableTarget 检查之前**处理 ——
+   *    用户在输入框里按 chat.search 通常期望"打开搜索"而不是浏览器默认行为；
+   *    ChatInput 的 textarea 没有为 chat.search 注册热键，所以会冒泡到这里；
+   * 3. **ESC 关闭搜索也要在 isEditableTarget 检查之前** —— 用户明确要求
+   *    "只要位于 chat 界面、search input 没有 focus、按 ESC 也应该关搜索"；
+   * 4. 落在 input / textarea / contenteditable 的事件：放行给浏览器 / 控件；
+   * 5. 录制模式由 `matchCommand` 内部短路。
+   *
+   * 该 handler 挂在 `<svelte:window onkeydown={handleGlobalKeydown} />`，
+   * Svelte 会在组件 unmount 时自动注销监听，无需手写 removeEventListener。
    */
   function handleGlobalKeydown(event: KeyboardEvent): void {
     if (event.defaultPrevented) return;
 
-    // Ctrl/Cmd+F：打开搜索（若已有内容）。若已打开：不重复 toggle，focus 由
-    // SearchBar 自己的 effect 处理即可（用户已聚焦在 input 上时无需再动）。
-    if (
-      (event.ctrlKey || event.metaKey) &&
-      !event.altKey &&
-      !event.shiftKey &&
-      event.key.toLowerCase() === "f"
-    ) {
+    // ESC 关闭搜索（在任何地方生效，只要 search 仍处于打开态）。
+    // 与 SearchBar 内 input 的 ESC 分支互补：input 聚焦时由 SearchBar 先接住并
+    // preventDefault，事件冒泡到此处会因 defaultPrevented 提前返回，不会重复调用。
+    if (event.key === "Escape" && searchStore.isOpen) {
+      event.preventDefault();
+      searchStore.reset();
+      searchStore.close();
+      return;
+    }
+
+    // 搜索热键（chat.search 由用户配置，默认 Ctrl/Cmd+F 之类）。
+    // 已打开：只聚焦 input（不 select，不重置，方便"再看一眼"路径）；
+    // 未打开：走 store.open() 触发 SearchBar 挂载并聚焦。
+    if (matchCommand(event, "chat.search")) {
       if (!messageStore.hasMessages) return;
       event.preventDefault();
-      if (!searchStore.isOpen) searchStore.open();
+      if (searchStore.isOpen) {
+        document.getElementById("search-input")?.focus();
+      } else {
+        searchStore.open();
+      }
       return;
     }
 
@@ -165,14 +180,6 @@
    *     activeHit 对象本身没变（同一 hit）；用 activeHit 判断"是否变化"会漏掉；
    *   - 用 navigateTick 递增作为"用户明确请求导航"信号 —— 只要点 next/prev
    *     就再次执行 locateHit（哪怕定位到同一 hit，也回滚到该 hit 的顶部）。
-   *
-   * 为何 `prevHitKey` 需要：
-   *   - store 内部 activeHit 是 `$derived`，对象引用可能在每次 hits 重算时
-   *     平替（同一 hit 本质）。对比 `activeHit` 引用不可靠。
-   *   - 用 "messageId + kind + traceNodeId + offset" 做 key 更稳。
-   *   - 但需要注意：命中数量变化导致"同一个 key，但物理上换了一条 hit" ——
-   *     此时 activeHit 的指向已变（同 key）也应当滚动到其新位置，所以我们
-   *     同时依赖 navigateTick 与 hitKey，任一变化就触发。
    */
   let prevHitKey: string | null = null;
   let prevNaviTick = 0;

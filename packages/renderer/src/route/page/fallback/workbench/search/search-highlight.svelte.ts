@@ -19,6 +19,11 @@
 //   - separateWordSearch       → 恒为 false（query 视为整体，不走 advanced-mark 拆词）
 //   - exclude                  → [data-search-ignore]（后续可给 tooltip / 时间等加标记）
 //
+// 新增：角色过滤（data-search-role）
+//   - ChatMessageList 在外层 div 挂 `data-search-role={message.role}`；
+//   - `includeUserMessages === false` 时，对 role=user 的 message 整块跳过；
+//   - 依赖中显式登记 includeUserMessages，用户切换开关立即触发 clear+re-apply。
+//
 // 注意：本文件是 .svelte.ts（含有 runes 用法）。Svelte 5 的 $effect 在
 // 组件上下文中展开（action 在组件渲染上下文中运行），因此可以工作。
 
@@ -125,6 +130,16 @@ export function searchHighlight(node: HTMLElement) {
         if (!searchStore.query.trim()) return;
         if (searchStore.regexInvalid) return;
 
+        // 角色过滤：用户消息的搜索由 includeUserMessages 独立开关控制
+        // —— search.svelte.ts 的 hits 计算里也会同步过滤，确保"数据命中"
+        // 与"DOM 高亮"始终一致。
+        if (
+            node.dataset.searchRole === "user" &&
+            !searchStore.includeUserMessages
+        ) {
+            return;
+        }
+
         const regex = searchStore.useRegex;
 
         // 1) 正文 bubble
@@ -168,6 +183,7 @@ export function searchHighlight(node: HTMLElement) {
         void searchStore.useRegex;
         void searchStore.wholeWord;
         void searchStore.includeTraces;
+        void searchStore.includeUserMessages;
         void searchStore.regexInvalid;
 
         if (firstRun) {

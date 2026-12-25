@@ -543,6 +543,7 @@
         <div
           class="px-4 py-3 sm:px-6 lg:px-8"
           data-message-id={message.id}
+          data-search-role={message.role}
           use:searchHighlight
         >
           <svelte:boundary>
