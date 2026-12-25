@@ -192,6 +192,42 @@
     if (!ok) return;
     await messageStore.deleteMessage(message.id);
   }
+
+  /**
+   * 渲染层局部兜底用：把错误对象压成可读文本。
+   *
+   * 之所以不用 toast：此路径在 render 期间被 svelte:boundary 调用，
+   * toast 的挂载副作用不应在渲染流里触发（既可能被 Svelte 5 打断，
+   * 也会在每次错误时刷屏）。
+   */
+  function errorText(err: unknown): string {
+    if (err instanceof Error) return err.message;
+    if (typeof err === "string") return err;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+
+  /**
+   * svelte:boundary 的 onerror 回调：把完整错误（含 stack）打到控制台。
+   *
+   * 为什么必须显式 console.error 而不是只靠 fallback UI 里的文本：
+   *   - fallback 里的错误文本只有 `message`，没有 stack；
+   *   - 一旦某次渲染被边界吞下（例如 addon 里 setAttribute 抛错），
+   *     没有 stack 就很难定位究竟是哪一层组件出问题；
+   *   - console.error 会把 Error 对象原样输出，DevTools 可展开 stack。
+   */
+  function onAgentTraceError(err: unknown): void {
+     
+    console.error("[AssistantMessage] AgentTrace render failed:", err);
+  }
+
+  function onMarkdownError(err: unknown): void {
+     
+    console.error("[AssistantMessage] Markdown render failed:", err);
+  }
 </script>
 
 <div class="group/msg flex min-w-0 flex-col gap-2" use:autoAnimate>
@@ -369,12 +405,40 @@
     </button>
   {:else}
     {#if showingTraces}
-      <AgentTrace nodes={message.traces ?? []} {autoExpand} />
+      <!--
+        局部 boundary：trace 渲染失败时只降级它自己，不影响下方 MarkdownView。
+        这样「正文内容」始终能渲染出来——用户关心的是回答，trace 只是附赠。
+      -->
+      <svelte:boundary onerror={onAgentTraceError}>
+        <AgentTrace nodes={message.traces ?? []} {autoExpand} />
+        {#snippet failed(error)}
+          <div
+            class="rounded-xl border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
+          >
+            思考过程渲染失败（不影响正文）：{errorText(error)}
+          </div>
+        {/snippet}
+      </svelte:boundary>
     {/if}
 
     {#if hasContent}
       <div class={bubbleClass}>
-        <MarkdownView {message} streaming={message.streaming} />
+        <!--
+          局部 boundary：markdown 渲染失败时降级为 <pre> 纯文本 —— 内容本身
+          （message.content）不丢，用户至少能看到 AI 说了什么。
+        -->
+        <svelte:boundary onerror={onMarkdownError}>
+          <MarkdownView {message} streaming={message.streaming} />
+          {#snippet failed(error)}
+            <div class="space-y-2">
+              <p class="text-xs text-destructive">
+                消息内容渲染失败（已降级为纯文本）：{errorText(error)}
+              </p>
+              <pre
+                class="whitespace-pre-wrap wrap-break-word font-mono text-xs leading-relaxed text-foreground">{message.content}</pre>
+            </div>
+          {/snippet}
+        </svelte:boundary>
       </div>
     {:else if showShimmer}
       <div

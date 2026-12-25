@@ -436,6 +436,40 @@
     event.stopPropagation();
     void openInterjectDialog(node.id);
   }
+
+  /**
+   * detail 内部渲染 markdown 的局部兜底。
+   *
+   * 背景：markdown 渲染器内部会用到很多第三方插件，若某个插件依赖浏览器
+   * 私有 API 或者对某段脏 text 抛出（例如 setAttribute 收到非法属性名），
+   * 冒出的错误如果落在 svelte:boundary 之外会打断 Svelte 的 effect flush。
+   *
+   * 只在 detail 子树上兜底 —— trace 行本身的 title / icon / usageBadge 仍
+   * 照常显示，避免整行消失。
+   */
+  function onDetailMarkdownError(err: unknown): void {
+    console.error("[TraceNode] detail markdown render failed:", err, {
+      nodeId: node.id,
+      kind: node.kind,
+    });
+  }
+
+  function onChildError(err: unknown, childId: string): void {
+    console.error("[TraceNode] child node render failed:", err, {
+      parentId: node.id,
+      childId,
+    });
+  }
+
+  function errorText(err: unknown): string {
+    if (err instanceof Error) return err.message;
+    if (typeof err === "string") return err;
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
 </script>
 
 {#snippet leadingIcon()}
@@ -607,7 +641,23 @@
 {#snippet detailContent()}
   {#if hasDetail}
     <div class="mt-1">
-      <MarkdownView message={{ content: node.detail ?? "" }} {streaming} />
+      <!--
+        局部 boundary：detail 内 markdown 渲染失败时降级为 <pre> 纯文本 ——
+        思考过程原文依然可读。
+      -->
+      <svelte:boundary onerror={onDetailMarkdownError}>
+        <MarkdownView message={{ content: node.detail ?? "" }} {streaming} />
+        {#snippet failed(error)}
+          <div class="space-y-1">
+            <p class="text-xs text-destructive">
+              思考内容渲染失败（已降级为纯文本）：{errorText(error)}
+            </p>
+            <pre
+              class="whitespace-pre-wrap wrap-break-word font-mono text-xs leading-relaxed text-muted-foreground">{node.detail ??
+                ""}</pre>
+          </div>
+        {/snippet}
+      </svelte:boundary>
     </div>
   {/if}
   {#if hasChildren}
@@ -617,7 +667,21 @@
       class="flex flex-col gap-1"
     >
       {#each children as child (child.id)}
-        <Self node={child} depth={depth + 1} {autoExpand} />
+        <!--
+          每个子节点独立 boundary：某个子节点的渲染失败（比如它的某段
+          detail 或某张图片）不应连带拖垮兄弟节点。失败时渲染一行降级提示，
+          其余子节点照常显示。
+        -->
+        <svelte:boundary onerror={(err) => onChildError(err, child.id)}>
+          <Self node={child} depth={depth + 1} {autoExpand} />
+          {#snippet failed(error)}
+            <div
+              class="rounded-md border border-border/40 bg-muted/20 px-2 py-1 text-xs text-muted-foreground"
+            >
+              子节点 [{child.id}] 渲染失败：{errorText(error)}
+            </div>
+          {/snippet}
+        </svelte:boundary>
       {/each}
     </div>
   {/if}
