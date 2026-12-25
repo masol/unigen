@@ -25,6 +25,46 @@
   function openFile(path: string) {
     void safeApi().system.openPath({ path });
   }
+
+  /**
+   * 过滤非法 attribute 键后再展开，避免 Svelte 5 在 `{...props}` 展开过程
+   * 中因某个 key 无法作为合法 HTML attribute 名而抛出：
+   *
+   *   Failed to execute 'setAttribute' on 'Element':
+   *   '=' is not a valid attribute name.
+   *
+   * 一旦抛出，会被 ChatMessageList 外层的 svelte:boundary 捕获并替换成
+   * 「消息渲染出错」卡片 —— 整条用户消息（含正文）都被吞掉。
+   *
+   * 成因（详见 TraceNode.svelte 同款注释）：
+   *   bits-ui 的 `Tooltip.Trigger` 在 child snippet 模式下传入的 props
+   *   里，可能混入不符合 HTML attribute 命名规范的键（如空 key、'=' 等
+   *   特殊字符）。这些键在浏览器语义里本就无效 —— `setAttribute` 会直接
+   *   在参数校验阶段抛 InvalidCharacterError —— 丢弃它们不会损失任何
+   *   可用行为。
+   *
+   * 白名单规则：
+   *   - 必须以字母或下划线开头；
+   *   - 后续允许字母、数字、下划线、连字符、冒号
+   *     （覆盖 `aria-*` / `data-*` / `xlink:*` / `xmlns:*` 等命名空间前缀）。
+   *
+   * 其它（Symbol 类型 key、空字符串 key、含 '=' / '/' 等非法字符）一律丢弃。
+   *
+   * 返回浅拷贝，不修改入参对象（bits-ui 内部可能复用同一 props）。
+   * 保留合法 key 的 undefined 值交由 Svelte 5 自身处理（它会自动跳过）。
+   */
+  function sanitizeSpreadProps(
+    props: Record<string, unknown> | undefined | null,
+  ): Record<string, unknown> {
+    if (!props || typeof props !== "object") return {};
+    const result: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(props)) {
+      if (typeof key !== "string" || key.length === 0) continue;
+      if (!/^[a-zA-Z_][a-zA-Z0-9_:-]*$/.test(key)) continue;
+      result[key] = value;
+    }
+    return result;
+  }
 </script>
 
 {#if files.length > 0}
@@ -35,7 +75,7 @@
           <Tooltip.Trigger>
             {#snippet child({ props })}
               <button
-                {...props}
+                {...sanitizeSpreadProps(props)}
                 type="button"
                 onclick={() => openFile(file)}
                 aria-label={`打开附件 ${basename(file)}`}

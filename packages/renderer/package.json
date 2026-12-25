@@ -82,6 +82,7 @@
     "@tiptap/starter-kit": "^3.32.3",
     "@tiptap/suggestion": "^3.32.3",
     "@xyflow/svelte": "^2.0.2",
+    "advanced-mark.js": "^3.0.0",
     "awilix": "^13.0.5",
     "class-variance-authority": "^0.7.1",
     "dayjs": "^1.11.23",
