@@ -42,6 +42,12 @@ export const sendMessagePayloadSchema = z.object({
         .describe(
             "目标会话 ID。省略或为空时使用当前 active 会话；字面量 \"new\" 表示新建会话后执行。",
         ),
+    tools: z
+        .array(z.string())
+        .optional()
+        .describe(
+            "附加的工具 id 列表；省略或空数组表示不附加。",
+        ),
 });
 
 export type SendMessagePayload = z.infer<typeof sendMessagePayloadSchema>;

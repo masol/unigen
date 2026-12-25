@@ -22,51 +22,47 @@ const inputSchema = z
         project: z
             .string()
             .optional()
-            .describe("可选；默认当前项目，跨项目时传。"),
-        name: z.string().optional().describe("可选；展示名，便于 list_croner 识别。"),
+            .describe("项目根目录；默认当前项目。"),
+        name: z.string().optional().describe("展示名。"),
         cron: z
             .string()
             .optional()
             .describe(
-                "cron 表达式（5-7 段：秒 分 时 日 月 周 [年]；5 段省略秒）；与 at 二选一。" +
-                "支持 *、逗号列表、步长（*/5）、范围（1-5）等；简单语法可结构化编辑，复杂语法仅原样展示。",
+                "cron 表达式（5-7 段：秒 分 时 日 月 周 [年]；5 段省略秒）。" +
+                "与 at 二选一。",
             ),
         at: z
             .number()
             .int()
             .positive()
             .optional()
-            .describe("单次触发时间戳（Unix epoch ms）；与 cron 二选一。"),
+            .describe("单次触发时间（Unix ms）。与 cron 二选一。"),
         message: z
             .string()
             .min(1)
-            .describe(
-                "触发时发送到目标项目的消息内容；" +
-                "推荐把必要上下文写入文件，并在 message 中提醒读取该文件、执行其中内容。",
-            ),
+            .describe("触发时发送到目标项目的消息内容。"),
         enabled: z
             .boolean()
             .optional()
-            .describe("可选。默认 true。"),
+            .describe("默认 true。"),
         session: z
             .string()
             .optional()
             .describe(
-                '默认 "new"（推荐）；' +
-                '"self" 用当前会话；其他值按显式会话 ID。',
+                '"new"（默认）新建会话；"self" 用当前会话；其他值按显式会话 ID。',
             ),
         startAt: z
             .number()
             .int()
             .positive()
             .optional()
-            .describe("可选；生效开始（Unix ms），不填立即生效。"),
+            .describe("生效开始（Unix ms）；不填立即生效。"),
         stopAt: z
             .number()
             .int()
             .positive()
             .optional()
-            .describe("可选；生效结束（Unix ms），不填永不过期。"),
+            .describe("生效结束（Unix ms）；不填永不过期。"),
     })
     .refine((v) => Boolean(v.cron) !== (v.at !== undefined), {
         message: "cron 与 at 必须二选一。",
@@ -86,9 +82,8 @@ export const setCronerTool: ToolDefinition<
 > = {
     name: "set_croner",
     description:
-        "为当前项目创建定时任务。" +
-        "cron 与 at 二选一，分别表示周期 / 单次。" +
-        '默认新会话触发；重要上下文请写入文件，并在 message 里提醒读取该文件执行其内容。',
+        "为当前项目创建定时任务。cron（周期）与 at（单次）二选一；" +
+        "默认在新会话触发。重要上下文请写入文件并在 message 里提示读取。",
     inputSchema,
     execute: async ({
         project,

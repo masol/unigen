@@ -634,7 +634,13 @@ class MessageStore {
         sessionStore.updMessageCount(1, sid);
         this.#recordExecuted(messageId);
 
-        this.AIResponse(userMsg, mode).catch(Logger.error);
+        // 关键：此处必须把 pending 上固化的 tools/skills 显式传给 AIResponse。
+        // 否则 AIResponse 会退回用「当下输入栏 selectedTools/selectedSkills」，
+        // 使 payload.tools 覆盖与入队时点 capture 快照语义全部失效。
+        this.AIResponse(userMsg, mode, {
+            tools: pending.tools,
+            skills: pending.skills,
+        }).catch(Logger.error);
 
         return { id: messageId, sessionId: sid, queuePosition: 0 };
     }
@@ -924,7 +930,25 @@ class MessageStore {
     }
 
     // ── Run lifecycle ───────────────────────────────────────────
-    async AIResponse(userMessage: ChatMessage, mode: string | null = null): Promise<boolean> {
+    /**
+     * 启动一次 run。
+     *
+     * @param overrides 可选覆盖本次 run 的工具 / 技能列表。
+     *   - 未提供（undefined）→ 使用入参时点 selectedTools / selectedSkills 快照；
+     *   - 提供 → 覆盖对应项，且作为本次 AutoCompletionRuntime 的 tools/skills
+     *     快照（自动续写轮次沿用同值，保持整条链路一致）。
+     *
+     * 之所以需要此参数：
+     *   - sendmessage 链路中 PendingSend 已在入队时固化了 tools/skills
+     *     （含 payload.tools 的用户显式覆盖），AIResponse 必须尊重该快照，
+     *     否则首次「立即执行」路径会用错值（且 payload.tools 覆盖会失效）；
+     *   - 直接调用方（resendFrom 等）不传 overrides → 行为与旧版一致。
+     */
+    async AIResponse(
+        userMessage: ChatMessage,
+        mode: string | null = null,
+        overrides?: { tools?: string[]; skills?: string[] },
+    ): Promise<boolean> {
         if (this.isDeleting) {
             toast.error("正在删除消息，请稍后");
             return false;
@@ -949,8 +973,10 @@ class MessageStore {
             return false;
         }
 
-        const tools = this.selectedTools.map((t) => t.id);
-        const skills = this.selectedSkills.map((s) => s.id);
+        const tools =
+            overrides?.tools ?? this.selectedTools.map((t) => t.id);
+        const skills =
+            overrides?.skills ?? this.selectedSkills.map((s) => s.id);
 
         const session = sessionStore.sessions.find((s) => s.id === sid);
         const completion = readAutoTaskConfig(session?.extra).completion;

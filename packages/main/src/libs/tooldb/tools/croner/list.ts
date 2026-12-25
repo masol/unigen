@@ -13,11 +13,11 @@ const inputSchema = z.object({
     all: z
         .boolean()
         .optional()
-        .describe("可选。默认 false：只列启用中的；true：列出全部（含已停用及已失效）。"),
+        .describe("true 列出全部（含已停用及已失效）；否则仅启用中。"),
     project: z
         .string()
         .optional()
-        .describe("可选。默认当前项目。"),
+        .describe("项目根目录；默认当前项目。"),
 });
 
 export type ListCronerInput = z.infer<typeof inputSchema>;

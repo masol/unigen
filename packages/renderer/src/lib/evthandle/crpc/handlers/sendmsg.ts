@@ -22,7 +22,7 @@ function parseSendMessagePayload(payload: unknown): SendMessagePayload {
     }
 
     const record = payload as Record<string, unknown>;
-    const { content, files, session } = record;
+    const { content, files, session, tools } = record;
 
     if (typeof content !== "string" || content.trim().length === 0) {
         throw new Error("sendmessage: payload.content 必须是非空字符串");
@@ -41,9 +41,19 @@ function parseSendMessagePayload(payload: unknown): SendMessagePayload {
         throw new Error("sendmessage: payload.session 必须是字符串");
     }
 
+    if (tools !== undefined) {
+        if (
+            !Array.isArray(tools) ||
+            tools.some((tool) => typeof tool !== "string")
+        ) {
+            throw new Error("sendmessage: payload.tools 必须是字符串数组");
+        }
+    }
+
     const normalized: SendMessagePayload = { content };
     if (files !== undefined) normalized.files = files as string[];
     if (session !== undefined) normalized.session = session;
+    if (tools !== undefined) normalized.tools = tools as string[];
 
     return normalized;
 }
@@ -51,10 +61,12 @@ function parseSendMessagePayload(payload: unknown): SendMessagePayload {
 /**
  * 服务器（main 侧）通过 CRPC 反调 renderer 的 `sendmessage` handler。
  *
- * payload: { content: string; files?: string[]; session?: string }
+ * payload: { content: string; files?: string[]; session?: string; tools?: string[] }
  *   - session 省略/为空 → 使用当前 active 会话；
  *   - session === "new" → 新建会话并执行；
- *   - session === <sid> → 按指定会话执行。
+ *   - session === <sid> → 按指定会话执行；
+ *   - tools 省略/空数组 → 仅使用 selectedTools 快照；
+ *   - tools 提供 → 与 selectedTools 合并（去重、保序、不覆盖）后一起发出。
  *
  * response: { id: string; sessionId: string; queuePosition: number }
  *

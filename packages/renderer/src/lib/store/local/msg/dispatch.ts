@@ -3,6 +3,7 @@
 // crpc_sendmessage 的"负载"层：
 //   - 解析 session 参数（未指定 → active / 字面量 "new" → 新建 / 其他 → 指定）；
 //   - 提前分配 messageId（满足"未执行也可返回 id" 的契约）；
+//   - 固化 tools：selectedTools 快照 + payload.tools（附加、去重）；
 //   - 根据目标 session 是否正在任务中，决定入队或立即执行。
 //
 // 该模块不持有状态，只做参数解析与委托；具体的入队 / 执行由 messageStore
@@ -24,10 +25,36 @@ import { newId } from "./helpers";
 import type { PendingSend } from "./sendqueue";
 
 /**
+ * 合并 tools 列表：
+ *   - 先选 selectedTools 快照，再依次叠加 payload.tools；
+ *   - 重复 id 保留首次出现（selectedTools 侧优先）；
+ *   - 空/未提供 payload.tools 时等价于只取 selectedTools。
+ *
+ * 语义要点：payload.tools 是「附加」而非「覆盖」，且无开关 —— 合并是静默行为。
+ */
+function mergeToolIds(
+    selected: readonly string[],
+    extra: readonly string[] | undefined,
+): string[] {
+    if (!extra || extra.length === 0) return [...selected];
+    const seen = new Set<string>(selected);
+    const merged = [...selected];
+    for (const id of extra) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        merged.push(id);
+    }
+    return merged;
+}
+
+/**
  * 构造一次发送的 PendingSend 快照。
  *
- * tools/skills 在入队时 capture；capture 时取"用户输入栏当前选择快照"，
- * 若用户在排队期间改动输入区选择，不影响此任务（防止行为漂移）。
+ * tools = selectedTools 快照 ⊕ payload.tools（附加、去重保序）。
+ * skills 仅取 selectedSkills 快照（当前协议不支持从 payload 覆盖）。
+ *
+ * 二者都在此固化：即使入队（排队等待）期间用户在输入栏改动选择，
+ * 也不影响本任务（与 AutoCompletionRuntime 的快照哲学一致）。
  */
 function buildPendingSend(
     sessionId: string,
@@ -41,7 +68,10 @@ function buildPendingSend(
         content: payload.content,
         files: payload.files ?? [],
         mode: isCommand ? "cmd" : null,
-        tools: messageStore.selectedTools.map((t) => t.id),
+        tools: mergeToolIds(
+            messageStore.selectedTools.map((t) => t.id),
+            payload.tools,
+        ),
         skills: messageStore.selectedSkills.map((s) => s.id),
     };
 }

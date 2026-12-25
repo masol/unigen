@@ -16,11 +16,11 @@ const inputSchema = z.object({
     id: z
         .string()
         .min(1)
-        .describe('要删除的条目 ID；或 "all" 表示删除该项目下的全部条目。'),
+        .describe('条目 ID；"all" 表示全部。'),
     project: z
         .string()
         .optional()
-        .describe("可选。默认当前项目；跨项目时再传。"),
+        .describe("项目根目录；默认当前项目。"),
 });
 
 export type RmCronerInput = z.infer<typeof inputSchema>;
@@ -37,7 +37,7 @@ export const rmCronerTool: ToolDefinition<
 > = {
     name: "rm_croner",
     description:
-        '删除当前项目的定时任务。id 传具体 ID；或 "all" 删除该项目下全部。',
+        '删除当前项目的定时任务。id 为具体 ID 或 "all"（全部）。',
     inputSchema,
     execute: async ({ id, project }) => {
         const croner = appLife.croner;

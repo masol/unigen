@@ -19,7 +19,11 @@ export type { SendMessageStatus };
  * 关键语义：
  *   - messageId 在入队时预先分配、执行时复用；这是满足"未执行也可返回 id"
  *     这一契约的核心约束（调用方可直接根据 id 查询状态，或提前关联 UI）；
- *   - tools/skills 在入队时 capture，执行时沿用；避免排队期间用户改动输入区
+ *   - tools 在入队时固化：selectedTools 快照 ⊕ payload.tools（附加、去重保序）；
+ *     payload.tools 只是「附加」补充，绝不覆盖 selectedTools；
+ *   - skills 在入队时 capture 输入栏 selectedSkills 快照（当前协议不支持
+ *     从 payload 覆盖）；
+ *   - 无论来源，tools/skills 都在入队时点固化，避免排队期间用户改动输入区
  *     选择项导致行为漂移（与 AutoCompletionRuntime 的快照哲学一致）；
  *   - mode 在入队时已由 command 检测判定，执行时不再重新解析。
  */
@@ -34,8 +38,11 @@ export type PendingSend = {
     files: string[];
     /** 命令消息标记：null 表示普通消息 */
     mode: "cmd" | null;
-    /** 入队时 capture 的工具 id 快照 */
+    /**
+     * 本次发送使用的工具 id 列表（已在此固化）。
+     * 来源：selectedTools 快照 ⊕ payload.tools（附加、去重保序）。
+     */
     tools: string[];
-    /** 入队时 capture 的技能 id 快照 */
+    /** 入队时 capture 的技能 id 快照（当前协议不支持从 payload 覆盖） */
     skills: string[];
 };
