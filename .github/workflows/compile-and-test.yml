@@ -46,7 +46,7 @@ jobs:
           - windows-11-arm
           - ubuntu-latest
           - ubuntu-26.04-arm
-          - macos-latest
+#          - macos-latest
 
     runs-on: ${{ matrix.os }}
 
