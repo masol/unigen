@@ -5,6 +5,7 @@ import type { CodeRuntimeService } from '$libs/coderuntime/types.js';
 import type { CronerService } from '$libs/croner/api.js';
 import type { McpRouteService } from '$libs/mcp/api.js';
 import type { PackageService } from '$libs/packages/api.js';
+import type { SwiplService } from '$libs/prolog/api.js';
 import type { EmbedSwitchPayload } from '$libs/searchsrv/embedding/embedding-manager.ts';
 import type { ToolDBService } from '$libs/tooldb/type.js';
 import type { App } from 'electron';
@@ -47,6 +48,9 @@ import { AsyncParallelHook } from './hookable.js';
  *   这类可能出现的循环依赖。
  * - `croner`：croner 后台调度服务。结构与 `channels` 同构；对外契约见
  *   `$libs/croner/api.ts` 的 `CronerService`（纯类型，运行时零依赖）。
+ * - `swipl`：SWI-Prolog 服务。对外契约见 `$libs/prolog/api.ts` 的
+ *   `SwiplService`（纯类型，运行时零依赖）。实际 prolog 运行时**只**存在于
+ *   worker；主进程侧只是代理，避免 6.2MB wasm-bundle 阻塞主进程 event loop。
  */
 class AppLife {
     /**
@@ -294,6 +298,56 @@ class AppLife {
      */
     public setCroner(service: CronerService) {
         this._croner = service;
+    }
+
+    /**
+     * SWI-Prolog 服务注册位（依赖注入）。
+     *
+     * 对外契约：`SwiplService`（见 `$libs/prolog/api.ts`）。
+     * 该接口是**纯类型**，运行时零依赖，因此在本文件里对它做 `import type`
+     * 不会引入新的循环边。
+     *
+     * 真实实现由启动编排注入，通常是 `new SwiplManager()`（$libs/prolog/manager.ts）。
+     * **生命周期契约**：`SwiplManager.shutdown()` 是异步的，且必须在进程退出前
+     * 完成。推荐在启动编排中按如下方式注册：
+     *
+     * ```ts
+     * import { SwiplManager } from '$libs/prolog/manager.js';
+     * const swipl = new SwiplManager();
+     * appLife.setSwipl(swipl);
+     * appLife.beforeQuit.tapPromise('swipl', () => swipl.shutdown());
+     * ```
+     *
+     * 这段注册**不由** `AppLife.init()` 代劳：一方面 `AppLife` 保持与业务
+     * 依赖解耦（不做为第三方服务自动注册 before-quit 钩子），另一方面
+     * `SwiplManager` 的构造/注入时机在不同启动编排中不完全一致。
+     */
+    private _swipl: SwiplService | null = null;
+
+    /**
+     * 读取 SWI-Prolog 服务。
+     *
+     * 未注入时抛错，与其它服务的行为对齐。
+     */
+    public get swipl(): SwiplService {
+        const service = this._swipl;
+        if (!service) {
+            throw new Error(
+                '[AppLife] swipl 尚未注入；应在启动编排中调用 ' +
+                '`appLife.setSwipl(...)` 传入一个 `SwiplService` 实现。',
+            );
+        }
+        return service;
+    }
+
+    /**
+     * 注入 SWI-Prolog 服务。由应用启动编排调用。
+     *
+     * 不提供清空方法：进程生命周期内应始终有可用的 SWI-Prolog 服务；
+     * 若测试需要重置，直接操作 `_swipl` 即可（测试专用）。
+     */
+    public setSwipl(service: SwiplService) {
+        this._swipl = service;
     }
 
     public init(app: App, timeoutMs: number = 30000): void {
