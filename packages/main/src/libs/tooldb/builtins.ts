@@ -8,7 +8,9 @@ import { selfContextTool } from "./tools/context/info.js";
 import { reloadAgentTool } from "./tools/context/reload.js";
 import { runAgentTool } from "./tools/context/run.js";
 import { listCronerTool } from "./tools/croner/list.js";
+import { queryMessageQueueTool } from "./tools/croner/query-message-queue.js";
 import { rmCronerTool } from "./tools/croner/rm.js";
+import { sendMessageTool } from "./tools/croner/send-message.js";
 import { setCronerTool } from "./tools/croner/set.js";
 import { applyPatchTool } from "./tools/fs/apply_patch.js";
 import { copyTool } from "./tools/fs/copy.js";
@@ -180,5 +182,7 @@ export function getBuiltinTools(
         rmCronerTool,
         listCronerTool,
         setCronerTool,
+        sendMessageTool,
+        queryMessageQueueTool,
     ] as ToolDefinition<unknown, unknown>[];
 }
