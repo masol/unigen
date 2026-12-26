@@ -140,6 +140,25 @@ class MessageStore {
     collapsedMessages = $state<Record<string, boolean>>({});
 
     /**
+     * 用户消息「长内容展开」状态（按 messageId 索引）。
+     *
+     * 语义与「整条消息折叠」(collapsedMessages) 平行但互相独立：
+     *   - collapsedMessages[id] === true → 用户点消息 header 的折叠按钮，
+     *     整条消息只显示「消息已折叠 · 点击展开」占位；
+     *   - contentExpandedMessages[id] === true → 用户点长内容底部的
+     *     「展开全部」按钮，把被 line-clamp-6 裁剪的正文展开。
+     *
+     * 提升到 store（而非留在 UserMessage 组件内 $state）的两个原因：
+     *   1. SvelteVirtualChat 会卸载/重挂载消息组件 —— 本地 $state 丢失。
+     *      store 保留状态，虚拟滚动往返后用户展开的长内容不会「自己折回去」。
+     *   2. 搜索命中定位（Workbench.locateHit）需要在跨组件的位置把它置为 true，
+     *      使命中的 mark 从 line-clamp 裁剪区进入可视区。
+     *
+     * 生命周期：clear() 时置空；deleteMessage() 时按 id 清理。
+     */
+    contentExpandedMessages = $state<Record<string, boolean>>({});
+
+    /**
      * 全局思考信息（trace）显示开关。
      */
     tracesVisible = $state(true);
@@ -211,7 +230,7 @@ class MessageStore {
     #nextSeq = 1;
 
     /**
-     * approval 加载的对战 token：取"最新 seq 的请求"作为权威结果。
+     * approval 加载的对抗 token：取"最新 seq 的请求"作为权威结果。
      *
      * 场景：
      *   - 切项目时 project.get("approval") 是异步的；若用户在旧请求返回前
@@ -464,6 +483,7 @@ class MessageStore {
         if (!sid) {
             this.messages = [];
             this.collapsedMessages = {};
+            this.contentExpandedMessages = {};
             return;
         }
 
@@ -472,6 +492,7 @@ class MessageStore {
             await safeApi().project.deleteMessagesAfter({ sid, fromTs: 0 });
             this.messages = [];
             this.collapsedMessages = {};
+            this.contentExpandedMessages = {};
             const state = this.#runsBySession.get(sid);
             if (state) state.messages = null;
         } catch (err) {
@@ -504,6 +525,7 @@ class MessageStore {
                 await safeApi().project.deleteMessage(mid);
                 this.messages = this.messages.filter((m) => m.id !== mid);
                 delete this.collapsedMessages[mid];
+                delete this.contentExpandedMessages[mid];
                 delete this.deletingMessages[mid];
             }
         } catch (err) {

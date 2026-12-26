@@ -159,6 +159,17 @@
     if (messageStore.collapsedMessages[messageId] === true) {
       messageStore.collapsedMessages[messageId] = false;
     }
+
+    // 用户消息因内容长度会被 line-clamp-6 默认折叠；若命中的 mark 落在被裁剪
+    // 的那几行上，普通滚动无法让它变可见（mark 仍在 DOM，但 getBoundingClientRect
+    // 落在 overflow:hidden 的裁剪区外）。这里对 user 消息无条件置 true：
+    // 短内容在 UserMessage 内部 `!isLongContent || contentExpanded` 始终为
+    // showFullContent，不受影响；只有真正被折叠的长内容才会展开。
+    const targetMsg = messageStore.messages.find((m) => m.id === messageId);
+    if (targetMsg?.role === "user") {
+      messageStore.contentExpandedMessages[messageId] = true;
+    }
+
     if (hit.kind === "trace" && hit.traceNodeId) {
       searchStore.expandTracePath(hit.traceNodeId, hit.traceAncestors);
     }

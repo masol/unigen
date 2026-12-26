@@ -50,8 +50,17 @@
 
   let copied = $state(false);
 
-  // 长内容折叠：默认 6 行，展开后显示全部。
-  let contentExpanded = $state(false);
+  /**
+   * 长内容折叠状态（展开 / 折叠）。
+   *
+   * 从组件本地 `$state` 提升到 store（`contentExpandedMessages[message.id]`）：
+   *   - 虚拟滚动卸载/重挂载时状态不丢；
+   *   - 搜索命中定位（`Workbench.locateHit`）跨组件把该 id 置为 true 即可展开，
+   *     让命中的 mark 从 line-clamp 裁剪区进入可视区。
+   */
+  let contentExpanded = $derived(
+    messageStore.contentExpandedMessages[message.id] === true,
+  );
 
   let isEditing = $state(false);
 
@@ -101,6 +110,16 @@
 
   function toggleCollapse() {
     messageStore.toggleMessage(message.id);
+  }
+
+  /**
+   * 切换长内容展开 / 折叠。
+   *
+   * 写入 store（而非组件本地 $state），这样虚拟滚动卸载重挂载后状态仍在；
+   * 搜索定位 `Workbench.locateHit` 也走同一个 map。
+   */
+  function toggleContentExpanded() {
+    messageStore.contentExpandedMessages[message.id] = !contentExpanded;
   }
 
   /**
@@ -438,39 +457,26 @@
       style:line-height={lineHeight}
       data-search-content
     >
-      {#if isCommand}
-        <!--
-          命令气泡内部：使用等宽字体渲染首字节命令片段，确保 "/xxx" 部分可辨识；
-          完整内容仍原样展示（后端会按命令语法解析，前端不做任何切削）。
-        -->
-        {#if showFullContent}
-          <div class="whitespace-pre-wrap wrap-break-word font-mono">
-            {message.content ?? ""}
-          </div>
-        {:else}
-          <div
-            class="whitespace-pre-wrap wrap-break-word line-clamp-6 font-mono"
-          >
-            {message.content ?? ""}
-          </div>
-        {/if}
-      {:else}
-        {#if showFullContent}
-          <div class="whitespace-pre-wrap wrap-break-word">
-            {message.content ?? ""}
-          </div>
-        {:else}
-          <div class="whitespace-pre-wrap wrap-break-word line-clamp-6">
-            {message.content ?? ""}
-          </div>
-        {/if}
-      {/if}
+      <!--
+        单个 `<div>` 承载正文，line-clamp 与否仅通过 class 切换：
+          · 避免 `contentExpanded` 展开/折叠时重建 DOM 子树（旧 DOM 里已经由
+            advanced-mark.js 创建的 `<mark>` 会随旧 div 被销毁 → 搜索定位瞬间失效）；
+          · 折叠 → 展开只调 class，mark 的位置随之正确，无需额外重排。
+        命令消息的"等宽字体渲染首字节命令片段"仍通过 class:font-mono 保留。
+      -->
+      <div
+        class="whitespace-pre-wrap wrap-break-word"
+        class:line-clamp-6={!showFullContent}
+        class:font-mono={isCommand}
+      >
+        {message.content ?? ""}
+      </div>
     </div>
 
     {#if isLongContent}
       <button
         type="button"
-        onclick={() => (contentExpanded = !contentExpanded)}
+        onclick={toggleContentExpanded}
         class="flex items-center gap-1 self-end rounded-lg px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         {#if contentExpanded}
