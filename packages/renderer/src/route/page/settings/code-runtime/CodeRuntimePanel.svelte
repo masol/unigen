@@ -4,6 +4,7 @@
   import { Skeleton } from "$lib/components/ui/skeleton";
   import { taskProgressStore } from "$lib/store/task-progress.svelte";
   import { confirmStore } from "$lib/store/ui/confirm.svelte";
+  import { longTaskStore } from "$lib/store/ui/longTask.svelte";
   import type { TaskSnapshot } from "@app/main/types";
   import {
     IconAlertTriangle,
@@ -30,6 +31,24 @@
   const refreshing = $derived(
     codeRuntimeStore.loadingSoftware || codeRuntimeStore.loadingPackages,
   );
+
+  /**
+   * 「软件 | 包」tab 上的角标计数（`code-runtime:*` / `packages:*`）。
+   *
+   * 复用 `longTaskStore.countFor` 而不是在这里重新遍历
+   * `taskProgressStore.all`：
+   *   - `longTaskStore` 已统一处理「只统计 pending/running、忽略终态」的
+   *     口径——与设置侧栏 `longTaskKey: ["code-runtime", "packages"]`
+   *     汇总用的是同一份数据源；
+   *   - 侧面保证 Tab 层的分区计数与侧栏的页面级汇总不出现同时期内
+   *     「侧栏 1、Tab 0」这类视觉不一致。
+   *
+   * 之所以分开读两个 key 而不是只读 `longTaskStore.total`：Tab 是两个
+   * 挂载对象分开的入口，角标必须落到对应 Tab 上（用户从 Tab 才能知道
+   * 「包里/软件里」各有几个任务）。
+   */
+  const softwareTaskCount = $derived(longTaskStore.countFor("code-runtime"));
+  const packageTaskCount = $derived(longTaskStore.countFor("packages"));
 
   /**
    * 从任务 id 提取业务 id（去掉 `<prefix>:` 前缀）。
@@ -361,6 +380,8 @@
             orphanSoftwareTasks.length}
           packageCount={codeRuntimeStore.packages.length +
             orphanPackageTasks.length}
+          {softwareTaskCount}
+          {packageTaskCount}
           onTabChange={(tab) => (codeRuntimeStore.activeTab = tab)}
         />
 
