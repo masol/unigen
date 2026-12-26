@@ -5,6 +5,7 @@ import { PinyinFuseSearch } from '$lib/utils/fuse';
 import { hooks } from "$lib/utils/hook";
 import { DbKeys } from '$lib/utils/service/dbkeys';
 import { default as log } from 'electron-log/renderer';
+import { isNumber } from 'radashi';
 import { i18nStore } from '../i18n.svelte';
 import type { ChatSession, SessionPatch } from './chat.types';
 import { showAutoTaskDialog, type AutoTaskKind } from './sess/auto-task';
@@ -29,6 +30,101 @@ const DEFAULT_COLLAPSED_GROUP_IDS: readonly string[] = ['week', 'month', 'older'
 /** 会话在列表中的排序键（降序排列，新的在前） */
 function sessionOrderKey(s: Pick<ChatSession, 'createdAt' | 'updatedAt'>): number {
     return s.createdAt ?? s.updatedAt ?? 0
+}
+
+// ── 自动标题数字前缀（N::）──────────────────────────────────────────────
+//
+// 目的：
+//   新建会话时分配一个全局单调递增的序号 N，写入 config.sessionSeq 持久化，
+//   并把这枚前缀 `N::` 拼在会话标题头部，作为跨自动重命名的稳定锚点
+//   （便于搜索关键字 / 定位「第 N 个会话」这类语义）。
+//
+// 约定：
+//   - 前缀格式固定为 `^\d+::`（数字 + 双冒号），与用户手写没关系；
+//   - 后续**自动**重命名时只替换主体、保留前缀；
+//   - 若创建时分配/写回任一环节失败，退化为无前缀标题，不阻塞会话创建，
+//     只记 warn —— 宁可少一枚前缀，也不要把「连会话都建不出来」暴露给用户。
+//
+// 自动重命中的「前缀保留」必须覆盖**所有**会改写标题的自动路径：
+//   1. `autoTitle(id, rawTitle)` —— 语义明确的专用入口；
+//   2. `upsertSession({ id, title: rawTitle, ... })` —— 通用 upsert 路径
+//      （外部调用者不知道前缀存在，直接传原始新标题）。
+// 手动改名走 `updateSessionTitle`（置 titleManual = true），此后不再维护前缀，
+// 与本需求「直到手动改名，不再维护」一致。
+//
+// 并发：
+//   seq 的「读-改-写」必须串行，否则两个并发的 createSession 会读到同一个旧值
+//   而发出相同序号。这里用一条 promise 链（seqChain）做单飞队列。
+const SEQ_CONFIG_KEY = 'sessionSeq'
+const SEQ_PREFIX_RE = /^(\d+::)/
+
+/**
+ * 解析从 config 读到的 seq 值。
+ *
+ * - 支持 number 与 string（底层存储形态取决于 config 服务，无法假定）；
+ * - 非法值（NaN / 非整数 / 负数 / 非数字）一律按 0 处理，等价于下一个号从 1 起；
+ * - `isNumber` 来自 radashi：对 `NaN` 返回 false，但不会排除 `Infinity`，
+ *   因此额外加 `Number.isInteger` 兜底。
+ */
+function parseSessionSeq(raw: unknown): number {
+    const n = typeof raw === 'string' ? Number(raw) : raw
+    if (!isNumber(n) || !Number.isInteger(n) || n < 0) return 0
+    return n
+}
+
+/**
+ * 串行队列的尾指针。
+ * 每调用一次 `allocateSessionSeq()`，就往链上挂一个节点；
+ * 前一个节点无论成功失败，链都会继续往下走（故障隔离）。
+ */
+let seqChain: Promise<unknown> = Promise.resolve()
+
+/**
+ * 分配下一个递增的 session 序号。
+ *
+ * 语义与失败面：
+ *   - 先 get 再 +1 再 set 再返回，set 失败时调用方收到 reject；
+ *   - chain 自身吞掉错误，确保后续分配仍可继续（不会因为一次故障卡死整个队列）。
+ */
+function allocateSessionSeq(): Promise<number> {
+    const task = seqChain.then(async (): Promise<number> => {
+        const raw = await safeApi().config.get({ key: SEQ_CONFIG_KEY })
+        const next = parseSessionSeq(raw) + 1
+        await safeApi().config.set({ key: SEQ_CONFIG_KEY, value: next })
+        return next
+    })
+    // chain 只要保持「永远 resolve」即可：失败信息已经经由 task 传回调用方。
+    seqChain = task.then(
+        () => undefined,
+        () => undefined,
+    )
+    return task
+}
+
+/** 从当前标题里提取 `N::` 前缀；没有则返回 null。 */
+function extractSeqPrefix(title: string | undefined): string | null {
+    if (!title) return null
+    const m = title.match(SEQ_PREFIX_RE)
+    return m ? m[1] : null
+}
+
+/**
+ * 生成带前缀的标题。
+ *
+ * 判重口径（重要）：
+ *   检查 base 是否**已经带任意数字前缀**（`extractSeqPrefix(base)` 非空），
+ *   若已有则直接保留 base，**不叠加**。
+ *   - 旧前缀 `3::` + 新标题 `AI 生成标题`（无前缀）→ `3::AI 生成标题`
+ *   - 旧前缀 `3::` + 新标题 `3::AI 生成标题`（自带同前缀）→ `3::AI 生成标题`
+ *   - 旧前缀 `3::` + 新标题 `5::另一枚前缀`（自带他前缀）→ `5::另一枚前缀`
+ *     （外部已明确给了前缀就尊重它，避免叠成 `3::5::另一枚前缀`）
+ *   - 旧前缀为 null + 新标题任意 → 原样返回
+ *   - base 原样拼接，不做任何转义（标题是纯文本）
+ */
+function withSeqPrefix(prefix: string | null, base: string): string {
+    if (!prefix) return base
+    if (extractSeqPrefix(base) !== null) return base
+    return `${prefix}${base}`
 }
 
 // ── SessionStore 类 ──
@@ -264,6 +360,34 @@ class SessionStore {
         this.#isCreating = true
         try {
             const newSession = await safeApi().project.createSession();
+
+            // 为新会话分配「N::」数字前缀并写入标题（见文件顶部注释）。
+            //   1) 走 `allocateSessionSeq` 拿到全局递增序号；
+            //   2) 通过底层 updateSessTitle 持久化，**不要走 updateSessionTitle** ——
+            //      后者会把 titleManual 置 true，等于宣告「这是用户手动改的标题」，
+            //      会导致 autoTitle 从此对这条会话失效，自动前缀就永远无法补内容。
+            //   3) 整个外部失败（config 读/写失败、updateSessTitle 失败等）只 warn 不阻塞：
+            //      会话成功建出来了、列表能看到，失去的只是这枚前缀；
+            //      比让用户「点了新建、什么也没发生、还以为点错了」要友好得多。
+            try {
+                const seq = await allocateSessionSeq()
+                const baseTitle = (newSession.title ?? '').trim() || '新会话'
+                const prefixed = `${seq}::${baseTitle}`
+                await safeApi().project.updateSessTitle({
+                    id: newSession.id,
+                    title: prefixed,
+                })
+                newSession.title = prefixed
+                log.info(
+                    `[SessionStore] session seq allocated, id=${newSession.id}, seq=${seq}`,
+                )
+            } catch (err) {
+                log.warn(
+                    `[SessionStore] failed to assign seq prefix for new session, id=${newSession.id}`,
+                    err,
+                )
+            }
+
             this.#sessions = [newSession, ...this.#sessions]
             // 已经保存为当前激活session了。
             await this.onSessionChange(newSession.id);
@@ -326,10 +450,17 @@ class SessionStore {
     // 自动更新title，不调用主进程，而是采用相同算法。
     autoTitle(sid: string, newTitle: string): void {
         const session = this.#sessions.find((s) => s.id === sid)
-        // Logger.debug(newTitle, " session autoTitle session=", session)
-        if (session && !session.titleManual) {
-            session.title = newTitle
-        }
+        if (!session || session.titleManual) return;
+
+        // 保留「N::」数字前缀（见文件顶部注释）：
+        //   - 前缀属于会话锚点，不参与「标题主体」替换；
+        //   - 若当前标题自带前缀（含旧前缀、或外部显式给的新前缀），`withSeqPrefix`
+        //     会按「新标题已带前缀就尊重它」的判重口径处理，不会叠成 `3::5::xxx`；
+        //   - 若当前标题没有前缀（旧数据 / 曾经手改过），按原行为直接用 newTitle，
+        //     不去凭空补一枚 —— 补一枚需要对「会话属于哪枚 seq」做额外持久化，
+        //     在没有该链路前属于超出本需求范围的行为。
+        const prefix = extractSeqPrefix(session.title)
+        session.title = withSeqPrefix(prefix, newTitle)
     }
 
     async updateSessionTitle(id: string, newTitle: string): Promise<boolean> {
@@ -568,12 +699,36 @@ class SessionStore {
      *
      * 纯本地操作：不发请求、不改 activeSessionId。
      * #sessions 变化后，#fuseIndex / filteredSessions / groupedSessions 会自动重算。
+     *
+     * 前缀保留（见文件顶部注释）：
+     *   当 patch 携带 `title` 且该会话尚未手动改名（`!titleManual`）时，
+     *   若现有标题有 `N::` 前缀，则把旧前缀应用到 patch.title 上。
+     *   典型调用场景：AI 生成标题后经 upsert 路径回写 —— 外部调用者通常
+     *   不知道前缀存在，直接传原始新标题，所以在前缀保留必须在 store 内兜底。
+     *   一旦 titleManual === true（用户手动改名过），放弃前缀维护，符合需求。
      */
     upsertSession(patch: SessionPatch): void {
         const idx = this.#sessions.findIndex((s) => s.id === patch.id)
 
         if (idx !== -1) {
-            Object.assign(this.#sessions[idx], patch)
+            const existing = this.#sessions[idx]
+            let effectivePatch = patch
+
+            // 仅在 title 被显式携带且会话未手动改名时做前缀保留。
+            // 用 `patch.title !== undefined` 而非 `'title' in patch`：
+            // patch 里可能存在 `{ title: undefined }` 这种占位对象，此时不应
+            // 触发前缀拼接（否则会把前缀粘到 undefined 上，显然不是想要的）。
+            if (patch.title !== undefined && !existing.titleManual) {
+                const prefix = extractSeqPrefix(existing.title)
+                if (prefix) {
+                    effectivePatch = {
+                        ...patch,
+                        title: withSeqPrefix(prefix, patch.title),
+                    }
+                }
+            }
+
+            Object.assign(existing, effectivePatch)
             log.debug(`[SessionStore] session merged, id=${patch.id}`)
             return
         }

@@ -936,9 +936,36 @@ export class Pipeline {
         }
 
         if (!executables[primaryName]) {
+            // ── 诊断（本轮新增）：列举 rootDir 实际内容，帮助"一次 log
+            //    定位"到底是解压失败 / stripPrefix 不对 / locate 逻辑错 ──
+            //
+            // 典型 case：python 在 Windows 上失败 → fallback 系统 uv →
+            // status.executablePath 变成 `.local\bin\uv.exe`（见
+            // getReadyBinDirs 产出），于是 `which -a uv` 找不到我们的 uv。
+            // 看 rootDir 里有什么能直接分辨：
+            //   - 看到 `uv.exe` → locate 正常，真因在别步（向上 go 一层 log）
+            //   - 看到 `uv-x86_64-pc-windows-msvc/` 子目录 → `stripPrefix`
+            //     错了（`uv.exe` 在子目录里）。
+            //   - 看到空 / 只有 cache → 解压本身没产出 / 早就 clearDir 了。
+            let rootDirEntries: string[] = [];
+            try {
+                rootDirEntries = await fs.readdir(rootDir);
+            } catch (readErr) {
+                Logger.warn(
+                    `[CodeRuntime] ${engineId} 读取 rootDir="${rootDir}" 内容失败：` +
+                    `${errorMessage(readErr)}`,
+                );
+            }
+            const listed =
+                rootDirEntries.length === 0
+                    ? "（空）"
+                    : `[${rootDirEntries.length}] ` +
+                    `${rootDirEntries.slice(0, 40).join(", ")}` +
+                    (rootDirEntries.length > 40 ? `, …（共 ${rootDirEntries.length} 项）` : "");
             throw new Error(
                 `[${engineId}] 解压后未找到主可执行文件（primaryExecutable=${primaryName}）。` +
-                `extractStripPrefix / locateExecutables 可能不正确。`,
+                `extractStripPrefix / locateExecutables 可能不正确。` +
+                `rootDir="${rootDir}"，实际内容：${listed}`,
             );
         }
 

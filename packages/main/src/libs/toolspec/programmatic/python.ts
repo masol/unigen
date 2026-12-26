@@ -189,9 +189,18 @@ export const pythonSpec: ToolSpec = {
             exec: {
                 mode: "stdin-temp",
                 tempSuffix: ".py",
+                // ⚠️ **不要**加 `--active`：
+                //   `--active` 会让 uv 优先使用用户**激活**的虚拟环境
+                //   （`VIRTUAL_ENV`）。`buildUvEnv()` 以 `{ ...process.env }`
+                //   为底 → `VIRTUAL_ENV` 从 process.env 继承进子进程；用户从
+                //   shell / IDE 里激活过系统 python 的 venv 时，uv 会走**那个**
+                //   venv 的 python，绕过我们通过 `UV_PYTHON_INSTALL_DIR` 装的
+                //   managed 3.15.2。
+                //   `run_python` 的语义是「用隔离的 uv python」，不是「用我
+                //   激活的 venv」。uv 文档也明确：`--active` 是**可选**；
+                //   不加时 `uv run` 默认忽略激活的虚拟环境。
                 argvTemplate: [
                     "run",
-                    "--active",
                     "--no-project",
                     "${script}",
                     "${args}",

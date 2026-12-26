@@ -24,10 +24,7 @@
 //
 // 【enabled 闸口】
 //   `assertReady` 是公开 API，被懒安装层 / 工具内部 `resolveRuntime`
-//   调用。**必须在入口处拒绝 enabled === false 的调用**，否则：
-//     - `RuntimeResolver.assertReady` 的系统兜底自愈会在未启用时被触发，
-//       探测到系统已安装的运行时并写 ready，绕过用户显式启用意图；
-//     - 未来新增调用点若误用 assertReady，将形成权限绕过通道。
+//   调用。**必须在入口处拒绝 enabled === false 的调用**。
 //   `RuntimeResolver.assertReady` 内部自愈逻辑（含系统兜底）依然保留，
 //   但它现在只在 enabled === true 时才会被触达（Pipeline.run 已有
 //   enabled 判断，manager.assertReady 亦加了本道校验）。
@@ -59,8 +56,42 @@
 //   路径不清缓存 —— 让「新工具」有 5 秒延迟，属已知小取舍。
 //
 //   `uv tool install` 的 shim 目录（`UV_TOOL_BIN_DIR`）**仅当 `python`
-//   engine enabled 且 status ready 时**加入 —— 之前无条件加是语义错（
-//   在 python 未启用 / 未装 uv 时 PATH 会多一条死目录）；本次修正。
+//   engine enabled 且 status ready 时**加入 —— 之前无条件加是语义错
+//   （在 python 未启用 / 未装 uv 时 PATH 会多一条死目录）；本次修正。
+//
+//   **本轮新增**：`uv python install` 的 shim 目录（`UV_PYTHON_BIN_DIR`
+//   = `<runtime>/code/python/bin`）也加入 PATH，同时把 UV_* 路径类 env
+//   同步到 `process.env`（syncUvProcessEnv）—— 否则 bash 里 `python`
+//   走系统 python / `uv run` fallback system python。
+//
+// 【`dirname(executablePath)` 退化过滤 — 上一轮新增】
+//   用户在 Windows 上实测的前一轮：PATH 第 6 位出现单独的 `/` 条目。
+//   本轮**已查明源头**：它就是 `bash` engine 的 dirname
+//   (`<userData>/runtime/code/bash/msys64`) —— 经 MSYS2 的 `/etc/profile`
+//   的 `cygpath -p` 转换后成了 `/`（机制不明 —— 可能 cygpath 对这路径有
+//   某怪癖；不深究，见下）。该条目是**垃圾**：它不该在 PATH 里。
+//
+// 【本轮新增：**skip `bash` engine**】
+//   不再把 `bash` 的 dirname 放进 PATH。原因：
+//     1. `bash` 的 dirname = `<userData>/runtime/code/bash/msys64` =
+//        **MSYS2 发行版根目录**，不是「给其它命令用的 bin」；
+//     2. `bash` 命令自身已由 MSYS2 默认 PATH (`/usr/bin/bash` 等) 提供 ——
+//        我们 spec 的 `executableName = msys2_shell.cmd`（Windows 上靠
+//        execa 直接传绝对路径），不需要 PATH 里找；
+//     3. 正好是那个 `/` 的源头 —— 跳过它就直接消灭 `/`。
+//   其它 engine（nodejs / python / ffmpeg / aria2 / …）的 dirname 不受
+//   影响 —— 它们是真正的「bin 目录」，正是要进 PATH 的东西。
+//
+//   不断言的猜测：cygpath -p 对 `…/bash\msys64` 这段可能因为什么
+//   （路径含 `\b`？/内部某个 resolver？）而变成 `/`。**不值得为它冒险深
+//   究** —— 该目录本身就不是该进 PATH 的东西。
+//
+// 【仍带 installedRoot 兜底】
+//   若 ext 的 `exePath` 畸形（如 `/uv.exe`）→ dirname 变成 `/`、`\`、
+//   `.`、`..`、Windows 驱动根… → 依上轮逻辑：丢原 dir、用 installedRoot
+//   兜底（否则直接跳过）。当前未命中该分支（Windows 上 python 是 system
+//   fallback，但 exePath 为 `.local\bin\uv.exe` —— 合法），保留作为
+//   常规防御。
 
 import { stableConfig } from "$libs/store/stable.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
@@ -102,6 +133,10 @@ import { ToolRegistrar } from "./registrar.js";
 import { RuntimeResolver } from "./runtime.js";
 import { SpecCache } from "./spec.js";
 import { StatusManager } from "./status.js";
+// uv 路径类环境变量同步（见 getReadyBinDirs 里的调用点）。
+// 方向与既有 `createEngineFromSpec` / `ToolRegistrar` 的 import 一致
+// （coderuntime → toolspec）；不引入新层依赖。
+import { syncUvProcessEnv } from "$libs/toolspec/programmatic/python.runtime.js";
 
 // ── 工具函数 ─────────────────────────────────────────────────────
 
@@ -119,6 +154,35 @@ async function pathExists(target: string): Promise<boolean> {
     }
 }
 
+/**
+ * 判断 `dirname(executablePath)` 是否得出了「不能进 PATH 的退化值」。
+ *
+ * 判定（保守 — 宁可**少**加个目录，也不把垃圾塞进 PATH）：
+ *   - 空串 / `.` / `..` / `/` / `\`；
+ *   - Windows：驱动根（`C:\` / `C:/` / `C:`）、UNC 根（`\\server\share`）。
+ *
+ * 注意：只按**整值**判；`/opt/foo`、`C:\Users\…` 这类正常目录**不**受
+ * 影响。
+ */
+function isDegenerateBinDir(dir: string): boolean {
+    if (!dir) return true;
+    if (
+        dir === "/" ||
+        dir === "\\" ||
+        dir === "." ||
+        dir === ".."
+    ) {
+        return true;
+    }
+    if (process.platform === "win32") {
+        // 驱动根：`C:\`、`C:/` 或裸 `C:`。
+        if (/^[A-Za-z]:[\\/]?$/.test(dir)) return true;
+        // UNC 根：`\\server\share`（可选尾分隔符）。
+        if (/^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?$/.test(dir)) return true;
+    }
+    return false;
+}
+
 // ── 对外类型 ─────────────────────────────────────────────────────
 
 export interface CodeRuntimeInitOptions {
@@ -131,12 +195,6 @@ export interface EnsureEngineOptions {
 
 /**
  * `uninstallEngine` 的返回值。
- *
- * 区分字段是为了让调用方（UI / API）能翻译成用户友好的提示：
- *   - `removedRoot` / `removedDownload`：磁盘上原本有没有东西、删没删；
- *   - `alreadyAbsent`：一个都没有（幂等调用）；
- *   - `failedRemovals`：磁盘删除过程报告了错误（此时仍写 `not_ready`，
- *     但抛错给上层，避免"以为删了其实没删"）。
  */
 export interface UninstallEngineResult {
     /** 是否删除了可执行文件根目录（含原来是否存在的判断）。 */
@@ -149,7 +207,7 @@ export interface UninstallEngineResult {
     failedRemovals: string[];
 }
 
-// ── CodeRuntimeManager ──────────────────────────────────────────
+// ── CodeRuntimeService ──────────────────────────────────────────
 
 export class CodeRuntimeManager implements CodeRuntimeService {
     #status = new StatusManager();
@@ -277,21 +335,31 @@ export class CodeRuntimeManager implements CodeRuntimeService {
      *
      * 扫描逻辑：
      *   - 遍历 `codeRuntime.engines` 的 enabled 项；
+     *   - **跳过 `id === "bash"`** —— 它的 dirname (`<userData>/runtime/
+     *     code/bash/msys64`) 是 MSYS2 发行版根目录而非 tool-bin（且它在
+     *     Windows 上经 MSYS2 的 cygpath 会变成 `/` 进 PATH）。详见文件
+     *     头注释。
      *   - 读取 `#status.read(id)`，仅当 `state === "ready"` 且有
      *     `executablePath` 时取其 dirname；
+     *   - **退化过滤**：`dirname` 命中退化值（`/`、`\`、`.`、`..`、
+     *     Windows 驱动根、UNC 根）→ 丢掉，并打 warn；若 `status.
+     *     installedRoot` 有效且不同于它 → 兜底用 `installedRoot`；
      *   - 去重后返回；
-     *   - **仅当 `python` engine enabled 且 ready** 时额外追加
-     *     `codeRuntimePackageRoot("uv", "bin")`（`UV_TOOL_BIN_DIR`，`uv
-     *     tool install` 出的 shim 目录）—— 排最后 → 优先级低于 engine
-     *     dirname。**之前无条件加是 bug**（python 未启用时 PATH 会多一条
-     *     死目录）；本次修。
+     *   - **仅当 `python` engine enabled 且 ready** 时额外追加：
+     *     · `codeRuntimePackageRoot("uv", "bin")`（`UV_TOOL_BIN_DIR`，
+     *       `uv tool install` 出的 shim 目录）—— 排最后 → 优先级低于
+     *       engine dirname；
+     *     · `codeRuntimeDir("python", "bin")`（`UV_PYTHON_BIN_DIR`，
+     *       `uv python install` 出的 `python`/`python3`/`python3.x`
+     *       shim 目录）—— **本轮新增**；
+     *     · 顺带把 uv 路径类 env 同步到 `process.env`（`syncUvProcessEnv`），
+     *       让 bash / node 等「非 uv provider」工具也能找到 uv managed
+     *       python。
      *
      * 注意：
-     *   - **只**读取 `status.executablePath`（primaryExecutable 的位置），
-     *     不 rehydrate 多 executable 路径——多 executable 场景通常同目录
-     *     （如 ffmpeg / ffprobe 同目录，一个 dirname 已覆盖）；
-     *   - **不**过滤「已在 process.env.PATH 里出现的目录」——这个判定是
-     *     `prependDirsToPath` 的语义（涉及 Windows 大小写 + pathSep 细节）；
+     *   - **只**读取 `status.executablePath`（primaryExecutable 的位置）；
+     *   - **不**过滤「已在 process.env.PATH 里出现的目录」——那个判定
+     *     是 `prependDirsToPath` 的语义；
      *   - **不**加 npm 装的包的 bin：npm 包 bin 散落在**每个 spec 独立
      *     prefix**（`codeRuntimePackageRoot("npm", spec.id)`），没法统一
      *     枚举、且它们主要走 MCP / packages 层消费 —— 有意不加。
@@ -311,36 +379,122 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
         for (const [id, engineCfg] of Object.entries(engines)) {
             if (!engineCfg?.enabled) continue;
+
+            // ── skip bash ──
+            //
+            // bash 的 `executablePath` 是 `<userData>/runtime/code/bash/
+            // msys64/msys2_shell.cmd`；`dirname` 得 `<…>/bash/msys64` ——
+            // MSYS2 **发行版**根目录（不是 tool-bin）。并且：Windows 上
+            // 它会在 MSYS2 的 `/etc/profile` 做 `cygpath -p` 之后变成
+            // **`/`**（PATH 里出现一单独的 `/` —— 那是**垃圾**，两轮前
+            // 用户实测观测到的既成事实）。
+            //
+            // 不进 PATH 的正确性：
+            //   1. `bash` 命令本身由 MSYS2 默认 PATH (`/usr/bin/bash`)
+            //      提供 —— 与这里无关；
+            //   2. `msys2_shell.cmd`（我们 spec 的 primaryExecutable）是
+            //      由 execa **绝对路径** 直接 exec —— 不靠 PATH 找；
+            //   3. bash 作为一个「runtime」不该再向 PATH 贡献「调度其他
+            //      tool 的 bin」 —— 那是 nodejs / python / ffmpeg / aria2
+            //      各自 dirname 的活儿。
+            //
+            // 别的 engine（nodejs / python / ffmpeg / aria2 / 外部 JSON）
+            // 的 dirname 都是真正的 tool-bin 目录 —— 不入此 skip。
+            if (id === "bash") continue;
+
             const status = this.#status.read(id);
             if (status.state !== "ready") continue;
             const exePath = status.executablePath;
             if (!exePath) continue;
-            const dir = dirname(exePath);
-            if (!dir || seen.has(dir)) continue;
-            seen.add(dir);
-            dirs.push(dir);
+
+            let dir = dirname(exePath);
+
+            // ── 退化过滤 + installedRoot 兜底（详见文件头） ──
+            if (isDegenerateBinDir(dir)) {
+                Logger.warn(
+                    `[CodeRuntime] getReadyBinDirs: engine "${id}" 的 ` +
+                    `executablePath="${exePath}" 产生了非法 dirname="${dir}"` +
+                    `（原始 dir 已跳过）—— 请检查该引擎的安装状态。`,
+                );
+                const fallback = status.installedRoot;
+                if (
+                    fallback &&
+                    fallback !== dir &&
+                    !isDegenerateBinDir(fallback)
+                ) {
+                    Logger.warn(
+                        `[CodeRuntime] getReadyBinDirs: engine "${id}" 改用 ` +
+                        `installedRoot="${fallback}" 作为 bin 目录。`,
+                    );
+                    dir = fallback;
+                } else {
+                    continue;
+                }
+            }
+
+            if (!seen.has(dir)) {
+                seen.add(dir);
+                dirs.push(dir);
+            }
         }
 
-        // ── `uv tool install` 出的 shim 目录（`UV_TOOL_BIN_DIR`）──
+        // ── python engine 的两个额外 shim 目录 + UV env 同步 ──
         //
-        // **仅当 `python` engine `enabled` 且 `state === "ready"`** 时加入。
-        // 之前无条件加：python 未启用 / 未装 uv 时 PATH 里会多一条死目录
-        // —— 无害但语义错，本次修正。
+        // 仅当 `python` engine `enabled` 且 `state === "ready"` 时：
         //
-        // 为什么是这个目录（而不是 npm 每个包的 prefix）：
-        //   - `uv tool install` 的 shim **都**落在同一个「全局共享」目录
-        //     （`UV_TOOL_BIN_DIR` = `codeRuntimePackageRoot("uv", "bin")`），
-        //     **一个**（不是「一个包一个」）；
-        //   - npm 包 prefix 是 per-spec per-id（`codeRuntimePackageRoot
-        //     ("npm", spec.id)`）——「一个包一个」，**很多** —— 有意不加。
+        //   ① `UV_TOOL_BIN_DIR` = `codeRuntimePackageRoot("uv", "bin")`
+        //      `uv tool install` 出来的工具的 shim（mcp 的 bin 层消费）。
+        //
+        //   ② `UV_PYTHON_BIN_DIR` = `codeRuntimeDir("python", "bin")`
+        //      `uv python install` 出来的 `python` / `python3` / `python3.x`
+        //      shim。**本轮新增**：此前没加 → bash 里 `python` 走系统 python
+        //      （用户反馈"uv 装完找不到自己安装的 python"）。
+        //
+        //   ③ `syncUvProcessEnv()`：把 `UV_*` 路径类 env 同步到
+        //      `process.env`，让 bash / node 等「非 uv provider」工具也能
+        //      找到 uv managed python —— 否则它们执行 `uv run` 会 fallback
+        //      到 `~/.local/share/uv/python`（默认）→ 用系统 python。
         const pythonEnabled = engines.python?.enabled === true;
         if (pythonEnabled) {
             const pythonStatus = this.#status.read("python");
             if (pythonStatus.state === "ready") {
                 const uvToolBinDir = codeRuntimePackageRoot("uv", "bin");
-                if (uvToolBinDir && !seen.has(uvToolBinDir)) {
+                if (
+                    uvToolBinDir &&
+                    !isDegenerateBinDir(uvToolBinDir) &&
+                    !seen.has(uvToolBinDir)
+                ) {
                     seen.add(uvToolBinDir);
                     dirs.push(uvToolBinDir);
+                }
+
+                // `UV_PYTHON_BIN_DIR`（`uv python install` 出的 python shim
+                // 目录）。与 `python.runtime.ts#buildUvEnv` 里
+                // `UV_PYTHON_BIN_DIR = codeRuntimeDir("python", "bin")` 同值。
+                //
+                // 注意：这个目录**不等于** `dirname(executablePath)`（那是
+                // `<runtime>/code/python`，uv 二进制本身的位置），所以必须
+                // 显式补。
+                const uvPythonBinDir = codeRuntimeDir("python", "bin");
+                if (
+                    uvPythonBinDir &&
+                    !isDegenerateBinDir(uvPythonBinDir) &&
+                    !seen.has(uvPythonBinDir)
+                ) {
+                    seen.add(uvPythonBinDir);
+                    dirs.push(uvPythonBinDir);
+                }
+
+                // 把 uv 路径类 env 同步到 process.env（幂等）。
+                // 包 try/catch 是为了避免 `syncUvProcessEnv` 意外报错
+                // 阻断 PATH 计算。
+                try {
+                    syncUvProcessEnv();
+                } catch (error) {
+                    Logger.warn(
+                        `[CodeRuntime] syncUvProcessEnv 失败（忽略）：` +
+                        `${errorMessage(error)}`,
+                    );
                 }
             }
         }
@@ -349,6 +503,16 @@ export class CodeRuntimeManager implements CodeRuntimeService {
             dirs,
             expiresAt: now + this.#BIN_DIRS_TTL_MS,
         };
+
+        // 诊断：让「到底哪些目录进了 PATH」可 grep（每 5 秒最多一条）。
+        Logger.debug(
+            `[CodeRuntime] getReadyBinDirs → ` +
+            `${dirs.length === 0
+                ? "（空）"
+                : `[${dirs.length}] ${dirs.join(" | ")}`
+            }`,
+        );
+
         return dirs;
     }
 
@@ -410,7 +574,7 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     }
 
     /**
-     * 工具调用入口：懒安装 + 等待就绪（`CodeRuntimeService` 接口的一部分）。
+     * 工具调用入口：懒安装 + 等待就绪。
      */
     async ensureEngineReadyOrThrow(
         engineId: string,
@@ -679,10 +843,10 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     // ── 启动编排 ────────────────────────────────────────────────
 
     /**
-     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑 `ensureEngine`。
+     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑
+     * `ensureEngine`。
      *
-     * **一次性语义**：进程生命周期内只跑一次；并发 / 后续调用直接
-     * `await #initPromise`（见字段注释）。
+     * **一次性语义**：进程生命周期内只跑一次。
      */
     async init(opts: CodeRuntimeInitOptions = {}): Promise<void> {
         if (this.#initPromise) return this.#initPromise;
