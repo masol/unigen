@@ -13,6 +13,27 @@
 //   `ffmpeg` 不一致），会导致 `assertSandboxForProjectOnlyFields`
 //   在无项目时直接拒绝 `run_bash`，用户看到 "当前未打开项目，无法
 //   执行本工具"。本次修正。
+//
+// 【PATH 注入 —— 让 bash 直接可用 npm / uv / ffmpeg 等】
+//   bash 是本应用里的「调度器」：AI 可能用它 `npm install`、`uv pip`、
+//   `ffmpeg -i` 等。这些二进制由 coderuntime 安装在**当前应用数据目录**
+//   下，默认不在系统 PATH 里 → 直接 `command not found`。
+//
+//   解决：tool-factory 在每次 execute 时通过 `getReadyBinDirs` 把
+//   已就绪工具主入口所在的目录**前置到 PATH**。因此 spec 侧无需做任何
+//   额外动作 —— 仅在此注释里记录这一约定，避免后人误以为 bash 自带
+//   特殊处理。
+//
+// 【提示（面向 LLM）】
+//   - 文字精简：只保留模型真正需要的选择规则 + 脚本化建议 + 路径/超时
+//     约束；不解释"通用命令执行器是什么"。
+//   - 强调**优先用脚本文件**（write_file 落盘 → 传 script_path），与
+//     blender / gimp / godot 对齐；内联 command 适合一次性短命令。
+//   - 与其它内建工具的差异：bash 是直接可执行模式（`direct`），不能
+//     接收 `script` / `script_path` 字段自动化改写 —— 因此「脚本化建议」
+//     放在 description，引导 LLM 自己走 `write_file → bash <script>`。
+//     这是保留 `direct` 模式的**有意**取舍：bash 的自由度就是直接跑
+//     任意命令；增加 script 模式会与「run_bash 是兜底」定位冲突。
 
 import type { ToolSpec } from "../types.js";
 
@@ -134,10 +155,17 @@ export const bashSpec: ToolSpec = {
         {
             name: "run_bash",
             description:
-                "在本机 bash 中执行命令。通用命令执行器，但**工具选择上作为兜底，不是首选**。\n\n" +
-                "**选择规则**：有专门工具能完成的任务（文件读写、搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）一律优先专门工具，不要用 bash 拼 `cat`/`sed`/`awk`/`find` 或临时脚本替代。只有无专门工具、或任务本身就是 shell 命令（构建、测试、安装依赖、系统诊断）时才用本工具。\n\n" +
-                "**脚本化**：复杂或多步逻辑应先写入脚本文件，再用本工具运行脚本，不要在 `command` 里拼长逻辑或内联脚本。\n\n" +
-                "**路径**：命令在项目根执行；需切换目录用 `cd <dir> && ...`。**超时**：默认 5 分钟，按任务显式传 `timeout_ms`。",
+                "在本机 bash 中执行命令。**兜底工具**——有专门工具能做的（文件读写/搜索、HTTP、" +
+                "数据转换、图像/音视频、格式校验、包管理、数据库等）一律用专门工具，不要用 bash 拼 " +
+                "`cat`/`sed`/`awk`/`find` 或临时脚本替代；只有无专门工具、或任务本身就是 shell " +
+                "命令（构建、测试、安装依赖、系统诊断）时才用本工具。\n\n" +
+                "**优先用脚本**：先 write_file 把逻辑写到项目内脚本（如 `scripts/build.sh`），再 " +
+                "`run_bash` `bash scripts/build.sh`；仅一次性短命令用 `command`。脚本文件保留在项目里，" +
+                "便于审计 / 复跑。\n\n" +
+                "**路径**：默认 cwd 为项目根；跨目录用 `cd <dir> && ...`。**超时**：默认 5 分钟，按需显式传 " +
+                "`timeout_ms`。\n\n" +
+                "**可用命令**：已启用的内置工具（node / npm / uv / python / ffmpeg / aria2 等）已自动加入 " +
+                "PATH，可直接按裸名调用（如 `npm install`、`uv run`、`ffmpeg -i`）——无需绝对路径。",
             inputSchema: {
                 type: "object",
                 required: ["command"],
@@ -145,7 +173,7 @@ export const bashSpec: ToolSpec = {
                     command: {
                         type: "string",
                         description:
-                            "要执行的 bash 命令。仅在本工具确为合适选择时使用；复杂逻辑先写脚本再运行，不要用 bash 替代专门工具。",
+                            "要执行的 bash 命令。复杂/多步逻辑先 write_file 写入脚本再运行本工具，不要用 bash 替代专门工具。",
                     },
                     timeout_ms: {
                         type: "integer",

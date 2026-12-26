@@ -32,12 +32,42 @@
 // 【环境变量构造（按平台 + 模板展开）】
 //   最终传给子进程的 env 由以下层次合成：
 //     provider（uv 等注入） → exec.env → exec.envByPlatform
-//     → exec.envPrependByPlatform → input.env
+//     → spec 级 envPrependByPlatform
+//     → 已就绪工具 bin 目录（前置到 PATH）
+//     → input.env
 //   其中模板变量支持 ${runtime.rootDir} / ${runtime.exeDir} /
 //   ${runtime.exe} / ${pathSep} / ${osEnv:NAME}。准备库路径（例如
 //   LD_LIBRARY_PATH）用 envPrependByPlatform，避免手动拼接漏分隔符 /
 //   空值尾巴；Windows 上环境变量名大小写不敏感的问题由 setEnvValue
 //   统一收敛。
+//
+// 【已就绪工具 bin 目录前置（getReadyBinDirs） —— 与 runCommand 的双保险】
+//   `runCommand`（`coderuntime/tools/utils/exec.ts`）里**也**做了一次
+//   manager dirs 前置 —— 用于覆盖「不走 createToolsFromSpec」的 proc 层
+//   工具（`run_bash` 等由 `tooldb/tools/proc/index.ts` 注册的实现）。
+//
+//   本文件（`tool-factory`）这一层**保留**，因为：
+//     1. `installNodeDependencies` 走 execa **不**经 `runCommand` —— 它
+//        需要 env 里**已经**含 manager dirs，否则 `npm install` 的子
+//        进程看不到 `uv`/`ffmpeg` 等「已就绪工具」的 bin 目录；
+//     2. spec 级 `envPrependByPlatform` 与 manager dirs 的**顺序**需要在
+//        这一层决定（spec 先 → manager 后，让 manager 优先于 spec ——
+//        见下方 makeExecute 里的注释）；
+//     3. `runCommand` 层做了 dedupe（已存在的目录不重复前置），两处都做
+//        不会有副作用。
+//
+//   **潜在陷阱**：如果 `ctx.getReadyBinDirs` 未注入（单测 / 直接跑）→
+//   这一层跳过 → `installNodeDependencies` 的 execa 里 manager dirs
+//   缺失。生产路径 `ToolRegistrar.register` 会**必**传该回调（见
+//   `coderuntime/manager/registrar.ts`），因此生产上不会触发。
+//
+// 【stdin-temp retention（改写）】
+//   原来 inline `code` 写入 cwd 下 `.unigen_run_<rand><suffix>`，执行后
+//   删除（`cleanup`）。现在改为写入 `.unigen/scripts/<tool.name>_<rand>
+//   <suffix>` 并**保留**，与 `script-file` 模式对齐：
+//     - 便于审计 / 复现（"这个 LLM 到底跑了什么"可以事后查）；
+//     - 与 script-file / blender 的内联 script 保留策略一致；
+//     - 代价：`.unigen/scripts/` 会持续累积，属可接受的产品 trade-off。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
@@ -51,6 +81,12 @@ import { z } from "zod";
 import {
     resolveRequiredProjectPath,
     resolveRuntimePath,
+} from "../coderuntime/tools/shared.js";
+// ⬇️ 共用版本：`findEnvKeyIn` / `prependDirsToPath` 在 shared.ts（PATH 注入
+//    的公共 primitive；与 `exec.ts` 无重复实现）。
+import {
+    findEnvKeyIn,
+    prependDirsToPath,
 } from "../coderuntime/tools/shared.js";
 import { runCommand } from "../coderuntime/tools/utils/exec.js";
 import {
@@ -109,6 +145,22 @@ export interface ToolFactoryContext {
     resolveRuntime(): Promise<ReadyRuntime>;
     buildEnv?: (provider: ToolSpecExec["envProvider"]) => NodeJS.ProcessEnv;
     hooks?: ToolFactoryHooks;
+    /**
+     * 已就绪工具运行时的 bin 目录清单（前置到 PATH，供 bash 等「调度器」
+     * 直接按裸名调用 npm / uv / ffmpeg 等）。
+     *
+     * 由 `coderuntime` manager 注入（该端带 5 秒 TTL 缓存，故**不必**
+     * 本层再做缓存）；本层在每次 execute 前调一次并把结果 prepend 到
+     * PATH。缺失 / 抛错时静默跳过——PATH 注入是**增强**，不是正确性
+     * 依赖。
+     *
+     * 为什么是每次 execute 都调，而不在 `createToolsFromSpec` 时隙掉：
+     *   - TOOL DEFINITION 是创建期编好的（then 后续每次执行复用同一
+     *     def）；如果创建期取过一份，后续用户启停 / 安装完成后就**不**
+     *     会反映出来；
+     *   - manager 的 TTL 缓存（5 秒）已经足够廉价；本层只需透传。
+     */
+    getReadyBinDirs?: () => Promise<string[]>;
 }
 
 // ── input 解包 ────────────────────────────────────────────────────
@@ -265,19 +317,6 @@ function expandEnvRecord(
     return out;
 }
 
-function findEnvKeyIn(
-    env: NodeJS.ProcessEnv,
-    key: string,
-): string | undefined {
-    if (Object.prototype.hasOwnProperty.call(env, key)) return key;
-    if (process.platform !== "win32") return undefined;
-    const lower = key.toLowerCase();
-    for (const existing of Object.keys(env)) {
-        if (existing.toLowerCase() === lower) return existing;
-    }
-    return undefined;
-}
-
 function setEnvValue(
     env: NodeJS.ProcessEnv,
     key: string,
@@ -285,6 +324,8 @@ function setEnvValue(
 ): void {
     // Windows 上环境变量名大小写不敏感（process.env 里常见 `Path`）；
     // 统一落到已有 key 上，避免同时出现 `Path` / `PATH` 两个条目。
+    //
+    // `findEnvKeyIn` 来自 `coderuntime/tools/shared.ts`（同款逻辑）。
     const targetKey =
         findEnvKeyIn(env, key) ??
         findEnvKeyIn(process.env, key) ??
@@ -462,6 +503,11 @@ async function resolveNpmPath(
  *     `combineSignals` 合并为 cancelSignal；任一触发都会终止 npm install。
  *   - 不额外向 execa 传 `timeout`（combineSignals 已含超时信号），
  *     保持一处定义、一条 kill 路径。
+ *
+ * 【PATH】
+ *   这个函数走 execa **不**经 runCommand —— 所以 env 里必须**已经**含
+ *   manager dirs；这由 makeExecute 里在调本函数前 makeExecute 的 env 构造
+ *   保证（spec prepend 后紧跟着 `prependDirsToPath(env, readyDirs)`）。
  */
 async function installNodeDependencies(
     runtime: ReadyRuntime,
@@ -510,7 +556,7 @@ interface ExecResult {
     command: string;
     timed_out: boolean;
     cwd: string;
-    /** 最终使用的脚本文件（script-file 模式；不删除）。 */
+    /** 最终使用的脚本文件（stdin-temp / script-file 模式，均保留）。 */
     script_path?: string;
     output_path?: string;
     output_size?: number;
@@ -555,7 +601,16 @@ function makeExecute(
 
         const cwd = cwdFromMode(exec);
 
-        let cleanup: (() => Promise<void>) | undefined;
+        // ── 脚本落盘策略 ──
+        //
+        // 原先 `stdin-temp` 用 `.unigen_run_<rand><suffix>` + 执行后
+        // 删除；现统一改为 **写入项目 `.unigen/scripts/` 并保留**：
+        //   - 与 `script-file` / blender / gimp / godot 的策略一致；
+        //   - 便于审计 / 复现（项目内可回看 LLM 实际跑过的脚本）；
+        //   - 代价：`.unigen/scripts/` 会累积，是已知的、可接受的产品
+        //     取舍。
+        //
+        // 对 `script_path` 输入仍优先使用项目内文件（不落新盘）。
         let scriptPath: string | undefined;
         let inlineCode: string | undefined;
 
@@ -580,15 +635,14 @@ function makeExecute(
                     const rand = `${Date.now()}_${Math.random()
                         .toString(36)
                         .slice(2)}`;
+                    const scriptDir = join(cwd, ".unigen", "scripts");
+                    await fs.mkdir(scriptDir, { recursive: true });
                     scriptPath = join(
-                        cwd,
-                        `.unigen_run_${rand}${suffix}`,
+                        scriptDir,
+                        `${tool.name}_${rand}${suffix}`,
                     );
                     await fs.writeFile(scriptPath, code, "utf8");
-                    const toDelete = scriptPath;
-                    cleanup = async () => {
-                        await fs.unlink(toDelete).catch(() => undefined);
-                    };
+                    // 刻意 **不** 删除：保留便于审计 / 复现（见上方注释）。
                 } else {
                     throw new Error(
                         "内部状态错误：stdin-temp 模式缺少 code / script_path。",
@@ -649,6 +703,23 @@ function makeExecute(
             for (const [key, value] of Object.entries(envFromPlatform)) {
                 setEnvValue(env, key, value);
             }
+
+            // ── PATH 注入顺序（见文件头“环境变量构造”） ──
+            //
+            //   1) spec 级 `envPrependByPlatform`（如 Blender 的 DLL 路径）；
+            //   2) manager 的已就绪 bin 目录（node / uv / ffmpeg / aria2 /
+            //      npm 等）—— 后 prepend → 在 PATH 序列里**更前**。
+            //
+            // 两个 prepend 都在 PATH 头部操作；顺序决定优先级（越晚 prepend
+            // 越靠前）。**有意**让 manager 的目录排在 spec 的目录前（内部
+            // 工具应能优先命中）。spec 显式的 LD_LIBRARY_PATH / 非 PATH 类
+            // 前置不受影响（不同变量）。
+            //
+            // `prependDirsToPath` 内部做了 dedupe（原 PATH 已有则跳过），
+            // 不会重复前置。**这个**注入在 `runCommand` 里也做了一次（用于
+            // proc 层 run_bash 等**不**走 createToolsFromSpec 的工具），
+            // 两边 dedupe 后无副作用；本层保留是为 `installNodeDependencies`
+            // 的 execa 也能看到 manager dirs（见文件头注释）。
             applyEnvPrepend(
                 env,
                 pickPlatformValue(
@@ -658,6 +729,22 @@ function makeExecute(
                 ),
                 runtimeEnvVars,
             );
+
+            if (ctx.getReadyBinDirs) {
+                try {
+                    const readyDirs = await ctx.getReadyBinDirs();
+                    if (readyDirs.length > 0) {
+                        prependDirsToPath(env, readyDirs);
+                    }
+                } catch (error) {
+                    // 不阻断：PATH 注入是增强，不是正确性依赖。
+                    Logger.warn(
+                        `[toolspec] 读取已就绪工具 bin 目录失败，跳过 PATH 注入：${error instanceof Error ? error.message : String(error)
+                        }`,
+                    );
+                }
+            }
+
             if (envInput) {
                 for (const [key, value] of Object.entries(envInput)) {
                     setEnvValue(env, key, value);
@@ -816,7 +903,8 @@ function makeExecute(
                 warnings,
             };
         } finally {
-            if (cleanup) await cleanup();
+            // 无 cleanup —— `stdin-temp` 内联脚本现与 `script-file` 对齐，
+            // 均保留在项目 `.unigen/scripts/` 下供审计；不再执行后删除。
         }
     };
 }

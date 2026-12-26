@@ -246,6 +246,23 @@ export interface CodeRuntimeService {
     getState(engineId: string): CodeRuntimeEngineStatus | undefined;
     hasDefaultArchive(engineId: string): Promise<boolean>;
 
+    /**
+     * 已就绪工具运行时的可执行文件所在目录列表（去重）。
+     *
+     * 用途：把已启用工具（node / npm / uv / ffmpeg / aria2 等）的 bin 目录
+     * 前置到子进程 PATH，让 bash / python / node 等「脚本执行型」工具能
+     * 直接按命令名调用它们，而不必写绝对路径。
+     *
+     * 缓存：内部短 TTL（约 5 秒），避免 bash 每次执行都扫一遍全部状态。
+     *
+     * 调用方（例如 `tool-factory`）应在注入前过滤掉**已在 process.env.PATH
+     * 里出现**的目录——尤其对系统探测的运行时（如 `/usr/bin`），这一步
+     * 避免无故改变原 PATH 的搜索顺序。
+     *
+     * 返回值可能为空数组（没有任何已就绪运行时）。
+     */
+    getReadyBinDirs(): Promise<string[]>;
+
     // ── 就绪断言 ────────────────────────────────────────────────
     assertReady(engineId: string): Promise<ReadyRuntime>;
     assertInstallable(engineId: string): Promise<void>;

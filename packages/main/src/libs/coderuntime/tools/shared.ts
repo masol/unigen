@@ -5,6 +5,21 @@
 //   仅在确实拿不到项目上下文时才走“无项目”分支。是否允许“无项目执行”
 //   由 tool spec 的 `exec.allowNoProject` 决定（见 tool-factory.ts），
 //   本文件所有路径解析函数遵循“有项目走项目、无项目退化 / 抛错”的统一语义。
+//
+// 【新增：PATH 注入辅助】
+//   `findEnvKeyIn` / `prependDirsToPath` —— 上次 PATH 注入失败后新加的
+//   公共 primitive（供 `tool-factory` 与 `exec.ts` 两处共用，避免双份
+//   真相源）。
+//
+//   语义：
+//     - `findEnvKeyIn`：大小写不敏感查 env key（Windows `Path` vs `PATH`）；
+//     - `prependDirsToPath(env, dirs)`：**就地**把 `dirs` prepend 到环境
+//       变量的 PATH（按平台分隔符 join）；对「原 PATH 里已有」的目录
+//       跳过（避免系统目录被重复前置、搜索顺序漂移）。
+//
+//   **调用方责任**：`prependDirsToPath` **就地 mutate `env`**。上游要
+//   避免污染自己复用的 env 对象时，**必须**先 clone 再传；本文件不做
+//   这层保护（保持函数语义纯粹、便于单测与复用）。
 
 import { acquireProject, acquireProjectWithNull } from "$libs/project/acquire.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
@@ -203,4 +218,99 @@ export function ensureAbsolutePath(raw: string): string {
     if (!trimmed) return "";
     if (isAbsolute(trimmed)) return trimmed;
     return resolveRuntimePath(trimmed);
+}
+
+// ─────────────────────────────────────────────────────────────
+// PATH 注入 helper（`tool-factory` / `exec.ts` 共用）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 查找 `env` 里大小写不敏感的 key（Windows 上 `Path` 与 `PATH` 是同一
+ * 变量，判断时大小写归一化；Linux/macOS 大小写敏感，命中即回退）。
+ *
+ * 语义：
+ *   - 精确匹配优先（`hasOwnProperty`）；
+ *   - Windows 上大小写不敏感，返回**第一个**匹配的 key（浏览器/子进程
+ *     的 env 里 `Path` 是常见形态，而不能一进去就当作 `PATH`）；
+ *   - 未命中返回 `undefined`（调用方自行决定是否 create 新 key）。
+ */
+export function findEnvKeyIn(
+    env: NodeJS.ProcessEnv,
+    key: string,
+): string | undefined {
+    if (Object.prototype.hasOwnProperty.call(env, key)) return key;
+    if (process.platform !== "win32") return undefined;
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower) return existing;
+    }
+    return undefined;
+}
+
+/**
+ * 把 `dirs` prepend 到 `env` 的 PATH（**就地 mutate `env`**）。
+ *
+ * 语义：
+ *   - 提前去重：`dirs` 中**已在** `env.PATH` / `process.env.PATH` 里出现
+ *     的目录（规范化后比对：去尾分隔符，Windows 下再小写）**跳过**——
+ *     避免系统路径、`/usr/bin` 之类被重复前置、搜索顺序漂移；
+ *   - 顺序：`dirs` 的顺序保持，`dirs` 之间互相 prepend 也按序保留
+ *     （`dirs[0]` 最终在 PATH 最前）；
+ *   - 空项 / 空串丢弃；
+ *   - 平台分隔符：Windows `;`，其它 `:`；
+ *   - 原 key 命中：Windows 大小写不敏感，沿用**已有**的 key（`Path` 不
+ *     会被改写为 `PATH` —— 避免 env 里同时出现两份）；
+ *  - PATH 基准：先看 `env[existingKey]`，再看 `process.env[existingKey]`；
+ *    都没有则为空串（**不**把自己的值当作完整 PATH）。
+ *
+ * **调用方责任**：本函数就地 mutate `env`。上游**必须**自己 clone
+ * 后再调用（`exec.ts`、`tool-factory` 都已在调用点 clone）。
+ */
+export function prependDirsToPath(
+    env: NodeJS.ProcessEnv,
+    dirs: readonly string[],
+): void {
+    if (dirs.length === 0) return;
+
+    const sep = process.platform === "win32" ? ";" : ":";
+    const existingKey =
+        findEnvKeyIn(env, "PATH") ??
+        findEnvKeyIn(process.env, "PATH") ??
+        "PATH";
+    const base = env[existingKey] ?? process.env[existingKey] ?? "";
+
+    // 规范化比较：去尾分隔符 + Windows 下小写（大小写不敏感）。
+    //   注意：不能预习 `sep` 分隔符规范化（路径内部可能有 `\` 或 `/` 混
+    //   用，Windows 上是同一目录）。
+    const normalize = (s: string): string => {
+        const trimmed = s.trim();
+        if (!trimmed) return "";
+        if (process.platform === "win32") {
+            return trimmed.replace(/[\\/]+$/, "").toLowerCase();
+        }
+        return trimmed.replace(/\/+$/, "");
+    };
+
+    const existing = new Set<string>();
+    for (const part of base.split(sep)) {
+        const n = normalize(part);
+        if (n) existing.add(n);
+    }
+
+    const prepend: string[] = [];
+    for (const dir of dirs) {
+        const trimmed = dir.trim();
+        if (!trimmed) continue;
+        const n = normalize(trimmed);
+        if (!n) continue;
+        if (existing.has(n)) continue;
+        existing.add(n);
+        prepend.push(trimmed);
+    }
+
+    if (prepend.length === 0) return;
+
+    const parts = [...prepend];
+    if (base) parts.push(base);
+    env[existingKey] = parts.join(sep);
 }

@@ -53,6 +53,21 @@
 //   与"停用 = 只清磁盘，不封工具"的产品语义一致：proc 层内建 tool 永不
 //   被 `unregister` 清理；本 registrar 为引擎补漏注册的非内建 tool 则
 //   随引擎停用而注销。
+//
+// 【PATH 注入 —— `getReadyBinDirs` 回传】
+//
+//   `createToolsFromSpec` 产出的 `ToolDefinition.execute()` 在运行期需要
+//   一组"已就绪工具运行时的 bin 目录"以合成 PATH（让 bash / node / python
+//   的子进程能直接调用 npm / uv / ffmpeg 等）。
+//
+//   `getReadyBinDirs` 由 manager 注入（历史背景：manager 持有权威 status，
+//   带 5 秒 TTL 缓存——bash 调用极其频繁，每次 execute 都扫一遍 engine
+//   列表成本可忽略但没必要）。
+//
+//   本类只是**转发**，不感知缓存策略：
+//     - `register` 时把回传包进 ToolFactoryContext（供 execute 用）；
+//     - `unregister` 只用到 `tool.name`，但为保持 createToolsFromSpec 调用
+//       路径一致（同一份 context 结构），仍传入回传；不影响 init / 卸载。
 
 import { stableConfig } from "$libs/store/stable.js";
 import { builtinId } from "$libs/tooldb/naming.js";
@@ -73,6 +88,13 @@ export class ToolRegistrar {
     constructor(
         private readonly specs: SpecCache,
         private readonly assertReady: (engineId: string) => Promise<ReadyRuntime>,
+        /**
+         * 已就绪工具运行时的 bin 目录清单回传（透传到 tool-factory 的
+         * execute 阶段；由 manager 注入，带 TTL 缓存）。
+         *
+         * 若 manager 端实现变化，本类无需修改 —— 只是转发，不感知缓存。
+         */
+        private readonly getReadyBinDirs: () => Promise<string[]>,
     ) { }
 
     async register(
@@ -106,6 +128,10 @@ export class ToolRegistrar {
                 return {};
             },
             hooks,
+            // 透传：tool-factory 的 execute 会借此把已就绪运行时的 bin 目录
+            // 前置到 PATH（bash 等「调度器」可直接按裸名调用 npm / uv /
+            // ffmpeg 等，无需绝对路径）。
+            getReadyBinDirs: () => this.getReadyBinDirs(),
         });
 
         // ── 注册前先取一份"已注册内建 name 快照" ──
@@ -179,6 +205,11 @@ export class ToolRegistrar {
                 return {};
             },
             hooks,
+            // unregister 只取 `tool.name`（走 `globalToolDB.unregister`），
+            // 不执行任何 tool 逻辑，因此 env / PATH 注入不会发生。
+            // 仍传入真实的 `getReadyBinDirs` 回调，保持 createToolsFromSpec
+            // 调用参数一致；不会触发任何副作用（execute 未被调用）。
+            getReadyBinDirs: () => this.getReadyBinDirs(),
         });
 
         // ── 注销前先取一份"已注册内建 name 快照" ──

@@ -4,6 +4,14 @@
 //
 // `python.runtime.ts` 直接复用本文件的 PYPI_INDEX / PYTHON_BUILD_STANDALONE_MIRROR /
 // PYTHON_DEFAULT_VERSION 常量。
+//
+// 【PATH 注入约定】
+//   同 nodejs.ts：已启用的内置工具 bin 目录由 tool-factory 统一前置到
+//   PATH，run_python 子进程可直接按裸名调用 ffmpeg / npm 等。
+//
+// 【提示（面向 LLM）精简】
+//   与 `run_node` 完全对齐 —— 只保留 4 段（选择规则 / 脚本推荐 / 依赖 /
+//   路径 & 超时），去掉重复表达。
 
 import type { ToolSpec } from "../types.js";
 
@@ -138,29 +146,32 @@ export const pythonSpec: ToolSpec = {
         {
             name: "run_python",
             description:
-                "在隔离的 Python 运行时（uv）中执行 Python 代码。**最后兜底，不是首选**。\n\n" +
-                "**选择规则**：有专门工具能完成的任务（文件读写、搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）优先专门工具；能用现有工具组合完成，就不要写代码。只有找不到现成工具时，才用本工具自行编写代码。\n\n" +
-                "**脚本化**：优先用 `write_file` 把代码写入项目内脚本文件，再通过本工具运行；只有一次性短小片段才用 `code`。\n\n" +
-                "**依赖**：需要额外 Python 包时填 `dependencies`，不要自行执行 `pip install`。\n\n **超时**：默认 5 分钟，按任务显式传 `timeout_ms`。",
+                "在隔离的 Python 运行时（uv）中执行 Python 代码。**兜底工具**——有专门工具能做的（文件读写/" +
+                "搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）用专门工具；能用现有工具组合" +
+                "完成的，不要写代码。只有找不到现成工具时，才用本工具自行编写代码。\n\n" +
+                "**优先用脚本**：先 write_file 把代码写到项目内脚本（如 `scripts/task.py`），再传 " +
+                "`script_path` 运行；仅一次性测试用短片段用 `code`。\n\n" +
+                "**依赖**：需要额外 Python 包时填 `dependencies`，不要自行执行 `pip install`。\n\n" +
+                "**路径**：默认 cwd 为项目根。**超时**：默认 5 分钟，按需显式传 `timeout_ms`。",
             inputSchema: {
                 type: "object",
                 properties: {
                     script_path: {
                         type: "string",
                         description:
-                            "项目根下的相对路径脚本文件；与 `code` 二选一。推荐优先使用此方式，便于复用、调试和检查。",
+                            "项目根下的相对路径 Python 脚本；与 `code` 二选一。**优先**此方式。",
                     },
                     code: {
                         type: "string",
                         description:
-                            "内联 Python 代码；与 `script_path` 二选一。仅用于一次性短小片段，较长代码请写入脚本文件。",
+                            "内联 Python 代码；与 `script_path` 二选一。仅用于一次性测试用短片段。",
                     },
                     dependencies: {
                         type: "array",
                         items: { type: "string" },
                         default: [],
                         description:
-                            "运行前需要安装的 Python 依赖列表。需要额外依赖时填这里；不要自行执行 `pip install`。",
+                            "运行前需要安装的 Python 依赖列表（以 `--with` 注入 `uv run`）。不要自行 `pip install`。",
                     },
                     timeout_ms: {
                         type: "integer",

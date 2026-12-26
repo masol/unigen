@@ -28,6 +28,12 @@
 //     - Windows：PATH 前置 ${runtime.rootDir} / ${runtime.exeDir}
 //                （Blender.exe 与 DLL 同目录，默认也会搜索 exe 目录，
 //                这里显式加上以覆盖子进程 / 插件场景）。
+//
+// 【PATH 注入优先级】
+//   tool-factory 现在在 spec 级 envPrependByPlatform 之后再追加已就绪
+//   的内部工具 bin 目录（npm / uv / ffmpeg 等），让子进程可以直接调用
+//   这些二进制。Blender 的 PATH 前置（Windows DLL）优先级仍然保留
+//   （先于 manager 注入），语义上无冲突。
 
 import type { ToolSpec } from "../types.js";
 
@@ -112,19 +118,20 @@ export const blenderSpec: ToolSpec = {
         {
             name: "run_blender",
             description:
-                "通过 Python 脚本批量控制 Blender。**默认无头（--background）且使用 --factory-startup**。\n\n" +
-                "**脚本化（强制优先）**：优先用 `write_file` 把 Python 脚本写入项目内文件，再传 `script_path`（相对项目根，可审计、可复用）。" +
-                "只有一次性短小脚本才传 `script` 字符串——工具会把它写入项目内 `.unigen/scripts/` 并保留，最终结果会返回脚本路径。\n\n" +
-                "**输出路径由脚本控制**（例如 `bpy.ops.export_scene.gltf(filepath=...)`）；" +
-                "传入的 `args` 会放在 `--` 之后供脚本解析。\n\n" +
-                "**可选**：`factory_startup: false` 使用用户配置 / 插件；`background: false` 打开 GUI（通常仅调试用）。",
+                "通过 Python 脚本批量控制 Blender。**默认无头（--background）且 --factory-startup**。\n\n" +
+                "**优先用脚本文件**：先 write_file 把 Python 脚本写到项目内（如 `scripts/render.py`），再" +
+                "传 `script_path`（相对项目根，可审计 / 可复跑）；仅一次性测试用短脚本用 `script` 字符串——" +
+                "工具也会把内联脚本写到项目内 `.unigen/scripts/` 并保留，结果返回脚本路径。\n\n" +
+                "**输出**：由脚本控制（如 `bpy.ops.export_scene.gltf(filepath=...)`）；`args` 传到 `--` " +
+                "之后供脚本解析。\n\n" +
+                "**可选**：`factory_startup: false` 用用户配置/插件；`background: false` 打开 GUI（仅调试）。",
             inputSchema: {
                 type: "object",
                 properties: {
                     script_path: {
                         type: "string",
                         description:
-                            "项目根下的相对路径 Python 脚本；与 `script` 二选一，推荐优先使用。",
+                            "项目根下的相对路径 Python 脚本；与 `script` 二选一，**优先**。",
                     },
                     script: {
                         type: "string",

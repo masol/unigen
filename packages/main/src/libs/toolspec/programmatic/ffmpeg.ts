@@ -12,6 +12,26 @@
 //   原 reg.ts 里把 npm mirror 作为中国区 fallback；但其 base 路径与
 //   Jellyfin 归档路径拼接会得到错误的 URL，实际不会命中。这里只声明
 //   Jellyfin 官方与镜像；如需 npm mirror 请新增"per-source path"结构。
+//
+// 【脚本化（面向 LLM）】
+//   ffmpeg 的 CLI **不**接受文件作为「命令行本身」——它的输入是参数
+//   数组，唯一"脚本化"的等价物是 shell 脚本。但本工具已经能直接收
+//   `args` 数组并用 execa 执行，无需 shell → 保持直接传 `args`：
+//     - 参数溯源可见（tool call 输入即完整参数）；
+//     - 避免 shell 转义 / 引号地狱（AI 写 `bash -c` 易跑偏）；
+//     - 不会引入额外脚本文件。
+//   因此 spec 里**不**为 ffmpeg 增加 script-file 模式（与 blender/gimp
+//   的脚本化诉求不同：后两者本来就需要写 Python / Scheme 决策逻辑）。
+//
+// 【提示（面向 LLM）精简】
+//   - run_ffmpeg：去掉"接口就是 ffmpeg 语法"这类自明句；保留路径约定
+//     + 覆盖策略 + 优先 probe_media 两条；
+//   - probe_media：精简为"用 ffprobe 取结构化元数据，优先它"。
+//
+// 【PATH 注入约定】
+//   run_ffmpeg / probe_media 自身不需要走 PATH；但 spec 声明了 `ffprobe`
+//   的 binaryRef 会直接通过 `executables` 拿绝对路径（tool-factory
+//   内部的 binaryRef 解析）。不依赖额外注入。
 
 import type { ToolSpec } from "../types.js";
 
@@ -105,12 +125,12 @@ export const ffmpegSpec: ToolSpec = {
         {
             name: "run_ffmpeg",
             description:
-                "使用 ffmpeg 处理音视频文件。**这是 Agent 的音视频执行工具**：" +
-                "转码、裁剪、拼接、抽帧、提取 / 替换音轨、改变分辨率 / 码率、" +
-                "封装转换、滤镜等。" +
-                "\n\n【接口就是 ffmpeg 语法】args 直接写 ffmpeg 参数。" +
-                "\n\n【路径约定】cwd 恒为项目根（有项目时）；相对路径基于项目解析。" +
-                "\n\n【覆盖策略】默认不覆盖；输出已存在时会直接失败。",
+                "使用 ffmpeg 处理音视频：转码、裁剪、拼接、抽帧、提取/替换音轨、改分辨率/码率、封装转换、" +
+                "滤镜等。**音视频执行工具**——音频/视频处理用本工具，不要用 bash 拼 ffmpeg。\n\n" +
+                "**参数**：`args` 直接写 ffmpeg 参数（不含可执行文件本身）；先用 `probe_media` 看输入，再决定 " +
+                "`args`（避免反复 `-i` 探查）。\n\n" +
+                "**路径**：cwd 为项目根（有项目时）；相对路径基于项目解析。**覆盖**：默认 `fail`（输出已存在" +
+                "时直接失败）；要覆盖显式传 `on_conflict: \"overwrite\"`（或在 args 里加 `-y`）。",
             inputSchema: {
                 type: "object",
                 required: ["args"],
@@ -152,9 +172,9 @@ export const ffmpegSpec: ToolSpec = {
         {
             name: "probe_media",
             description:
-                "读取媒体文件元信息（时长、分辨率、编码、帧率、音轨 / 字幕轨）。" +
-                "**优先使用本工具，而不是 run_ffmpeg -i <file>**。" +
-                "\n\n基于 ffprobe；返回结构化结果，可直接用于决定 run_ffmpeg 参数。",
+                "读取媒体文件元信息（时长、分辨率、编码、帧率、音轨/字幕轨）。**优先使用本工具**，而不是 " +
+                "`run_ffmpeg -i <file>`——结构化 JSON 结果，便于决定 `run_ffmpeg` 参数。\n\n" +
+                "基于 ffprobe；接受本地路径（相对项目根）与 http(s) / rtsp 等网络 URL。",
             inputSchema: {
                 type: "object",
                 required: ["path"],
