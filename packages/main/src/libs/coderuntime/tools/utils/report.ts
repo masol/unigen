@@ -21,6 +21,8 @@ import type { RunCommandResult } from "./exec.js";
 
 export interface ReportContext {
     cwd: string;
+    /** 脚本文件路径（script-file 模式 / 持久化脚本）。 */
+    scriptPath?: string;
     /** 输出文件路径（utility 模式）。 */
     outputPath?: string;
     outputSize?: number;
@@ -39,6 +41,9 @@ function header(result: RunCommandResult, ctx: ReportContext): string[] {
         `success=${result.exit_code === 0}  exit_code=${result.exit_code}  duration_ms=${result.duration_ms}  timed_out=${result.timed_out}`,
         `cwd: ${ctx.cwd}`,
     ];
+    if (ctx.scriptPath) {
+        lines.push(`script: ${ctx.scriptPath}`);
+    }
     if (ctx.outputPath) {
         lines.push(
             ctx.outputSize !== undefined
@@ -70,6 +75,7 @@ export function buildReport(
         case "simple": {
             const parts = [result.stdout.trim()];
             if (result.exit_code !== 0) parts.push(result.stderr.trim());
+            if (ctx.scriptPath) parts.push(`script: ${ctx.scriptPath}`);
             text = parts.filter(Boolean).join("\n") || "（无输出）";
             break;
         }

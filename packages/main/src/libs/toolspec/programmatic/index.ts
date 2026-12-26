@@ -9,10 +9,20 @@
 import type { ToolSpec } from "../types.js";
 import { aria2Spec } from "./aria2.js";
 import { bashSpec } from "./bash.js";
+import { blenderSpec } from "./blender.js";
 import { ffmpegSpec } from "./ffmpeg.js";
+import { gimpSpec } from "./gimp.js";
 import { nodejsSpec } from "./nodejs.js";
 import { pythonSpec } from "./python.js";
 
 export async function loadProgrammaticSpecs(): Promise<ToolSpec[]> {
-    return [nodejsSpec, pythonSpec, bashSpec, aria2Spec, ffmpegSpec,];
+    return [
+        nodejsSpec,
+        pythonSpec,
+        bashSpec,
+        aria2Spec,
+        ffmpegSpec,
+        blenderSpec,
+        gimpSpec,
+    ];
 }

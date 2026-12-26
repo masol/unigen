@@ -15,6 +15,8 @@ import { basename, dirname, join } from "node:path";
 import { findSystemExecutable } from "../coderuntime/system.js";
 import type {
     EngineRuntimeHandler,
+    InstallerContext,
+    InstallerResult,
     PostExtractContext,
 } from "../coderuntime/types.js";
 import { fuzzyLocate } from "./fuzzy-locate.js";
@@ -22,6 +24,7 @@ import {
     msys2ApplyPostExtract,
     msys2BuildCommandArgs,
 } from "./programmatic/bash.runtime.js";
+import { installGimpWindows } from "./programmatic/gimp.runtime.js";
 import { nodejsApplyPostExtract } from "./programmatic/nodejs.runtime.js";
 import { pythonApplyPostExtract } from "./programmatic/python.runtime.js";
 import type { PlatformMap, ToolSpec } from "./types.js";
@@ -68,6 +71,14 @@ export class SpecEngine implements EngineRuntimeHandler {
     readonly id: string;
     readonly isGithubArchive: boolean;
 
+    /**
+     * Windows setup.exe 等非归档安装器的执行入口。
+     *
+     * 只有 spec.install.postExtract 指定为安装器钩子、且当前平台是
+     * win32 时才会挂载；其它情况为 undefined，Pipeline 走正常解压路径。
+     */
+    runInstaller?: (ctx: InstallerContext) => Promise<InstallerResult>;
+
     constructor(
         readonly spec: ToolSpec,
         readonly platform: NodeJS.Platform = process.platform,
@@ -75,6 +86,13 @@ export class SpecEngine implements EngineRuntimeHandler {
     ) {
         this.id = spec.id;
         this.isGithubArchive = spec.install.isGithubArchive === true;
+
+        if (
+            spec.install.postExtract === "gimp-windows-installer" &&
+            this.platform === "win32"
+        ) {
+            this.runInstaller = (ctx) => installGimpWindows(ctx);
+        }
     }
 
     /**
@@ -289,6 +307,10 @@ export class SpecEngine implements EngineRuntimeHandler {
                 return msys2ApplyPostExtract(ctx);
             case "uv-python-install":
                 return pythonApplyPostExtract(this.spec, ctx);
+            case "gimp-windows-installer":
+                // Windows 的 GIMP 在 Pipeline 的 runInstaller 分支中已完成；
+                // 非 Windows 平台没有额外后处理。
+                return;
             case "none":
             case undefined:
                 return;

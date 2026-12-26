@@ -1,10 +1,9 @@
 // packages/main/src/libs/coderuntime/manager/pipeline.ts
 //
-// 安装流水线（7 步）。
+// 安装流水线（7 步 + 安装器分支）。
 //
 // 步骤：
-//   validate / probe / download / verifySha / extract / locate /
-//   postExtract / verify
+//   validate / probe / download / verifySha → (installer | extract / locate / postExtract) / verify
 //
 // 设计约定：
 //   - 每个 step 接收同一个 `PipelineContext`；数据在 context 上累积；
@@ -15,30 +14,11 @@
 //   - `#handleError` 在非取消路径上先尝试「系统运行时回退」，仅在回退也
 //     失败时才写 `failed` 状态并抛不可处理异常（与旧实现保持一致）。
 //
-// 【进度语义】
-//   旧实现只有 5 → 10~55（下载进度） → 60（解压起始） → 75（后处理起始）
-//   → 88（verify 起始）→ 100。用户在解压和后处理两段长时间看到进度
-//   「不动」，误以为卡死。
-//
-//   本次改进（非侵入式）：
-//     · `#stepExtract` 接入 `extractArchive.onEntry` 的**真实**字节进度，
-//       映射到 [EXTRACT_PROGRESS_BASE, EXTRACT_PROGRESS_CAP] 区间；
-//       同时挂独立心跳兜底：tar.xz / tar.bz2 这类「解压成中间 .tar 才能
-//       枚举条目」的场景，`onEntry` 会长时间不触发（甚至要等整包解完），
-//       心跳保证 60% → 80% 之间平滑推进，绝不越过 80%。
-//     · `#stepPostExtract` 该接口本身不接受进度回调（`applyPostExtract`
-//       无此参数），只能按时间线性外推：区间
-//       [POST_EXTRACT_PROGRESS_BASE, POST_EXTRACT_PROGRESS_CAP]，默认
-//       预期耗时 `POST_EXTRACT_EXPECTED_MS`（1 小时）；硬上限 92%，
-//       即使后处理运行 1.5 小时也不会越界。
-//     · `#stepVerify` 起始点从 88 提到 94（80→92→94→100 收尾紧凑）。
-//
-// 【isChina 时下载源策略 —— 不按延迟重排】
-//   见 `#stepProbe` 顶部注释。核心：`getDefaultArchiveUrls` 已在 isChina 时
-//   把 `baseUrls.china` 排在 `baseUrls.official` 前，直接保留配置顺序即可；
-//   不再用 `sortByLatency` 覆盖用户意图 —— 因为 probe 测不出 GitHub 的
-//   "可达但不稳定"（限速 / 中途断流 / IPv6 换节点等），重排反而会把用户
-//   带到"看着快、实际失败"的国外源。
+// 【安装器分支】
+//   Windows GIMP 等只提供 setup.exe 的工具：下载后直接运行安装器（显示
+//   用户界面），等待用户完成后由 handler.runInstaller 探测实际安装路径。
+//   这分支跳过 extract / locate / postExtract，并把 installedRoot 写为
+//   安装器返回的真实目录（通常是 Program Files 下的路径）。
 
 import { extractArchive } from "$libs/loader/archive.js";
 import { download, type DownloadSource } from "$libs/loader/downloader.js";
@@ -174,32 +154,13 @@ function buildExecutablesMap(
     return out;
 }
 
-/**
- * 把进度值四舍五入到 0.1%，避免把浮点脏数据写进状态（`99.99999...`）。
- */
 function roundProgress(value: number): number {
     return Math.round(value * 10) / 10;
 }
 
-/**
- * 解压阶段的「进度总线」。
- *
- * 设计要点：
- *   - 真实进度（onEntry 累计字节）+ 心跳进度（onEntry 长时间不触发时补足）
- *     **共用一个当前百分比**，每次写盘前取二者较大者；
- *   - 二者都对 `EXTRACT_PROGRESS_CAP` 做过硬截断，绝不越界；
- *   - 每一次推进都走 `status.persistProgress`（内部有节流），不再手动判断
- *     间隔，避免与 StatusManager 的策略双份维护；
- *   - onEntry 只累加、不直接写；写盘交给主循环里的「定时 flush」
- *     与「结束 flush」，避免大归档几百个条目导致的高频写盘（虽然
- *     persistProgress 有节流，但每次调用的读取 / set 都有开销）。
- */
 interface ExtractProgressTracker {
-    /** 累计已回调的字节数。 */
     addBytes(bytes: number): void;
-    /** 立刻把当前进度写盘（用于起点 = EXTRACT_PROGRESS_BASE）。 */
     flush(force?: boolean): void;
-    /** 停止心跳定时器，但**不**清除当前进度（由调用方决定是否再 flush）。 */
     stop(): void;
 }
 
@@ -211,19 +172,6 @@ function startExtractProgressTracker(
     let totalBytes = 0;
     let lastReported = EXTRACT_PROGRESS_BASE;
     let lastEntryAt = Date.now();
-
-    const interval = Math.max(
-        1,
-        (EXTRACT_PROGRESS_CAP - EXTRACT_PROGRESS_BASE) /
-        Math.max(
-            1,
-            EXTRACT_PROGRESS_BYTES_PER_TICK === 0
-                ? 1
-                : 1,
-        ),
-    );
-    // ↑ 保留一个防御性变量（不使用）：真实推进量由字节计算，无需"每 tick"公式。
-    void interval;
 
     const computeBytesPercent = (): number => {
         const ticks = Math.floor(
@@ -279,22 +227,16 @@ function startExtractProgressTracker(
             }
         }
     }, EXTRACT_HEARTBEAT_INTERVAL_MS);
-    // 心跳定时器不需要 unref —— 该流水线在 finally 里 stop() 掉，
-    // 且都从主进程 run 里 await，不会被误判为"隐藏引用"。
 
     return {
         addBytes(bytes) {
             if (!Number.isFinite(bytes) || bytes <= 0) return;
             totalBytes += bytes;
             lastEntryAt = Date.now();
-            // 由字节进度直接驱动一次 flush（节流由 StatusManager 承担）；
-            // 这样当条目很细、间隔很长时，也不会错过累计的百分比。
             flush();
         },
         flush(force = false) {
             if (force) {
-                // force 只影响 StatusManager 的写入判定；这里先合成一次
-                // 真实进度判断再调用，避免把"没变"也 force 进去。
                 flush();
                 return;
             }
@@ -410,14 +352,65 @@ export class Pipeline {
             await this.#stepProbe(context);
             await this.#stepDownload(context);
             await this.#stepVerifySha(context);
-            await this.#stepExtract(context);
-            await this.#stepLocate(context);
-            await this.#stepPostExtract(context);
+
+            if (handler.runInstaller) {
+                const savePath = context.savePath;
+                if (!savePath) {
+                    throw new Error(
+                        `[${engineId}] 内部状态：安装器阶段缺少下载文件路径。`,
+                    );
+                }
+                const installerMessage =
+                    `即将启动 ${engineId} 安装程序，请在弹出窗口中按向导完成安装；` +
+                    `安装完成后会自动检测并持久化可执行文件路径。`;
+                this.status.persistProgress(
+                    engineId,
+                    "installing",
+                    installerMessage,
+                    EXTRACT_PROGRESS_BASE,
+                    true,
+                );
+                safeReport(
+                    taskId,
+                    "installing",
+                    installerMessage,
+                    EXTRACT_PROGRESS_BASE,
+                );
+                const installed = await handler.runInstaller({
+                    savePath,
+                    downloadDir,
+                    rootDir,
+                    engineConfig: engineCfg,
+                    signal: controller.signal,
+                });
+                context.executablePath = installed.executablePath;
+                context.executables = installed.executables;
+                context.installedRoot = installed.rootDir;
+                const detectedMessage =
+                    `已检测到 ${engineId} 可执行文件：${installed.executablePath}`;
+                this.status.persistProgress(
+                    engineId,
+                    "verifying",
+                    detectedMessage,
+                    EXTRACT_PROGRESS_CAP,
+                    true,
+                );
+                safeReport(
+                    taskId,
+                    "verifying",
+                    detectedMessage,
+                    EXTRACT_PROGRESS_CAP,
+                );
+            } else {
+                await this.#stepExtract(context);
+                await this.#stepLocate(context);
+                await this.#stepPostExtract(context);
+            }
             await this.#stepVerify(context);
 
             this.status.write(engineId, {
                 state: "ready",
-                installedRoot: rootDir,
+                installedRoot: context.installedRoot ?? rootDir,
                 executablePath: context.executablePath ?? null,
                 verifiedVersion: context.version ?? null,
                 phase: null,
@@ -469,45 +462,6 @@ export class Pipeline {
         this.#checkWindowsPathLength(rootDir, engineId);
     }
 
-    /**
-     * 候选源测速 + 排序；存到 context.orderedUrls。
-     *
-     * ── isChina 时的策略：严格保留配置顺序，不按延迟重排 ────────────
-     *
-     * 前提：`SpecEngine.getDefaultArchiveUrls` 在 isChina 时已经返回
-     * `[baseUrls.china..., baseUrls.official...]` —— `official` 作为兜底。
-     * 这是"用户意图"的编码：**isChina ⇒ 国内镜像优先**。
-     *
-     * 历史实现无条件 `sortByLatency(probed)` 重排，只要 GitHub probe
-     * 延迟略低于国内镜像，GitHub 就会被提到首位。而 probe 只能测
-     * "**瞬时 HEAD 延迟**"，测不出 GitHub 的"**可达但不稳定**"：
-     *   - 大文件下载触发限速 / 中途断流；
-     *   - IPv6 路由抖动；
-     *   - DNS 轮询换节点后落到慢的边缘；
-     *   - 带宽压制（前几百 KB 很快，后续掉速）。
-     * 这些在 probe 阶段完全不可见 —— 于是用户在 isChina 下"看着走
-     * 了快源，实际失败或走了 ghproxy"，且不明白为什么。
-     *
-     * 因此改为：
-     *   - **isChina=true**：`orderedUrls = [...urls]`，**不重排**。
-     *     probe 仍然跑，但结果**只用于诊断日志**（可达性提示），
-     *     不影响顺序。顺序完全由 `getDefaultArchiveUrls` 决定
-     *     （国内在前、官方兜底）。
-     *   - **isChina=false**：保持原行为 —— 按 latency 排序。
-     *
-     * 【为什么不做"可达优先"重排（即使 isChina）】
-     *   若按"可达的排前面、不可达的排末尾"重排，那么当某个国内镜像
-     *   的 HEAD 临时抖动失败（CDN 边缘 5xx、1 次超时等）时，GitHub
-     *   会被提前 —— 这恰好违反"isChina 时国外源永远在最后"的产品
-     *   语义。相比之下，让 USTC 先试后快速失败（download 秒级
-     *   failthrough 到下一源），远比"被 GitHub 的不稳定下载流拖住"
-     *   好得多。
-     *
-     * 【probe 仍然跑的原因】
-     *   - 提供诊断：若所有源都不可达，能在下载前给用户一条 warn；
-     *   - 提供诊断：若只有部分源可达，能在日志里明示；
-     *   - 不改执行路径，不影响顺序 —— 纯粹的"观测动作"。
-     */
     async #stepProbe(context: PipelineContext): Promise<void> {
         const { engineId, handler, engineCfg, taskId, signal } = context;
         const defaultUrls = handler.getDefaultArchiveUrls(
@@ -534,9 +488,6 @@ export class Pipeline {
 
         if (urls.length > 1) {
             if (isChina) {
-                // ── isChina：严格保留配置顺序 ──
-                //
-                // probe 仅用于诊断，无论其返回什么都**不**改 orderedUrls。
                 try {
                     const probed = await probeUrls(urls, {
                         timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
@@ -566,7 +517,6 @@ export class Pipeline {
                     );
                 }
             } else {
-                // ── 非 isChina：保持原行为 —— probe + 按延迟排序 ──
                 try {
                     const probed = await probeUrls(urls, {
                         timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
@@ -730,27 +680,6 @@ export class Pipeline {
         }
     }
 
-    /**
-     * 解压（stripPrefix / allowSymlinks 由 spec 决定）。
-     *
-     * 【真实进度】
-     *   `extractArchive` 已对 zip / tar / bz2 / xz 全系列提供 `onEntry`
-     *   回调（逐条目触发）。我们用累计字节数映射到
-     *   [EXTRACT_PROGRESS_BASE, EXTRACT_PROGRESS_CAP] 区间：
-     *     每 `EXTRACT_PROGRESS_BYTES_PER_TICK` 字节 +1%，硬截断 80%。
-     *
-     * 【兜底心跳】
-     *   - `.tar.xz / .tar.bz2` 场景，`extractArchive` 会先把归档解成
-     *     临时 `.tar` 再交给 `tar.x`，此阶段的 `onEntry` 长时间不触发
-     *     （甚至要等整个解压完成）。
-     *   - `.xz / .bz2` 单文件场景，`extractSingleFile` 只在**结尾**
-     *     触发一次 onEntry。
-     *   - 中途大文件（例如 .zip 里的超大 entry）会导致 onEntry 长时间
-     *     不触发。
-     *   因此我们挂独立心跳，超过 `EXTRACT_HEARTBEAT_IDLE_MS` 未收到
-     *   `onEntry` 时，每 `EXTRACT_HEARTBEAT_INTERVAL_MS` 推进
-     *   `EXTRACT_HEARTBEAT_STEP`（0.5%）。心跳同样受 80% 硬上限约束。
-     */
     async #stepExtract(context: PipelineContext): Promise<void> {
         const {
             engineId,
@@ -778,6 +707,31 @@ export class Pipeline {
 
         await clearDir(rootDir);
 
+        // ── AppImage / 单文件可执行（GIMP Linux） ──
+        // AppImage 不是归档，不能交给 extractArchive；复制到 rootDir 并 chmod。
+        const archiveName = basename(savePath);
+        if (archiveName.toLowerCase().endsWith(".appimage")) {
+            await fs.mkdir(rootDir, { recursive: true });
+            const dest = join(rootDir, archiveName);
+            await fs.copyFile(savePath, dest);
+            await fs.chmod(dest, 0o755);
+            const readyMessage = `${engineId} AppImage 已准备完成。`;
+            this.status.persistProgress(
+                engineId,
+                "extracting",
+                readyMessage,
+                EXTRACT_PROGRESS_CAP,
+                true,
+            );
+            safeReport(
+                taskId,
+                "extracting",
+                readyMessage,
+                EXTRACT_PROGRESS_CAP,
+            );
+            return;
+        }
+
         const stripPrefix =
             engineCfg.extractStripPrefix ??
             handler.getDefaultExtractStripPrefix?.(
@@ -804,18 +758,11 @@ export class Pipeline {
                 allowSymlinks,
                 signal,
                 onEntry: (_relativePath, bytes) => {
-                    // `onEntry` 第二参数是本次条目的字节；zip 侧
-                    // `data.length`；tar 侧 `entry.size`；bz2 / xz 侧是
-                    // 文件 stat.size（其实整个解压在结尾才回调一次）。
-                    // 全类型都处理为 "累加字节"，不依赖具体归档格式。
                     tracker.addBytes(typeof bytes === "number" ? bytes : 0);
                 },
             });
         } finally {
             tracker.stop();
-            // 解压成功（或失败）后都再 flush 一次：让"到达 80% 上限"
-            // 或"失败时停留在最后一次真实进度"的语义更清晰。
-            // 失败时该 flush 也写一次，无所谓：随后 handleError 会覆盖。
             tracker.flush(true);
         }
     }
@@ -843,7 +790,6 @@ export class Pipeline {
             }
         }
 
-        // 兜底：无 locateExecutables 但主入口存在。
         if (!executables[primaryName]) {
             const rel = handler.getDefaultExecutableRelativePath(
                 process.platform,
@@ -869,20 +815,6 @@ export class Pipeline {
         context.executablePath = executables[primaryName];
     }
 
-    /**
-     * 后处理钩子（nodejs 符号链接 / msys2 镜像 / uv python install）。
-     *
-     * 【进度策略】
-     *   该接口本身无进度回调，且下层的 `uv python install` / `pacman -Syy`
-     *   进度输出难以稳定解析，因此采用**时间线性外推**（保守系数）：
-     *     - 区间：[POST_EXTRACT_PROGRESS_BASE, POST_EXTRACT_PROGRESS_CAP]；
-     *     - 预期总耗时：`POST_EXTRACT_EXPECTED_MS`（默认 1 小时）。
-     *   即每 1s 推进 `(92 - 80) / 3600 ≈ 0.0033%`——用户在 1 小时里看到
-     *   从 80.0 缓慢爬到 92.0，绝不越界。
-     *
-     *   即便后处理超过 1 小时，达到 92% 后也不再上升；pipeline 的
-     *   `#stepVerify` 一结束会直接跳到 100%，用户不会感到"卡在 92%"。
-     */
     async #stepPostExtract(context: PipelineContext): Promise<void> {
         const {
             engineId,
@@ -917,7 +849,6 @@ export class Pipeline {
             POST_EXTRACT_PROGRESS_BASE,
         );
 
-        // 时间线性外推 + 硬上限。
         const startAt = Date.now();
         const range = Math.max(
             0,
@@ -933,7 +864,7 @@ export class Pipeline {
                 const next = roundProgress(
                     POST_EXTRACT_PROGRESS_BASE + range * ratio,
                 );
-                if (next > POST_EXTRACT_PROGRESS_CAP) return; // 防御性
+                if (next > POST_EXTRACT_PROGRESS_CAP) return;
                 const msg = `正在初始化 ${engineId} 环境... ${next.toFixed(1)}%`;
                 this.status.persistProgress(
                     engineId,
@@ -960,10 +891,6 @@ export class Pipeline {
             });
         } finally {
             clearInterval(heartbeat);
-            // 后处理结束（或失败）都看一眼：正常结束时把进度提到 CAP，
-            // 让随后 `#stepVerify` 的 94% 跳变看起来像"顺利过渡"。
-            // 失败时最后一步可能停留在中间值 —— 无所谓，handleError
-            // 会覆盖为 failed。
             try {
                 this.status.persistProgress(
                     engineId,
@@ -986,7 +913,6 @@ export class Pipeline {
         }
     }
 
-    /** 验证主可执行文件。 */
     async #stepVerify(context: PipelineContext): Promise<void> {
         const { engineId, handler, executablePath, taskId, signal } =
             context;
@@ -996,8 +922,6 @@ export class Pipeline {
         throwIfAborted(signal, engineId);
 
         const message = `正在验证 ${engineId} 运行时...`;
-        // 起始点用 POST_EXTRACT_PROGRESS_CAP 之后紧邻的 94，避免与
-        // 后处理的最终 92 之间产生"看起来倒退"的错觉。
         this.status.persistProgress(
             engineId,
             "verifying",
@@ -1030,7 +954,6 @@ export class Pipeline {
             taskId,
         } = context;
 
-        // ── 取消路径 ──
         if (signal.aborted) {
             Logger.log(`[CodeRuntime] ${engineId} 安装已被取消。`);
             await clearDir(downloadDir).catch((err: unknown) => {
@@ -1067,7 +990,6 @@ export class Pipeline {
             `[CodeRuntime] ${engineId} 初始化失败：${originalMessage}`,
         );
 
-        // ── 回退系统运行时 ──
         let fallbackError: string | undefined;
         try {
             const systemRuntime = await this.resolver.resolveSystem(
@@ -1098,7 +1020,6 @@ export class Pipeline {
             );
         }
 
-        // ── 收敛 failed ──
         const hint = handler.getMissingRuntimeMessage?.();
         const message = [
             originalMessage,
@@ -1120,8 +1041,6 @@ export class Pipeline {
         safeFail(taskId, `${engineId} 运行时初始化失败。`, message);
         return throwUnprocessable(message);
     }
-
-    // ── 内部工具 ────────────────────────────────────────────────
 
     #checkWindowsPathLength(rootDir: string, engineId: string): void {
         if (process.platform !== "win32") return;
@@ -1160,12 +1079,6 @@ export class Pipeline {
         safeComplete(taskId, message);
     }
 
-    /**
-     * 广播 `code-runtime:ready`。
-     *
-     * 必须由 Pipeline 在“状态已写为 ready”之后调用；懒安装等待者收到
-     * 事件后会立即 `assertReady()`，因此顺序不能反过来。
-     */
     #emitReady(engineId: string): void {
         try {
             const status = this.status.read(engineId);

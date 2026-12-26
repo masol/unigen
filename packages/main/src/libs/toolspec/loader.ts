@@ -145,9 +145,13 @@ function assertToolSpec(raw: unknown, origin: string): asserts raw is ToolSpec {
             throw new Error(`${origin}: tools[${index}].exec 必须是 object`);
         }
         const exec = t.exec as Record<string, unknown>;
-        if (!["direct", "inline-flag", "stdin-temp"].includes(exec.mode as string)) {
+        if (
+            !["direct", "inline-flag", "stdin-temp", "script-file"].includes(
+                exec.mode as string,
+            )
+        ) {
             throw new Error(
-                `${origin}: tools[${index}].exec.mode 必须是 direct | inline-flag | stdin-temp`,
+                `${origin}: tools[${index}].exec.mode 必须是 direct | inline-flag | stdin-temp | script-file`,
             );
         }
         if (!Array.isArray(exec.argvTemplate)) {

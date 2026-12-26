@@ -3,8 +3,8 @@
 // 内建工具的统一注册入口。
 //
 // 语义：
-//   - 五个内建引擎（python / nodejs / bash / aria2 / ffmpeg）的 tool
-//     **无条件**注册到 `globalToolDB`；
+//   - 七个内建引擎（python / nodejs / bash / aria2 / ffmpeg / blender / gimp）
+//     的 tool **无条件**注册到 `globalToolDB`；
 //   - 是否就绪 / 是否需要实际安装，交给每个 tool 的 `execute` 前置
 //     `ensureEngineReadyOrThrow` 判断；
 //   - 本函数应**幂等**，重复调用不重复注册（由 `globalToolDB.register`
@@ -13,7 +13,9 @@
 import type { ToolDefinition } from "$libs/tooldb/type.js";
 import { createAria2Tools } from "./aria2.js";
 import { createBashTools } from "./bash.js";
+import { createBlenderTools } from "./blender.js";
 import { createFfmpegTools } from "./ffmpeg.js";
+import { createGimpTools } from "./gimp.js";
 import { createNodejsTools } from "./nodejs.js";
 import { createPythonTools } from "./python.js";
 
@@ -30,5 +32,7 @@ export function buildBuiltinProcTools(): Array<
         ...createBashTools(),
         ...createAria2Tools(),
         ...createFfmpegTools(),
+        ...createBlenderTools(),
+        ...createGimpTools(),
     ];
 }

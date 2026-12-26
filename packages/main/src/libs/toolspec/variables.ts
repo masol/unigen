@@ -7,6 +7,7 @@
 //   - `${exe:<name>}`     ：具名可执行文件绝对路径
 //   - `${code}`           ：inline 代码
 //   - `${script}`         ：临时脚本路径
+//   - `${script:scheme-load}`：Script-Fu `(load "path")` 表达式（用于 GIMP）
 //   - `${args}`           ：input.args 展开（0..n 元素）
 //   - `${env.NAME}`       ：input.env.NAME（缺失 → 省略该参数）
 //   - `${input.NAME}`     ：input.NAME 的字符串表示（缺失 → 省略参数）
@@ -42,7 +43,7 @@ export interface ExpandVars {
     exeByName: Readonly<Record<string, string>>;
     /** inline 代码（inline-flag 模式）；无则 undefined。 */
     code?: string;
-    /** 临时脚本路径（stdin-temp 模式）；无则 undefined。 */
+    /** 临时脚本路径（stdin-temp / script-file 模式）；无则 undefined。 */
     script?: string;
     /** input.args。 */
     args: readonly string[];
@@ -138,6 +139,13 @@ function preprocessConditionals(template: readonly string[]): Segment[] {
 }
 
 /**
+ * Scheme 字符串字面量转义（用于 GIMP Script-Fu 的 `(load "path")`）。
+ */
+function escapeSchemeString(text: string): string {
+    return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+/**
  * 展开单个 token。
  *
  * 支持的"整段替换"（整个 token 等于占位符）：
@@ -179,6 +187,15 @@ function expandToken(token: string, vars: ExpandVars, out: string[]): void {
     }
     if (token === "${script}" && vars.script !== undefined) {
         out.push(vars.script);
+        return;
+    }
+    if (token === "${script:scheme-load}") {
+        if (vars.script === undefined) {
+            throw new Error(
+                "[toolspec] 模板引用了 ${script:scheme-load}，但没有提供脚本路径（script-file 模式未生成 / 解析脚本）。",
+            );
+        }
+        out.push(`(load "${escapeSchemeString(vars.script)}")`);
         return;
     }
 

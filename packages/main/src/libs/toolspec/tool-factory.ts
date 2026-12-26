@@ -2,7 +2,6 @@
 //
 // Tool Spec → ToolDefinition 工厂。
 //
-//
 // 【关键约定】
 //   1. argv 兼容处理：只剥离开头一个 `${exe}`，避免误删参数；
 //   2. utility 模式的输出文件探测：优先从 `input.save_path / output_path /
@@ -10,7 +9,7 @@
 //   3. `dependencies` 的实际语义：
 //        - Python（envProvider === "uv" / "python"）：在 `uv run` 后注入
 //          多个 `--with <pkg>`，临时环境隔离注入；
-//        - Node.js（envProvider === "none" 且 stdin-temp）：通过同运行时
+//        - Node.js（envProvider === "none" 且 stdin-temp / script-file）：通过同运行时
 //          的 npm 安装到 project 目录（npm install --save）；
 //        - 其它：暂不支持（显式抛错，避免静默丢失依赖）。
 //
@@ -29,6 +28,16 @@
 //   信号」+「超时」，与 `runCommand` 保持一致。
 //   **注意**：`combineSignals` 已含 timeout；`installNodeDependencies`
 //   的 `execa` 不再额外传 `timeout`（防止两套 kill 机制并存）。
+//
+// 【环境变量构造（按平台 + 模板展开）】
+//   最终传给子进程的 env 由以下层次合成：
+//     provider（uv 等注入） → exec.env → exec.envByPlatform
+//     → exec.envPrependByPlatform → input.env
+//   其中模板变量支持 ${runtime.rootDir} / ${runtime.exeDir} /
+//   ${runtime.exe} / ${pathSep} / ${osEnv:NAME}。准备库路径（例如
+//   LD_LIBRARY_PATH）用 envPrependByPlatform，避免手动拼接漏分隔符 /
+//   空值尾巴；Windows 上环境变量名大小写不敏感的问题由 setEnvValue
+//   统一收敛。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
@@ -141,6 +150,18 @@ function readCode(input: unknown): string | undefined {
     return undefined;
 }
 
+/**
+ * 读取脚本内容。
+ *
+ * `script-file` 模式使用 `script` 字段；为兼容也接受 `code`。
+ */
+function readScriptContent(input: unknown): string | undefined {
+    const rec = asRecord(input);
+    const v = rec.script;
+    if (typeof v === "string" && v.length > 0) return v;
+    return readCode(input);
+}
+
 function readScriptPath(input: unknown): string | undefined {
     const rec = asRecord(input);
     const v = rec.script_path;
@@ -155,6 +176,169 @@ function readDependencies(input: unknown): string[] {
         return v.filter((x): x is string => typeof x === "string" && x.trim() !== "");
     }
     return [];
+}
+
+/**
+ * 读取用户传入的 `timeout_ms`；无效 / 缺省时回退到 spec 的 `exec.timeoutMs`。
+ */
+function readTimeoutMs(input: unknown, fallback: number): number {
+    const rec = asRecord(input);
+    const v = rec.timeout_ms;
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+    return fallback;
+}
+
+// ── 运行期环境变量辅助（按平台 + 模板展开） ──────────────
+
+interface RuntimeEnvVars {
+    /** ReadyRuntime.rootDir：安装根目录 / 系统运行时所在目录。 */
+    rootDir: string;
+    /** 主可执行文件所在目录。 */
+    exeDir: string;
+    /** 主可执行文件绝对路径。 */
+    exe: string;
+    /** 平台环境变量列表分隔符（Windows = `;`，其它 = `:`）。 */
+    pathSep: string;
+}
+
+function pickPlatformValue<T>(
+    map: Record<string, T> | undefined,
+    platform: NodeJS.Platform,
+    arch: NodeJS.Architecture,
+): T | undefined {
+    if (!map) return undefined;
+    const composite = `${platform}-${arch}`;
+    if (composite in map) return map[composite];
+    if (platform in map) return map[platform];
+    if ("default" in map) return map.default;
+    return undefined;
+}
+
+function buildRuntimeEnvVars(runtime: ReadyRuntime): RuntimeEnvVars {
+    return {
+        rootDir: runtime.rootDir,
+        exeDir: dirname(runtime.executablePath),
+        exe: runtime.executablePath,
+        pathSep: process.platform === "win32" ? ";" : ":",
+    };
+}
+
+/**
+ * 展开 env 值里的运行期模板变量。
+ *
+ * 支持的占位符：
+ *   - `${runtime.rootDir}`：ReadyRuntime.rootDir
+ *   - `${runtime.exeDir}`：主可执行文件所在目录
+ *   - `${runtime.exe}`：主可执行文件绝对路径
+ *   - `${pathSep}`：平台环境变量列表分隔符
+ *   - `${osEnv:NAME}`：当前进程的 process.env[NAME]（不存在则为空串）
+ *
+ * 未识别的占位符原样保留，便于排查拼写错误。
+ */
+function expandEnvTemplate(
+    template: string,
+    vars: RuntimeEnvVars,
+    osEnv: NodeJS.ProcessEnv = process.env,
+): string {
+    return template.replace(/\$\{([^{}]+)\}/g, (match, expr: string) => {
+        if (expr === "runtime.rootDir") return vars.rootDir;
+        if (expr === "runtime.exeDir") return vars.exeDir;
+        if (expr === "runtime.exe") return vars.exe;
+        if (expr === "pathSep") return vars.pathSep;
+        if (expr.startsWith("osEnv:")) {
+            const name = expr.slice("osEnv:".length);
+            return osEnv[name] ?? "";
+        }
+        return match;
+    });
+}
+
+function expandEnvRecord(
+    record: Record<string, string> | undefined,
+    vars: RuntimeEnvVars,
+): Record<string, string> {
+    if (!record) return {};
+    const out: Record<string, string> = {};
+    for (const [key, value] of Object.entries(record)) {
+        out[key] = expandEnvTemplate(value, vars);
+    }
+    return out;
+}
+
+function findEnvKeyIn(
+    env: NodeJS.ProcessEnv,
+    key: string,
+): string | undefined {
+    if (Object.prototype.hasOwnProperty.call(env, key)) return key;
+    if (process.platform !== "win32") return undefined;
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(env)) {
+        if (existing.toLowerCase() === lower) return existing;
+    }
+    return undefined;
+}
+
+function setEnvValue(
+    env: NodeJS.ProcessEnv,
+    key: string,
+    value: string,
+): void {
+    // Windows 上环境变量名大小写不敏感（process.env 里常见 `Path`）；
+    // 统一落到已有 key 上，避免同时出现 `Path` / `PATH` 两个条目。
+    const targetKey =
+        findEnvKeyIn(env, key) ??
+        findEnvKeyIn(process.env, key) ??
+        key;
+    env[targetKey] = value;
+}
+
+/**
+ * 把模板化的目录列表 prepend 到列表型环境变量（PATH / LD_LIBRARY_PATH /
+ * DYLD_LIBRARY_PATH 等）。
+ *
+ * 语义：
+ *   - 每一项先做 `expandEnvTemplate`，空项丢弃；
+ *   - 已有值从当前增量 env 取；没有则取 process.env 里的原始值
+ *     （大小写不敏感匹配，Windows 友好）；
+ *   - 最终按平台分隔符 join，并做去重（保留首次出现顺序）；
+ *   - 原值会被拆成列表段一并参与去重。
+ */
+function applyEnvPrepend(
+    target: NodeJS.ProcessEnv,
+    prepend: Record<string, string[]> | undefined,
+    vars: RuntimeEnvVars,
+): void {
+    if (!prepend) return;
+    for (const [varName, entries] of Object.entries(prepend)) {
+        if (!Array.isArray(entries) || entries.length === 0) continue;
+
+        const resolved = entries
+            .map((entry) => expandEnvTemplate(entry, vars))
+            .filter((entry) => entry.length > 0);
+        if (resolved.length === 0) continue;
+
+        const existingKey =
+            findEnvKeyIn(target, varName) ??
+            findEnvKeyIn(process.env, varName) ??
+            varName;
+        const base =
+            target[existingKey] ?? process.env[existingKey] ?? "";
+
+        const parts: string[] = [...resolved];
+        if (base) {
+            parts.push(...base.split(vars.pathSep));
+        }
+
+        const seen = new Set<string>();
+        const deduped = parts.filter((part) => {
+            if (!part) return false;
+            if (seen.has(part)) return false;
+            seen.add(part);
+            return true;
+        });
+
+        target[existingKey] = deduped.join(vars.pathSep);
+    }
 }
 
 // ── 沙箱 / 项目上下文判定 ─────────────────────────────────
@@ -326,6 +510,8 @@ interface ExecResult {
     command: string;
     timed_out: boolean;
     cwd: string;
+    /** 最终使用的脚本文件（script-file 模式；不删除）。 */
+    script_path?: string;
     output_path?: string;
     output_size?: number;
     warnings: string[];
@@ -344,6 +530,7 @@ function makeExecute(
         const args = readArgs(input);
         const envInput = readEnv(input);
         const code = readCode(input);
+        const scriptContent = readScriptContent(input);
         const scriptPathInput = readScriptPath(input);
         const dependencies = readDependencies(input);
         const inputRecord = asRecord(input);
@@ -358,8 +545,11 @@ function makeExecute(
         const externalSignal = getRunnerContextWithNull()?.signal;
 
         // 统一计算超时，避免在下面多处重复 `exec.timeoutMs ?? DEFAULT`
-        // 造成口径漂移。
-        const timeoutMs = exec.timeoutMs ?? 5 * 60 * 1000;
+        // 造成口径漂移。用户 input.timeout_ms 优先。
+        const timeoutMs = readTimeoutMs(
+            input,
+            exec.timeoutMs ?? 5 * 60 * 1000,
+        );
 
         assertSandboxForProjectOnlyFields(exec, input);
 
@@ -406,6 +596,32 @@ function makeExecute(
                 }
                 break;
             }
+            case "script-file": {
+                if (scriptPathInput) {
+                    scriptPath = resolveRequiredProjectPath(
+                        scriptPathInput,
+                        "script_path",
+                    );
+                } else if (scriptContent) {
+                    const suffix = exec.tempSuffix ?? ".tmp";
+                    const rand = `${Date.now()}_${Math.random()
+                        .toString(36)
+                        .slice(2)}`;
+                    const scriptDir = join(cwd, ".unigen", "scripts");
+                    await fs.mkdir(scriptDir, { recursive: true });
+                    scriptPath = join(
+                        scriptDir,
+                        `${tool.name}_${rand}${suffix}`,
+                    );
+                    await fs.writeFile(scriptPath, scriptContent, "utf8");
+                    // 刻意不设置 cleanup：脚本文件保留在项目内，便于审计 / 复用。
+                } else {
+                    throw new Error(
+                        "script-file 模式需要提供 script_path（推荐）或 script。",
+                    );
+                }
+                break;
+            }
             case "direct":
             default:
                 break;
@@ -414,11 +630,39 @@ function makeExecute(
         try {
             const envFromProvider =
                 provider && ctx.buildEnv ? ctx.buildEnv(provider) : {};
-            const env: NodeJS.ProcessEnv = {
-                ...envFromProvider,
-                ...(exec.env ?? {}),
-                ...(envInput ?? {}),
-            };
+            const runtimeEnvVars = buildRuntimeEnvVars(runtime);
+
+            const envFromExec = expandEnvRecord(exec.env, runtimeEnvVars);
+            const envFromPlatform = expandEnvRecord(
+                pickPlatformValue(
+                    exec.envByPlatform,
+                    process.platform,
+                    process.arch,
+                ),
+                runtimeEnvVars,
+            );
+
+            const env: NodeJS.ProcessEnv = { ...envFromProvider };
+            for (const [key, value] of Object.entries(envFromExec)) {
+                setEnvValue(env, key, value);
+            }
+            for (const [key, value] of Object.entries(envFromPlatform)) {
+                setEnvValue(env, key, value);
+            }
+            applyEnvPrepend(
+                env,
+                pickPlatformValue(
+                    exec.envPrependByPlatform,
+                    process.platform,
+                    process.arch,
+                ),
+                runtimeEnvVars,
+            );
+            if (envInput) {
+                for (const [key, value] of Object.entries(envInput)) {
+                    setEnvValue(env, key, value);
+                }
+            }
 
             const binaryRef =
                 exec.binaryRef ?? ctx.spec.install.primaryExecutable;
@@ -452,7 +696,7 @@ function makeExecute(
 
             if (
                 dependencies.length > 0 &&
-                exec.mode === "stdin-temp"
+                (exec.mode === "stdin-temp" || exec.mode === "script-file")
             ) {
                 if (provider === "uv" || provider === "python") {
                     finalArgv = injectUvWithDependencies(
@@ -566,6 +810,7 @@ function makeExecute(
             return {
                 ...result,
                 cwd,
+                script_path: scriptPath,
                 output_path: outputPath,
                 output_size: outputSize,
                 warnings,
@@ -589,6 +834,7 @@ function buildOutputSchema(tool: ToolSpecTool): z.ZodTypeAny {
             command: z.string(),
             timed_out: z.boolean(),
             cwd: z.string(),
+            script_path: z.string().optional(),
             output_path: z.string().optional(),
             output_size: z.number().optional(),
             warnings: z.array(z.string()).default([]),
@@ -632,6 +878,7 @@ export function createToolsFromSpec(
                     command: string;
                     timed_out: boolean;
                     cwd: string;
+                    script_path?: string;
                     output_path?: string;
                     output_size?: number;
                     warnings?: string[];
@@ -657,6 +904,7 @@ export function createToolsFromSpec(
                     },
                     {
                         cwd: raw.cwd,
+                        scriptPath: raw.script_path,
                         outputPath: raw.output_path,
                         outputSize: raw.output_size,
                         warnings: raw.warnings,

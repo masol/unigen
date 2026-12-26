@@ -24,6 +24,14 @@
 //     与 `.xz` / `.tar.xz` 不是同一条路径，暂不纳入，避免引入未经
 //     验证的格式解析。
 //
+// xz 解压策略：
+//   - 默认始终走 **流式**（`createXZDecoder()` + `pipeline`），不整包读入
+//     内存；
+//   - 流式解码失败（例如 xz-compat 的某些边界解析错误）后，尝试用
+//     **系统 `xz -dc`** 兜底；系统 xz 通过 PATH 查找，Windows 上为
+//     `xz.exe`，找不到时自动跳过（不视为失败）；
+//   - 系统 xz 也失败 / 不存在时，才把原始错误抛出。
+//
 // 安全（与 zip.ts 保持一致）：
 //   - 路径统一按 POSIX 处理；
 //   - 拒绝路径穿越、绝对路径、Windows 盘符与控制字符；
@@ -48,7 +56,7 @@
 //     临时目录在 finally 中清理；
 //   - xz / tar.xz：`pipeline` 原生 `{ signal }` 在 abort 时销毁整条流，
 //     随后本文件把取消翻译成统一的 AbortError（不依赖 Node 的错误文案）；
-//     临时目录同样在 finally 中清理。
+//     系统 xz 子进程会被 kill；临时目录同样在 finally 中清理。
 //
 // 兼容方案：
 //   - 本文件是**新统一入口**，建议新代码优先使用；
@@ -60,6 +68,7 @@ import unbzip2Stream from "@openpgp/unbzip2-stream";
 import AdmZip from "adm-zip";
 import Logger from "electron-log/main.js";
 import { ensureDir } from "fs-extra";
+import { spawn } from "node:child_process";
 import {
     createReadStream,
     createWriteStream,
@@ -90,6 +99,16 @@ function makeAbortError(message: string): Error {
     const err = new Error(message);
     err.name = "AbortError";
     return err;
+}
+
+function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : String(err);
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    if (!(err instanceof Error)) return false;
+    return err.name === "AbortError" || err.name === "TimeoutError";
 }
 
 // ─── 路径安全工具 ─────────────────────────────────────────
@@ -481,7 +500,7 @@ async function decompressBz2ToFile(
     await pipeline(readable, createWriteStream(destPath));
 }
 
-// ─── xz 解压（xz-compat） ─────────────────────────────────
+// ─── xz 解压（流式优先，系统 xz 兜底） ─────────────────────
 
 type XzCompatModule = typeof import("xz-compat");
 
@@ -543,24 +562,127 @@ async function runXzPipeline(
     }
 }
 
-async function decompressXzToFile(
+/**
+ * 用系统 `xz -dc` 解压到指定 Writable。
+ *
+ * 跨平台语义：
+ *   - 通过 PATH 查找 `xz`（Windows 上是 `xz.exe`）；
+ *   - 不使用 shell，不拼接命令；
+ *   - 如果系统没有 xz（spawn ENOENT），返回 `false`，由调用方决定
+ *     继续回退 / 抛出；
+ *   - 找到并执行：返回 `true`；非零退出 / 中止：抛出。
+ */
+async function runSystemXz(
     archivePath: string,
-    destPath: string,
+    destination: Writable,
     signal?: AbortSignal,
-): Promise<void> {
-    await ensureDir(dirname(destPath));
+): Promise<boolean> {
     if (signal?.aborted) {
         throw makeAbortError(`解压已取消：${archivePath}`);
     }
-    await runXzPipeline(archivePath, createWriteStream(destPath), signal);
+
+    const child = spawn("xz", ["-dc", archivePath], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+    });
+
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+        if (stderr.length < 4096) stderr += chunk;
+    });
+
+    let spawnError: NodeJS.ErrnoException | undefined;
+
+    const spawnedPromise = new Promise<void>((resolve, reject) => {
+        child.once("spawn", () => resolve());
+        child.once("error", (err) => {
+            spawnError = err as NodeJS.ErrnoException;
+            reject(err);
+        });
+    });
+
+    const exitPromise = new Promise<void>((resolve, reject) => {
+        child.once("close", (code) => {
+            if (code === 0) resolve();
+            else {
+                reject(
+                    new Error(
+                        `xz 解压失败（exit=${code}）：${stderr.trim() || "未知错误"}`,
+                    ),
+                );
+            }
+        });
+    });
+    // 防止 pipeline 先失败时 exitPromise 的拒绝成为 unhandled rejection。
+    exitPromise.catch(() => undefined);
+
+    const onAbort = () => {
+        child.kill();
+        destination.destroy();
+    };
+    if (signal) {
+        if (signal.aborted) {
+            onAbort();
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    try {
+        await spawnedPromise;
+
+        const stdout = child.stdout;
+        if (!stdout) {
+            throw new Error("xz 进程没有 stdout 管道。");
+        }
+
+        if (signal) {
+            await pipeline(stdout, destination, { signal });
+        } else {
+            await pipeline(stdout, destination);
+        }
+        await exitPromise;
+        return true;
+    } catch (err) {
+        child.kill();
+        destination.destroy();
+        await exitPromise.catch(() => undefined);
+
+        if (spawnError?.code === "ENOENT") {
+            return false;
+        }
+        if (isAbortError(err, signal)) {
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+        throw err;
+    } finally {
+        signal?.removeEventListener("abort", onAbort);
+    }
 }
 
-async function decompressXzToBuffer(
+async function trySystemXzToFile(
     archivePath: string,
+    destPath: string,
     signal?: AbortSignal,
-): Promise<Buffer> {
-    const chunks: Buffer[] = [];
-    const sink = new Writable({
+): Promise<boolean> {
+    const out = createWriteStream(destPath);
+    try {
+        const ok = await runSystemXz(archivePath, out, signal);
+        if (!ok) {
+            out.destroy();
+            await fs.rm(destPath, { force: true }).catch(() => undefined);
+        }
+        return ok;
+    } catch (err) {
+        out.destroy();
+        await fs.rm(destPath, { force: true }).catch(() => undefined);
+        throw err;
+    }
+}
+
+function createBufferSink(chunks: Buffer[]): Writable {
+    return new Writable({
         write(chunk, _encoding, callback) {
             chunks.push(
                 Buffer.isBuffer(chunk)
@@ -570,9 +692,113 @@ async function decompressXzToBuffer(
             callback();
         },
     });
+}
 
-    await runXzPipeline(archivePath, sink, signal);
-    return Buffer.concat(chunks);
+/**
+ * xz 解压到文件。
+ *
+ * 默认走流式（`createXZDecoder`）；失败后尝试系统 `xz -dc` 兜底；
+ * 系统 xz 不存在或也失败时才抛出（错误信息同时包含两侧原因）。
+ */
+async function decompressXzToFile(
+    archivePath: string,
+    destPath: string,
+    signal?: AbortSignal,
+): Promise<void> {
+    await ensureDir(dirname(destPath));
+    if (signal?.aborted) {
+        throw makeAbortError(`解压已取消：${archivePath}`);
+    }
+
+    let primaryError: unknown;
+    try {
+        await runXzPipeline(archivePath, createWriteStream(destPath), signal);
+        return;
+    } catch (err) {
+        primaryError = err;
+        await fs.rm(destPath, { force: true }).catch(() => undefined);
+
+        if (isAbortError(err, signal)) {
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+
+        Logger.warn(
+            `[Archive] xz-compat 流式解压失败，尝试系统 xz 兜底：` +
+            `${archivePath}（${errorMessage(err)}）`,
+        );
+    }
+
+    let systemError: unknown;
+    try {
+        const ok = await trySystemXzToFile(archivePath, destPath, signal);
+        if (ok) return;
+        systemError = new Error("系统未安装 xz（PATH 中不可用）");
+    } catch (err) {
+        systemError = err;
+        if (isAbortError(err, signal)) {
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+    }
+
+    throw new Error(
+        `xz 解压失败：${errorMessage(primaryError)}` +
+        (systemError
+            ? `；系统 xz 兜底失败：${errorMessage(systemError)}`
+            : ""),
+    );
+}
+
+/**
+ * xz 解压到内存 Buffer。
+ *
+ * 同样优先流式；失败后尝试系统 xz 兜底。注意该接口天然会把解压结果
+ * 放在内存里，仅用于 small / single-file 场景（`listArchiveEntries`
+ * 的裸 `.xz`）；`.tar.xz` 的解压走 `decompressXzToFile`，不经过这里。
+ */
+async function decompressXzToBuffer(
+    archivePath: string,
+    signal?: AbortSignal,
+): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    const sink = createBufferSink(chunks);
+
+    let primaryError: unknown;
+    try {
+        await runXzPipeline(archivePath, sink, signal);
+        return Buffer.concat(chunks);
+    } catch (err) {
+        primaryError = err;
+        if (isAbortError(err, signal)) {
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+        Logger.warn(
+            `[Archive] xz-compat 流式解压失败（buffer），尝试系统 xz 兜底：` +
+            `${archivePath}（${errorMessage(err)}）`,
+        );
+    }
+
+    // 清掉第一次尝试可能留下的半截数据。
+    chunks.length = 0;
+    const systemSink = createBufferSink(chunks);
+
+    let systemError: unknown;
+    try {
+        const ok = await runSystemXz(archivePath, systemSink, signal);
+        if (ok) return Buffer.concat(chunks);
+        systemError = new Error("系统未安装 xz（PATH 中不可用）");
+    } catch (err) {
+        systemError = err;
+        if (isAbortError(err, signal)) {
+            throw makeAbortError(`解压已取消：${archivePath}`);
+        }
+    }
+
+    throw new Error(
+        `xz 解压失败：${errorMessage(primaryError)}` +
+        (systemError
+            ? `；系统 xz 兜底失败：${errorMessage(systemError)}`
+            : ""),
+    );
 }
 
 // ─── 组合归档（tar.bz2 / tar.xz） ─────────────────────────

@@ -1,4 +1,4 @@
-// packages/main/src/libs/toolspec/schema.ts
+// packages/main/src/libs/toolspec/types.schema.ts
 //
 // Tool Spec 的 zod schema 与由 schema 推断出的 TypeScript 类型。
 //
@@ -37,6 +37,7 @@ export const toolSpecPostExtractKindSchema = z.enum([
     "nodejs-symlink-repair",
     "msys2-mirror",
     "uv-python-install",
+    "gimp-windows-installer",
 ]);
 export type ToolSpecPostExtractKind = z.infer<
     typeof toolSpecPostExtractKindSchema
@@ -61,6 +62,7 @@ export const toolSpecExecModeSchema = z.enum([
     "direct",
     "inline-flag",
     "stdin-temp",
+    "script-file",
 ]);
 export type ToolSpecExecMode = z.infer<typeof toolSpecExecModeSchema>;
 
@@ -233,7 +235,34 @@ export const toolSpecExecSchema = z
         tempSuffix: z.string().min(1).optional(),
         argvTemplate: z.array(z.string()),
         cwd: toolSpecCwdSchema.optional(),
+        /**
+         * 固定环境变量覆盖。值支持模板变量（见 tool-factory）：
+         *   `${runtime.rootDir}` / `${runtime.exeDir}` / `${runtime.exe}`
+         *   `${pathSep}` / `${osEnv:NAME}`
+         */
         env: z.record(z.string(), z.string()).optional(),
+        /**
+         * 按平台覆盖 / 追加环境变量。
+         *
+         * key 为平台键（如 `linux` / `win32` / `darwin` / `win32-x64` /
+         * `default`）；value 为 `{ ENV_NAME: template }`。
+         *
+         * 优先级：`env` < `envByPlatform` < `envPrependByPlatform` < `input.env`。
+         */
+        envByPlatform: platformMapSchema(
+            z.record(z.string(), z.string()),
+        ).optional(),
+        /**
+         * 按平台把目录列表 prepend 到列表型环境变量（如 `LD_LIBRARY_PATH`
+         * / `DYLD_LIBRARY_PATH` / `PATH`）。
+         *
+         * 值示例：`{ linux: { LD_LIBRARY_PATH: ["${runtime.rootDir}/lib"] } }`
+         * 每一项都会先做模板展开，空项丢弃；已有的 env 值会被保留、
+         * 按平台分隔符拼接并去重（Windows 环境变量大小写不敏感）。
+         */
+        envPrependByPlatform: platformMapSchema(
+            z.record(z.string(), z.array(z.string())),
+        ).optional(),
         stdin: toolSpecStdinSchema.optional(),
         timeoutMs: z.number().int().nonnegative().optional(),
         allowNoProject: z.boolean().optional(),
