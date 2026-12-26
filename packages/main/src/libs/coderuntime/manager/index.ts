@@ -34,73 +34,33 @@
 //
 // 【init 幂等】
 //   `init()` 是应用启动编排入口，被 `app.whenReady()` 等路径调用。
-//   历史实现没有幂等保护，导致：
-//     - 两次 init 会各自跑一遍 `ensureEngine` 循环；
-//     - `#inflight` 只合并"正在跑"的 ensureEngine，对"已 settle 的"
-//       不生效（`#enqueue` 里的 `prev.then(job, job)` 会在 prev 已
-//       resolve 时**立即**重跑 job）；
-//     - 结果是每个 id 的 `detectSystemExecutable`（spawn / fs.stat +
-//       fs.access 47 目录）被调两次，日志出现成对重复。
 //   修复：`#initPromise` 记录进行中的 init，并发调用直接复用；
-//   **且** init 一旦完成就不再重跑（一次性语义）——若未来需要"重跑
-//   安装"，应显式提供 `reinit()`，而不是复用 `init`。
-//   这样 `init()` 内部的 `ensureEngine` 循环对每个 id 只跑一次，
-//   `detectSystemExecutable` 每个 id 只探测一次。
+//   且 init 一旦完成就不再重跑（一次性语义）。
 //
 // 【懒安装入口聚合】
-//   `ensureEngineReadyOrThrow`（原 `tools/utils/lazy-ensure.ts` 的实现）
-//   已经聚合到本目录的 `./lazy-ensure.ts`，实际逻辑在
+//   `ensureEngineReadyOrThrow` 已聚合到 `./lazy-ensure.ts`，实际逻辑在
 //   `runEnsureEngineReadyOrThrow(service, pending, engineId, opts)`；
-//   本类只持有 `#pending` 私有字段并转调。工具层通过
-//   `appLife.coderuntime.ensureEngineReadyOrThrow(...)` 使用，
-//   不再直接 import `tools/utils/lazy-ensure.ts`，也不再 import
-//   manager —— 由此打断 `tooldb/tools/proc` ↔ `coderuntime` 的循环。
+//   本类只持有 `#pending` 私有字段并转调。
 //
 // 【PATH 注入：getReadyBinDirs】
-//   bash 是「调度器」——AI 可能用它跑 `npm install`、`uv pip`、
-//   `ffmpeg -i ...` 之类。这些命令要能从 PATH 里找到对应二进制，否则
-//   直接报「command not found」。
+//   详见方法 JSDoc + `types.ts#CodeRuntimeService.getReadyBinDirs`。
 //
 //   本类额外提供 `getReadyBinDirs()`：汇总当前已就绪运行时的可执行文件
-//   所在目录（去重），供 `tool-factory` 在构造子进程 env 时前置到 PATH。
-//
-//   为什么放在 manager 而不是 tool-factory：
-//     - status 的权威在这里（`#status.read()`），扫起来最快；
-//     - 未来 UI「可用命令」展示也可复用同一份清单；
-//     - tool-factory 只处理 env 合成，不必懂 runtime 语义。
+//   所在目录（去重），供 `tool-factory` / `exec.ts` 在构造子进程 env 时
+//   前置到 PATH。
 //
 //   为什么带 TTL 缓存：
 //     - bash 调用极其频繁（每条命令一次 execute → 一次 PATH 注入）；
 //     - 全量枚举 + status.read 有可测量的成本；
-//     - TTL（5 秒）内命中缓存 → 无额外开销；过期后重新扫描，确保
-//       启停工具 / 系统兜底就绪能及时反映。
+//     - TTL（5 秒）内命中缓存 → 无额外开销；过期后重新扫描。
 //
 //   `disableEngine` / `uninstallEngine` 显式 `#binDirsCache = null`
 //   把「停用后旧 bin 目录仍在 PATH」的窗口压到 0；`Pipeline.run` 成功
 //   路径不清缓存 —— 让「新工具」有 5 秒延迟，属已知小取舍。
 //
-//   为什么返回的列表**不**主动剔除 "已在原 PATH 里的目录"：
-//     - 「是否已存在」是调用方语义（尤其是 Windows 大小写、分隔符问题
-//       由 tool-factory 的 `applyReadyBinDirsToPath` 统一处理）；
-//     - 保持 `getReadyBinDirs()` 语义单纯：「已就绪运行时的目录清单」。
-//
-// 【额外：`uv tool install` 的 shim 目录】
-//   `getReadyBinDirs()` 除了 engine 的 `dirname(executablePath)` 之外，
-//   还附上 `codeRuntimePackageRoot("uv", "bin")`（= `UV_TOOL_BIN_DIR`）。
-//   原因：
-//     - `uv` 本身在 PATH 只是「用户能跑 `uv ...`」；
-//     - `uv tool install weilink` 出的 shim（`weilink` / `ruff` 等）落在
-//       `UV_TOOL_BIN_DIR`，**不在** engine 的 dirname 里 →
-//       bash 里敲 `weilink` 会 `command not found`；
-//     - 这是「uv 正常」这条链里最容易遗漏的一环。
-//   放**最后**：搜索优先级低于 engine dirname（node / uv / ffmpeg 主入口），
-//   因为 engine 的「裸名 `uv` 命中主入口」的语义应优先于 uv tool shim
-//   的「裸名冲突」（极少发生）。
-//
-//   **不**加 npm 装的包的 bin：
-//     - npm 的包 bin 散落在**每个 spec 独立 prefix**（`codeRuntimePackageRoot
-//       ("npm", spec.id)`）下，没法统一枚举；
-//     - npm 包主要走 MCP / packages 层消费，不依赖 bash，缺口优先级低。
+//   `uv tool install` 的 shim 目录（`UV_TOOL_BIN_DIR`）**仅当 `python`
+//   engine enabled 且 status ready 时**加入 —— 之前无条件加是语义错（
+//   在 python 未启用 / 未装 uv 时 PATH 会多一条死目录）；本次修正。
 
 import { stableConfig } from "$libs/store/stable.js";
 import type { ToolDefinition } from "$libs/tooldb/type.js";
@@ -214,50 +174,16 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     /**
      * 懒安装的「同引擎并发去重」表。
-     *
-     * 语义：
-     *   - key = `engineId`，value = 正在等待的 promise；
-     *   - 并发工具调用命中同一个 key 时复用（避免重复 `ensureEngine`）；
-     *   - 无论成功失败，结束时 `delete`（下次调用会重新走 `assertReady`
-     *     快路径，命中磁盘就不会再触发安装）。
-     *
-     * **为何是私有字段而非模块级全局**：
-     *   - 归属到实例：多实例 / 单元测试之间不会串状态；
-     *   - `runEnsureEngineReadyOrThrow` 通过参数注入使用，本文件不引入
-     *     模块级可变状态；
-     *   - 与 `#inflight`（manager 内部 `ensureEngine` 去重）职责分离：
-     *     `#inflight` 去重「安装管线」，`#pending` 去重「等待就绪的外层
-     *     promise」。
      */
     #pending = new Map<string, Promise<void>>();
 
     /**
      * `init()` 的进行中 / 已完成 promise。
-     *
-     * 语义（一次性）：
-     *   - 首次调用 → 创建 promise 并缓存；
-     *   - 再次调用（无论首次是否完成）→ 直接返回同一个 promise；
-     *   - 一旦 settle，**永不重置**。
      */
     #initPromise: Promise<void> | null = null;
 
     /**
      * `getReadyBinDirs()` 的 TTL 缓存。
-     *
-     * 语义：
-     *   - `expiresAt` 之前命中 → 直接返回上次的 `dirs`；
-     *   - 过期 / 未初始化 → 重新扫描所有 enabled 且 ready 的 engine；
-     *   - 空数组也会缓存，避免「没有工具就绪时」每次都把 engine 遍历一遍。
-     *
-     * 为什么是 TTL 而不是事件驱动：
-     *   - 事件驱动需要在 `Pipeline / disableEngine / uninstallEngine /
-     *     resolveSystem` 多处精确失效，改动面更大；
-     *   - 5 秒延迟对"用户中途启用新工具"的体验影响可以忽略；
-     *   - TTL 到期后必然重新扫描，语义上不会出现"永久陈旧"。
-     *
-     * `disableEngine` / `uninstallEngine` 主动置 `null`（让「停用 / 卸载后
-     * 立刻不可见」的窗口压到 0）；`Pipeline.run` 成功路径不清缓存
-     * （「启用后 5 秒内 bash 看不到新工具」—— 已知小延迟，非缺陷）。
      */
     #binDirsCache: { dirs: string[]; expiresAt: number } | null = null;
 
@@ -286,29 +212,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     /**
      * 删除外部 spec。
-     *
-     * **异步**读取现有 spec 元数据：
-     *   - 之前用 `getSync()`；在 `init()` 尚未完成 / 缓存被 `refreshSpecs`
-     *     清空后，`getSync()` 返回 `undefined`，于是"内置工具不可删除"的
-     *     保护判定 `existing && existing.source !== "external"` 变成
-     *     `false && ...`，被静默绕过；
-     *   - 虽然 `deleteExternalSpec(id)` 在文件不存在时返回 `false`（不会
-     *     误删内置），但用户侧会收到 `deleted: false` 而不是"内置不可删"
-     *     的解释 —— 这是行为降级，值得修。
-     *
-     * 修改点：`getSync` → `await get`（命中缓存直接返回、未命中走
-     * `loadSpecById` 单查并回填；与 `assertInstallable` 的缓存一致性
-     * 由 SpecCache 内部 Map 保证）。
-     *
-     * ⚠️ 与 `uninstallEngine` 的边界：
-     *   - `removeToolspec`：只删 spec 文件（external/*.json）；不动运行时产物；
-     *   - `uninstallEngine`：只删运行时产物（rootDir / downloadDir）；
-     *     不动 spec 文件。
-     *   一个工具"完全清理"需要两步：
-     *     await uninstallEngine(id);   // 先清磁盘
-     *     await removeToolspec(id);    // 再删规范
-     *   内置 / programmatic spec 无法被 removeToolspec 删除，
-     *   但其运行时仍可被 uninstallEngine 清空（状态回 not_ready）。
      */
     async removeToolspec(
         id: string,
@@ -352,21 +255,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     /**
      * 当前平台是否有内置归档。
-     *
-     * 语义：`true` 表示该 engine 在当前平台有 `install.archivePath` 声明，
-     * 即可走 `download` 策略。
-     *
-     * **异步**：
-     *   - 之前用 `getSync()`；缓存未命中（`init()` 尚未完成 / 手动
-     *     `refreshSpecs` 之后）时直接返回 `undefined` → `return false`，
-     *     造成"有归档却被当成无归档"的假阴性；
-     *   - 现在通过 `await #specs.get(id)`，未命中时按 id 单查并回填。
-     *
-     * ⚠️ **签名变更**：`boolean → Promise<boolean>`。当前仓库内部**无
-     * 调用方**（`Pipeline / assertInstallable / assertReady` 走的是
-     * `SpecEngine.hasDefaultArchive`，本方法仅作为对外预检查 API 保留），
-     * 因此不引入任何内部适配；若外部代码历史上有 `manager.hasDefaultArchive(x)`
-     * 直接用返回值做判断，需要 `await`。
      */
     async hasDefaultArchive(engineId: string): Promise<boolean> {
         const loaded = await this.#specs.get(engineId);
@@ -387,38 +275,28 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     /**
      * 已就绪工具运行时的可执行文件所在目录列表（去重）。
      *
-     * 详见接口注释（`types.ts#CodeRuntimeService.getReadyBinDirs`）。
-     *
      * 扫描逻辑：
      *   - 遍历 `codeRuntime.engines` 的 enabled 项；
      *   - 读取 `#status.read(id)`，仅当 `state === "ready"` 且有
      *     `executablePath` 时取其 dirname；
      *   - 去重后返回；
-     *   - **最后**额外追加 `codeRuntimePackageRoot("uv", "bin")`
-     *     （`UV_TOOL_BIN_DIR`，`uv tool install` 出的 shim 目录）。
-     *     放最后 → 优先级低于 engine dirname。
+     *   - **仅当 `python` engine enabled 且 ready** 时额外追加
+     *     `codeRuntimePackageRoot("uv", "bin")`（`UV_TOOL_BIN_DIR`，`uv
+     *     tool install` 出的 shim 目录）—— 排最后 → 优先级低于 engine
+     *     dirname。**之前无条件加是 bug**（python 未启用时 PATH 会多一条
+     *     死目录）；本次修。
      *
      * 注意：
-     *   - 这里**只**读取 `status.executablePath`（primaryExecutable 的
-     *     位置），不 rehydrate 多 executable 路径——多 executable 场景
-     *     通常同目录（如 ffmpeg / ffprobe 同目录，一个 dirname 已覆盖）；
-     *   - **不**过滤"已在 process.env.PATH 里出现的目录"——这个判定是
-     *     `tool-factory` 的语义（涉及 Windows 大小写 + pathSep 细节）；
-     *   - 缓存命中时无 IO、无 fs.stat；miss 时也只做 `status.read` 的
-     *     纯内存读（不碰磁盘）。
+     *   - **只**读取 `status.executablePath`（primaryExecutable 的位置），
+     *     不 rehydrate 多 executable 路径——多 executable 场景通常同目录
+     *     （如 ffmpeg / ffprobe 同目录，一个 dirname 已覆盖）；
+     *   - **不**过滤「已在 process.env.PATH 里出现的目录」——这个判定是
+     *     `prependDirsToPath` 的语义（涉及 Windows 大小写 + pathSep 细节）；
+     *   - **不**加 npm 装的包的 bin：npm 包 bin 散落在**每个 spec 独立
+     *     prefix**（`codeRuntimePackageRoot("npm", spec.id)`），没法统一
+     *     枚举、且它们主要走 MCP / packages 层消费 —— 有意不加。
      *
-     * 为什么额外加 uv tool shim 目录（跨层）：
-     *   - `uv` 在 PATH 只解决「用户能跑 uv ...」；
-     *   - `uv tool install <pkg>` 出的 shim 落在 `UV_TOOL_BIN_DIR`
-     *     （= `codeRuntimePackageRoot("uv", "bin")`），**不**在 engine 的
-     *     dirname 里 → bash 里敲 `weilink` / `ruff` 会 `command not found`；
-     *   - 该目录若不存在（从未 `uv tool install`），PATH entry 是**死条目**
-     *     —— 被 shell 静默忽略；无副作用。
-     *
-     * **不**加 npm 装的包的 bin：
-     *   - npm 包 bin 散落在**每个 spec 独立 prefix**（`codeRuntimePackageRoot
-     *     ("npm", spec.id)`），没法统一枚举；
-     *   - npm 包本走 MCP / packages 层消费，不依赖 bash，缺口优先级低。
+     * 详见 `types.ts#CodeRuntimeService.getReadyBinDirs`。
      */
     async getReadyBinDirs(): Promise<string[]> {
         const now = Date.now();
@@ -443,14 +321,28 @@ export class CodeRuntimeManager implements CodeRuntimeService {
             dirs.push(dir);
         }
 
-        // ── `uv tool install` 出的 shim 目录（`UV_TOOL_BIN_DIR`） ──
+        // ── `uv tool install` 出的 shim 目录（`UV_TOOL_BIN_DIR`）──
         //
-        // 见方法 JSDoc 的详细说明。**追加到末尾** → 搜索优先级低于
-        // engine 的 dirname（node / uv / ffmpeg 主入口命中优先）。
-        const uvToolBinDir = codeRuntimePackageRoot("uv", "bin");
-        if (uvToolBinDir && !seen.has(uvToolBinDir)) {
-            seen.add(uvToolBinDir);
-            dirs.push(uvToolBinDir);
+        // **仅当 `python` engine `enabled` 且 `state === "ready"`** 时加入。
+        // 之前无条件加：python 未启用 / 未装 uv 时 PATH 里会多一条死目录
+        // —— 无害但语义错，本次修正。
+        //
+        // 为什么是这个目录（而不是 npm 每个包的 prefix）：
+        //   - `uv tool install` 的 shim **都**落在同一个「全局共享」目录
+        //     （`UV_TOOL_BIN_DIR` = `codeRuntimePackageRoot("uv", "bin")`），
+        //     **一个**（不是「一个包一个」）；
+        //   - npm 包 prefix 是 per-spec per-id（`codeRuntimePackageRoot
+        //     ("npm", spec.id)`）——「一个包一个」，**很多** —— 有意不加。
+        const pythonEnabled = engines.python?.enabled === true;
+        if (pythonEnabled) {
+            const pythonStatus = this.#status.read("python");
+            if (pythonStatus.state === "ready") {
+                const uvToolBinDir = codeRuntimePackageRoot("uv", "bin");
+                if (uvToolBinDir && !seen.has(uvToolBinDir)) {
+                    seen.add(uvToolBinDir);
+                    dirs.push(uvToolBinDir);
+                }
+            }
         }
 
         this.#binDirsCache = {
@@ -465,18 +357,7 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     /**
      * 断言引擎 ready 并返回 `ReadyRuntime`。
      *
-     * **第一行必须校验 enabled**：
-     *   - `RuntimeResolver.assertReady` 的语义是"尽力自愈"（磁盘自愈 +
-     *     系统运行时兜底）；如果未启用也允许调用，就会在 `status` 为
-     *     `not_ready` 且当前平台无内置归档时（例如 Linux / macOS 上的
-     *     bash），探测系统已安装的运行时并**写 ready** —— 有意的系统
-     *     兜底自愈会变成对用户"未启用"意图的静默绕过；
-     *   - 未来任何新增调用点若把 `assertReady` 当"探测一下是否可用"用，
-     *     本道校验都能守住。
-     *
-     * 正常流程：
-     *   - 已启用 → 走 resolver（磁盘 / 系统兜底）；
-     *   - 未启用 → 抛错，由上层（懒安装层）翻译成"请先启用"。
+     * **第一行必须校验 enabled**。
      */
     async assertReady(engineId: string): Promise<ReadyRuntime> {
         const enabled =
@@ -492,8 +373,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     }
 
     async assertInstallable(engineId: string): Promise<void> {
-        // `#resolveEngine` 内部已 `await this.#specs.get()`，会回填缓存；
-        // 这里**不需要**再显式 load 一次。
         const handler = await this.#resolveEngine(engineId).catch((e) => {
             throwUnprocessable(
                 `[CodeRuntime] 未知的工具：${engineId}（${errorMessage(e)}）`,
@@ -507,9 +386,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         if (handler.hasDefaultArchive(process.platform, process.arch)) {
             return;
         }
-        // manual 策略：用户自行下载安装，只要当前平台/地区能拿到下载页 URL
-        // 就视为"可启用"。真正是否会安装，由 Pipeline 的 manual 分支执行
-        // 浏览器打开 → 确认 → 路径探测/询问 → verify。
         if (
             handler.getManualDownloadUrl?.(
                 process.platform,
@@ -535,22 +411,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     /**
      * 工具调用入口：懒安装 + 等待就绪（`CodeRuntimeService` 接口的一部分）。
-     *
-     * 委托给 `./lazy-ensure.ts` 的 `runEnsureEngineReadyOrThrow`；把
-     * `this`（作为 `CodeRuntimeService`）和本类的 `#pending`（同引擎
-     * 并发去重表）显式传入，避免懒安装逻辑再使用模块级全局状态。
-     *
-     * 【为什么不直接内联】
-     *   `manager/index.ts` 已经承载了状态 / spec / 生命周期编排；把
-     *   400 行懒安装逻辑直接塞进来会让单文件超过 1000 行。把这块放在
-     *   同目录的 `lazy-ensure.ts` 中，既保持「属于 coderuntime」的
-     *   归属感，又保持单文件可读性。
-     *
-     * 【对外契约】
-     *   本方法是 `CodeRuntimeService` 接口的一部分；工具层通过
-     *   `appLife.coderuntime.ensureEngineReadyOrThrow(...)` 调用，
-     *   不再直接 import `coderuntime/manager` —— 这就是打断循环依赖
-     *   的关键。
      */
     async ensureEngineReadyOrThrow(
         engineId: string,
@@ -582,9 +442,7 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
         await this.#registrar.unregister(engineId);
 
-        // 停用后 `getReadyBinDirs` 缓存应立即失效，避免 bash 等仍在
-        // 用旧清单。缓存 TTL 只有 5 秒，此处**主动**清一次把窗口压到
-        // 最小（用户体感：停用后立刻不可见）。
+        // 停用后 `getReadyBinDirs` 缓存应立即失效（把窗口压到 0）。
         this.#binDirsCache = null;
 
         if (!abortedInstall) {
@@ -593,10 +451,8 @@ export class CodeRuntimeManager implements CodeRuntimeService {
                 "preparing",
                 `${engineId} 运行时已停用。`,
             );
-            // 停用 ≠ 取消；对等待者而言是"不会成功"的信号。
             this.#emitCanceled(engineId, "用户停用了该运行时。");
         } else {
-            // 主动 abort 也视为取消 —— 等待者不能无限等下去。
             this.#emitCanceled(
                 engineId,
                 "安装被中止（用户停用 / 卸载或切换版本）。",
@@ -608,21 +464,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     /**
      * 卸载某个 engine 的**已安装产物**。
-     *
-     * 【语义边界】
-     *   - 仅清理"磁盘上装出来的东西"：可执行文件根目录 + 下载缓存；
-     *   - **不**触碰 `stableConfig.codeRuntime.engines[id]` 的意图字段；
-     *   - **不**删除 spec 文件（那是 `removeToolspec` 的职责）；
-     *   - 结束后状态回写 `not_ready`。
-     *
-     * 【为什么下载缓存也必须删】
-     *   `Pipeline.#stepDownload` 里 `skipExisting: true` 会复用旧归档；
-     *   若只删解压目录、不删缓存，用户"升级版本"时永远装出旧归档。
-     *
-     * 【为什么先 disableEngine】
-     *   - 若用户此时正在安装（inflight），必须先 Abort 再等其结算；
-     *   - 已注册的工具若继续存在，null 调用会报"运行时丢失"，体验差；
-     *   - `disableEngine` 内部已经处理了取消 + 等结算 + 注销。
      */
     async uninstallEngine(
         engineId: string,
@@ -787,13 +628,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     // ── 事件包装 ────────────────────────────────────────────────
 
-    /**
-     * 任务进度完成上报（**不**广播 `code-runtime:ready`）。
-     *
-     * `disableEngine` / `uninstallEngine` 也会调用本方法把进度条收尾；
-     * 这些场景显然不是"运行时已就绪"。就绪事件统一由 `Pipeline` 在
-     * 状态写为 `ready` 后发布，避免"停用/卸载"被等待者误判为就绪。
-     */
     #emitCompleted(
         engineId: string,
         phase: string,
@@ -845,8 +679,7 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     // ── 启动编排 ────────────────────────────────────────────────
 
     /**
-     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑
-     * `ensureEngine`。
+     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑 `ensureEngine`。
      *
      * **一次性语义**：进程生命周期内只跑一次；并发 / 后续调用直接
      * `await #initPromise`（见字段注释）。

@@ -6,20 +6,31 @@
 //   由 tool spec 的 `exec.allowNoProject` 决定（见 tool-factory.ts），
 //   本文件所有路径解析函数遵循“有项目走项目、无项目退化 / 抛错”的统一语义。
 //
-// 【新增：PATH 注入辅助】
-//   `findEnvKeyIn` / `prependDirsToPath` —— 上次 PATH 注入失败后新加的
-//   公共 primitive（供 `tool-factory` 与 `exec.ts` 两处共用，避免双份
-//   真相源）。
+// 【PATH 注入辅助】
+//   `findEnvKeyIn` / `prependDirsToPath` —— 公共 primitive（`tool-factory` 与
+//   `exec.ts` 两处共用，避免双份真相源）。
 //
-//   语义：
-//     - `findEnvKeyIn`：大小写不敏感查 env key（Windows `Path` vs `PATH`）；
-//     - `prependDirsToPath(env, dirs)`：**就地**把 `dirs` prepend 到环境
-//       变量的 PATH（按平台分隔符 join）；对「原 PATH 里已有」的目录
-//       跳过（避免系统目录被重复前置、搜索顺序漂移）。
+//   **关键 bug 修复（Windows 上注入失效的根因）**：
 //
-//   **调用方责任**：`prependDirsToPath` **就地 mutate `env`**。上游要
-//   避免污染自己复用的 env 对象时，**必须**先 clone 再传；本文件不做
-//   这层保护（保持函数语义纯粹、便于单测与复用）。
+//   旧 `findEnvKeyIn` 用 `hasOwnProperty` 做 exact match — 对普通对象等
+//   价于 `Object.keys().includes()`，**但** Node.js 的 `process.env` 在
+//   Windows 上是**大小写不敏感 proxy**：`hasOwnProperty(process.env,
+//   "PATH")` 会返回 `true`（即便真实 key 是 `Path`）—— 反馈 `"PATH"`。
+//   于是 `prependDirsToPath` 往 `effectiveEnv["PATH"]`（大）写 —— execa
+//   spread 后 `Path`（原，来自 process.env）与 `PATH`（新）**双 key 并存**。
+//   Windows `CreateProcessW` 遇到大小写不敏感冲突的 key **保留首现**者
+//   （`Path` = 旧值）—— → 注入**静默失效**。Linux 上 `process.env` 的 key
+//   本来自带大写 `PATH`（无冲突）→ 生效 —— 这就是上次「Linux 成功 /
+//   Windows 失败」的精确原因。
+//
+//   修法：
+//     ① `findEnvKeyIn` 改走 `Object.keys(env)`（对 `process.env` 返 Windows
+//        env block 的**原始**大小写 key）—— 对普通对象行为不变，对 proxy
+//        **修**。
+//     ② `prependDirsToPath` 在 Windows 上**一律**用 `process.env` 的真实
+//        key（如 `Path`）作为写入名；调用方 `env` 里若有大小写不敏感同义
+//        key 冲突（如 `PATH`），**先取它的值作为 base** → 再 `delete` →
+//        写到 `targetKey` 上 —— 双 key 冲突没了。
 
 import { acquireProject, acquireProjectWithNull } from "$libs/project/acquire.js";
 import { throwUnprocessable } from "$libs/utils/err.js";
@@ -226,22 +237,35 @@ export function ensureAbsolutePath(raw: string): string {
 
 /**
  * 查找 `env` 里大小写不敏感的 key（Windows 上 `Path` 与 `PATH` 是同一
- * 变量，判断时大小写归一化；Linux/macOS 大小写敏感，命中即回退）。
+ * 变量；判断要统一大小写）。
  *
- * 语义：
- *   - 精确匹配优先（`hasOwnProperty`）；
- *   - Windows 上大小写不敏感，返回**第一个**匹配的 key（浏览器/子进程
- *     的 env 里 `Path` 是常见形态，而不能一进去就当作 `PATH`）；
- *   - 未命中返回 `undefined`（调用方自行决定是否 create 新 key）。
+ * 【为何不用 `hasOwnProperty` —— Windows 的关键陷阱】
+ * ```
+ * Object.prototype.hasOwnProperty.call(process.env, "PATH")
+ * ```
+ * 在 Windows 的 Node.js `process.env` **proxy** 上是**大小写不敏感**的：
+ * 即便真实 key 是 `Path`，它也会 `true` —— 若据此认为 `"PATH"` 存在，
+ * 后续写 `env["PATH"]` 会与继承下来的 `Path` **双 key 冲沦**（Windows
+ * `CreateProcessW` 保留首现者，注入失效）。
+ *
+ * 所以本函数**只信 `Object.keys(env)`**：对 `process.env`，`Object.keys`
+ * 返回 Windows env block 的**原始**大小写 key（如 `Path`）；对普通对象则
+ * 等价于 exact 匹配。
+ *
+ * 返回：
+ *   - 精确命中 → 原 `key`；
+ *   - Windows 上大小写不敏感命中 → **实际** key（如 `Path`）；
+ *   - 未命中 → `undefined`。
  */
 export function findEnvKeyIn(
     env: NodeJS.ProcessEnv,
     key: string,
 ): string | undefined {
-    if (Object.prototype.hasOwnProperty.call(env, key)) return key;
+    const keys = Object.keys(env);
+    if (keys.includes(key)) return key;
     if (process.platform !== "win32") return undefined;
     const lower = key.toLowerCase();
-    for (const existing of Object.keys(env)) {
+    for (const existing of keys) {
         if (existing.toLowerCase() === lower) return existing;
     }
     return undefined;
@@ -258,10 +282,12 @@ export function findEnvKeyIn(
  *     （`dirs[0]` 最终在 PATH 最前）；
  *   - 空项 / 空串丢弃；
  *   - 平台分隔符：Windows `;`，其它 `:`；
- *   - 原 key 命中：Windows 大小写不敏感，沿用**已有**的 key（`Path` 不
- *     会被改写为 `PATH` —— 避免 env 里同时出现两份）；
- *  - PATH 基准：先看 `env[existingKey]`，再看 `process.env[existingKey]`；
- *    都没有则为空串（**不**把自己的值当作完整 PATH）。
+ *   - **Windows 大小写归一（本次修）**：写入名**一律**取 `process.env`
+ *     里的**真实 key 大小写**（如 `Path`）；调用方 `env` 里若有大小写不
+ *     敏感同义 key（如 `PATH`）冲突，**先取它的值作为 base** 再 `delete`
+ *     它 —— 避免 `Path` + `PATH` 双 key 冲突（Windows 保留先出现者 →
+ *     注入静默失效）。Linux 上无大小写冲突（`PATH` 大写一致），行为不变；
+ *   - 写回用 `env[targetKey]`（**不允许**同时存在 PATH 的两份大小写变体）。
  *
  * **调用方责任**：本函数就地 mutate `env`。上游**必须**自己 clone
  * 后再调用（`exec.ts`、`tool-factory` 都已在调用点 clone）。
@@ -273,12 +299,50 @@ export function prependDirsToPath(
     if (dirs.length === 0) return;
 
     const sep = process.platform === "win32" ? ";" : ":";
-    const existingKey =
-        findEnvKeyIn(env, "PATH") ??
-        findEnvKeyIn(process.env, "PATH") ??
-        "PATH";
-    const base = env[existingKey] ?? process.env[existingKey] ?? "";
 
+    // ── targetKey：Windows 上以 `process.env` 的**真实** key 大小写为准 ──
+    //
+    // 原因（详见文件头 `findEnvKeyIn` 注释）：Windows 的 Node.js process.env
+    // 的 key 是 `Path`（原始大小写）—— 若我们用 `PATH`（大）写入 → 与
+    // process.env.PATH 双 key 冲沦 → 首现者胜 → 注入**静默失效**。
+    const targetKey =
+        findEnvKeyIn(process.env, "PATH") ??
+        findEnvKeyIn(env, "PATH") ??
+        "PATH";
+
+    // ── base：调用方自定义 env 优先，否则 process.env ──
+    //
+    // `callerKey` 是调用方 `env` 里（大小写不敏感）同义 key。我们用它取
+    // base，**之后** 才 `delete`（因为 delete 会把它抹掉，但 base 值已存
+    // 在 `base` 变量里）。
+    const callerKey = findEnvKeyIn(env, "PATH");
+    const callerValue =
+        callerKey !== undefined ? env[callerKey] : undefined;
+    const base =
+        callerValue !== undefined
+            ? callerValue
+            : env[targetKey] ?? process.env[targetKey] ?? "";
+
+    // ── 清理冲突同义 key（避免转写 targetKey 后双 key 并存） ──
+    //
+    // - 若调用方 env 里的 key 与 targetKey 不同（Windows：调用方写了
+    //   `PATH`，target 是 `Path`）→ 删除调用方 key（它的值已作为 base）；
+    // - Windows 上还扫一遍所有大小写不敏感同义 key（如 env 同时含
+    //   `Path` 和 `PATH`）—— 删掉非 targetKey 的那份 —— 最终只剩一份。
+    if (callerKey !== undefined && callerKey !== targetKey) {
+        delete env[callerKey];
+    }
+    if (process.platform === "win32") {
+        const lower = targetKey.toLowerCase();
+        for (const k of Object.keys(env)) {
+            if (k !== targetKey && k.toLowerCase() === lower) {
+                delete env[k];
+            }
+        }
+    }
+
+    // ── 规范化去重（同「前」） ──
+    //
     // 规范化比较：去尾分隔符 + Windows 下小写（大小写不敏感）。
     //   注意：不能预习 `sep` 分隔符规范化（路径内部可能有 `\` 或 `/` 混
     //   用，Windows 上是同一目录）。
@@ -292,9 +356,11 @@ export function prependDirsToPath(
     };
 
     const existing = new Set<string>();
-    for (const part of base.split(sep)) {
-        const n = normalize(part);
-        if (n) existing.add(n);
+    if (base) {
+        for (const part of base.split(sep)) {
+            const n = normalize(part);
+            if (n) existing.add(n);
+        }
     }
 
     const prepend: string[] = [];
@@ -312,5 +378,5 @@ export function prependDirsToPath(
 
     const parts = [...prepend];
     if (base) parts.push(base);
-    env[existingKey] = parts.join(sep);
+    env[targetKey] = parts.join(sep);
 }
