@@ -14,12 +14,23 @@
 //        - 两者都提供      → endpoints 生效。
 //      构建给 `askSecrets` 的 `SecretOAuthRequest` 会包含明确的两个 endpoint。
 //   2. clientId 缺省时使用常量 `unigen`。
+//   3. ✨ **installArgs 透传**：`ensureInlineManagedPackage` 把 catalog 的
+//      `install.installArgs` 原样传给 `ensureWithSpec` → `PackageSpec.installArgs`
+//      → `impl.install` 里的 `uv tool install` / `npm install -g`。
+//      用于解决"安装期参数无法通过 argvTemplate 控制"的问题
+//      （例如 cadquery-mcp 需要 `--python 3.12` 才能避开 cp315 无 wheel）。
+//   4. ✨ **移除 `precondition` (prepare) 机制**：
+//      `prepare/index.ts` 原先通过硬编码 `STRATEGIES` 数组 + `serverId` 匹配
+//      给特定包（weixin-mcp）加"扫码登录"前置；用户确认 weixin-mcp 已移除
+//      catalog、并明确"不为单独包添加规则" → 整个 `mcp/prepare/` 目录删除，
+//      本文件移除相应的 `import` 与 `await prepareMcpServer(...)` 调用。
+//      若未来有"通用前置条件"需求，应当通过 catalog 的**通用字段**（对所有
+//      server 一致、可声明可配置）实现，而不是本文件里的硬编码调用。
 //
-// ── 历史内容（保留，仅头注微调以反映 OAuth 变更）───────────
+// ── 历史内容（保留，仅头注微调以反映 OAuth / installArgs / 移除 prepare 变更）─
 //
 //   - ENV 占位符 / envMode 相关逻辑不变。
-//   - 授权失败自动重收集、forbidden 语义、packages / coderuntime
-//     集成等全部保留。
+//   - 授权失败自动重收集、forbidden 语义、packages / coderuntime 集成等全部保留。
 //
 // ── env 占位符（runtime 语义审计）─────────────────────────────
 //
@@ -73,7 +84,6 @@ import {
     isCatalogLocalHttp,
     type CatalogLocalHttpTransport,
 } from "./catalog/types.js";
-import { prepareMcpServer } from "./prepare/index.js";
 
 const DEFAULT_OAUTH_CLIENT_ID = "unigen";
 
@@ -279,13 +289,6 @@ export async function ensureMcpServer(
         `enabled=${existing ? existing.enabled !== false : "n/a"}, ` +
         `prj=${prj ? "present" : "absent"}`,
     );
-
-    // 前置操作：对“最终会使用的配置”（新增 / 已有）统一执行一次。
-    //   - 无命中策略 → no-op；
-    //   - 命中且失败（用户取消 / 超时 / 异常）→ 抛错终止 ensure；
-    //   - 这同时覆盖“已配置但账号/登录文件缺失”的自动扫码场景；
-    //   - 把当前 prj 透传下去，避免依赖 acquireProjectWithNull 全局兜底。
-    await prepareMcpServer(serverId, { prj });
 
     // ── 场景 1 & 2：配置已存在 ─────────────────────────────
     if (existing) {
@@ -1308,6 +1311,9 @@ function describeInstallTarget(install: CatalogLocalInstall): string {
                 (install.executableMap
                     ? `; 平台覆盖 ${JSON.stringify(install.executableMap)}`
                     : "") +
+                (install.installArgs && install.installArgs.length > 0
+                    ? `; 安装期参数 ${JSON.stringify(install.installArgs)}`
+                    : "") +
                 `）`;
     }
 }
@@ -1355,6 +1361,20 @@ async function ensureInlineManagedPackage(
         executable: install.executable,
         ...(install.executableMap
             ? { executableMap: install.executableMap }
+            : {}),
+        // ✨ 安装期参数透传（uv / npm）。
+        //    与 `argvTemplate` 的**运行期**参数语义不同，不要混用：
+        //      - `installArgs` → `uv tool install --force <installArgs...>`
+        //        或 `npm install -g ... <installArgs...>`；
+        //      - `argvTemplate` → 最终 stdio transport 的 `args`，直接传给
+        //        server 可执行文件本身。
+        //    cadquery-mcp 场景：
+        //      `installArgs: ["--python", "3.12"]`
+        //      让 uv 用 Python 3.12 解析依赖（cadquery-ocp 只有 cp38..cp312
+        //      的 wheel；系统默认 Python 3.15 下会直接抛
+        //      `no wheels with a matching Python ABI tag (cp315)`）。
+        ...(install.installArgs && install.installArgs.length > 0
+            ? { installArgs: [...install.installArgs] }
             : {}),
         timeoutMs: 0,
         description: entry.description,

@@ -46,6 +46,22 @@
 //       但至少要提供一组：issuer 或两个 endpoint）；
 //     - `clientId` 缺省时由 loader 填充为 `unigen`；
 //     - `acquireUrl` 缺省时由 loader 从 issuer / authorizationEndpoint 派生。
+//
+// ── ✨ installArgs ──────────────────────────────────────────
+//
+//   `CatalogLocalInstall` 的 `manager` 分支新增可选字段 `installArgs?: string[]`，
+//   用于**向包管理器安装命令**传递额外参数：
+//     - uv：`uv tool install --force <installArgs...> <package>`
+//       典型：`["--python", "3.12"]` —— 强制在指定 Python 版本下解析依赖，
+//       避免系统默认 Python（如 3.15）缺少某些 wheel（如 cadquery-ocp 只有
+//       cp38…cp312 的 wheel）导致安装失败；
+//     - npm：`npm install -g --prefix <root> --no-audit --no-fund <installArgs...> <package>`
+//       典型：`["--legacy-peer-deps"]`。
+//
+//   与 `argvTemplate` 的语义区分（易混淆）：
+//     - `installArgs`：**安装期**；只影响安装命令；
+//     - `argvTemplate`：**运行期**；写入最终 MCP transport 的 `args`，
+//       直接传给 server 可执行文件本身。
 
 export interface CatalogBase {
     id: string;
@@ -179,6 +195,28 @@ export type CatalogLocalInstall =
         package: string;
         executable: string;
         executableMap?: CatalogLocalExecutableMap;
+        /**
+         * 传给**包管理器安装命令**的额外参数。
+         *
+         * 语义：
+         *   - uv：追加到 `uv tool install --force <installArgs...> <package>`；
+         *     典型：`["--python", "3.12"]` 指定安装期 Python 版本（避免
+         *     系统默认 Python 下解析 wheel 失败，如 cadquery-ocp 无 cp315
+         *     wheel → `No solution found`）；
+         *   - npm：追加到 `npm install -g --prefix <root> --no-audit --no-fund
+         *     <installArgs...> <package>`；典型：`["--legacy-peer-deps"]`。
+         *
+         * 与 `argvTemplate` 的区别（**易混淆**）：
+         *   - `installArgs`：**安装期**参数，只作用于包管理器；
+         *   - `argvTemplate`：**运行期**参数，写入最终 MCP transport 的
+         *     `args`，传给 server 可执行文件本身（例如 `cadquery-mcp` 看到
+         *     的是 `argvTemplate`，不是 `installArgs`）。
+         *
+         * 传错位置（把 `--python 3.12` 写进 `argvTemplate`）的典型表现：
+         *   1. 安装阶段直接失败（uv 仍按系统默认 Python 解析依赖）；
+         *   2. 且如果可执行文件不识别 `--python`，运行期还会再报错。
+         */
+        installArgs?: string[];
     };
 
 /**

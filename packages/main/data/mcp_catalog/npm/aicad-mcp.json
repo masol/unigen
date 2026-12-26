@@ -1,0 +1,14 @@
+{
+    "id": "aicad-mcp",
+    "name": "AI CAD Hub",
+    "description": "通过 npm 自动管理的参数化 CAD MCP，基于 Manifold 与 OpenCascade 生成水密 STL、精确 B-rep STEP 等格式，支持 Gridfinity、齿轮等工程标准。",
+    "kind": "local",
+    "projectScoped": true,
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "aicad-mcp",
+        "executable": "aicad-mcp"
+    },
+    "argvTemplate": []
+}

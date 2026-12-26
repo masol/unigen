@@ -8,10 +8,10 @@
         "via": "manager",
         "manager": "uv",
         "package": "cadquery-mcp",
-        "executable": "cadquery-mcp"
-    },
-    "argvTemplate": [
-        "--python",
-        "3.12"
-    ]
+        "executable": "cadquery-mcp",
+        "installArgs": [
+            "--python",
+            "3.12"
+        ]
+    }
 }

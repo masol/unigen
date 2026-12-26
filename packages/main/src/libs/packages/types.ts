@@ -13,6 +13,12 @@
 //     管理服务维护；用户通常不需填写。作用是让「占位符解析后丢失信息」的
 //     路径可以自愈：若目标路径已失效，可根据映射重新解析。
 //
+//   `PackageSpec.installArgs` —— 传给**包管理器安装命令**的额外参数。
+//   与 `argvTemplate` 语义完全区别于：
+//     - `installArgs`：安装期参数，只作用于 `uv tool install` / `npm install`；
+//     - `argvTemplate`：运行期参数，写入最终 MCP transport 的 `args`，直接
+//       传给 server 可执行文件本身。
+//
 // 详见 `packages/manager/deps/types.ts` 的说明。
 
 /** 已支持的包管理器。新增一个需同时补 implementation（见 manager/*.impl.ts）。 */
@@ -48,6 +54,27 @@ export interface PackageSpec {
     executableMap?: PackageExecutableMap;
 
     argvTemplate?: string[];
+
+    /**
+     * 传给**包管理器安装命令**的额外参数（string[]）。
+     *
+     * 用途示例：
+     *   - uv：某些包（如 cadquery-mcp → cadquery-ocp）没有高版本 Python 的
+     *     wheel；需要在 `uv tool install` 时指定兼容的 Python
+     *     （`--python 3.12`）；
+     *   - npm：绕过对等依赖冲突（`--legacy-peer-deps`）等。
+     *
+     * **与 `argvTemplate` 的区别**（易混淆，务必分清）：
+     *   - `installArgs`：安装期参数，只影响 `uv tool install` / `npm install`；
+     *   - `argvTemplate`：运行期参数，写入最终 MCP transport 的 `args`，
+     *     直接传给可执行文件本身。
+     *
+     * 约定：
+     *   - 保持为参数数组（不做 shell 解析、不拼接字符串）；
+     *   - 不同 manager 接受的 flag 不同，由使用方自行保证正确性。
+     */
+    installArgs?: string[];
+
     timeoutMs?: number;
     description?: string;
     managerPath?: string;
@@ -256,6 +283,15 @@ export function assertPackageSpec(
             !spec.argvTemplate.every((s) => typeof s === "string")
         ) {
             throw new Error(`${origin}: "argvTemplate" 必须是 string[]`);
+        }
+    }
+    // ✨ 安装期额外参数（uv / npm）。
+    if (spec.installArgs !== undefined) {
+        if (
+            !Array.isArray(spec.installArgs) ||
+            !spec.installArgs.every((s) => typeof s === "string")
+        ) {
+            throw new Error(`${origin}: "installArgs" 必须是 string[]`);
         }
     }
     if (

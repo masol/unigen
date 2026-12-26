@@ -154,6 +154,7 @@ resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
     "package": "my-mcp-tool",
     "executable": "my-mcp-tool",
     "executableMap": { "win32": "my-mcp-tool.cmd" },
+    // installArgs: [],   // ← 安装期额外参数（见下）
   },
   "argvTemplate": ["--verbose"],
 }
@@ -167,10 +168,61 @@ resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
 
 **`install` 三形态**：
 
-- `{ "via": "manager", "manager": "npm"|"uv", "package", "executable", "executableMap"? }`
+- `{ "via": "manager", "manager": "npm"|"uv", "package", "executable", "executableMap"?, "installArgs"? }`
   —— 最常用；直接声明安装信息，无需落盘 PackageSpec。
 - `{ "via": "package", "packageId": "..." }` —— 复用现有 `PackageSpec`。
 - `{ "via": "toolspec", "toolspecId": "..." }` —— 复用 `coderuntime` 引擎。
+
+#### installArgs（安装期额外参数）
+
+`installArgs` 是一组 `string[]`，作用于**包管理器本身的安装命令**，
+而不是 server 可执行文件。它的位置如下：
+
+- **uv**：`uv tool install --force <installArgs...> <package>`
+- **npm**：`npm install -g --prefix <root> --no-audit --no-fund <installArgs...> <package>`
+
+典型用途：
+
+```jsonc
+{
+  "id": "cadquery-mcp",
+  "kind": "local",
+  "install": {
+    "via": "manager",
+    "manager": "uv",
+    "package": "cadquery-mcp",
+    "executable": "cadquery-mcp",
+    "installArgs": ["--python", "3.12"],
+  },
+  "argvTemplate": [],
+}
+```
+
+**为什么要 `--python 3.12`？**
+
+cadquery-mcp 的核心依赖 `cadquery-ocp` 只有到 `cp312` 的预编译 wheel。
+uv 默认用系统的 Python 3.15（`cp315`）解析依赖 → 直接抛
+`no wheels with a matching Python ABI tag (cp315)`。
+把 `--python 3.12` 放在 `installArgs` 里，uv 会用 Python 3.12 建 venv，
+即可正常安装。
+
+**`installArgs` 与 `argvTemplate` 的区别（非常容易混淆）**：
+
+| 字段           | 生效时机   | 作用对象                                 | 典型值                                           |
+| -------------- | ---------- | ---------------------------------------- | ------------------------------------------------ |
+| `installArgs`  | **安装期** | `uv tool install` / `npm install`        | `["--python", "3.12"]`、`["--legacy-peer-deps"]` |
+| `argvTemplate` | **运行期** | server 可执行文件本身 → `transport.args` | `["--verbose"]`、`["stdio"]`                     |
+
+**放错的典型表现**：
+把 `["--python", "3.12"]` 误写进 `argvTemplate` 时：
+
+1. 安装阶段直接失败（uv 仍按系统默认 Python 解析依赖 → `No solution found`）；
+2. 若侥幸安装成功，还会在连接期再报一次（多数 server 不认 `--python`）。
+
+排查建议：搜日志 `[MCP][catalog] <id>: installArgs=`；
+能出现 = JSON 写对了，问题在下游（uv / npm 命令本身）；不出现 = 检查
+`installArgs` 位置是不是误写进 `argvTemplate`，或者被放进了错的
+`install.via` 分支（只有 `manager` 分支才支持）。
 
 **`env`（可选）**：传给 MCP 子进程的环境变量；值可为**占位符**
 （`||<key>||`，详见第五节）。例：
@@ -205,6 +257,7 @@ resource / authorizationParams / acquireUrl` 传给 `askSecrets`。
     "manager": "npm",
     "package": "my-sidecar",
     "executable": "my-sidecar",
+    // installArgs: [],   // ← 若需要，作用于 npm 安装命令
   },
   "argvTemplate": ["--port", "7788"],
   "transport": {
@@ -609,6 +662,41 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 `checkMisplacedInInstall` 打 warn（`install 内出现非法的顶层字段
 [envMode]`）。同样的规则也适用于 `argvTemplate` / `env` / `cwd` /
 `transport` / `platforms` / `name` / `description` / `projectScoped`。
+
+**Q: `installArgs` 是写给谁的？跟 `argvTemplate` 有什么不同？**
+
+- `installArgs` 是写给**包管理器**的 —— 只有 `via: "manager"` 分支支持；
+  值会按原样拼进 `uv tool install --force ...` 或
+  `npm install -g ... --prefix <root> ...`；它**不影响** server 可执行文件；
+- `argvTemplate` 是写给 **server 可执行文件**的 —— 最终放进
+  `McpServerConfig.transport.args`；
+- 若你写 `--python 3.12` 到 `argvTemplate` 里（误放），会看到：
+  1. 安装阶段照旧失败（uv 仍按系统默认 Python 3.15 解析 → `No solution found`）；
+  2. 侥幸成功也可能在连接期报错（`--python` 通常不被 server 自己识别）；
+- 判断是否写对了地方：搜日志 `[MCP][catalog] <id>: installArgs=`；
+  - 出现 → JSON 被 loader 正确接受；
+  - 不出现 → 检查是不是把参数写进 `argvTemplate`，或者放进了错的
+    `install.via` 分支（只有 `manager` 分支支持）。
+
+**Q: cadquery-mcp 报 `no wheels with a matching Python ABI tag (cp315)` 怎么办？**
+
+这是 `cadquery-ocp` 没有 `cp315` 的 wheel 导致的。解法：在 `install.installArgs`
+里指定 Python 3.12：
+
+```jsonc
+{
+  "install": {
+    "via": "manager",
+    "manager": "uv",
+    "package": "cadquery-mcp",
+    "executable": "cadquery-mcp",
+    "installArgs": ["--python", "3.12"],
+  },
+}
+```
+
+**不要**写到 `argvTemplate` 里 —— 那只影响运行期参数、安装阶段仍然跑系统
+默认 Python。
 
 **Q: `argvTemplate` 里的参数含空格怎么办？**
 

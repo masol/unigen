@@ -18,6 +18,9 @@
 //      - loader 期间做一次 **OIDC Discovery**（只对"仅配置了 issuer 而
 //        无完整 endpoints"的条目）；成功后把 endpoints 固写回 entry；
 //        失败保留 issuer，由 ensure 阶段处理。
+//   10. ✨ **本轮（installArgs）**：
+//      - `LocalInstallSchema` 的 `manager` 分支新增可选 `installArgs: string[]`，
+//        透传给 `uv tool install` / `npm install -g`。
 
 import { configService } from "$libs/store/index.js";
 import { discoverOAuthEndpoints } from "$libs/utils/openid/index.js";
@@ -235,6 +238,10 @@ const LocalInstallSchemaInner = z.discriminatedUnion("via", [
         package: z.string().trim().min(1),
         executable: ExecutableNameSchema.optional(),
         executableMap: ExecutableMapSchema,
+        // ✨ 安装期参数透传：uv → `uv tool install ... <installArgs> <package>`；
+        //    npm → `npm install -g ... <installArgs> <package>`。
+        //    string[] 校验；空数组 / 缺省等价于无额外参数。
+        installArgs: z.array(z.string()).optional(),
     }),
 ]);
 
@@ -529,7 +536,7 @@ async function resolveOAuthAuthDiscovery(
     auth: CatalogWebOAuthAuth,
     serverId: string,
 ): Promise<CatalogWebOAuthAuth> {
-    // 已配置完整 endpoints → 跳过 discovery。
+    //
     if (auth.authorizationEndpoint && auth.tokenEndpoint) {
         return auth;
     }
@@ -602,6 +609,35 @@ async function loadEntryFromFile(
     // ✨ loader 期间尝试做 issuer → endpoints 的换算。
     //   失败不阻断（保留 issuer，让 ensure 阶段重试）。
     const withEndpoints = await maybeResolveOAuthEndpoints(result.data);
+
+    // ✨ installArgs 诊断（debug 级）：
+    //
+    //   1. 目的：确认 catalog 的 `install.installArgs` 已被 loader 接受
+    //      （未被 zod strip、未被误放到别处）；
+    //   2. 典型误解场景：用户把 `["--python", "3.12"]` 误写进
+    //      `argvTemplate`（**运行期**参数，会拼进 `McpServerConfig.transport.args`
+    //      传给 server 可执行文件本身）而不是 `install.installArgs`
+    //      （**安装期**参数，才作用于 `uv tool install`）。这样会看到：
+    //        - uv 仍按系统默认 Python err resolv（如 cadquery-mcp 报
+    //          `no wheels with a matching Python ABI tag (cp315)`）；
+    //        - 且若可执行文件不认 `--python`，还会在连接期再报一次错。
+    //   3. 此日志仅在「local + manager + 有 installArgs」时出现 —— 不影响
+    //      普通条目 / web 条目的日志噪声。
+    const dbgInstall =
+        withEndpoints.kind === "local" ? withEndpoints.install : undefined;
+    if (
+        dbgInstall &&
+        dbgInstall.via === "manager" &&
+        dbgInstall.installArgs &&
+        dbgInstall.installArgs.length > 0
+    ) {
+        Logger.debug(
+            `[MCP][catalog] ${withEndpoints.id}: installArgs=` +
+            `${JSON.stringify(dbgInstall.installArgs)} ` +
+            `(作用于 ${dbgInstall.manager} 安装命令；不与 argvTemplate 混淆) ` +
+            `— ${src.path}`,
+        );
+    }
 
     return attachSource(withEndpoints, src);
 }

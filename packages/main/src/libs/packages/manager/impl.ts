@@ -907,9 +907,15 @@ const uvImpl: PackageImpl = {
             message: `正在执行 uv tool install ${spec.package}…`,
             progress: 25,
         });
+        // ✨ `spec.installArgs` —— 传给 `uv tool install` 的额外参数。
+        //    典型：`--python 3.12`（强制在指定的 Python 版本下解析依赖，
+        //    避开系统默认 Python 缺少 wheel 的问题，如 cadquery-ocp）。
+        //    位置放在 `--force` 之后、`spec.package` 之前，避免与 package
+        //    位置参数 / extras 的潜在交互。
+        const extraArgs = spec.installArgs ?? [];
         const result = await runCommand({
             executable: uv,
-            args: ["tool", "install", "--force", spec.package],
+            args: ["tool", "install", "--force", ...extraArgs, spec.package],
             cwd: process.cwd(),
             env: uvEnv(dirname(uv)),
             timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -1050,6 +1056,9 @@ const npmImpl: PackageImpl = {
             message: `正在执行 npm install -g ${spec.package}…`,
             progress: 25,
         });
+        // ✨ `spec.installArgs` —— 传给 `npm install -g` 的额外参数。
+        //    典型：`--legacy-peer-deps`。
+        const extraArgs = spec.installArgs ?? [];
         const result = await runCommand({
             executable: npm,
             args: [
@@ -1059,6 +1068,7 @@ const npmImpl: PackageImpl = {
                 root,
                 "--no-audit",
                 "--no-fund",
+                ...extraArgs,
                 spec.package,
             ],
             cwd: process.cwd(),
