@@ -8,7 +8,10 @@
         "via": "manager",
         "manager": "npm",
         "package": "@modelcontextprotocol/server-sequential-thinking",
-        "executable": "bin/mcp-server-sequential-thinking"
+        "executable": "bin/mcp-server-sequential-thinking",
+        "executableMap": {
+            "win32": "mcp-server-sequential-thinking.cmd"
+        }
     },
     "argvTemplate": []
 }
