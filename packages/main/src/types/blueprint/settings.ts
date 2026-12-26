@@ -63,6 +63,8 @@ export const ResolvedSettingsSchema = z.object({
     reasoning: ReasoningLevelSchema,
     /** 是否在 messages 表持久化消息，默认 true */
     persist: z.boolean(),
+    /** 是否禁止把附件注入到 user message，默认 false */
+    disableAttachment: z.boolean().default(false),
     /**
      * 历史消息策略：
      *   null : 全部历史(默认)

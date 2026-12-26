@@ -1,3 +1,5 @@
+// packages/main/src/libs/blueprint/capability/local/settings.ts
+
 import type { IRunnerContext } from "$types/blueprint/context.js";
 import Logger from "electron-log/main.js";
 import { isPlainObject } from "radashi";
@@ -41,6 +43,7 @@ import type {
  *   timeout: undefined → 使用 provider 默认。
  *   reasoning: "provider-default" → 使用 provider 默认推理行为。
  *   persist: true → 写入 messages 表。
+ *   disableAttachment: false → 不禁止把附件注入到 user message（保持既有行为）。
  *   useTemplate: false → 不执行 Handlebars 渲染，模板作为静态文本使用。
  */
 const DEFAULTS: ResolvedSettings = {
@@ -48,6 +51,7 @@ const DEFAULTS: ResolvedSettings = {
     streaming: true,
     reasoning: "provider-default",
     persist: true,
+    disableAttachment: false,
     history: null,
     useTemplate: false,
 };
@@ -139,6 +143,8 @@ export function resolveSettings(fm: PacFrontMatter): ResolvedSettings {
 
     const streaming = typeof fm.streaming === "boolean" ? fm.streaming : DEFAULTS.streaming;
     const persist = typeof fm.persist === "boolean" ? fm.persist : DEFAULTS.persist;
+    const disableAttachment =
+        parseBoolean(fm.disableAttachment, "disableAttachment") ?? DEFAULTS.disableAttachment;
 
     const reasoning: ReasoningLevel = (() => {
         if (fm.reasoning === undefined) return DEFAULTS.reasoning;
@@ -179,6 +185,7 @@ export function resolveSettings(fm: PacFrontMatter): ResolvedSettings {
         streaming,
         reasoning,
         persist,
+        disableAttachment,
         history,
         timeout,
         temperature,

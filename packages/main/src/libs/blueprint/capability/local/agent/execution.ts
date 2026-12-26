@@ -114,6 +114,12 @@ export async function executeAgent(
         }
     }
 
+    const effectiveDefaults: Record<string, JsonValue> = {
+        ...inheritedDefaults,
+        ...compiled.ownDefaults,
+    };
+    const settings = resolveEffectiveSettings(compiled.settings, ctx.settings);
+
     // 1.5 x-file 文件字段处理（在 zod 校验**之后**、状态初始化偏前）：
     //
     //   - 校验先跑：zod 里 file 字段等价于 `z.string()` / `z.array(z.string())`，
@@ -126,20 +132,17 @@ export async function executeAgent(
     //   - 路径统一走 `buildAttachmentUserPartsFromPaths`（与 ctx.files 共用
     //     processAttachments 内核），进 userMessage 的多模态 content。
     //
-    // 空 fileFields 时（大多数 agent / 根 agent / 直通 agent）跳过——只是
-    // 一次数组 length 检查，零成本。
+    // `disableAttachment: true` 时跳过整个 x-file 附件转换流程，并**保留**
+    // 字段在 inputs 中，避免文件路径信息被静默丢弃；此时字段退回普通字符串
+    // 输入，模板 / trace 仍可见路径。空 fileFields 时跳过，零成本。
+    const attachmentInjectionEnabled = !settings.disableAttachment;
     let fileInputPaths: string[] = [];
-    if (compiled.fileFields.length > 0) {
+    if (attachmentInjectionEnabled && compiled.fileFields.length > 0) {
         const extracted = extractFileInputs(inputs, compiled.fileFields);
         inputs = extracted.inputs;
         fileInputPaths = extracted.paths;
     }
 
-    const effectiveDefaults: Record<string, JsonValue> = {
-        ...inheritedDefaults,
-        ...compiled.ownDefaults,
-    };
-    const settings = resolveEffectiveSettings(compiled.settings, ctx.settings);
     const persist = state.persist;
     const shouldStream = isRoot ? settings.streaming : true;
     const subHistoryLimit = isRoot ? null : resolveSubAgentHistoryLimit(settings.history);
@@ -222,9 +225,9 @@ export async function executeAgent(
     );
 
     if (!isRoot) {
-        // 注意：这里传入的 `inputs` 已经是 extractFileInputs 摘除 x-file 之后的
-        // 干净版本 —— trace 的 input 节点记录的是 LLM 真正"留下"的输入，
-        // 不含文件路径噪声。
+        // 注意：这里传入的 `inputs` 在启用附件时已经是 extractFileInputs 摘除
+        // x-file 之后的干净版本；禁用附件时 x-file 字段保留在 inputs 中，
+        // trace 记录的就是实际交给该 agent 的输入形态。
         agentCtx.inputNodeId = createInputNode(ctx, prjdb, state, agentTraceNodeId, inputs);
     }
 
@@ -327,7 +330,8 @@ export async function executeAgent(
     //
     // 因此：是否处理 ctx.files 附件由 `options.allowAttachment ?? isRoot` 决定，
     // 由调用方声明；x-file 文件字段则与 isRoot / allowAttachment 无关——它
-    // 是**子 agent 自己的输入 schema** 声明的，只要 fileFields 非空就应注入。
+    // 是**子 agent 自己的输入 schema** 声明的，只要 fileFields 非空就应注入
+    //（但仍受本 agent 的 `disableAttachment` 控制）。
     //
     // 附件通过 fileMarkdownToolDef 的 execute + toModelOutput 链路转换，
     // 结果直接作为 user content 的 TextPart / FilePart。
@@ -336,12 +340,14 @@ export async function executeAgent(
     //       userText 为空且仅有附件时不放空 text part（避免部分 provider 拒绝
     //       空 text content）。
     const allowAttachment = options.allowAttachment ?? isRoot;
-    const ctxAttachmentParts = allowAttachment
-        ? await buildAttachmentUserParts(ctx)
-        : [];
-    const fileInputAttachmentParts = fileInputPaths.length > 0
-        ? await buildAttachmentUserPartsFromPaths(fileInputPaths, ctx)
-        : [];
+    const ctxAttachmentParts =
+        allowAttachment && attachmentInjectionEnabled
+            ? await buildAttachmentUserParts(ctx)
+            : [];
+    const fileInputAttachmentParts =
+        attachmentInjectionEnabled && fileInputPaths.length > 0
+            ? await buildAttachmentUserPartsFromPaths(fileInputPaths, ctx)
+            : [];
     const attachmentParts: AttachmentUserPart[] = [
         ...ctxAttachmentParts,
         ...fileInputAttachmentParts,
@@ -374,6 +380,7 @@ export async function executeAgent(
         `reasoning=${settings.reasoning}, history=${prior.length}, ` +
         `maxSteps=${settings.maxSteps}, timeout=${JSON.stringify(settings.timeout)}, ` +
         `persist=${persist}, mode=${persistMode ?? "normal"}, ` +
+        `disableAttachment=${settings.disableAttachment}, ` +
         `attachments=${attachmentParts.length}, ` +
         `fileFields=${compiled.fileFields.length}/${fileInputPaths.length})` +
         `useTemplate=${settings.useTemplate}`,

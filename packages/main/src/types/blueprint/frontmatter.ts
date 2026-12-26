@@ -91,6 +91,20 @@ export interface PacFrontMatter {
      * 运行期读取 `CompiledPacAgent.settings.useTemplate` 即可。
      */
     useTemplate?: boolean;
+    /**
+     * 是否禁止把附件注入到 user message。默认 `false`。
+     *
+     * `true` 时，本 agent（包括子 agent）不会把以下内容转成 user message 的
+     * 多模态 content：
+     * - `ctx.files`（用户上传 / run_agent 的 files 参数）；
+     * - 子 agent `inputs` 中标记 `x-file: true` 的文件字段。
+     *
+     * 禁用后，`x-file` 字段不会被摘除，仍以路径字符串形式保留在 inputs /
+     * `{{input}}` 中，避免路径信息丢失。
+     *
+     * 不设置或设置为 `false` 时保持既有行为。
+     */
+    disableAttachment?: boolean;
     /** _T_ 变量默认值声明表 */
     setDefault?: Record<string, JsonValue>;
 
