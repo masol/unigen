@@ -101,6 +101,17 @@ export interface EngineRuntimeHandler {
         arch: NodeJS.Architecture,
     ): string[] | undefined;
 
+    /**
+     * 手动安装策略（`install.strategy === "manual"`）的浏览器下载页 URL。
+     *
+     * 该模式不自动下载归档：打开用户浏览器 → 用户自行下载安装 →
+     * confirm 确认 → 探测 / 向用户询问可执行文件路径 → verify 后持久化。
+     */
+    getManualDownloadUrl?(
+        platform: NodeJS.Platform,
+        arch: NodeJS.Architecture,
+    ): string | undefined;
+
     /** 单 executable 兼容接口。 */
     getDefaultExecutableRelativePath(
         platform: NodeJS.Platform,

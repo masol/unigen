@@ -81,7 +81,7 @@ type ClarifyPayload = {
     sid?: string;
 };
 
-const CLARIFY_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+const CLARIFY_TIMEOUT_MS = 2 * 24 * 60 * 60 * 1000;
 
 const createDefaultResponse = (): ClarifyOutput => ({
     user_response: "你自己随意确定吧。",

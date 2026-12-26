@@ -374,6 +374,17 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         if (handler.hasDefaultArchive(process.platform, process.arch)) {
             return;
         }
+        // manual 策略：用户自行下载安装，只要当前平台/地区能拿到下载页 URL
+        // 就视为"可启用"。真正是否会安装，由 Pipeline 的 manual 分支执行
+        // 浏览器打开 → 确认 → 路径探测/询问 → verify。
+        if (
+            handler.getManualDownloadUrl?.(
+                process.platform,
+                process.arch,
+            )
+        ) {
+            return;
+        }
         if (
             await this.#resolver.detectSystemExecutable(engineId, handler)
         ) {

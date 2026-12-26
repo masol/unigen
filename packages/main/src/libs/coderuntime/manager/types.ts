@@ -49,6 +49,8 @@ export interface PipelineContext {
     controller: AbortController;
     /** 已排序的下载 URL（stepProbe 填充）。 */
     orderedUrls?: string[];
+    /** 手动安装模式的下载页 URL（stepValidate 填充）。 */
+    manualDownloadUrl?: string;
     /** 下载后的归档路径（stepDownload 填充）。 */
     savePath?: string;
     /** 定位后的全部 executable 路径（stepLocate / runInstaller 填充）。 */

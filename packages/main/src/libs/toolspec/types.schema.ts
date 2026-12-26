@@ -27,6 +27,7 @@ export type ToolSpecKind = z.infer<typeof toolSpecKindSchema>;
 export const toolSpecInstallStrategySchema = z.enum([
     "download",
     "system",
+    "manual",
 ]);
 export type ToolSpecInstallStrategy = z.infer<
     typeof toolSpecInstallStrategySchema
@@ -96,7 +97,7 @@ export const toolSpecExecutableSchema = z
         relativePath: platformMapSchema(z.string().min(1)),
         locate: toolSpecLocateModeSchema.optional(),
         chmodMode: z.number().int().nonnegative().optional(),
-    })
+    });
 export type ToolSpecExecutable = z.infer<
     typeof toolSpecExecutableSchema
 >;
@@ -165,6 +166,18 @@ const toolSpecInstallObjectSchema = z
                 china: z.array(z.string()).optional(),
             })
             .optional(),
+        /**
+         * 手动安装策略（strategy === "manual"）的浏览器下载页 URL。
+         *
+         * 官方 / 国内镜像按 `isChina` 选择；与 `baseUrls` 不同，这里是完整页面
+         * URL，不会与 archivePath 拼接。
+         */
+        manualDownloadUrls: z
+            .looseObject({
+                official: z.array(z.string().min(1)).optional(),
+                china: z.array(z.string().min(1)).optional(),
+            })
+            .optional(),
         archivePath: platformMapSchema(z.string()).optional(),
         archiveExt: platformMapSchema(
             z.enum(["zip", "tar.gz", "tar.xz"]),
@@ -203,6 +216,19 @@ const toolSpecInstallObjectSchema = z
             message: "install.executables[].name 不能重复",
             path: ["executables"],
         },
+    )
+    .refine(
+        (install) =>
+            install.strategy !== "manual" ||
+            Boolean(
+                install.manualDownloadUrls?.official?.length ||
+                install.manualDownloadUrls?.china?.length,
+            ),
+        {
+            message:
+                'install.strategy 为 "manual" 时必须提供 install.manualDownloadUrls',
+            path: ["manualDownloadUrls"],
+        },
     );
 
 export const toolSpecInstallSchema = z.preprocess(
@@ -217,7 +243,7 @@ export const toolSpecDetectSchema = z
             z.array(z.string().min(1)).min(1),
         ),
         extraDirs: z.array(z.string()).optional(),
-    })
+    });
 export type ToolSpecDetect = z.infer<typeof toolSpecDetectSchema>;
 
 export const toolSpecVerifySchema = z
@@ -225,7 +251,7 @@ export const toolSpecVerifySchema = z
         argv: z.array(z.string()).min(1),
         timeoutMs: z.number().int().nonnegative().optional(),
         parser: toolSpecVerifyParserSchema.optional(),
-    })
+    });
 export type ToolSpecVerify = z.infer<typeof toolSpecVerifySchema>;
 
 export const toolSpecExecSchema = z
@@ -269,14 +295,14 @@ export const toolSpecExecSchema = z
         requiresProject: z.boolean().optional(),
         envProvider: z.enum(["none", "uv", "python"]).optional(),
         binaryRef: z.string().min(1).optional(),
-    })
+    });
 export type ToolSpecExec = z.infer<typeof toolSpecExecSchema>;
 
 export const toolSpecOutputSchema = z
     .looseObject({
         report: toolSpecReportModeSchema.optional(),
         shape: toolSpecJsonSchema.optional(),
-    })
+    });
 export type ToolSpecOutput = z.infer<typeof toolSpecOutputSchema>;
 
 export const toolSpecToolSchema = z
@@ -286,7 +312,7 @@ export const toolSpecToolSchema = z
         inputSchema: toolSpecJsonSchema,
         exec: toolSpecExecSchema,
         output: toolSpecOutputSchema.optional(),
-    })
+    });
 export type ToolSpecTool = z.infer<typeof toolSpecToolSchema>;
 
 export const toolSpecSchema = z

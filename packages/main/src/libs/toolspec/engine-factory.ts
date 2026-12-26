@@ -167,6 +167,38 @@ export class SpecEngine implements EngineRuntimeHandler {
             .map((b) => `${b.replace(/\/+$/, "")}/${path}`);
     }
 
+    /**
+     * manual 策略：按当前地区选择浏览器下载页 URL。
+     *
+     * - 国内：china 优先，官方兜底；
+     * - 非国内：官方优先，china 仅在官方缺失时兜底；
+     * - 返回第一条非空 URL。
+     */
+    getManualDownloadUrl(
+        _platform: NodeJS.Platform,
+        _arch: NodeJS.Architecture,
+    ): string | undefined {
+        const manual = this.spec.install.manualDownloadUrls;
+        if (!manual) return undefined;
+
+        const official = (manual.official ?? [])
+            .map((s) => s.trim())
+            .filter(Boolean);
+        const china = (manual.china ?? [])
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+        const inChina = stableConfig().get("isChina") === true;
+
+        const candidates = inChina
+            ? [...china, ...official]
+            : official.length > 0
+                ? official
+                : china;
+
+        return candidates[0];
+    }
+
     getDefaultExecutableRelativePath(
         platform: NodeJS.Platform,
     ): string | undefined {
@@ -433,6 +465,25 @@ export function createEngineFromSpec(
         if (!spec.detect) {
             throwUnprocessable(
                 `[toolspec] ${spec.id} 是 system 策略但没有 detect 配置`,
+            );
+        }
+    }
+    if (spec.install.strategy === "manual") {
+        const manual = spec.install.manualDownloadUrls;
+        const hasOfficial = Boolean(
+            manual?.official?.some((s) => s.trim().length > 0),
+        );
+        const hasChina = Boolean(
+            manual?.china?.some((s) => s.trim().length > 0),
+        );
+        if (!hasOfficial && !hasChina) {
+            throwUnprocessable(
+                `[toolspec] ${spec.id} 是 manual 策略但没有 install.manualDownloadUrls`,
+            );
+        }
+        if (spec.install.executables.length === 0) {
+            throwUnprocessable(
+                `[toolspec] ${spec.id} 是 manual 策略但没有 install.executables`,
             );
         }
     }

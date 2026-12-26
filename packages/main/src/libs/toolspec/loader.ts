@@ -74,8 +74,10 @@ function assertToolSpec(raw: unknown, origin: string): asserts raw is ToolSpec {
         throw new Error(`${origin}: "install" 必须是 object`);
     }
     const inst = install as Record<string, unknown>;
-    if (!["download", "system"].includes(inst.strategy as string)) {
-        throw new Error(`${origin}: "install.strategy" 必须是 download | system`);
+    if (!["download", "system", "manual"].includes(inst.strategy as string)) {
+        throw new Error(
+            `${origin}: "install.strategy" 必须是 download | system | manual`,
+        );
     }
     if (typeof inst.primaryExecutable !== "string" || !inst.primaryExecutable.trim()) {
         throw new Error(`${origin}: "install.primaryExecutable" 必须是非空字符串`);
@@ -116,6 +118,28 @@ function assertToolSpec(raw: unknown, origin: string): asserts raw is ToolSpec {
             throw new Error(
                 `${origin}: "install.primaryExecutable" ("${inst.primaryExecutable}") ` +
                 `未在 "install.executables" 中声明`,
+            );
+        }
+    }
+
+    if (inst.strategy === "manual") {
+        const manual = inst.manualDownloadUrls;
+        const record =
+            manual && typeof manual === "object" && !Array.isArray(manual)
+                ? (manual as Record<string, unknown>)
+                : undefined;
+        const hasNonEmptyUrl = (value: unknown): boolean =>
+            Array.isArray(value) &&
+            value.some(
+                (item) =>
+                    typeof item === "string" && item.trim().length > 0,
+            );
+        const hasUrl =
+            hasNonEmptyUrl(record?.official) ||
+            hasNonEmptyUrl(record?.china);
+        if (!hasUrl) {
+            throw new Error(
+                `${origin}: "install.manualDownloadUrls" 必须至少提供一个非空下载页 URL`,
             );
         }
     }

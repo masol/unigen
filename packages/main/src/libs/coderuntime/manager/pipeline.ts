@@ -1,9 +1,10 @@
 // packages/main/src/libs/coderuntime/manager/pipeline.ts
 //
-// 安装流水线（7 步 + 安装器分支）。
+// 安装流水线（7 步 + 安装器分支 + manual 分支）。
 //
 // 步骤：
-//   validate / probe / download / verifySha → (installer | extract / locate / postExtract) / verify
+//   validate → manual（浏览器下载 + confirm + 路径验证）
+//            或 probe / download / verifySha → (installer | extract / locate / postExtract) / verify
 //
 // 设计约定：
 //   - 每个 step 接收同一个 `PipelineContext`；数据在 context 上累积；
@@ -19,6 +20,10 @@
 //   用户界面），等待用户完成后由 handler.runInstaller 探测实际安装路径。
 //   这分支跳过 extract / locate / postExtract，并把 installedRoot 写为
 //   安装器返回的真实目录（通常是 Program Files 下的路径）。
+//
+// 【manual 分支】
+//   Godot 等需要用户自行下载安装的工具：打开浏览器下载页 → confirm →
+//   自动探测 / clarify 询问可执行文件路径 → verify → 持久化。
 
 import { extractArchive } from "$libs/loader/archive.js";
 import { download, type DownloadSource } from "$libs/loader/downloader.js";
@@ -45,6 +50,10 @@ import Logger from "electron-log/main.js";
 import { promises as fs } from "node:fs";
 import { basename, join } from "node:path";
 import type { EngineRuntimeHandler, RegisterToolFn } from "../types.js";
+import {
+    openManualDownloadAndConfirm,
+    resolveManualExecutable,
+} from "./manual-install.js";
 import type { ToolRegistrar } from "./registrar.js";
 import type { RuntimeResolver } from "./runtime.js";
 import type { SpecCache } from "./spec.js";
@@ -349,6 +358,10 @@ export class Pipeline {
                 5,
             );
 
+            if (context.spec.install.strategy === "manual") {
+                return await this.#runManualInstall(context, registerTool);
+            }
+
             await this.#stepProbe(context);
             await this.#stepDownload(context);
             await this.#stepVerifySha(context);
@@ -438,11 +451,133 @@ export class Pipeline {
         }
     }
 
+    // ── manual 策略 ────────────────────────────────────────────
+
+    async #runManualInstall(
+        context: PipelineContext,
+        registerTool?: RegisterToolFn,
+    ): Promise<CodeRuntimeEngineStatus> {
+        const {
+            engineId,
+            spec,
+            handler,
+            taskId,
+            signal,
+            manualDownloadUrl,
+        } = context;
+        if (!manualDownloadUrl) {
+            throw new Error(
+                `[${engineId}] 内部状态：manual 模式缺少下载页 URL。`,
+            );
+        }
+
+        const preparingMessage =
+            `即将打开 ${spec.name} 下载页，请按页面指引下载并安装...`;
+        this.status.persistProgress(
+            engineId,
+            "preparing",
+            preparingMessage,
+            10,
+            true,
+        );
+        safeReport(taskId, "preparing", preparingMessage, 10);
+
+        const confirmed = await openManualDownloadAndConfirm({
+            engineId,
+            displayName: spec.name,
+            url: manualDownloadUrl,
+            signal,
+        });
+
+        if (signal.aborted) {
+            const err = new Error(`[${engineId}] 安装已被取消。`);
+            err.name = "AbortError";
+            throw err;
+        }
+
+        if (!confirmed) {
+            this.status.write(engineId, {
+                state: "not_ready",
+                installedRoot: null,
+                executablePath: null,
+                lastError: null,
+                phase: null,
+                message: null,
+                progress: null,
+                verifiedVersion: null,
+            });
+            this.#emitCanceled(engineId, "用户取消手动安装。");
+            safeFail(
+                taskId,
+                `${engineId} 安装已取消。`,
+                "用户取消了手动安装。",
+            );
+            return this.status.read(engineId);
+        }
+
+        const detectingMessage =
+            `请完成 ${spec.name} 安装；正在检测可执行文件...`;
+        this.status.persistProgress(
+            engineId,
+            "verifying",
+            detectingMessage,
+            40,
+            true,
+        );
+        safeReport(taskId, "verifying", detectingMessage, 40);
+
+        const resolved = await resolveManualExecutable({
+            engineId,
+            displayName: spec.name,
+            handler,
+            signal,
+        });
+
+        this.status.write(engineId, {
+            state: "ready",
+            installedRoot: resolved.rootDir,
+            executablePath: resolved.executablePath,
+            verifiedVersion: resolved.version,
+            phase: null,
+            message: null,
+            progress: 100,
+            lastError: null,
+        });
+        const doneStatus = this.status.read(engineId);
+        this.#emitReady(engineId);
+
+        try {
+            await this.registrar.register(engineId, registerTool);
+        } catch (error) {
+            Logger.error(
+                `[CodeRuntime] ${engineId} 手动安装成功，但工具注册失败：${errorMessage(error)}`,
+            );
+        }
+
+        safeComplete(taskId, `${engineId} 运行时已就绪。`);
+        return doneStatus;
+    }
+
     // ── 各阶段 ──────────────────────────────────────────────────
 
     /** 前置校验：确认来源存在、检查 Windows 长路径；先于任何副作用。 */
     async #stepValidate(context: PipelineContext): Promise<void> {
         const { engineId, handler, engineCfg, rootDir } = context;
+
+        if (context.spec.install.strategy === "manual") {
+            const url = handler.getManualDownloadUrl?.(
+                process.platform,
+                process.arch,
+            );
+            if (!url) {
+                throw new Error(
+                    `[${engineId}] manual 策略缺少当前平台/地区的下载页 URL。`,
+                );
+            }
+            context.manualDownloadUrl = url;
+            return;
+        }
+
         const defaultUrls = handler.getDefaultArchiveUrls(
             process.platform,
             process.arch,

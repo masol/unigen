@@ -28,8 +28,9 @@ const GIMP_DIST_BASE = {
 } as const;
 
 const ASSETS: Record<string, string> = {
-    "win32-x64": `windows/gimp-${GIMP_VERSION}-setup.exe`,
-    "win32": `windows/gimp-${GIMP_VERSION}-setup.exe`,
+    // Windows 的 setup.exe 同时服务 x86 / arm64；用 `win32` 兜底所有
+    // Windows 架构，避免按 arch 重复维护同一 URL。
+    win32: `windows/gimp-${GIMP_VERSION}-setup.exe`,
     "linux-x64": `linux/GIMP-${GIMP_VERSION}-x86_64.AppImage`,
     "linux-arm64": `linux/GIMP-${GIMP_VERSION}-aarch64.AppImage`,
 };

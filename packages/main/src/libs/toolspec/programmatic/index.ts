@@ -12,6 +12,7 @@ import { bashSpec } from "./bash.js";
 import { blenderSpec } from "./blender.js";
 import { ffmpegSpec } from "./ffmpeg.js";
 import { gimpSpec } from "./gimp.js";
+import { godotSpec } from "./godot.js";
 import { nodejsSpec } from "./nodejs.js";
 import { pythonSpec } from "./python.js";
 
@@ -24,5 +25,6 @@ export async function loadProgrammaticSpecs(): Promise<ToolSpec[]> {
         ffmpegSpec,
         blenderSpec,
         gimpSpec,
+        godotSpec,
     ];
 }
