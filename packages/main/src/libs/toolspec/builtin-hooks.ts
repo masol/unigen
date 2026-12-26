@@ -7,33 +7,27 @@
 //     `--header "k: v"` 参数（**不处理 checksum**：那由 argvTemplate 的
 //     `${if:checksum}` 条件块负责，避免重复追加）；
 //   - bash 的 Windows 分支：把 `bash -lc "<cmd>"` 改写成
-//     `msys2_shell.cmd -defterm -no-start -here -msys2 -c "<cmd>"`，
-//     **并给 `<cmd>` 前面拼 `export PATH=...;`** —— 绕开 MSYS2 的
-//     `/etc/profile` 对外部 PATH 的清洗（详见 `bash.runtime.ts` 文件头）。
+//     `msys2_shell.cmd -defterm -no-start -here -msys2 -c "<cmd>"` ——
+//     **不动 argv 结构**；
+//   - python / nodejs / ffmpeg 的错误提示：ModuleNotFoundError / EACCES /
+//     ffmpeg args 顺序等。
 //
-// 【MSYS2 的 PATH export 前缀 —— 本次新增】
+// 【关于 MSYS2 的 PATH —— 已在 spec 里通过 env 解决】
 //
-//   Windows 上 `run_bash` 走 MSYS2 shell，`/etc/profile` 会把 execa
-//   `env.PATH` 里的「非白名单目录」（含 `<userData>/runtime/code/...`）
-//   洗掉 —— 用户实测 `which npm` 报 no npm in (/mingw64/bin:...且无我们
-//   的目录)。
+//   上一轮曾在此处把 `export PATH='…':"$PATH"; <cmd>` 拼到 `command` 前
+//   （绕开 `/etc/profile` 的 PATH 清洗）。那方案有**两处**失败：
 //
-//   修法：在 `bashMsys2Rewrite` 钩子里**额外**做一次调用
-//   `buildMsys2PathExportForRunBash()`（读 `appLife.coderuntime.
-//   getReadyBinDirs()`，带 TTL），拿到「msys 风格 PATH 前缀 export
-//   语句」 → 拼到 `command` 前 → 一起餵给 `msys2BuildCommandArgs` →
-//   MSYS2 里的 `-c <cmd>` 就是 `export PATH='…':"$PATH"; <原 cmd>`。
+//   1. `"$PATH"` 里内层那对 `"` 会让 cmd.exe 认为外层 `-c "…"` 的引号提前
+//      结束 → 参数被割裂，命令被破坏 → 用户实测 "windows 依然不工作"；
+//   2. 而正确的解法是**msys2_shell.cmd 自己给的 `-use-full-path` 开关**：
+//      它对应的**只是** `set MSYS2_PATH_TYPE=inherit` 这一个 env →
+//      bash 的 `/etc/profile` 读它 → 从 `ORIGINAL_PATH`（含 execa env 里
+//      prepend 的 manager dirs）合并回 PATH。
 //
-//   不做前缀的判断（**保守**）：
-//     - `getReadyBinDirs()` 无目录 → **不**拼（历史行为保持）；
-//     - `getReadyBinDirs()` 拿不到 / <coderuntime> 未注入 → **不**拼；
-//     - 无工具就绪时 → **不**拼。
-//
-//   可测：注释的 `buildMsysPathExportPrefix` 是纯函数（可单测）——
-//   见 `bash.runtime.ts` 的 `__testing` 导出。
+//   最终方案见 `bash.ts` 的 `exec.env: { MSYS2_PATH_TYPE: "inherit" }`。
+//   **本文件**回到只有「参数重写」这一件纯转换 —— 不掺任何 env hack。
 
 import {
-    buildMsys2PathExportForRunBash,
     msys2BuildCommandArgs,
 } from "./programmatic/bash.runtime.js";
 import type {
@@ -60,14 +54,11 @@ function aria2HeaderHook(
 }
 
 /**
- * bash：Windows 上把 `bash -lc "<cmd>"` 改写成 MSYS2 命令构造，**并追加
- * MSYS2 侧的 PATH export 前缀**（绕开 `/etc/profile` 的 PATH 清洗）。
+ * bash：Windows 上把 `bash -lc "<cmd>"` 改写成 MSYS2 命令构造。
  *
- * `command` 会成为 `msys2_shell.cmd … -c "<prefix><command>"` —— 前缀是
- * `export PATH='<msys dirs>':"$PATH"; ` 而 `<command>` **原样**保留（hook
- * 不做更多改写）。若 `buildMsys2PathExportForRunBash` 返回 undefined（若
- * 无就绪工具 / runtime 未注入）→ **不**拼前缀、**不**改写命令行（回退
- * 「原 command」，与历史行为一致）。
+ * **不再**在 command 前拼任何 export/PATH hack ——
+ * PATH 继承现已由 `bash.ts` 的 `exec.env.MSYS2_PATH_TYPE = "inherit"`
+ * 解决（见 `bash.ts` 文件头 + `bash.runtime.ts` 文件头）。
  */
 async function bashMsys2Rewrite(
     toolName: string,
@@ -79,20 +70,7 @@ async function bashMsys2Rewrite(
     if (!ctx.isMsys2) return undefined;
     const command = typeof input.command === "string" ? input.command : "";
     if (!command) return undefined;
-
-    // ── MSYS2 的 PATH export 前缀（**仅** MSYS2 路径） ──
-    //
-    // `/etc/profile` 会把外部 `env.PATH` 洗掉 → 光靠 execa 的 `env` 不行；
-    // 必须在 bash 内一层（/etc/profile 之后）自己 `export PATH`。
-    const exportPrefix = await buildMsys2PathExportForRunBash();
-    const finalCommand = exportPrefix
-        ? `${exportPrefix}${command}`
-        : command;
-
-    const rewritten = await msys2BuildCommandArgs(
-        ctx.executable,
-        finalCommand,
-    );
+    const rewritten = await msys2BuildCommandArgs(ctx.executable, command);
     return rewritten ?? undefined;
 }
 

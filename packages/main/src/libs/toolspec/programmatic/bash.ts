@@ -9,31 +9,41 @@
 //   `bash -lc "..."`（在 Windows 上即 MSYS2 `-c "..."`），有项目时
 //   以项目根为默认 cwd。
 //
-//   之前此字段误写成 `false`（历史笔误，与 `python` / `nodejs` /
-//   `ffmpeg` 不一致），会导致 `assertSandboxForProjectOnlyFields`
-//   在无项目时直接拒绝 `run_bash`，用户看到 "当前未打开项目，无法
-//   执行本工具"。本次修正。
-//
 // 【PATH 注入 —— 让 bash 直接可用 npm / uv / ffmpeg 等】
 //   bash 是本应用里的「调度器」：AI 可能用它 `npm install`、`uv pip`、
 //   `ffmpeg -i` 等。这些二进制由 coderuntime 安装在**当前应用数据目录**
 //   下，默认不在系统 PATH 里 → 直接 `command not found`。
 //
-//   解决：tool-factory 在每次 execute 时通过 `getReadyBinDirs` 把
-//   已就绪工具主入口所在的目录**前置到 PATH**。因此 spec 侧无需做任何
-//   额外动作 —— 仅在此注释里记录这一约定，避免后人误以为 bash 自带
-//   特殊处理。
+//   解决：
+//     - execa `env` 里 `Path` 被 `runCommand` 层前置了 manager dirs
+//       （`nodejs/bin`、`python/uv` 所在目录、`uv tool` 的 bin、…）；
+//     - Windows 上看 `msys2_shell.cmd` 的源码：`-use-full-path` 这个开关
+//       对应的就是 **`MSYS2_PATH_TYPE=inherit`** —— 它让 bash 内 `/etc/profile`
+//       把**完整 Windows PATH** 从 `ORIGINAL_PATH` 合并回 bash PATH。
+//       否则 `/etc/profile` 会按 `minimal` 把 PATH 洗成
+//       `/mingw64/bin:/usr/local/bin:/usr/bin:/bin:/c/Windows/...`
+//       （外部 env 里的 manager dirs 全丢 —— 正是此前 Windows 失败的
+//       真正原因）。
+//
+//   因此本 spec 在 `exec.env` 里**内置**了 `MSYS2_PATH_TYPE: "inherit"`：
+//     - **不影响 argv**（无需改 `msys2_shell.cmd` 的命令行结构，避开
+//       cmd.exe 引号层）；
+//     - Linux/macOS 无 MSYS2、`/etc/profile` 不认这个 env，**当不存在** →
+//       完全无副作用；
+//     - 用户若在 `input.env` 里显式传 `MSYS2_PATH_TYPE: minimal`（比如故意
+//       要 minimal PATH），**会覆盖**我们的默认值 —— 那是用户主动意图。
+//
+//   ⚠️ 为什么**不**写成 `-use-full-path` argv：
+//     - 那会往 `msys2_shell.cmd` 的 argv 里插一项 → 万一插错位置（比如
+//       在 `-c "<cmd>"` 之后）会被 `SHELL_ARGS` 里的 `for /f` 吞掉；
+//     - env 方式由 `msys2_shell.cmd` 的 `setlocal` **原样**透传 → bash →
+//       `/etc/profile`，路径清晰、不碰 argv、几乎零风险。
 //
 // 【提示（面向 LLM）】
 //   - 文字精简：只保留模型真正需要的选择规则 + 脚本化建议 + 路径/超时
-//     约束；不解释"通用命令执行器是什么"。
-//   - 强调**优先用脚本文件**（write_file 落盘 → 传 script_path），与
+//     约束；
+//   - 强调**优先用脚本文件**（write_file 落盘 → 传脚本给 bash），与
 //     blender / gimp / godot 对齐；内联 command 适合一次性短命令。
-//   - 与其它内建工具的差异：bash 是直接可执行模式（`direct`），不能
-//     接收 `script` / `script_path` 字段自动化改写 —— 因此「脚本化建议」
-//     放在 description，引导 LLM 自己走 `write_file → bash <script>`。
-//     这是保留 `direct` 模式的**有意**取舍：bash 的自由度就是直接跑
-//     任意命令；增加 script 模式会与「run_bash 是兜底」定位冲突。
 
 import type { ToolSpec } from "../types.js";
 
@@ -192,6 +202,22 @@ export const bashSpec: ToolSpec = {
                 mode: "direct",
                 argvTemplate: ["-lc", "${input.command}"],
                 cwd: "project",
+                // ── MSYS2 的 PATH 继承（关键开关） ──
+                //
+                // 详见文件头注释「PATH 注入」。对应 `msys2_shell.cmd` 的
+                // `-use-full-path` 参数（它们最终都是设 `MSYS2_PATH_TYPE=inherit`）：
+                //   - `msys2_shell.cmd` 的 `setlocal` 会原样透传 env → bash →
+                //     `/etc/profile` 读到 `MSYS2_PATH_TYPE=inherit` → 把
+                //     `ORIGINAL_PATH`（含 `runCommand` 层 prepend 的 manager
+                //     dirs）合并回 bash PATH；
+                //   - 若**不**设（默认 minimal）：`/etc/profile` 把 PATH 洗成
+                //     `/mingw64/bin:/usr/local/bin:/usr/bin:/bin:/c/Windows/...`
+                //     → 外部 env 里的 manager dirs 全丢 → 此前 Windows 失败的
+                //     真正原因。
+                //
+                // **不影响 argv**；走 env 途径避免 cmd.exe 引号层问题。
+                // Linux/macOS 无 MSYS2，bash 忽略这个 env —— 无害。
+                env: { MSYS2_PATH_TYPE: "inherit" },
                 stdin: "ignore",
                 timeoutMs: 300000,
                 allowNoProject: true,
