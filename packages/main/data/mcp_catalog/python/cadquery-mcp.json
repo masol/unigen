@@ -1,0 +1,17 @@
+{
+    "id": "cadquery-mcp",
+    "name": "CadQuery 3D建模",
+    "description": "通过 CadQuery 进行参数化 3D CAD 建模，支持脚本执行、多视角渲染与 STEP/STL 等格式导出。",
+    "kind": "local",
+    "projectScoped": true,
+    "install": {
+        "via": "manager",
+        "manager": "uv",
+        "package": "cadquery-mcp",
+        "executable": "cadquery-mcp"
+    },
+    "argvTemplate": [
+        "--python",
+        "3.12"
+    ]
+}

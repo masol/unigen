@@ -1,0 +1,21 @@
+{
+    "id": "sculta",
+    "name": "sculta-mcp",
+    "description": "纯 Rust 无头 3D 多面体建模 / CAD 引擎 MCP 服务：4 个工具（eval、inspect、tx、export），支持声明式 Sculta-Pipe、流形 CSG 布尔、20 种 2D/3D 格式互转、零 GPU 渲染与工程图导出。",
+    "kind": "local",
+    "projectScoped": true,
+    "install": {
+        "via": "manager",
+        "manager": "npm",
+        "package": "sculta-3d",
+        "executable": "sculta-mcp"
+    },
+    "argvTemplate": [
+        "--root",
+        "||cwd||"
+    ],
+    "envMode": "inherit",
+    "env": {
+        "SCULTA_MCP_ROOT": "||cwd||"
+    }
+}

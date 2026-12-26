@@ -10,13 +10,9 @@
 //   - 单一真源：catalog 是静态的、只读的；运行时状态一律走 ConfigService /
 //     tokenStore / coderuntime / packages 的状态。
 //
-// 【`via: "manager"` 的引入动机】（略）
-// 【`platforms` 的引入动机】（略）
-// 【`CatalogLocalServer.transport` 的引入动机】（略）
+// ── `projectScoped`（默认 `false`） ──────────────────────────
 //
-// ── 本轮新增 ────────────────────────────────────────────────
-//
-//   `CatalogLocalServer.projectScoped?: boolean`（**默认 `false`**）：
+//   `CatalogLocalServer.projectScoped?: boolean`：
 //
 //     决定「本地启动进程型 server」是否要按当前请求的**项目 cwd** 隔离
 //     实例。读取位置见 `mcp/connection.ts::#ensureEntry`。
@@ -27,21 +23,22 @@
 //         1. `resolveMcpProjectCwd()` → `project.path ?? task_dir`；
 //         2. 将 cwd 加入**实例 key**（`<serverId>@<cwd>`；cwd 缺失时为
 //            `<serverId>@(no-cwd)`）；不同项目各自独立启动实例，不混用；
-//         3. 若 cwd 存在：替换 `transport.args`（stdio）与
-//            `transport.prerequisiteCommand`（http/sse）中的 `||cwd||`，
-//            并把 cwd 作为子进程的最优 `transport.cwd`；若 catalog 也写了
-//            `cwd`，project cwd **覆盖**它；
+//         3. 若 cwd 存在：替换 `transport.args`（stdio）、`transport.env`
+//            （stdio）、`transport.prerequisiteCommand`（http/sse）与其
+//            `env`（http/sse）中的 `||cwd||`；并把 cwd 作为子进程最优
+//            `transport.cwd`；若 catalog 也写了 `cwd`，project cwd
+//            **覆盖**它；
 //         4. 若 cwd 缺失：**不打断执行**，但通过 `notifyMcpWarning` 发
 //            toast 告警（连接池 60s 去重）。
 //
 //     注意：`projectScoped` 只在**连接层**生效——`ensure` 层仍把
 //     `argvTemplate` 原样写入 `transport.args`（保留 `||cwd||` 占位符）。
 //     这样同一份 config 可以在不同项目上下文中被多次使用、每次以当前
-//     项目 cwd 启动独立实例。
+//     项目 cwd启动独立实例。
 //
 //     默认 `false` 保证完全向后兼容现有 catalog JSON。
 //
-// ── ✨ 本轮新增（OAuth）───────────────────────────────────
+// ── ✨ OAuth ────────────────────────────────────────────────
 //
 //   `CatalogWebOAuthAuth`：
 //     - `issuer` 变为**可选**；
@@ -67,7 +64,7 @@ export interface CatalogWebApiKeyAuth {
 }
 
 /**
- * ✨ OAuth 鉴权声明。
+ * OAuth 鉴权声明。
  *
  * 三种合法配置组合：
  *   1. **只提供 issuer**：loader 期间做 OIDC Discovery，把
@@ -138,7 +135,7 @@ export interface CatalogWebOAuthAuth {
 export type CatalogWebAuth = CatalogWebApiKeyAuth | CatalogWebOAuthAuth;
 
 /**
- * ✨ web transport 声明。
+ * web transport 声明。
  *
  * `url` 改为**可选**：缺失时走 askSecrets 收集；`headers` 与 auth 合并
  * 时 auth 优先。
@@ -185,7 +182,7 @@ export type CatalogLocalInstall =
     };
 
 /**
- * ✨ 本地 server 的"非 stdio"连接方式。
+ * 本地 server 的"非 stdio"连接方式。
  */
 export interface CatalogLocalHttpTransport {
     type: "http" | "sse";
@@ -195,24 +192,26 @@ export interface CatalogLocalHttpTransport {
 }
 
 /**
- * ✨ 本地 server 声明。
+ * 本地 server 声明。
  *
- * ── 本轮新增的 `projectScoped`（默认 `false`） ─────────────
+ * ── `projectScoped`（默认 `false`） ─────────────────────────
  *
- * 决定「本地启动进程型 server」（stdio，或 http/sse 且带 `prerequisiteCommand`）
- * 是否要按**当前请求所属项目的 cwd** 隔离实例。读取位置：`mcp/route.ts` 注入
- * `McpConnectionPool.projectScopedResolver`，由连接层在 #ensureEntry 中按
+ * 决定「本地启动进程型 server」（stdio，或 http/sse 且带
+ * `prerequisiteCommand`）是否要按**当前请求所属项目的 cwd** 隔离实例。
+ * 读取位置：`mcp/route.ts` 注入
+ * `McpConnectionPool.projectScopedResolver`，由连接层在 `#ensureEntry` 中按
  * `getCatalogEntry(serverId)` 求值（带 per-serverId 缓存）。
  *
- *   - `false`（**默认**，向后兼容）：实例 key 就是 `serverId`；不自动解析项目 cwd；
- *     `||cwd||` 占位符（如果出现）**不**替换。
- *   - `true`：连接层每次 #ensureEntry 都会：
+ *   - `false`（**默认**，向后兼容）：实例 key 就是 `serverId`；不自动解析项目
+ *     cwd；`||cwd||` 占位符（如果出现）**不**替换。
+ *   - `true`：连接层每次 `#ensureEntry` 都会：
  *       1. `resolveMcpProjectCwd()` → `project.path ?? task_dir`；
  *       2. 将 cwd 加入**实例 key**（`<serverId>@<cwd>`；cwd 缺失时为
  *          `<serverId>@(no-cwd)`）；不同项目各自独立启动实例，不混用；
- *       3. `transport.args`（stdio）中的 `||cwd||` 替换为当前 cwd；
- *          `transport.prerequisiteCommand`（http/sse）中的 `||cwd||` 替换为当前 cwd；
- *          并把 cwd 作为子进程最优 `transport.cwd`（覆盖 catalog 内的 `cwd`）；
+ *       3. `transport.args`（stdio）与 `transport.env`（stdio）中的 `||cwd||`
+ *          替换为当前 cwd；`transport.prerequisiteCommand` 与其 `env`（http/sse）
+ *          中的 `||cwd||` 同样替换；并把 cwd 作为子进程最优 `transport.cwd`
+ *          （覆盖 catalog 内的 `cwd`）；
  *       4. 若 cwd 缺失：**不打断执行**，但通过 `notifyMcpWarning` 发 toast 告警
  *          （连接池 60s 去重）。
  *
@@ -246,9 +245,9 @@ export interface CatalogLocalServer extends CatalogBase {
     envMode?: "replace" | "inherit";
 
     /**
-     * ✨ 是否按当前项目 cwd 隔离实例（见接口头注释）。
+     * 是否按当前项目 cwd 隔离实例（见接口头注释）。
      *
-     * 缺省 `false` → 保持旧行为。详见文件头"新增 `projectScoped`"。
+     * 缺省 `false` → 保持旧行为。详见文件头"projectScoped"。
      */
     projectScoped?: boolean;
 }
@@ -266,7 +265,7 @@ export function isCatalogLocal(
 }
 
 /**
- * ✨ 便捷判定：本地 server 是否为"前置进程 + http/sse"模式。
+ * 便捷判定：本地 server 是否为"前置进程 + http/sse"模式。
  */
 export function isCatalogLocalHttp(
     entry: CatalogEntry,
@@ -279,7 +278,7 @@ export function isCatalogLocalHttp(
 }
 
 /**
- * ✨ 便捷判定：本地 server 是否为"完全无安装"的纯 web 形态。
+ * 便捷判定：本地 server 是否为"完全无安装"的纯 web 形态。
  */
 export function isCatalogLocalPureWeb(
     entry: CatalogEntry,

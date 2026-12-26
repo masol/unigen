@@ -37,44 +37,77 @@
 // 的 `.test()` 语义改为"任一位置出现即命中"。**改动会同时影响两端**——
 // 这正是集中到本文件的目的。
 //
-// ── 本轮新增：`||cwd||` 占位符替换 ─────────────────────────────
+// ── `||cwd||` 运行期 cwd 占位符 ──────────────────────────────
 //
-// MCP 的 `argvTemplate` 支持 `||cwd||`，启动前按当前项目 cwd 替换。
-// 与 env 占位符一样，token 与替换函数必须只有一份真相源，因此集中在本文件。
-// 注意：这里替换的是字符串中**所有**出现的 `||cwd||`（argv 允许嵌入式，如
-// `--root=||cwd||`）；env 占位符目前仍只支持整值匹配，两者不要混淆。
+// MCP 的 `argvTemplate` 与 `env` 支持运行期 cwd 占位符 `||cwd||`，
+// 启动前按当前项目 cwd 替换。与依赖占位符（`||browser||`）的区别：
+//
+//   - `||cwd||` 是**运行期**占位符：它的值依赖于"此刻请求属于哪个项目"，
+//     不能在 ensure 期解析并持久化（否则切项目后失效）；
+//   - 由 `mcp/connection.ts` 在 `projectScoped: true` 的本地 server
+//     连接期按当前项目 cwd 替换（stdio 的 `transport.args` /
+//     `transport.env`；http/sse 的 `transport.prerequisiteCommand` /
+//     其 `transport.env`）；
+//   - `hasPlaceholderEnvValue` 会**排除** `||cwd||`（整值），避免
+//     `ensure.ts` 的迁移路径误把它当成"未解析的依赖占位符"反复触发；
+//   - `isRuntimeCwdPlaceholderValue` 是 `PackageManager.#finalizeEnv`
+//     判定依赖占位符之前的统一排除入口。
 
 /**
- * env 占位符语法（**整值**匹配）。
+ * 依赖型占位符语法（**整值**匹配，用于 ensure 期的 resolver 解析）。
  *
  * 捕获组 `1` 为 key（如 `browser`）。
+ *
+ * 注意：`||cwd||` 也会被本正则匹配——调用方在用 `PLACEHOLDER_ENV_RE`
+ * 判定是否需要调用 resolver 前，必须先用 `isRuntimeCwdPlaceholderValue`
+ * 排除。
  */
 export const PLACEHOLDER_ENV_RE = /^\|\|([a-z][a-z0-9_-]*)\|\|$/;
 
 /**
- * 判断一组 env 值中是否**至少有一个**是占位符（`||<key>||` 整值）。
+ * 判断一组 env 值中是否**至少有一个**依赖型占位符（`||<key>||` 整值）。
+ *
+ * `||cwd||`（运行期 cwd 占位符）被**排除**：它依赖于"当前请求所属项目的
+ * cwd"，不在 ensure 期被 resolver 解析，也不应触发迁移逻辑。
  *
  * 用途：
  *   - `mcp/ensure.ts` 判定 MCP config 的 env 是否需要迁移（旧 config 里
- *     还残留占位符的场景）；
+ *     还残留依赖占位符的场景）；
  *   - `mcp/ensure.ts` 判定 state 里的 `spec.env` 是否已 resolved。
  */
 export function hasPlaceholderEnvValue(
     env: Readonly<Record<string, string>>,
 ): boolean {
     for (const value of Object.values(env)) {
+        if (isRuntimeCwdPlaceholderValue(value)) continue;
         if (PLACEHOLDER_ENV_RE.test(value)) return true;
     }
     return false;
 }
 
 /**
- * MCP argv 中表示「当前项目工作目录」的占位符 token。
+ * MCP argv / env 中表示「当前项目工作目录」的占位符 token。
  *
  * 唯一真相源：所有替换逻辑都必须经过本文件，禁止在调用点手写
  * `"||cwd||"` 字符串。
  */
 export const CWD_PLACEHOLDER_TOKEN = "||cwd||";
+
+/**
+ * 判断某个 env 值是否是「整值」的运行期 cwd 占位符。
+ *
+ * 整值判定（而不是嵌入包含）：env 值必须是完整的 `||cwd||`；嵌入形式
+ * （如 `prefix-||cwd||`）在 env 侧被视为普通字符串——`#finalizeEnv`
+ * 不会将它识别为运行期占位符（因为 `PLACEHOLDER_ENV_RE` 也不匹配），
+ * 但因不是依赖占位符也不会报错；连接期替换仍会处理（字符串内所有
+ * token 都会被替换）。
+ *
+ * 用途：`PackageManager.#finalizeEnv` 与 `mcp/ensure.ts` 在依赖解析
+ * 判定之前先排除运行期占位符。
+ */
+export function isRuntimeCwdPlaceholderValue(value: string): boolean {
+    return value === CWD_PLACEHOLDER_TOKEN;
+}
 
 /**
  * 将字符串中的 `||cwd||` 替换为给定 cwd。

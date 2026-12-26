@@ -5,21 +5,25 @@
 // ── 本轮改动 ────────────────────────────────────────────────
 //
 //   1. ✨ **`projectScoped` 实例隔离**（上一轮）。
-//   2. ✨ **stdio 瞬态 startup 重试**（本轮）：
-//      - `#connectEntry` 内部对 **stdio** 连接做有限重试（最多 3 次）；
-//      - 只对「瞬态 stdio 错误」（`isTransientStdioError`）重试：连接关闭 /
-//        进程退出 / initialize handshake 失败 / EOF——不误伤永久错误
-//        （ENOENT / permission denied / 真正协议不兼容等）；
-//      - **只在所有重试失败后**才走 hint / `#emitWarning` / auto-heal / throw；
-//      - http/sse（无 stdio transport）**不重试**——它们已有
-//        `createClientWithPrerequisiteRetry` 自己的重试机制；
-//      - 目的：消除「瞬态握手失败 → 误报 warning → 随后成功」的假报警
-//        （典型：office-ppt-mcp-server 的 stdio server 刚 spawn 就 initialize，
-//        有 startup 时序竞争）。
-//   3. 其它逻辑（projectScoped / 错误分类 / warning 去重 / auto-heal /
+//   2. ✨ **stdio 瞬态 startup 重试**（上一轮）。
+//   3. ✨ **本轮：`||cwd||` 在 env 侧也替换**：
+//      - `substituteStdioCwd` 一次性替换 stdio 的 `transport.args` 与
+//        `transport.env` 里的 `||cwd||`；
+//      - http/sse 的 `prerequisiteCommand` 的 `transport.env` 也做同样替换
+//        （此前只替换 command 字符串，未替换 env）；
+//      - 触发条件与之前一致：catalog 条目 `projectScoped: true` 且解析到
+//        项目 cwd；不满足则占位符原样透传（向后兼容）；
+//      - 让 `argvTemplate:["--root","||cwd||"]` +
+//        `env: { SCULTA_MCP_ROOT: "||cwd||" }` 这种配置能在连接期
+//        一起改成项目 cwd。
+//   4. 其它逻辑（projectScoped / 错误分类 / warning 去重 / auto-heal /
 //      idle 计时器 / SerializedQueue / 租约生命周期）保持完全不变。
 
-import { replaceCwdPlaceholder, replaceCwdPlaceholders } from "$libs/packages/env-placeholder.js";
+import {
+    CWD_PLACEHOLDER_TOKEN,
+    replaceCwdPlaceholder,
+    replaceCwdPlaceholders,
+} from "$libs/packages/env-placeholder.js";
 import { SerializedQueue } from "$libs/utils/async-queue.js";
 import type {
     McpServiceInfo,
@@ -67,16 +71,12 @@ const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const WARNING_DEDUPE_WINDOW_MS = 60_000;
 
 /**
- * 本轮新增：stdio 瞬态 startup 重试参数。
+ * stdio 瞬态 startup 重试参数。
  *
  * 背景：`@ai-sdk/mcp` 的 `StdioMCPTransport` 在**没有 prerequisite** 的
  * 场景下**没有**等待 server ready 的机制——`createMCPClient` 一创建就
  * 尝试 initialize 握手。对于需要加载模块 / 读取配置的 server，可能产生
  * 时序竞争 → 第一次失败，**重试后成功**。
- *
- * 参考真实案例：office-ppt-mcp-server 首次握手报
- * "connection is serving the 2026-07-28 protocol; the initialize handshake
- * is not accepted" —— 1s 后重试即成功。
  */
 const STDIO_MAX_ATTEMPTS = 3;
 const STDIO_RETRY_DELAY_BASE_MS = 400;
@@ -193,20 +193,9 @@ function isLikelySubprocessClosed(text: string): boolean {
 }
 
 /**
- * ✨ 本轮新增：判断错误是否是「stdio 瞬态 startup 失败」。
+ * 判断错误是否是「stdio 瞬态 startup 失败」。
  *
  * 命中此集合才在 `#connectEntry` 中对 stdio 做有限重试。
- *
- * 设计取舍：
- *   - 只匹配**已知瞬态**特征，避免误伤永久错误：
- *       - `ENOENT` / `permission denied` / `not found` 不命中 → 立即报错；
- *       - "unsupported protocol version" 等**真正**的不兼容不命中 → 立即报错；
- *   - 命中示例（真实日志）：
- *       - "connection is serving the 2026-07-28 protocol; the initialize
- *          handshake is not accepted" → `/initialize handshake/` 匹配；
- *       - "Connection closed" → `/connection closed/` 匹配；
- *       - "EOF" → `/\bEOF\b/` 匹配；
- *       - "process exited" → `/process exited/` 匹配。
  */
 function isTransientStdioError(err: unknown): boolean {
     const text = err instanceof Error ? err.message : String(err ?? "");
@@ -224,17 +213,9 @@ function isTransientStdioError(err: unknown): boolean {
 /**
  * 判断是否属于「legacy initialize 被拒 / 服务器声明使用现代协议」类错误。
  *
- * 命中特征（v7 官方文档描述）：
- *   - "connection is serving the 2026-07-28 protocol; the initialize handshake
- *      is not accepted"；
- *   - JSON-RPC 错误码 -32022（unsupported protocol version）；
- *   - 服务对 initialize 返回 "not accepted / not supported" 类语义错误。
- *
- * 之所以要独立于 `isTransientStdioError`：
- *   - 该类错误在 `#connectEntry` 里触发**协议版本切换**（legacy → discovery），
- *     而不是单纯重试同一份配置；
- *   - 该错误同时也会命中 `isTransientStdioError` 的 `initialize handshake` 模式，
- *     所以判定顺序必须前置。
+ * 该类错误在 `#connectEntry` 里触发**协议版本切换**（legacy → discovery），
+ * 而不是单纯重试同一份配置；同时它也会命中 `isTransientStdioError` 的
+ * `initialize handshake` 模式，所以判定顺序必须前置。
  */
 function isProtocolVersionMismatchError(err: unknown): boolean {
     const text = err instanceof Error ? err.message : String(err ?? "");
@@ -265,33 +246,98 @@ function hasCwdSubstitutionContext(
     return projectScoped && typeof cwd === "string" && cwd.length > 0;
 }
 
-function substituteStdioArgsCwd(
+/**
+ * 替换一组 env 值里的 `||cwd||` 占位符。
+ *
+ * 语义：
+ *   - 入参 `env` 可以是 `undefined`（无 env 字段）；
+ *   - `projectScoped && cwd` 不满足 → 原样返回；
+ *   - 先做一次"是否有 token"的检测：无改动时直接返回原引用（避免 inherit
+ *     模式下上百键的 env 被无谓重建）；
+ *   - 有 token 时返回新对象，字符串内**所有** token 都替换（整值或嵌入均
+ *     生效；与依赖占位符的"整值"语义不同）。
+ *
+ * 用于：
+ *   - stdio 的 `transport.env`（在 `substituteStdioCwd` 内）；
+ *   - http/sse 的 `transport.env`（作为前置进程 env，传入
+ *     `PrerequisitePool.acquire`）。
+ */
+function applyCwdToEnv(
+    env: Record<string, string> | undefined,
+    projectScoped: boolean,
+    cwd?: string,
+): Record<string, string> | undefined {
+    if (!env) return env;
+    if (!hasCwdSubstitutionContext(projectScoped, cwd)) return env;
+
+    let hasToken = false;
+    for (const value of Object.values(env)) {
+        if (value.includes(CWD_PLACEHOLDER_TOKEN)) {
+            hasToken = true;
+            break;
+        }
+    }
+    if (!hasToken) return env;
+
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(env)) {
+        out[k] = replaceCwdPlaceholder(v, cwd);
+    }
+    return out;
+}
+
+/**
+ * 一次性替换 stdio 的 `transport.args` 与 `transport.env` 中的 `||cwd||`。
+ *
+ * 约束：
+ *   - 只在 `cfg.transport.type === "stdio"` 与 `projectScoped && cwd` 时生效；
+ *   - `args` 支持嵌入（`--root=||cwd||`）与整值（`--root ||cwd||`）两种形态；
+ *   - `env` 同样对字符串内所有 token 替换；
+ *   - 无改动时返回原 cfg 引用（避免上层无意中触发引用比较失效）。
+ */
+function substituteStdioCwd(
     cfg: McpServerConfig,
     projectScoped: boolean,
     cwd?: string,
 ): McpServerConfig {
     if (cfg.transport.type !== "stdio") return cfg;
     if (!hasCwdSubstitutionContext(projectScoped, cwd)) return cfg;
-    const args = cfg.transport.args;
-    if (!args || args.length === 0) return cfg;
 
-    const nextArgs = replaceCwdPlaceholders(args, cwd);
-    let changed = false;
-    for (let i = 0; i < args.length; i++) {
-        if (args[i] !== nextArgs[i]) {
-            changed = true;
-            break;
-        }
-    }
-    if (!changed) return cfg;
+    const t = cfg.transport;
+    const args = t.args;
+    const nextArgs =
+        args && args.length > 0
+            ? replaceCwdPlaceholders(args, cwd)
+            : undefined;
+    const argsChanged =
+        nextArgs !== undefined &&
+        args!.some((v, i) => v !== nextArgs[i]);
+
+    const nextEnv = applyCwdToEnv(t.env, projectScoped, cwd);
+    const envChanged = nextEnv !== t.env;
+
+    if (!argsChanged && !envChanged) return cfg;
 
     return {
         ...cfg,
         transport: {
-            ...cfg.transport,
-            args: nextArgs,
+            ...t,
+            ...(argsChanged ? { args: nextArgs } : {}),
+            ...(envChanged ? { env: nextEnv } : {}),
         },
     } as McpServerConfig;
+}
+
+/**
+ * 替换 http/sse 的 `prerequisiteCommand` 上的 `||cwd||` 占位符。
+ */
+function substitutePrerequisiteCommandCwd(
+    command: string,
+    projectScoped: boolean,
+    cwd?: string,
+): string {
+    if (!hasCwdSubstitutionContext(projectScoped, cwd)) return command;
+    return replaceCwdPlaceholder(command, cwd);
 }
 
 // ── Pool 主体 ────────────────────────────────────────────
@@ -522,18 +568,16 @@ export class McpConnectionPool {
     }
 
     /**
-     * ✨ 本轮重写（相对上一轮的差异是加了 **stdio 瞬态 startup 重试**）：
+     * 连接一个实例（含 stdio 瞬态重试 + cwd 占位符替换）。
      *
-     * 行为：
-     *   - **stdio + 无 prerequisite**：对 `isTransientStdioError` 命中的
-     *     错误做有限重试（最多 `STDIO_MAX_ATTEMPTS = 3` 次，间隔
-     *     400ms / 800ms 递增）；
-     *   - **http/sse / stdio + prerequisite**：`maxAttempts = 1`，完全
-     *     按原有路径执行（http/sse + prerequisite 已有
-     *     `createClientWithPrerequisiteRetry` 内建重试）；
-     *   - 只有**所有重试都失败**才走 `#emitWarning` / auto-heal / throw；
-     *   - 永久错误（ENOENT / permission denied / 真正协议不兼容）**不重试**，
-     *     立即走原 `#emitWarning` 路径。
+     * 本轮新增（相对上一版）：
+     *   - 对 **stdio** 分支，`transport.env` 也会被 `||cwd||` 替换（由
+     *     `substituteStdioCwd` 一并完成）；此前只替换 args。
+     *   - 对 **http/sse** 分支前置进程，`transport.env` 也会被替换
+     *     （此前只替换 prerequisiteCommand 字符串）。
+     *
+     * 其它不变：stdio 瞬态 startup 重试（最多 3 次）、legacy → discovery
+     * 协议切换、错误分类、warning 去重、auto-heal 触发条件、租约绑定。
      */
     async #connectEntry(
         cfg: McpServerConfig,
@@ -550,13 +594,32 @@ export class McpConnectionPool {
         const prereqCmd = extractPrerequisiteCommand(cfg);
         const prereqEnv = extractPrerequisiteEnv(cfg);
 
-        const effectivePrereqCmd = (() => {
-            if (!prereqCmd) return undefined;
-            if (!hasCwdSubstitutionContext(projectScoped, cwd)) return prereqCmd;
-            return replaceCwdPlaceholder(prereqCmd, cwd);
-        })();
+        // prerequisiteCommand 里的 cwd 占位符替换（http/sse 前置进程场景）。
+        const effectivePrereqCmd =
+            prereqCmd !== undefined
+                ? substitutePrerequisiteCommandCwd(
+                    prereqCmd,
+                    projectScoped,
+                    cwd,
+                )
+                : undefined;
 
-        const effectiveCfg = substituteStdioArgsCwd(cfg, projectScoped, cwd);
+        // prerequisite env 里的 cwd 占位符替换（||cwd||）。
+        // 此前未做 —— 若 catalog 在 env 里用了 ||cwd||，http/sse 前置
+        // 进程会拿到未替换字面量。此处补上。
+        const effectivePrereqEnv = applyCwdToEnv(
+            prereqEnv,
+            projectScoped,
+            cwd,
+        );
+
+        // stdio args + env 的 cwd 占位符替换（一并完成）。
+        const effectiveCfg = substituteStdioCwd(
+            cfg,
+            projectScoped,
+            cwd,
+        );
+
         const effectiveCwd =
             hasCwdSubstitutionContext(projectScoped, cwd) ? cwd : undefined;
 
@@ -566,12 +629,12 @@ export class McpConnectionPool {
             if (effectivePrereqCmd) {
                 prerequisiteLease = await this.#prerequisitePool.acquire(
                     effectivePrereqCmd,
-                    prereqEnv,
+                    effectivePrereqEnv,
                     effectiveCwd,
                 );
             }
 
-            // ── 本轮新增：对 stdio（无 prerequisite）做瞬态 startup 重试 ──
+            // ── 对 stdio（无 prerequisite）做瞬态 startup 重试 ──
             const canRetryStdio =
                 effectiveCfg.transport.type === "stdio" &&
                 !effectivePrereqCmd;
@@ -594,7 +657,6 @@ export class McpConnectionPool {
                         protocolVersionDiscovery,
                     );
 
-                    // 成功：若此前重试过至少一次 → 打一条 info，留痕但不吵
                     if (attempt > 1) {
                         Logger.info(
                             `[MCP] [${cfg.id}] stdio 重试成功` +
@@ -656,7 +718,6 @@ export class McpConnectionPool {
                     }
 
                     if (!isTransientStdioError(e)) {
-                        // 永久错误 → 立即放弃重试，走常规 error 路径
                         throw e;
                     }
 
@@ -677,13 +738,11 @@ export class McpConnectionPool {
                     await sleepMs(delayMs);
                 }
             }
-            // for 循环必定 return 或 throw；此处仅防御性兜底。
             throw lastError ??
             new Error("[MCP] 连接失败（for 循环意外结束）");
         } catch (e) {
             prerequisiteLease?.release();
 
-            // ── 错误分类 + 提示 + 可选自愈（与上一版一致）──
             const kind = classifyConnectError(e);
             const name = cfg.name?.trim() || cfg.id;
             const detail =
@@ -812,7 +871,7 @@ export class McpConnectionPool {
                 `（project.path 与 task_dir 均为空${src ? `；当前来源=${src}` : ""}）。` +
                 `本次将继续以「无 cwd」模式启动；` +
                 `不同项目之间将不会按 cwd 隔离实例，` +
-                `且 argvTemplate 中的 \`||cwd||\` 占位符不会被替换。` +
+                `且 argvTemplate / env 中的 \`||cwd||\` 占位符不会被替换。` +
                 `请检查项目上下文 / task_dir 配置后重试。`,
             );
         }

@@ -18,17 +18,18 @@
 
 ## 一、基础字段
 
-| 字段          | 必填   | 说明                                                                      |
-| ------------- | ------ | ------------------------------------------------------------------------- |
-| `id`          | ✅     | 全局唯一，`ensureServer` 使用的 key                                       |
-| `name`        | ⬜     | 展示名；缺省回退 `id`；空串 / 纯空白也回退 `id`                           |
-| `description` | ⬜     | 展示描述                                                                  |
-| `kind`        | ✅     | `"web"` 或 `"local"`                                                      |
-| `platforms`   | ⬜     | Node.js 平台白名单；缺失 = 全平台                                         |
-| `transport`   | 视情况 | 连接方式；`kind="web"` 必填                                               |
-| `auth`        | ⬜     | 凭证声明（web 顶层；local 在 `transport.auth`）                           |
-| `env`         | ⬜     | 传给 MCP 子进程的静态环境变量；**值可为占位符**（见第五节）               |
-| `envMode`     | ⬜     | 子进程环境变量继承模式：`"inherit"`（**默认**）或 `"replace"`；详见第六节 |
+| 字段            | 必填   | 说明                                                                      |
+| --------------- | ------ | ------------------------------------------------------------------------- |
+| `id`            | ✅     | 全局唯一，`ensureServer` 使用的 key                                       |
+| `name`          | ⬜     | 展示名；缺省回退 `id`；空串 / 纯空白也回退 `id`                           |
+| `description`   | ⬜     | 展示描述                                                                  |
+| `kind`          | ✅     | `"web"` 或 `"local"`                                                      |
+| `platforms`     | ⬜     | Node.js 平台白名单；缺失 = 全平台                                         |
+| `transport`     | 视情况 | 连接方式；`kind="web"` 必填                                               |
+| `auth`          | ⬜     | 凭证声明（web 顶层；local 在 `transport.auth`）                           |
+| `env`           | ⬜     | 传给 MCP 子进程的静态环境变量；**值可为占位符**（见第五节）               |
+| `envMode`       | ⬜     | 子进程环境变量继承模式：`"inherit"`（**默认**）或 `"replace"`；详见第六节 |
+| `projectScoped` | ⬜     | 是否按当前项目 cwd 隔离实例（默认 `false`）；详见第七节                   |
 
 ## 二、三种形态
 
@@ -288,16 +289,18 @@ interface AskSecretsOptions {
 OAuth 成功时，ensure 优先使用 `result.oauth.accessToken`；
 手动粘贴时使用 `result.values.token`。
 
-## 五、env 占位符（依赖解析）
+## 五、env 占位符（依赖解析 + 运行期 cwd 占位符）
 
 某些包在「可用」之前需要额外的**前置依赖**（典型：`agent-browser` 需要
 本机先有一个 Chrome 可执行文件）。这些依赖的**路径是动态的**（取决于
 平台 / 用户环境 / 是否已安装过），不能写死在 catalog 里。
 
-**方案**：catalog 的 `env` 值里支持**占位符** `||<key>||`，ensure 期由
-包管理器解析为真实路径后回写并持久化。
+**方案**：catalog 的 `env` 值里支持**占位符**，分为两类：
 
-### 语法
+### A. 依赖型占位符（ensure 期解析并持久化）
+
+`||<key>||`，由 `PackageManager.#finalizeEnv` 调用 `DEPENDENCY_RESOLVERS[<key>]`
+解析为真实路径，回写并持久化到 `_state.json`。
 
 ```jsonc
 "env": {
@@ -311,78 +314,79 @@ OAuth 成功时，ensure 优先使用 `result.oauth.accessToken`；
 - 正则的 canonical 定义在 `packages/main/src/libs/packages/env-placeholder.ts`
   （mcp / packages 两层共用一份，别处不得 copy）。
 
-### 生效时机（重要）
+### B. 运行期 cwd 占位符（连接期替换，不持久化）
 
-- **检查 / 修正 / 替换**：只在**安装期（ensure）**完成，由
-  `PackageManager.#finalizeEnv` 遍历 `spec.env` 调 `DEPENDENCY_RESOLVERS[<key>].resolve(ctx)` 完成；
-  - 成功 → 回写 `spec.env[key] = <真实路径>` + 写 `spec.envDeps[key] = <key>`（自愈用）；
-  - 结果持久化到 `_state.json`；下次启动直接使用（不再跑解析命令）；
-  - 失败 → 抛错 → `ensure` 失败，占位符**保留**（下次重试）。
-- **运行期**（`manager.exec` / MCP 子进程 spawn）：**不做任何校验**，
-  `env = { ...process.env, ...spec.env, ...options.env }` 直接 raw 透传。
-  即：exec 不会再 `stat` / 正则 / 替换占位符。
-- **升级迁移**：`ensureMcpServer` 的 `existing` 分支里，`migrateEnvIfPlaceholder`
-  对「升级前已落库、env 里仍是 `||browser||`」的旧 MCP config 做**一次性**迁移
-  （热路径上 `hasPlaceholderEnvValue(env) === false` 时立即返回、无开销）。
-  这属于 **ensure 期迁移**，与「运行期不做校验」不冲突。
+`||cwd||`。语义：表示**当前请求所属项目的 cwd**（由
+`resolveMcpProjectCwd()` 解析：`project.path ?? configService().task_dir`）。
+它**不在 ensure 期解析**——因为结果依赖"此刻属于哪个项目"，且必须能在
+不同项目之间切换。
 
-### `browser` 解析策略（`deps/browser.ts`）
+**生效条件**：
 
-依据 `stableConfig().get("isChina")` 选择下载源：
+1. 该 server 的 catalog 条目声明 `projectScoped: true`；
+2. 连接期（`mcp/connection.ts::#ensureEntry` → `#connectEntry`）解析到
+   当前项目 cwd；
+3. `||cwd||` 出现在：
 
-| `isChina=true`（镜像）                                                | `isChina=false`（官方）                                     |
-| --------------------------------------------------------------------- | ----------------------------------------------------------- |
-| Windows：`npx puppeteer-downloader --version 159.0.8154.107 --silent` | `npx @puppeteer/browsers install chrome@stable`（**默认**） |
-| 其它：`npx puppeteer-downloader --silent`                             | 同上                                                        |
+   | 位置                                        | 替换方式                                         |
+   | ------------------------------------------- | ------------------------------------------------ | --- | --- | --- | ---------------- |
+   | `argvTemplate`（→ `transport.args`）        | 字符串内**所有** token 都替换（支持嵌入 `--root= |     | cwd |     | `）              |
+   | `env`（→ `transport.env`）                  | 字符串内**所有** token 都替换（整值 `            |     | cwd |     | ` 或嵌入均生效） |
+   | `transport.prerequisiteCommand`（http/sse） | 字符串内**所有** token 都替换                    |
+   | `transport.env`（http/sse 前置进程 env）    | 字符串内**所有** token 都替换                    |
 
-**实现细节**：
+   只对 stdio 的 `transport.env` 与 http/sse 前置进程的 `transport.env` 替换
+   —— 二者分别经过 `substituteStdioCwd` 与 `applyCwdToEnv` 处理。
 
-- `npx` 不在 PATH 中（随 coderuntime 管理的 nodejs 运行时携带），因此：
-  - `resolveNpmPathForRead(spec)` 拿 npm 绝对路径；
-  - 同目录 `npx`（Windows 优先 `.cmd`）；
-  - 把 `dirname(npm)` 及 `dirname(npm)/bin` **前置到 PATH**（保证 npx
-    内部 `spawn node` 也命中 coderuntime 管理的 node）；
-- **输出解析**（`@puppeteer/browsers install` 标准输出）：
-  最后一行 `<browser>@<buildID> <path>` → 取空格后的 path；
-  解析失败 fallback 到 `npx @puppeteer/browsers list --json`；
-- **存在性检查**：`fs.stat(path).isFile()` 必须为 true，否则抛错；
-- **心跳**：resolver **不**自起 interval；`resolve` 开头调一次
-  `onProgress({ phase: "resolving-deps", ... })`，由 manager 层的
-  `ProgressTicker` 从 75 → 85 平滑爬进（`PHASE_CEILING["resolving-deps"]=85`）。
+**不满足上述条件时**（`projectScoped` 不为 true，或解析不到 cwd）：
 
-### 自愈（`envDeps`）
+- 占位符**原样透传**给子进程（不报错）；
+- 如果 `projectScoped: true` 但 cwd 缺失，会通过 `notifyMcpWarning` 发一次
+  toast 告警（连接池 60s 去重）；见第七节。
 
-- 解析成功后写 `spec.envDeps[key] = "browser"`（持久化在 `_state.json`）；
-- 下次 ensure 期 `#finalizeEnv` 会做双检：
-  - 值仍是占位符 → 重解析；
-  - 值已是路径且 `envDeps[key]` 存在 → `isRegularFile(path)` 判定；
-    **路径失效**（浏览器被删 / 被移走）→ 用 `envDeps[key]` 触发重解析；
-- `envDeps` 是一处**必须保留**的映射：占位符入 resolved 路径后信息会丢失，
-  没有它就无法区分「用户手写路径」与「browser 依赖的旧产物」。
+**`ensure.ts` 迁移路径的排除**：
 
-### 排查提示
+- `hasPlaceholderEnvValue(env)` 会**排除** `||cwd||`（整值）；因此
+  `ensure.ts` 的 `migrateEnvIfPlaceholder` 不会把它当成"未解析的依赖占位符"
+  反复触发迁移。
+- `PackageManager.#finalizeEnv` 在调用 `DEPENDENCY_RESOLVERS` 之前，对每个
+  env 值先做 `isRuntimeCwdPlaceholderValue(value)` 检查；命中则跳过（不解析、
+  不写 `envDeps`、不抛「未知依赖占位符」）。
 
-- **`||browser||` 未解析**（`spec.env` 里仍是占位符）：
-  - 检查 catalog 的 `install.via === "manager"`：只有走 `ensureWithSpec`
-    才会触发 `#finalizeEnv`；
-  - 检查 catalog 的 `env` 是否传进了 `PackageSpec.env`（`ensure.ts::ensureInlineManagedPackage`）；
-  - grep 日志：
-    - `[packages] #finalizeEnv 入口` / `准备解析` / `完成`；
-    - `[packages:deps:browser] resolve 被调用` / `执行` / `浏览器就绪`；
-    - `[MCP-Ensure] ... env 占位符迁移为解析后的真实路径`（旧 config 迁移凭据）。
-- **MCP config 里仍是 `||browser||`**：
-  - 说明 `migrateEnvIfPlaceholder` 未触发或未成功；检查 `existing` 分支日志
-    与 `resolveLocalCommand` 是否有 warn；
-- **agent-browser 找不到浏览器**：
-  - 检查 MCP config 的 `env.AGENT_BROWSER_EXECUTABLE_PATH` 是真实路径并
-    且 `fs.stat().isFile() = true`；若失效，下次 ensure 会自愈重下载。
+**排查提示**：
 
-### 新增一个占位符 key 的做法
+- `||cwd||` 未替换到实际路径 → 检查 catalog：
+  1. 是否设置了 `projectScoped: true`；
+  2. 是否在连接期解析到了项目 cwd（`project.path` 或 `task_dir`）；
+  3. 若 `projectScoped: true` 且 cwd 缺失 → 会看到 warning toast（见第七节）。
+- `||cwd||` 出现在 `_state.json` 的 `spec.env` 里且是**渲染显示为占位符原文**
+  → 正常现象：它是**运行期**占位符，`#finalizeEnv` 故意不解析、不持久化替换
+  结果（不能按"当前项目"持久化，否则切项目后失效）。
 
-1. 在 `packages/main/src/libs/packages/manager/deps/` 新建 `<key>.ts`，
-   实现 `DependencyResolver`（`key` / `resolve(ctx)`）；
-2. 在 `deps/index.ts` 的 `DEPENDENCY_RESOLVERS` 里注册；
-3. 若要在 catalog 使用，无需任何代码改动：`env` 写 `"||<key>||"` 即可。
+### C. 两者共存
+
+`env` 里可以**同时**有依赖型占位符与运行期 cwd 占位符：
+
+```jsonc
+"env": {
+  "AGENT_BROWSER_EXECUTABLE_PATH": "||browser||",  // ensure 期 resolver 解析
+  "SCULTA_MCP_ROOT": "||cwd||"                      // 连接期按项目 cwd 替换
+}
+```
+
+- `||browser||` 在 `#finalizeEnv` 时被 `DEPENDENCY_RESOLVERS["browser"].resolve`
+  解析 → 回写绝对路径 → 持久化；
+- `||cwd||` 被 `isRuntimeCwdPlaceholderValue` 排除 → 保持原样 → 在
+  `#connectEntry` 里按当前项目 cwd 替换（`applyCwdToEnv`）。
+
+结果（`projectScoped: true`，当前 cwd = `/proj/a`，浏览器解析 `/path/to/chrome`）：
+
+```jsonc
+"env": {
+  "AGENT_BROWSER_EXECUTABLE_PATH": "/path/to/chrome",
+  "SCULTA_MCP_ROOT": "/proj/a"
+}
+```
 
 ## 六、env 继承模式（envMode）—— 默认 `"inherit"`
 
@@ -524,7 +528,79 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 }
 ```
 
-## 七、常见问题
+## 七、projectScoped（按项目 cwd 隔离实例）
+
+`kind: "local"` 的 catalog 条目可以声明 `projectScoped: true`（**默认 `false`**）。
+语义是"同一个 server 在不同项目下启动**独立实例**，各用各的项目 cwd"。
+
+### 触发流程（连接层）
+
+`mcp/route.ts` 向连接池注入 `projectScopedResolver`：
+`getCatalogEntry(serverId)?.kind === "local" && projectScoped === true`。
+连接池 `#ensureEntry` 时：
+
+1. `resolveMcpProjectCwd()` → `project.path ?? configService().task_dir`；
+2. **实例 key 加入 cwd** → `serverId@cwd`（cwd 缺失时 `serverId@(no-cwd)`）；
+   不同 cwd 各自独立连接 / 实例；
+3. `#connectEntry` 里把 `||cwd||` 替换为 cwd（args / env / prerequisiteCommand /
+   prerequisite env，详见第五节 B）；
+4. `effectiveCwd` 传给 stdio spawn（作为 `transport.cwd`）与前置进程
+   `PrerequisitePool.acquire(cmd, env, cwd)`；**覆盖** catalog 里静态 `cwd`；
+5. **cwd 缺失时**：不打断执行，但通过 `notifyMcpWarning` 发一次 toast 告警
+   （60s 去重）；实例 key 退化为 `serverId@(no-cwd)`，占位符原样透传。
+
+### 示例：需要按打开的项目工作的本地 MCP
+
+```jsonc
+{
+  "id": "sculta",
+  "name": "sculta-mcp",
+  "description": "...",
+  "kind": "local",
+  "projectScoped": true,
+  "install": {
+    "via": "manager",
+    "manager": "npm",
+    "package": "sculta-3d",
+    "executable": "sculta-mcp",
+  },
+  "argvTemplate": ["--root", "||cwd||"],
+  "envMode": "inherit",
+  "env": {
+    "SCULTA_MCP_ROOT": "||cwd||",
+  },
+}
+```
+
+行为：
+
+- 每个打开的**项目**（`project.path` 或 `task_dir`）有一条独立连接 / 子进程；
+- 该 server 启动时：
+  - 命令：`sculta-mcp --root /path/to/project`（argv 里 `||cwd||` → cwd）；
+  - env：`SCULTA_MCP_ROOT=/path/to/project`（env 里 `||cwd||` → cwd）；
+  - 进程 cwd：`/path/to/project`（`projectScoped` 覆盖）；
+- 切换项目 → 另起实例（`sculta@/path/to/projectB`），不共用连接；
+- 项目路径找不到 → warning toast + 实例 key `sculta@(no-cwd)`，占位符不替换。
+
+### 与 ensure / tooldb 的关系
+
+- **ensure 层**（`mcp/ensure.ts`）把 `argvTemplate` 原样写入 `transport.args`
+  —— **不给** `||cwd||` 替换（因为要在连接层按"当前项目"替换，而不是按
+  "安装/首次配置时"的那个项目替换并持久化）；
+- **tooldb 侧**只存工具描述（元数据），与 cwd 无关；连接层按实例 key
+  区分连接；多个实例的 descriptors 在连接池内部各自维护，且
+  `configFingerprint` 相同（都是同一份 cfg），与 cwd 无关。
+
+### 排查 cwd 相关
+
+- **`||cwd||` 没被替换**：检查 `projectScoped: true` 是否生效
+  （`getCatalogEntry(serverId)?.projectScoped === true`），以及此刻是否解析到
+  项目 cwd；
+- **每次切项目都新起一个进程** —— 符合设计；若想复用，去掉 `projectScoped`；
+- **实例 key `xxx@(no-cwd)`** —— 说明此刻拿不到 `project.path` 与
+  `task_dir`；检查打开的项目 / 配置。
+
+## 八、常见问题
 
 **Q: `envMode` 要写在 `install` 内还是外？**
 
@@ -532,7 +608,7 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 内的 `envMode` 会被 zod `.object()` 默认 strip 吞掉并失去效果；loader 会
 `checkMisplacedInInstall` 打 warn（`install 内出现非法的顶层字段
 [envMode]`）。同样的规则也适用于 `argvTemplate` / `env` / `cwd` /
-`transport` / `platforms` / `name` / `description`。
+`transport` / `platforms` / `name` / `description` / `projectScoped`。
 
 **Q: `argvTemplate` 里的参数含空格怎么办？**
 
@@ -564,6 +640,14 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 - `ensureInlineManagedPackage` 没把 catalog 的 `env` 传进 `PackageSpec.env`
   （本仓库已修复，历史 catalog 请确认 `env` 字段正确）。
 
+**Q: `||cwd||` 怎么用？跟 `||browser||` 有什么区别？**
+
+- **`||browser||` 是依赖型占位符**：ensure 期解析一次 → 持久化到 `_state.json`
+  → 后续所有连接都用这个路径（浏览器路径不随项目变化）；
+- **`||cwd||` 是运行期 cwd 占位符**：连接期按**当前项目**的 cwd 替换 →
+  不持久化（不能持久化，否则切项目后失效）；
+- 两者可同时出现在 `env` 里，互不干扰。
+
 **Q: 怎么给 agent-browser 这类需要浏览器的包配 env？**
 
 ```jsonc
@@ -588,6 +672,24 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 真实路径，写进 MCP config 和 `_state.json`；之后每次启动都自动命中，不再
 下载。浏览器若被删，下次 ensure 会自愈重解析。
 
+**Q: 怎么给"按项目工作"的本地 MCP 配 env / argv？**
+
+```jsonc
+{
+  "id": "sculta",
+  "kind": "local",
+  "projectScoped": true,
+  "install": { "via": "manager", "manager": "npm", "package": "sculta-3d", "executable": "sculta-mcp" },
+  "argvTemplate": ["--root", "||cwd||"],
+  "envMode": "inherit",
+  "env": { "SCULTA_MCP_ROOT": "||cwd||" },
+}
+```
+
+- `||cwd||` 在连接期替换为当前项目 cwd（`project.path ?? task_dir`）；
+- 每个项目起一个独立子进程（实例 key `sculta@<cwd>`）；
+- 缺 cwd 时 → warning toast；占位符保持原样（不替换）。
+
 **Q: agent-browser 报告浏览器启动失败 / 只能 headless？**
 
 见「六、env 继承模式」的排查清单。最常见原因是：
@@ -604,7 +706,7 @@ Node.js `child_process.spawn(cmd, args, { env })` 的 `env` 是**替换**语义
 - 搜 `[MCP][catalog]`：条目是否被加载 / 校验 / 平台过滤；
 - 搜 `[MCP] [<id>] 已连接`：是否连上；
 - 搜 `[MCP] [<id>] stdio 启动:`：最终发射给 StdioMCPTransport 的
-  `command / args / envKeys`（只打 key 不打值）；
+  `command / args / envKeys / cwd`（只打 key 不打值）；
 - 搜 `[MCP-Ensure]`：ensure 侧现场快照（配置命中 / catalog 命中 / 权限拒绝 / 凭证收集结果）；
 - 搜 `[packages]` / `[packages:deps:*]`：包与依赖的安装 / 解析；
 - 搜 `#finalizeEnv`：占位符解析的入口 / 完成 / 结果。

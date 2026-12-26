@@ -6,13 +6,21 @@
 // ── 关键约定（与 env 占位符相关）──────────────────────────────
 //
 //   【安装 / ensure 期】**解析 + 校验**：`#finalizeEnv` 遍历 `spec.env`，
-//   识别 `||<key>||` 占位符 → 调 `DEPENDENCY_RESOLVERS[<key>]` 解析为真实
-//   路径（resolver 内部做 `fs.stat().isFile()` 检查）→ 回写 `spec.env` 并
-//   持久化到 `_state.json`。同时写 `spec.envDeps` 记录 key→placeholder。
+//   识别 `||<key>||` 依赖占位符 → 调 `DEPENDENCY_RESOLVERS[<key>]` 解析为
+//   真实路径（resolver 内部做 `fs.stat().isFile()` 检查）→ 回写 `spec.env`
+//   并持久化到 `_state.json`。同时写 `spec.envDeps` 记录 key→placeholder。
+//
+//   【安装 / ensure 期】**跳过**运行期 cwd 占位符（`||cwd||`）：
+//   它的值依赖于当前请求所属项目的 cwd，不能在这里解析并持久化；
+//   由 `mcp/connection.ts` 在连接期按项目 cwd 替换（详见该文件与
+//   `$libs/packages/env-placeholder.ts`）。`#finalizeEnv` 通过
+//   `isRuntimeCwdPlaceholderValue` 排除它，不会把它当作未知依赖报错，
+//   也不写入 `envDeps`。
 //
 //   【运行 / exec 期】**不做任何校验**：`exec()` 里 `env = { ...process.env,
 //   ...spec.env, ...options.env }` 是纯 raw spread；`spec.env` 已是 resolved
-//   的绝对路径，直接原样透传给子进程。
+//   的绝对路径（依赖占位符已经被替换）；运行期 cwd 占位符非 MCP 场景会被
+//   原样透传（本仓库唯一消费点是 mcp 连接层）。
 //
 //   为什么这样分层：解析可能很慢（下载浏览器），必须只在 ensure 期做一次，
 //   之后持久化；反之 exec 是热路径，不能每次都 stat / 网络检查。
@@ -25,7 +33,12 @@ import { promises as fs } from "node:fs";
 // ✨ env 占位符的唯一真相源（mcp / packages 共用；详见该文件注释）。
 //   原先是 `from "./deps/types.js"`（deps/types 里的本地定义）——
 //   消灭「两处真相源」后统一走 canonical 文件。
-import { PLACEHOLDER_ENV_RE } from "../env-placeholder.js";
+//   `isRuntimeCwdPlaceholderValue` 用于排除运行期 cwd 占位符（||cwd||），
+//   避免在 ensure 期被当作未知依赖占位符抛错。
+import {
+    PLACEHOLDER_ENV_RE,
+    isRuntimeCwdPlaceholderValue,
+} from "../env-placeholder.js";
 import type { PackageStateRecord, PackageStateStore } from "../store.js";
 import {
     assertPackageSpec,
@@ -277,8 +290,9 @@ export class PackageManager {
 
         const cwd = options.cwd ?? impl.rootFor(spec);
         // ✨ 运行期：**不做任何校验**，raw spread。
-        //    `spec.env` 在 ensure 期已经被 `#finalizeEnv` 替换为真实路径；
-        //    这里只是把最终形态透传给子进程。
+        //    `spec.env` 在 ensure 期已被 `#finalizeEnv` 替换为真实路径
+        //    （依赖占位符）；运行期 cwd 占位符（||cwd||）在非 MCP 场景会被
+        //    原样透传——本仓库唯一处理它的是 mcp 连接层。
         const env: NodeJS.ProcessEnv = {
             ...process.env,
             ...(spec.env ?? {}),
@@ -615,10 +629,14 @@ export class PackageManager {
     // ── 内部：依赖占位符解析 ──────────────────────────────────
 
     /**
-     * ✨ 解析 `spec.env` 中的 `||<key>||` 占位符，并回填真实路径到 env。
+     * 解析 `spec.env` 中的 `||<key>||` 依赖占位符，并回填真实路径到 env。
      *
-     * 三种场景：
-     *   1. `env[key]` 是占位符 `||browser||` → 调对应 resolver 解析；
+     * 四种场景：
+     *   0. `env[key]` 是**运行期 cwd 占位符** (`||cwd||`，整值) → **直接
+     *      跳过**：它依赖于当前请求所属项目的 cwd，不能在 ensure 期解析并
+     *      持久化；由 `mcp/connection.ts` 在连接期替换。不写 `envDeps`，
+     *      不触发 resolver，也不被视为"未知依赖占位符"。
+     *   1. `env[key]` 是依赖占位符 `||browser||` → 调对应 resolver 解析；
      *   2. `env[key]` 是已解析路径 + `envDeps[key]` 存在：
      *      - 路径有效 → 跳过；无效 → 用 `envDeps[key]` 重解析（自愈）；
      *   3. 其它（用户手写普通字符串）→ 不动。
@@ -650,6 +668,14 @@ export class PackageManager {
         const pending: Pending[] = [];
 
         for (const [key, value] of Object.entries(envRecord)) {
+            // 运行期 cwd 占位符（||cwd||，整值）：
+            //   - 由 mcp 连接层按当前项目 cwd 替换；
+            //   - 不在 ensure 期解析（无 resolver），也不写 envDeps；
+            //   - 跳过而非抛错，避免把 ||cwd|| 误判为未知依赖占位符。
+            if (isRuntimeCwdPlaceholderValue(value)) {
+                continue;
+            }
+
             const placeholder = PLACEHOLDER_ENV_RE.exec(value);
             if (placeholder) {
                 pending.push({ key, placeholder: placeholder[1]! });

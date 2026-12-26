@@ -9,10 +9,13 @@
     滚动 / 缩放 / 点击外部 / Esc 一律关闭，不做复杂位置追踪。
 
   API 契约：
-    value        —— 当前 agentDir（空串表示未设置）
-    excludePaths —— 其它占用方已选路径，在候选列表中剔除（默认 []，即不剔除）
-    onCommit     —— 选定或清除时回调；空串代表清除
-    onPickProject —— 点击「选择项目…」时回调
+    value          —— 当前 agentDir（空串表示未设置）
+    excludePaths   —— 其它占用方已选路径，在候选列表中剔除（默认 []，即不剔除）
+    open           —— 下拉菜单开关（可 bind；支持父组件"编程式打开"，
+                      典型用途：让外部『状态按钮』把用户目光引到这个选择器）
+    highlightClear —— 引导用户点击「清除」按钮（对清除按钮做放大 + ring + pulse）
+    onCommit       —— 选定或清除时回调；空串代表清除
+    onPickProject  —— 点击「选择项目…」时回调
 
   channels 传入自己的 excludePaths 以避免多通道共用同一项目；
   croner 不传（= 允许不同条目使用相同项目，按需方语义）。
@@ -36,6 +39,21 @@
     /** 其它占用方已占用的目录：列表里剔除，避免重复。 */
     excludePaths?: string[];
     disabled?: boolean;
+    /**
+     * 下拉菜单是否展开。
+     *
+     * - 内部 toggle / 外部交互都会读写此 prop（`$bindable`）;
+     * - 父组件可以直接把它设为 true —— 本组件会补齐位置计算并聚焦
+     *   搜索框，效果等同于用户点击了「展开资料列表」按钮。
+     * - 未传入时（croner 等未使用此能力的调用方）行为与旧版等价。
+     */
+    open?: boolean;
+    /**
+     * 引导用户点击「清除」按钮：对清除按钮施加放大 + ring + pulse 高亮。
+     *
+     * 只在 `hasValue && !disabled` 时生效。
+     */
+    highlightClear?: boolean;
     /** 选定或清除目录时回调；空串代表清除。 */
     onCommit?: (value: string) => void;
     /** 点击「选择项目…」时回调。 */
@@ -46,6 +64,8 @@
     value = "",
     excludePaths = [],
     disabled = false,
+    open = $bindable(false),
+    highlightClear = false,
     onCommit,
     onPickProject,
   }: Props = $props();
@@ -53,7 +73,6 @@
   const MENU_WIDTH = 320;
   const MENU_EST_HEIGHT = 360;
 
-  let open = $state(false);
   let query = $state("");
   let rootEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLDivElement | null>(null);
@@ -92,63 +111,101 @@
       .filter((p): p is (typeof candidates)[number] => p !== undefined);
   });
 
-  function openMenu() {
+  /**
+   * 清除按钮的动态 class（三态）：
+   *   - 无值：invisible（保留占位，避免宽度抖动）
+   *   - 有值 + 引导：放大 + amber ring + pulse（高亮点击目标）
+   *   - 有值 + 常规：淡灰，hover 时变深
+   */
+  const clearButtonClass = $derived.by(() => {
+    if (!hasValue) return "invisible";
+    if (highlightClear && !disabled) {
+      return [
+        "z-10 scale-[1.4]",
+        "text-amber-700 dark:text-amber-300",
+        "bg-amber-50 dark:bg-amber-950/40",
+        "ring-2 ring-amber-400 ring-offset-1 ring-offset-background",
+        "animate-pulse hover:bg-amber-100 dark:hover:bg-amber-950/60",
+      ].join(" ");
+    }
+    return "text-muted-foreground/60 hover:text-foreground";
+  });
+
+  /** 只根据 triggerEl 当前位置算菜单位置，幂等。 */
+  function computeMenuPos(): void {
+    if (!triggerEl) return;
+    const rect = triggerEl.getBoundingClientRect();
+    const width = Math.min(MENU_WIDTH, window.innerWidth - 16);
+    const left = Math.max(
+      8,
+      Math.min(rect.right - width, window.innerWidth - width - 8),
+    );
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUp = spaceBelow < MENU_EST_HEIGHT && rect.top > spaceBelow;
+    const top = openUp
+      ? Math.max(8, rect.top - MENU_EST_HEIGHT - 4)
+      : rect.bottom + 4;
+    menuPos = { top, left, width };
+  }
+
+  function openMenu(): void {
     if (disabled) return;
-    // 尽量确保 recents 已加载（store 内部有 #isLoading 保护，安全）
-    if (recentProjectsStore.projects.length === 0) {
-      void recentProjectsStore.load();
-    }
-    if (triggerEl) {
-      const rect = triggerEl.getBoundingClientRect();
-      const width = Math.min(MENU_WIDTH, window.innerWidth - 16);
-      const left = Math.max(
-        8,
-        Math.min(rect.right - width, window.innerWidth - width - 8),
-      );
-      const spaceBelow = window.innerHeight - rect.bottom;
-      // 下方空间不足则上翻（用估算高度，菜单容器本身有 max-h 约束）
-      const openUp = spaceBelow < MENU_EST_HEIGHT && rect.top > spaceBelow;
-      const top = openUp
-        ? Math.max(8, rect.top - MENU_EST_HEIGHT - 4)
-        : rect.bottom + 4;
-      menuPos = { top, left, width };
-    }
     open = true;
   }
 
-  function close() {
+  function close(): void {
     open = false;
     query = "";
   }
 
-  function toggle() {
+  function toggle(): void {
     if (open) close();
     else openMenu();
   }
 
-  function select(path: string) {
+  function select(path: string): void {
     onCommit?.(path);
     close();
   }
 
-  function clear() {
+  function clear(): void {
     onCommit?.("");
     close();
   }
 
-  function pick() {
+  function pick(): void {
     onPickProject?.();
     close();
   }
 
-  // 打开期间：聚焦搜索框 + 全局监听（点击外部 / Esc / 滚动 / 缩放 → 关闭）
-  $effect(() => {
-    if (!open) return;
+  /**
+   * `wasOpen` 用于区分「菜单刚刚被打开」这一帧，让 `$effect` 里做
+   * 「位置计算 + recents 预加载」这类一次性副作用。不能用 `$state`——
+   * 它不是响应式数据，只是 effect 内的本地记忆。
+   */
+  let wasOpen = false;
 
+  $effect(() => {
+    if (!open) {
+      wasOpen = false;
+      return;
+    }
+
+    // 首次打开（无论是用户交互还是父组件编程式触发的）
+    if (!wasOpen) {
+      computeMenuPos();
+      if (recentProjectsStore.projects.length === 0) {
+        void recentProjectsStore.load();
+      }
+      wasOpen = true;
+    }
+
+    // 聚焦搜索框（tick 等待 DOM 挂载后再 focus）
     void tick().then(() => {
       if (open) searchInput?.focus();
     });
 
+    // 全局监听：点击外部 / Esc / 滚动（菜单外）/ 缩放 → 关闭
     const onPointerDown = (e: MouseEvent) => {
       if (rootEl && !rootEl.contains(e.target as Node)) close();
     };
@@ -156,7 +213,6 @@
       if (e.key === "Escape") close();
     };
     const onScroll = (e: Event) => {
-      // 菜单内部列表滚动不关闭（菜单是 rootEl 的 DOM 子节点）
       if (rootEl && e.target instanceof Node && rootEl.contains(e.target)) {
         return;
       }
@@ -223,8 +279,8 @@
     <button
       type="button"
       class={[
-        "flex h-full items-center px-1.5 text-muted-foreground/60 transition-colors hover:text-foreground disabled:cursor-not-allowed",
-        !hasValue && "invisible",
+        "flex h-full items-center rounded-md px-1.5 transition-all duration-300 disabled:cursor-not-allowed",
+        clearButtonClass,
       ]}
       disabled={disabled || !hasValue}
       onclick={clear}
