@@ -154,6 +154,11 @@
    *   避免对超长正文做换行扫描或整段切片；
    * - 首行出现空格，即认为已进入参数书写阶段：命令名至此结束，
    *   不再属于候选菜单的语义范围，直接关闭菜单。
+   *
+   * 副作用：把 textarea.value 镜像到 messageStore.inputDraft。
+   * 这是唯一一处写入；所有改变 textarea.value 的入口（用户输入 /
+   * selectCommand / openCommands / resetInput 的 reset）都会经过这里
+   * 或被显式同步，从而保证草稿在 store 中始终最新。
    */
   function syncInputState() {
     if (!textarea) {
@@ -164,6 +169,8 @@
     }
 
     const nextValue = textarea.value;
+    // 幂等 setter：值不变时 store 短路，不触发响应式更新。
+    messageStore.setInputDraft(nextValue);
     hasContent = nextValue.trim().length > 0;
 
     if (nextValue.charCodeAt(0) !== SLASH) {
@@ -194,7 +201,8 @@
 
   function handleInput() {
     // IME 组合期间只允许浏览器维护原生 textarea，
-    // 不把未确认的拼音串同步进 Svelte 状态。
+    // 不把未确认的拼音串同步进 Svelte 状态（也不写入 store，避免草稿位
+    // 短暂闪现拼音串）。组合结束后由 compositionend 触发一次同步。
     if (isComposing) return;
     syncInputState();
   }
@@ -303,6 +311,9 @@
     commandQuery = "";
     showCommands = false;
     selectedIndex = 0;
+    // 发送成功 / 用户主动"清空"命令时，草稿已消费完毕，同步清掉 store。
+    // 单独一次调用，避免再走 syncInputState 产生冗余计算。
+    messageStore.clearInputDraft();
   }
 
   function send() {
@@ -337,8 +348,26 @@
     }
   });
 
+  /**
+   * 挂载：聚焦 + 从 messageStore.inputDraft 回填草稿。
+   *
+   * 回填场景（本特性的核心目的）：
+   *   - 用户在 ChatInput 输入了草稿 → 切路由到设置页（ChatInput 卸载）→ 返回（ChatInput 重新挂载）；
+   *   - 用户切换了 session 再切回来（极简路径下组件同样可能重挂载）；
+   *   - 触发 Svelte 的虚拟化/条件渲染导致 ChatInput 卸载后重载。
+   * 此时 textarea.value 为空，但 store.inputDraft 仍保留用户上次的输入。
+   * 把 store 读回 DOM，并跑一次 syncInputState 让 hasContent/commandQuery/
+   * showCommands 等派生状态与内容一致。
+   *
+   * 若 store 为空则不写 DOM —— textarea 初始 value 本就是空，避免多余
+   * 赋值干扰 IME 或光标。
+   */
   onMount(() => {
     textarea?.focus();
+    if (textarea && messageStore.inputDraft) {
+      textarea.value = messageStore.inputDraft;
+      syncInputState();
+    }
   });
 
   function adjustHeight(hasText = hasContent) {
@@ -374,6 +403,8 @@
     }
 
     textarea.value = cmd.label + " ";
+    // 该路径直接写 DOM，不走 syncInputState；这里手动同步 store 保持草稿一致。
+    messageStore.setInputDraft(textarea.value);
     hasContent = true;
     onCommand(cmd);
     focusAtEnd();
@@ -384,6 +415,7 @@
 
     openMenu = null;
     textarea.value = "/";
+    // syncInputState 会把 "/" 同步到 messageStore.inputDraft。
     syncInputState();
     focusAtEnd();
   }

@@ -121,11 +121,17 @@ class MessageStore {
                 this.#loadSelectedFromProject(),
                 this.#loadApprovalFromProject(),
             ]);
+            // 项目切换：清空输入草稿 —— 草稿属于上一条项目上下文的临时输入，
+            // 不应带入新项目。同项目内用户"刷新页面 / 切会话 / 去配置再回"
+            // 不会触发此 hook，草稿保留。
+            this.clearInputDraft();
         });
         hooks.hook("project:closed", async () => {
             this.selectedTools = [];
             this.selectedSkills = [];
             this.#resetApproval();
+            // 关闭项目时同样清空草稿；防止下一个项目打开瞬间闪过上一项目的输入。
+            this.clearInputDraft();
         });
     }
 
@@ -171,6 +177,26 @@ class MessageStore {
     selectedTools = $state<SelectedItem[]>([]);
     selectedSkills = $state<SelectedItem[]>([]);
     builtinTools = $state<BuiltinTool[]>([]);
+
+    /**
+     * 输入框草稿文本（用户尚未提交的原样文本）。
+     *
+     * 提升到 store 的原因：ChatInput 的 textarea 是**非受控 DOM**，
+     * `bind:this` 只拿到引用，content 本身不在任何 Svelte 状态中。组件卸载
+     * 就会丢失 textarea.value。把它提升到 store（单例、随 globalThis 存活），
+     * 就能在「切路由到配置页再回来 / 切换会话」这类组件重挂载场景下恢复。
+     *
+     * 生命周期（本字段唯一需要保护的边界）：
+     *   - 用户输入时实时同步 —— ChatInput 的 syncInputState 中调用 setInputDraft；
+     *   - 发送成功后清空 —— ChatInput 的 resetInput 中调用 clearInputDraft；
+     *   - 项目切换 / 关闭 —— 上方 constructor 的 project hook 中清空；
+     *   - 组件卸载**不清空** —— 这正是本字段存在的意义；
+     *   - 应用重启 —— store 重建，自然丢失（未落盘，用户未表达此需求）。
+     *
+     * 注意：不是"发送前规范化内容"，而是 UI 原样文本 —— 不做 trim / 规范化，
+     * 保证用户看到的是自己输入的字符；发送链路会自行处理 trim。
+     */
+    inputDraft = $state("");
 
     /**
      * 项目级权限（真源：project.approval）。
@@ -364,6 +390,32 @@ class MessageStore {
         if (next === this.approval) return;
         await safeApi().project.set({ key: "approval", value: next });
         this.approval = next;
+    }
+
+    /**
+     * 写入输入框草稿。
+     *
+     * 幂等：值未变化时跳过赋值 —— 避免每次按键都触发响应式更新与下游
+     * 依赖（未来若出现"草稿预览"之类的订阅会重算）。
+     *
+     * 说明：ChatInput 的 syncInputState 会反复调用本方法（value 相同），
+     * 幂等保证它不引起循环更新。
+     */
+    setInputDraft(content: string): void {
+        if (this.inputDraft === content) return;
+        this.inputDraft = content;
+    }
+
+    /**
+     * 清空输入框草稿。
+     *
+     * 调用时机（唯二）：
+     *   - ChatInput 发送成功后的 resetInput；
+     *   - project:loaded / project:closed（项目切换，见 constructor 上方 hook）。
+     * 不用于组件卸载 —— 卸载是"过桥换船"，草稿必须保留。
+     */
+    clearInputDraft(): void {
+        this.inputDraft = "";
     }
 
     #parseSelectedItems(value: unknown): SelectedItem[] {
