@@ -13,10 +13,21 @@
 //          的 npm 安装到 project 目录（npm install --save）；
 //        - 其它：暂不支持（显式抛错，避免静默丢失依赖）。
 //
-// 【npm 镜像（isChina）】
+// 【npm 镜像（isChina）+ npm 全局落地（**本轮新增**）】
 //   `installNodeDependencies` 里通过 `pickNpmRegistry()` 注入
 //   `npm_config_registry`——与 `$libs/packages/manager/impl.ts` 的
 //   `npmEnv()` 共用同一份选择逻辑；避免两处各自 isChina 分支出现漂移。
+//
+//   **本轮新增**：`installNodeDependencies` 的 `env` 里再注入
+//   `npm_config_prefix` / `npm_config_cache` —— 让 `npm install --save`
+//   时的 cache 也落到 `<runtime>/code/packages/npm/_cache`（而不是用户
+//   home）；同时若运行时侧的 `syncNpmProcessEnv` 未生效（例如冷启动 /
+//   测试场景），本层也能独立兜底 —— **让工具层始终不依赖 manager 侧面
+//   是否先跑过**。
+//
+//   `--save` 是写项目根 `package.json`，与 npm prefix 无关；但 `npm` 进程
+//   仍会读 `cache`（tarball 下载 / `_cacache/` 缓存）；默认走 `~/.npm`。
+//   把 cache 指到 runtime 目录消除用户 home 污染。
 //
 // 【用户取消信号】
 //   execute 入口会尝试从 `getRunnerContextWithNull()` 读取 `ctx.signal`
@@ -113,8 +124,12 @@ import {
     type ReportMode,
 } from "../coderuntime/tools/utils/report.js";
 import type { ReadyRuntime } from "../coderuntime/types.js";
-// ⬇️ npm registry 选择器（与 packages 层共用同一份）。
-import { pickNpmRegistry } from "./programmatic/npm-registry.js";
+// ⬇️ npm registry 选择器 + npm 全局目录（与 packages 层共用同一份）。
+import {
+    npmCacheDir,
+    npmGlobalPrefixDir,
+    pickNpmRegistry,
+} from "./programmatic/npm-registry.js";
 import { jsonSchemaToZod } from "./schema.js";
 import type {
     ToolSpec,
@@ -521,12 +536,20 @@ async function resolveNpmPath(
  * 依赖落盘到 cwd 的 package.json —— 与 spec 注释一致："运行前通过 npm
  * 安装并写入项目根 package.json 的依赖列表"。
  *
- * 【npm 镜像（isChina）】
+ * 【npm 镜像（isChina）+ 全局目录（本轮新增）】
  *   - 之前**完全没有**传 `npm_config_registry`，isChina 时也会走官方源；
- *   - 现在通过 `pickNpmRegistry()`（与 `packages/manager/impl.ts` 的
+ *     现在通过 `pickNpmRegistry()`（与 `packages/manager/impl.ts` 的
  *     `npmEnv()` 同一份）注入；
- *   - 用户显式（`env.npm_config_registry`，来自 exec.env / input.env）优先；
- *     否则 isChina 时用候选第一个。
+ *   - 本轮新增注入 `npm_config_prefix` / `npm_config_cache`（走
+ *     `npmGlobalPrefixDir()` / `npmCacheDir()`）—— 让 `npm install`
+ *     的 cache 落到 `<runtime>/code/packages/npm/_cache`，而不是
+ *     `~/.npm`；
+ *     · `--save` 落点仍是项目 package.json（与本层 prefix 无关）；
+ *     · prefix 用于可能的 `npm ls` / 全局操作一致性（如果 npm 内部因
+ *       `--save` 临时探查 prefix，也会走到我们的目录里）。
+ *   - 用户显式（`env.npm_config_registry` / `env.npm_config_prefix` /
+ *     `env.npm_config_cache`）优先；否则 isChina 时用候选第一个；否则
+ *     用我们的 runtime 目录。
  *
  * 关于 `.npmrc`：不能靠"在 nodejs 目录写 .npmrc"——
  *   - `npm install --save`（本项目目录）时，npm 读取的 globalconfig
@@ -561,6 +584,17 @@ async function installNodeDependencies(
     });
     const npmEnvForRun: NodeJS.ProcessEnv = { ...env };
     if (registry) npmEnvForRun.npm_config_registry = registry;
+
+    // 本轮新增：让 npm 的 prefix / cache 落到 runtime 目录。
+    //   - prefix：npm 内部可能的全局探查（安全网）走 runtime；
+    //   - cache：tarball 缓存不污染用户 home。
+    // 尊重用户显式值（大小写不敏感，用 setEnvValue 归一化）。
+    if (!env.npm_config_prefix?.trim()) {
+        setEnvValue(npmEnvForRun, "npm_config_prefix", npmGlobalPrefixDir());
+    }
+    if (!env.npm_config_cache?.trim()) {
+        setEnvValue(npmEnvForRun, "npm_config_cache", npmCacheDir());
+    }
 
     const npmPath = await resolveNpmPath(runtime);
     Logger.log(

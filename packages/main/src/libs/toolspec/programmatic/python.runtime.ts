@@ -5,18 +5,23 @@
 //   - `uv python install` 后处理 → **唯一**的"记录 managed Python 路径"时机；
 //   - 把 uv 路径类 env 同步到 `process.env`（syncUvProcessEnv），
 //     让 run_bash / run_node 等「非 uv provider」工具也能找到 uv managed python；
-//   - 持久化管理 Python 解释器实际路径（.uv-python.json → `process.env.UV_PYTHON`）。
+//   - 持久化管理 Python 解释器实际路径（.uv-python.json → `process.env.UV_PYTHON`）；
+//   - `syncUvProcessEnv` 本轮新增 `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR`（与
+//     impl.ts#uvEnv 对齐——让用户脚本 `uv tool install` 落点一致）+ isChina 镜像
+//     + 显式 mkdir `_toolBin` / `_toolStore` 目录（防某些 uv 版本首次
+//     `uv tool install` 需预建目录）。
 
 import { stableConfig } from "$libs/store/stable.js";
 import {
     codeRuntimeDir,
+    codeRuntimePackageRoot,
     codeRuntimePythonInterpretersDir,
     codeRuntimeUvCacheDir,
 } from "$libs/utils/sys/dir.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
 import { randomBytes } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import type { PostExtractContext } from "../../coderuntime/types.js";
@@ -48,6 +53,10 @@ function firstNonEmpty(list: readonly string[]): string | undefined {
  *     ├── python / python3 / python3.15            ← uv 写的 shim（UV_PYTHON_BIN_DIR）
  *     └── .uv-python.json       ← 持久化记录（见下方 pythonPathRecordFile）
  *
+ * uv tool install 的两个目标目录（不在此目录，而是 `$packages/uv/`）：
+ *   - `<runtime>/code/packages/uv/bin/`   ← UV_TOOL_BIN_DIR（shim）
+ *   - `<runtime>/code/packages/uv/tools/` ← UV_TOOL_DIR（包本体 / 元数据）
+ *
  * 为什么 `UV_PYTHON_BIN_DIR` 要设为 `codeRuntimeDir("python")`（uv 二进制所在），
  * 而不是 `codeRuntimeDir("python","bin")`：
  *   - `<runtime>/code/python/bin` **从来不存在**（我们从 archive 手工解压 uv，
@@ -61,6 +70,8 @@ function computeUvPaths(): {
     pythonBinDir: string;
     pythonInstallDir: string;
     cacheDir: string;
+    toolBinDir: string;
+    toolDir: string;
 } {
     const pythonDir = codeRuntimeDir("python");
     return {
@@ -68,6 +79,8 @@ function computeUvPaths(): {
         pythonBinDir: pythonDir,
         pythonInstallDir: codeRuntimePythonInterpretersDir(),
         cacheDir: codeRuntimeUvCacheDir(),
+        toolBinDir: codeRuntimePackageRoot("uv", "bin"),
+        toolDir: codeRuntimePackageRoot("uv", "tools"),
     };
 }
 
@@ -80,15 +93,64 @@ function computeUvPaths(): {
  *     靠 execa 的 `extendEnv: true` 从 `process.env` 继承 → 若 process.env
  *     没这些 → `uv run` 会 fallback 到 `~/.local/share/uv/python`（默认）找不到
  *     我们装的 managed python → 用系统 python。
+ *
+ * 本轮新增（与 `impl.ts#uvEnv` 对齐，避免"两条 uv 用户路径"）：
+ *   - `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR`：用户脚本 `uv tool install <pkg>`
+ *     （在 `run_bash` / `run_node` 里）的落点与 `impl.ts` 装的一致 ——
+ *     一起落到 `<runtime>/code/packages/uv/{bin,tools}`，不落 `~/.local/bin`；
+ *   - **isChina 镜像**：用户脚本 `uv pip install` / `uv tool install` 也走
+ *     国内源（与 `buildUvEnv` 语义对齐：只在用户进程**未显式设**时注入）；
+ *   - **显式 mkdir**：用户脚本第一次 `uv tool install` 时若 tool 目录不存在，
+ *     某些 uv 版本需要预建（与 npm prefix 同理）；显式 mkdir 更稳。
+ *     TTL 5s 下最多 1 次 / 5s，代价可忽略。
  */
 export function syncUvProcessEnv(): void {
     const paths = computeUvPaths();
+
+    // ── 目录 ensure（幂等，安全） ──
+    //
+    // 为什么需要：用户从 bash 里跑 `uv tool install <pkg>`（不经 impl.ts）
+    // 时，UV_TOOL_BIN_DIR / UV_TOOL_DIR 可能还不存在。有些 uv 版本会自动
+    // mkdir、有些需要预建 —— 显式 mkdir 消除版本差异。
+    // mkdir 失败不抛错（env 同步仍要做）。
+    try {
+        mkdirSync(paths.toolBinDir, { recursive: true });
+        mkdirSync(paths.toolDir, { recursive: true });
+    } catch (error) {
+        Logger.warn(
+            `[toolspec:python] ensure uv tool 目录失败：` +
+            `bin=${paths.toolBinDir}, tools=${paths.toolDir}：` +
+            `${error instanceof Error ? error.message : String(error)}；` +
+            `用户 uv tool install 可能因目录缺失而失败。`,
+        );
+    }
+
     process.env.UV_INSTALL_DIR = paths.installDir;
     process.env.UV_PYTHON_BIN_DIR = paths.pythonBinDir;
     process.env.UV_PYTHON_INSTALL_DIR = paths.pythonInstallDir;
     process.env.UV_CACHE_DIR = paths.cacheDir;
+    process.env.UV_TOOL_BIN_DIR = paths.toolBinDir;
+    process.env.UV_TOOL_DIR = paths.toolDir;
     if (!process.env.UV_PYTHON_PREFERENCE?.trim()) {
         process.env.UV_PYTHON_PREFERENCE = "managed";
+    }
+
+    // isChina 镜像（与 buildUvEnv 一致：用户显式优先，其余注入）。
+    if (stableConfig().get("isChina")) {
+        if (!process.env.UV_PYTHON_INSTALL_MIRROR?.trim()) {
+            const mirror = firstNonEmpty(PYTHON_BUILD_STANDALONE_MIRROR.china);
+            if (mirror) process.env.UV_PYTHON_INSTALL_MIRROR = mirror;
+        }
+        if (
+            !process.env.UV_DEFAULT_INDEX?.trim() &&
+            !process.env.UV_INDEX_URL?.trim()
+        ) {
+            const index = firstNonEmpty(PYPI_INDEX.china);
+            if (index) {
+                process.env.UV_DEFAULT_INDEX = index;
+                process.env.UV_INDEX_URL = index;
+            }
+        }
     }
 }
 
@@ -98,6 +160,10 @@ export function syncUvProcessEnv(): void {
  * 中国区镜像（与 `packages/manager/impl.ts#uvEnv` 语义对齐）：
  *   - **用户显式设置优先**，只在缺失时注入国内镜像（上一版里"无条件覆盖"
  *     的写法与 impl.ts 语义漂移，已修）。
+ *
+ * 本轮新增 `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR` —— 与 `impl.ts#uvEnv` 对齐，
+ * `run_python` 里的 `uv tool install` 落到 `<runtime>/code/packages/uv/`
+ * （而不是 uv 默认的 `~/.local/bin`），避免用户 home 污染。
  */
 export function buildUvEnv(
     overrides?: Record<string, string>,
@@ -109,6 +175,8 @@ export function buildUvEnv(
     env.UV_PYTHON_BIN_DIR = paths.pythonBinDir;
     env.UV_PYTHON_INSTALL_DIR = paths.pythonInstallDir;
     env.UV_CACHE_DIR = paths.cacheDir;
+    env.UV_TOOL_BIN_DIR = paths.toolBinDir;
+    env.UV_TOOL_DIR = paths.toolDir;
 
     if (!env.UV_PYTHON_PREFERENCE?.trim()) {
         env.UV_PYTHON_PREFERENCE = "managed";
@@ -523,8 +591,7 @@ const recordInflight = new Map<string, Promise<void>>();
  * 其它时间不要调 —— 你不在"刚装完"的确定上下文里，探到什么都可能是错的。
  *
  * 流程：
- *   1. 隔离 env + cwd=tmpdir 下跑 `uv python find <version>`（见
- *      `resolveManagedPython`）；
+ *   1. 隔离 env + cwd=tmpdir 下跑 `uv python find <version>`（见resolveManagedPython`）；
  *   2. 成功 → base 校验 → 写持久化 → `setUvPythonIfOurs(found)`；
  *   3. 失败 → **不写、不清**（保留上次有效记录 —— 重装同版本时，上次的
  *      记录仍然是对的）。

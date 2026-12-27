@@ -2,10 +2,10 @@
 //
 // 包管理器适配层。每个 PackageManagerId 一个实现。
 //
-// 契约（只做“纯执行 + 解析”，不做状态 / 锁 / 节流）：
+// 契约（只做"纯执行 + 解析"，不做状态 / 锁 / 节流）：
 //   - install(spec)     ：安装（幂等；已装则不重装）
 //   - uninstall(spec)   ：卸载（幂等）
-//   - probe(spec)       ：返回“已装则返回版本 + 可执行绝对路径，否则 null”
+//   - probe(spec)       ：返回"已装则返回版本 + 可执行绝对路径，否则 null"
 //   - probeAll(specs)   ：可选，批量探测；缺省时由 manager 逐个 probe
 //   - isInstalled(spec) ：快速、只读检查安装产物是否存在（启动清理用）
 //   - resolveManagerPath(spec)：定位管理器二进制（供 install 使用，含授权）
@@ -623,16 +623,23 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     // 才是），但保留不一致会导致未来依赖时踩雷。改为与 buildUvEnv 对齐。
     env.UV_INSTALL_DIR = codeRuntimeDir("python");
 
-    // ── Bug 修复 B：`UV_PYTHON_PREFERENCE` ──
+    // ── Bug 修复 B：`UV_PYTHON_PREFERENCE` + `UV_PYTHON_BIN_DIR` ──
     //
     // `uv tool install` 需要优先选 managed Python（我们装的 3.15.2），否则
     // 可能走系统 python —— 与 `python.runtime.ts#buildUvEnv` 里设的
     // `UV_PYTHON_PREFERENCE=managed` 不一致。
     // 该 env 影响 `uv tool install` 建 venv 时选哪个 Python。
     // **用户显式设置优先**（与 buildUvEnv 同款语义）。
+    //
+    // 本轮新增 `UV_PYTHON_BIN_DIR`：与 `buildUvEnv` 对齐。
+    // 声明：`UV_PYTHON_BIN_DIR = codeRuntimeDir("python")`（uv 二进制所在）。
+    // 意义：`uv python install` 时它决定 shim 落点 —— 若不设，uv 默认落
+    // `~/.local/bin`（用户 home 污染）。`buildUvEnv` 早已设过；impl.ts
+    // 之前漏了 —— 对齐后两条路径（用户脚本 vs 系统装的包）语义一致。
     if (!env.UV_PYTHON_PREFERENCE?.trim()) {
         env.UV_PYTHON_PREFERENCE = "managed";
     }
+    env.UV_PYTHON_BIN_DIR = codeRuntimeDir("python");
 
     // ⚠️ `uv tool install` 读这两个变量，不读 `UV_INSTALL_DIR`。
     env.UV_TOOL_BIN_DIR = uvToolBinDir();

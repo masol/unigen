@@ -58,19 +58,16 @@
 //   `uv tool install` 的 shim 目录（`UV_TOOL_BIN_DIR`）**仅当 `python`
 //   engine enabled 且 status ready 时**加入。
 //
-//   **本轮新增**：`python` engine ready 时调
-//     - `syncUvProcessEnv()` 把 uv 路径类 env 同步到 `process.env`；
-//     - `applyPersistedPythonPath()` **只读**持久化 `.uv-python.json`
-//       决定是否设 `process.env.UV_PYTHON`（**不在运行期 probe / 写文件**
-//       —— 用户原则："只在安装时记录"，运行期只用持久化记录或退回 uv 默认）。
-//     - **把 `applyPersistedPythonPath()` 返回的 managed Python 可执行文件的
-//       `dirname`（即 `interpreters/<cpython-...>/bin`）加入 dirs** ——
-//       `UV_PYTHON_BIN_DIR`（= `.../python`）里 uv 默认只写版本化 shim
-//       （`python3.15`），不保证 `python` / `python3` 无版本别名；把 managed
-//       解释器自己的 `bin` 补进 PATH 才能让 bash 等工具直接命中 `python`。
-//   `UV_PYTHON_BIN_DIR` 在 `python.runtime.ts` 里被指向 `codeRuntimeDir("python")`
-//   （uv 二进制所在目录）—— 该目录已在 PATH 里（来自 `dirname(executablePath)`），
-//   shim 就会落在那里。
+//   **本轮新增**：
+//     - nodejs engine ready 时调 `syncNpmProcessEnv()` —— 把 npm 的
+//       `npm_config_prefix` / `npm_config_cache` / `npm_config_registry`
+//       同步到 `process.env`；并把 `npmGlobalBinDir()`（= `_global` 或
+//       `_global/bin`）加入 PATH 产出，让 `npm install -g <pkg>` 后的
+//       裸名命令在 shell / node 里直接可用；
+//     - python engine ready 时的 `syncUvProcessEnv()` 也同步
+//       `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR`（见 `python.runtime.ts` 文件头）；且
+//       当 `UV_TOOL_BIN_DIR` 目录被创建时，它已通过下面的
+//       `uvToolBinDir` 加入逻辑进入 PATH。
 //
 // 【`dirname(executablePath)` 退化过滤 — 上一轮新增】
 //   用户在 Windows 上实测的前一轮：PATH 第 6 位出现单独的 `/` 条目。
@@ -99,6 +96,7 @@ import {
     deleteExternalSpec,
     writeExternalSpec,
 } from "$libs/toolspec/loader.js";
+import { npmGlobalBinDir } from "$libs/toolspec/programmatic/npm-registry.js";
 import type {
     LoadedToolSpec,
     ToolSpec,
@@ -132,6 +130,8 @@ import { ToolRegistrar } from "./registrar.js";
 import { RuntimeResolver } from "./runtime.js";
 import { SpecCache } from "./spec.js";
 import { StatusManager } from "./status.js";
+// npm 全局 env 同步（本轮新增）。
+import { syncNpmProcessEnv } from "$libs/toolspec/programmatic/nodejs.runtime.js";
 // uv 路径类 env 同步 + managed Python 路径**只读**应用。
 // 方向与既有 `createEngineFromSpec` / `ToolRegistrar` 的 import 一致
 // （coderuntime → toolspec）；不引入新层依赖。
@@ -310,6 +310,10 @@ export class CodeRuntimeManager implements CodeRuntimeService {
      * 来源：
      *   - 每个 `enabled && status.state === "ready"` 引擎的
      *     `status.executablePath` 所在目录（`bash` 除外，见文件头注释）；
+     *   - `node` 引擎就绪时额外包含：
+     *       · npm 全局 bin 目录（`npmGlobalBinDir()` = `_global` 或
+     *         `_global/bin`）—— 让 `npm install -g <pkg>`（用户脚本）的
+     *         包直接按裸名可用；
      *   - `python` 引擎就绪时额外包含：
      *       · `uv tool install` 的 shim 目录（`<packages>/uv/bin`）；
      *       · uv managed Python 的 `bin` 目录（来自 `.uv-python.json` 记录的
@@ -367,6 +371,56 @@ export class CodeRuntimeManager implements CodeRuntimeService {
             }
         }
 
+        // ── `nodejs` engine ready：npm 全局 env 同步 + 全局 bin 目录进 PATH ──
+        //
+        // 仅当 `nodejs` engine `enabled` 且 `state === "ready"` 时：
+        //   ① `syncNpmProcessEnv()`：把 `npm_config_prefix` / `npm_config_cache`
+        //      / `npm_config_registry` 同步到 `process.env`（尊重用户显式值）。
+        //      - 让 `run_bash` / `run_node` 里的 `npm install -g` 落到
+        //        `<packages>/npm/_global`，而不是默认 `~/.npm-global` / `/usr/local`；
+        //      - 让 `npx <pkg>` 的 `_npx` 缓存落到 `<packages>/npm/_cache`，
+        //        而不是 `~/.npm/_npx`（用户 home 污染）；
+        //      - isChina 时把 `npm_config_registry` 指向镜像（与 impl.ts 一致）。
+        //      该同步**幂等**（每次 getReadyBinDirs 调一次安全；TTL 5s 下最多 1 次/5s）。
+        //   ② `npmGlobalBinDir()` 加入 PATH（Unix 下 `_global/bin`，Windows
+        //      下 `_global`）—— 让 `npm install -g <pkg>` 后的裸名命令从
+        //      shell / node 直接可用。目录不存在无害（POSIX PATH 语义忽略
+        //      不存在的目录）；`syncNpmProcessEnv` 已顺手 mkdir。
+        //
+        // 注意：`impl.ts` 的 per-spec `npm install -g --prefix <spec-root>`
+        // 走**命令行** `--prefix`（优先级高于 env var）→ 落点仍是
+        // `<packages>/npm/<spec-id>`，本步同步不影响它。
+        const nodejsEnabled = engines.nodejs?.enabled === true;
+        if (nodejsEnabled) {
+            const nodeStatus = this.#status.read("nodejs");
+            if (nodeStatus.state === "ready") {
+                try {
+                    syncNpmProcessEnv();
+                } catch (error) {
+                    Logger.warn(
+                        `[CodeRuntime] syncNpmProcessEnv 失败（忽略）：` +
+                        `${errorMessage(error)}`,
+                    );
+                }
+                try {
+                    const npmBinDir = npmGlobalBinDir();
+                    if (
+                        npmBinDir &&
+                        !isDegenerateBinDir(npmBinDir) &&
+                        !seen.has(npmBinDir)
+                    ) {
+                        seen.add(npmBinDir);
+                        dirs.push(npmBinDir);
+                    }
+                } catch (error) {
+                    Logger.warn(
+                        `[CodeRuntime] npmGlobalBinDir 计算失败（忽略）：` +
+                        `${errorMessage(error)}`,
+                    );
+                }
+            }
+        }
+
         // ── `uv tool install` 的 shim 目录 + uv env 同步 + managed Python
         //    路径只读应用 ──
         //
@@ -374,7 +428,8 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         //   ① `UV_TOOL_BIN_DIR` = `codeRuntimePackageRoot("uv", "bin")`
         //      `uv tool install` 出来的工具的 shim。
         //   ② `syncUvProcessEnv()`：把 UV_* 路径类 env 同步到 `process.env`
-        //      （`UV_PYTHON_INSTALL_DIR` 等）。
+        //      （`UV_PYTHON_INSTALL_DIR` / `UV_TOOL_BIN_DIR` / `UV_TOOL_DIR` 等，
+        //      详见 python.runtime.ts 文件头）。
         //   ③ `applyPersistedPythonPath()`：**只读** `.uv-python.json` →
         //      命中则设 `process.env.UV_PYTHON=<abs>`；miss/invalid → 清掉
         //      UV_PYTHON 让 uv 走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
