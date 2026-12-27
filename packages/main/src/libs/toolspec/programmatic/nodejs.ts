@@ -25,7 +25,6 @@ const NODE_DIST_BASE = {
     china: [
         "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release",
         "https://mirrors.ustc.edu.cn/node",
-        "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/",
     ],
 };
 
@@ -219,6 +218,16 @@ export const nodejsSpec: ToolSpec = {
                 mode: "stdin-temp",
                 tempSuffix: ".js",
                 argvTemplate: ["${script}", "${args}"],
+                // 无项目时（通常是运行时测试 / 无项目内联执行）不落脚本文件，
+                // 直接用 `node -e` 把代码传给命令行，避免污染主进程 cwd。
+                noProjectArgvTemplate: [
+                    "-e",
+                    "${code}",
+                    "${if:args}",
+                    "--",
+                    "${endif}",
+                    "${args}",
+                ],
                 cwd: "project",
                 stdin: "ignore",
                 timeoutMs: 300000,

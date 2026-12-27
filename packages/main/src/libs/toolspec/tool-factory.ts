@@ -62,12 +62,23 @@
 //   `coderuntime/manager/registrar.ts`），因此生产上不会触发。
 //
 // 【stdin-temp retention（改写）】
-//   原来 inline `code` 写入 cwd 下 `.unigen_run_<rand><suffix>`，执行后
-//   删除（`cleanup`）。现在改为写入 `.unigen/scripts/<tool.name>_<rand>
-//   <suffix>` 并**保留**，与 `script-file` 模式对齐：
+//   `stdin-temp` 的内联 `code`：
+//     - **有当前项目**：写入项目 `.unigen/scripts/<tool.name>_<rand>
+//       <suffix>` 并**保留**，与 `script-file` 模式对齐；
+//     - **没有当前项目**：**不**写任何脚本文件（避免污染主进程 cwd 下的
+//       `.unigen/scripts`），改为使用 spec 的 `exec.noProjectArgvTemplate`
+//       将 `code` 直接作为命令行参数传给运行时（如 `node -e <code>` /
+//       `uv run --no-project python -c <code>`）。
+//
+//   有项目时保留脚本的原因：
 //     - 便于审计 / 复现（"这个 LLM 到底跑了什么"可以事后查）；
 //     - 与 script-file / blender 的内联 script 保留策略一致；
 //     - 代价：`.unigen/scripts/` 会持续累积，属可接受的产品 trade-off。
+//
+//   无项目时直接传命令行而不是落盘，原因：
+//     - 此时通常是运行时测试 / 一次性内联验证，没有“项目文件”这个审计载体；
+//     - 主进程 cwd 可能是任意目录，落 `.unigen/scripts` 会干扰预料外目录；
+//     - 直接走 `-e` / `-c` 不产生项目内副作用。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
@@ -600,19 +611,23 @@ function makeExecute(
         assertSandboxForProjectOnlyFields(exec, input);
 
         const cwd = cwdFromMode(exec);
+        const hasProject = acquireProjectWithNull() !== null;
 
         // ── 脚本落盘策略 ──
         //
-        // 原先 `stdin-temp` 用 `.unigen_run_<rand><suffix>` + 执行后
-        // 删除；现统一改为 **写入项目 `.unigen/scripts/` 并保留**：
-        //   - 与 `script-file` / blender / gimp / godot 的策略一致；
-        //   - 便于审计 / 复现（项目内可回看 LLM 实际跑过的脚本）；
-        //   - 代价：`.unigen/scripts/` 会累积，是已知的、可接受的产品
-        //     取舍。
+        // 有当前项目：`stdin-temp` / `script-file` 的内联代码写入项目
+        // `.unigen/scripts/` 并**保留**（便于审计 / 复现）。
         //
-        // 对 `script_path` 输入仍优先使用项目内文件（不落新盘）。
+        // 没有当前项目：**不**把脚本写到主进程 cwd（之前会污染
+        // `process.cwd()/.unigen/scripts`）。只在 `code` / `script` 存在时，
+        // 通过 spec 的 `exec.noProjectArgvTemplate` 把代码作为命令行参数
+        // 直接传给运行时（如 `node -e ...` / `uv run --no-project python -c ...`）。
+        //
+        // `script_path` 输入仍要求项目上下文（由
+        // `assertSandboxForProjectOnlyFields` 先行拒绝）。
         let scriptPath: string | undefined;
         let inlineCode: string | undefined;
+        let useNoProjectInline = false;
 
         switch (exec.mode) {
             case "inline-flag": {
@@ -631,18 +646,23 @@ function makeExecute(
                         "script_path",
                     );
                 } else if (code) {
-                    const suffix = exec.tempSuffix ?? ".tmp";
-                    const rand = `${Date.now()}_${Math.random()
-                        .toString(36)
-                        .slice(2)}`;
-                    const scriptDir = join(cwd, ".unigen", "scripts");
-                    await fs.mkdir(scriptDir, { recursive: true });
-                    scriptPath = join(
-                        scriptDir,
-                        `${tool.name}_${rand}${suffix}`,
-                    );
-                    await fs.writeFile(scriptPath, code, "utf8");
-                    // 刻意 **不** 删除：保留便于审计 / 复现（见上方注释）。
+                    if (!hasProject) {
+                        useNoProjectInline = true;
+                        inlineCode = code;
+                    } else {
+                        const suffix = exec.tempSuffix ?? ".tmp";
+                        const rand = `${Date.now()}_${Math.random()
+                            .toString(36)
+                            .slice(2)}`;
+                        const scriptDir = join(cwd, ".unigen", "scripts");
+                        await fs.mkdir(scriptDir, { recursive: true });
+                        scriptPath = join(
+                            scriptDir,
+                            `${tool.name}_${rand}${suffix}`,
+                        );
+                        await fs.writeFile(scriptPath, code, "utf8");
+                        // 刻意 **不** 删除：保留便于审计 / 复现（见上方注释）。
+                    }
                 } else {
                     throw new Error(
                         "内部状态错误：stdin-temp 模式缺少 code / script_path。",
@@ -657,18 +677,27 @@ function makeExecute(
                         "script_path",
                     );
                 } else if (scriptContent) {
-                    const suffix = exec.tempSuffix ?? ".tmp";
-                    const rand = `${Date.now()}_${Math.random()
-                        .toString(36)
-                        .slice(2)}`;
-                    const scriptDir = join(cwd, ".unigen", "scripts");
-                    await fs.mkdir(scriptDir, { recursive: true });
-                    scriptPath = join(
-                        scriptDir,
-                        `${tool.name}_${rand}${suffix}`,
-                    );
-                    await fs.writeFile(scriptPath, scriptContent, "utf8");
-                    // 刻意不设置 cleanup：脚本文件保留在项目内，便于审计 / 复用。
+                    if (!hasProject) {
+                        useNoProjectInline = true;
+                        inlineCode = scriptContent;
+                    } else {
+                        const suffix = exec.tempSuffix ?? ".tmp";
+                        const rand = `${Date.now()}_${Math.random()
+                            .toString(36)
+                            .slice(2)}`;
+                        const scriptDir = join(cwd, ".unigen", "scripts");
+                        await fs.mkdir(scriptDir, { recursive: true });
+                        scriptPath = join(
+                            scriptDir,
+                            `${tool.name}_${rand}${suffix}`,
+                        );
+                        await fs.writeFile(
+                            scriptPath,
+                            scriptContent,
+                            "utf8",
+                        );
+                        // 刻意不设置 cleanup：脚本文件保留在项目内，便于审计 / 复用。
+                    }
                 } else {
                     throw new Error(
                         "script-file 模式需要提供 script_path（推荐）或 script。",
@@ -764,7 +793,18 @@ function makeExecute(
                 );
             }
 
-            const expanded = expandArgvTemplate(exec.argvTemplate, {
+            const template = useNoProjectInline
+                ? exec.noProjectArgvTemplate
+                : exec.argvTemplate;
+            if (!template) {
+                throw new Error(
+                    `[toolspec] 工具 "${tool.name}" 在当前未打开项目时` +
+                    `无法将内联代码直接传给命令行：spec 缺少 ` +
+                    `exec.noProjectArgvTemplate。`,
+                );
+            }
+
+            const expanded = expandArgvTemplate(template, {
                 exe: executable,
                 exeByName: runtime.executables,
                 code: inlineCode,
@@ -903,8 +943,9 @@ function makeExecute(
                 warnings,
             };
         } finally {
-            // 无 cleanup —— `stdin-temp` 内联脚本现与 `script-file` 对齐，
-            // 均保留在项目 `.unigen/scripts/` 下供审计；不再执行后删除。
+            // 无 cleanup —— 有项目时 `stdin-temp` 与 `script-file` 均保留在
+            // 项目 `.unigen/scripts/` 下供审计；无项目时根本不写文件。
+            // 不再执行后删除。
         }
     };
 }

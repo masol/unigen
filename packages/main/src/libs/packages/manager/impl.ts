@@ -628,8 +628,11 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     // 显式设置（企业内网镜像 / 自定义源等）。
     //
     // `UV_INDEX_URL`：已废弃（新版 uv 会打印 deprecation warning）但保留
-    // 兼容旧版本；`python.ts` 里 `UV_VERSION = "0.13.9"` 已足够新，未来
-    // 可移除该行。
+    // 兼容旧版本。uv 二进制现在通过 `releases/latest/download` /
+    // `LatestRelease` 下载（**无固定版本号**，版本随发布日期伸缩）；
+    // 不再有 `UV_VERSION` 常量可用于「适配到什么版本」的判断。仍然保留
+    // `UV_INDEX_URL` 是为了尽力覆盖可能被镜像 / 旧 uv 消费的路径，长期
+    // 可在确认新版 uv 完全忽略该变量后再移除。
     if (stableConfig().get("isChina")) {
         if (!env.UV_PYTHON_INSTALL_MIRROR?.trim()) {
             const mirror = firstNonEmpty(PYTHON_BUILD_STANDALONE_MIRROR.china);

@@ -204,6 +204,16 @@ export const pythonSpec: ToolSpec = {
                     "${script}",
                     "${args}",
                 ],
+                // 无项目时（通常是运行时测试 / 无项目内联执行）不落脚本文件，
+                // 直接用 `python -c` 把代码传给命令行，避免污染主进程 cwd。
+                noProjectArgvTemplate: [
+                    "run",
+                    "--no-project",
+                    "python",
+                    "-c",
+                    "${code}",
+                    "${args}",
+                ],
                 cwd: "project",
                 stdin: "ignore",
                 timeoutMs: 300000,

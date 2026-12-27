@@ -19,10 +19,16 @@
 //     候选 URL 排好序再传入 `sources`。`sources` 的顺序即尝试顺序。
 //   - **GitHub 代理自动注入**：当 `opts.isGithub === true` 且
 //     `opts.isChina` 为 true（缺省时按系统时区推断），会自动把
-//     `github-proxies.ts` 中的可用代理插到 `sources` 前方。
+//     `github-proxies.ts` 中的可用代理**就地展开**到 github.com 源的
+//     位置（代理前置，原始 github.com URL 末位兜底）；非 github.com
+//     的镜像源位置、顺序保持不变（保护"国内镜像优先"）。
 //   - **UA 按源分流**：仅 GitHub 官方 / GitHub 代理使用浏览器 UA；
 //     普通镜像（TUNA / USTC 等）不发送自定义 UA，避免触发镜像侧的
 //     浏览器 UA 防盗链（403）。见 `user-agent.ts`。
+//     —— 注意：**不要**用 `opts.isGithub === true` 对全部源强制浏览器
+//        UA（历史 bug，见 `buildSourceHeaders` 内的注释）；`isGithub`
+//        只说明"任务整体源自 GitHub release"，展开后的源里可能混有
+//        国内镜像（USTC / TUNA / NYIST 等），对它们要按 URL 分流。
 //   - **容错**：`failoverOnError = true`（默认）时，一个源失败会尝试
 //     下一个；关闭时直接抛错，不做下一源尝试。
 //   - **错误归因**：
@@ -43,19 +49,37 @@
 //   - **429 / 503 退避**：携带 `Retry-After` 时按指示等待；否则指数
 //     退避；重试用尽后进入 failover。**退避等待本身可被 AbortSignal
 //     中断**（见 `sleep()`），取消不必等退避窗口自然结束。
-//   - **取消**：AbortSignal 会中断 fetch 请求体、可中断的退避等待，
-//     并通过 execa 的 `cancelSignal` 终止 aria2 子进程（POSIX 先
-//     SIGTERM，超时后 SIGKILL；Windows 走 taskkill 终止进程树）。
-//     部分文件保留用于下次续传。
 //
-// 已知限制：
-//   - aria2 多源时的进度解析依赖其 console 输出格式（`[#gid xx% ]`）；
-//     若未来 aria2 输出格式变化，进度会降级为 0，不影响下载本身；
-//   - aria2 多源要求所有 URL 的 basename 一致（同文件名），否则会被
-//     视为多个文件；本模块保证 `sources` 来自同一归档的不同镜像，
-//     basename 天然相同；
-//   - fetch 后端不做并行分块；单文件带宽上限取决于单个 TCP 连接。
-//     需要跨连接带宽时使用 aria2 后端。
+// 【本次改动要点】
+//   · `expandGithubSources` 改为**就地展开**：中国镜像源保持原始位置与顺序，
+//     `github.com` 源在其原位被替换为「[proxy1, … proxyN, github.com 原始]」。
+//     —— 之前把所有 proxy 都前置，会把国内镜像压到后面，与"镜像优先"策略
+//     相悖；改为就位展开后，isChina=true 时 ustc / nyist 先试，前者失败才走
+//     proxy → github.com。这样国内镜像挂了走 GitHub 的 fallback 路径**会**
+//     自动使用 proxy（因为 github.com 源已在其原位被 proxy 前置）。
+//   · aria2 多源 input-file 用 **TAB** 分隔（aria2 官方语法：同一实体的多
+//     URI 用 TAB 分隔），之前用 `\n` 会让 aria2 把它们当成多个独立任务、
+//     同 basename 互相覆盖。
+//   · aria2 skipExisting 短路判断增加 `size > 0`——0 字节文件（上次中断
+//     残留 / 空归档）会让 aria2 `--allow-overwrite=false` 拒写，之前误当
+//     "已下载"直接返回复用；现在改为落到 aria2 从 0 写。
+//   · aria2 最终 `reused: false` —— 走到终点的都已走过下载路径（短路分支
+//     在前面 return），以前用 `existedBefore` 会把"0 字节残留 + aria2 重下
+//     成功"误标为"复用"。
+//   · **本轮修复**：`buildSourceHeaders` 不再把 `opts.isGithub === true` 作为
+//     `forceGithub` 传入 `buildUserAgentHeaders`。历史 bug 如下：
+//       - `isGithub=true` 只说明"原始 URL 来自 GitHub release"；
+//       - `expandGithubSources` 后 `sources` 已混有 USTC/NYIST 等国内镜像；
+//       - 强制浏览器 UA → 镜像返回 HTML 拦截页（403/404）→ 每次 failover 前
+//         白白撞一次 HTML；
+//       - `probe.ts` 探测本来就没传 forceGithub（用默认 UA），所以探测阶段
+//         USTC/NYIST 是"可达"的（提示"可达"却没抓到问题），下载阶段才撞墙
+//         —— 探/下不一致。
+//     修复后：UA 回归按 URL 判断（`buildUserAgentHeaders(source.url)`），与
+//     `probe.ts` 一致；`opts.headers` 仍可覆盖（用户显式优先）。
+//   · 顺带：`rejectHtml` 的 HTML 拦截错误信息按 HTTP 状态码给出更精准的诊断
+//     （404 更可能是"镜像不支持该路径"，403 更可能是"UA/Referer 被识别"，
+//     200 才是真的"代理被限流/UA 被识别"）。
 
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
@@ -343,7 +367,9 @@ async function assertFileNotHtml(filePath: string): Promise<void> {
             head.includes("<head")
         ) {
             throw new Error(
-                "下载内容疑似为 HTML 拦截页（代理被限流或 UA 被识别），请检查网络",
+                "下载内容疑似为 HTML 拦截页" +
+                "（可能是代理限流 / UA 被识别 / 镜像返回 404 页面），" +
+                "请检查网络",
             );
         }
     } finally {
@@ -489,48 +515,100 @@ function buildGithubProxyUrl(
     }
 }
 
+/**
+ * 就地展开：把每个 source 按"原位置"处理。
+ *
+ * 语义（**顺序保持**）：
+ *   - 非 `github.com` 源（ustc / tuna / nyist 等镜像）—— **原样 push**，
+ *     保持原始顺序与位置（不因启用 proxy 而被压到后面）；
+ *   - `github.com` 源 —— 在其**原位置**替换为 `[proxy1, … proxyN, 原始 URL]`；
+ *     proxy 前置、原始 URL 末位兜底。
+ *
+ * 与"全局 proxy 前置"的差异：
+ *   - 全局前置会把所有源压到 14 个 proxy 之后，isChina=true 造成的
+ *     "镜像优先"意图被破坏（镜像即便可达也要先等 proxy 全失败）；
+ *   - 就地展开保证 **镜像源先试**（按调用方排序），镜像失败 → 落到
+ *     github.com → proxy 前置 → proxy 失败才真正打 github.com 裸链，
+ *     与"自动注入 proxy"的语义完全一致。
+ *
+ * 若 `sources` 全是 github.com（没有镜像）：输出与"全局 proxy 前置"
+ * 完全一致（proxy 在前、github.com 末位）。
+ */
 function expandGithubSources(
     sources: readonly DownloadSource[],
     opts: DownloadOptions,
 ): DownloadSource[] {
     if (!shouldUseGithubProxy(opts)) return [...sources];
 
-    const expanded: DownloadSource[] = [];
+    const out: DownloadSource[] = [];
     const seen = new Set<string>();
-
-    for (const proxy of GITHUB_PROXIES) {
-        if (proxy.enabled === false) continue;
-        for (const source of sources) {
-            const url = buildGithubProxyUrl(proxy, source.url);
-            if (!url) continue;
-
-            const key = `${proxy.name}\u0000${url}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-
-            expanded.push({
-                url,
-                label: source.label ? `${source.label} | ${proxy.name}` : proxy.name,
-            });
-        }
-    }
+    const pushUnique = (entry: DownloadSource): void => {
+        if (seen.has(entry.url)) return;
+        seen.add(entry.url);
+        out.push(entry);
+    };
 
     for (const source of sources) {
-        const key = `original\u0000${source.url}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        expanded.push(source);
+        // ① `github.com` 源：原位前置全部启用的 proxy。
+        //    非 github.com 源会因 `buildGithubProxyUrl` 返回 null 而跳过，
+        //    然后落到 ② 原位 push —— 顺序不变。
+        for (const proxy of GITHUB_PROXIES) {
+            if (proxy.enabled === false) continue;
+            const url = buildGithubProxyUrl(proxy, source.url);
+            if (!url) continue;
+            pushUnique({
+                url,
+                label: source.label
+                    ? `${source.label} | ${proxy.name}`
+                    : proxy.name,
+            });
+        }
+        // ② 原始 URL：作为 github.com 兜底，或非 github.com 源的原位保留。
+        pushUnique(source);
     }
 
-    return expanded.length > 0 ? expanded : [...sources];
+    return out.length > 0 ? out : [...sources];
 }
 
+/**
+ * 构造单个源要带的请求头。
+ *
+ * 【关键语义 — 本轮修复】
+ *   不要传 `opts.isGithub === true` 作为 `forceGithub`。
+ *
+ *   历史 bug：
+ *     · `opts.isGithub === true` 只说明"原始 URL 来自 GitHub release"；
+ *     · `expandGithubSources` 之后，`sources` 已包含多种 host：
+ *         - 国内镜像（USTC / NYIST / TUNA 等，**非** GitHub）；
+ *         - GitHub 代理（gh-proxy.com 等）；
+ *         - GitHub 官方原链（github.com）。
+ *     · 若按 `isGithub=true` 强制所有源都用浏览器 UA，国内镜像会返回
+ *       HTML 拦截页（Ustc 等镜像对浏览器 UA 有防盗链 / 对 `LatestRelease`
+ *       这类 GitHub 特殊路径返回 404 HTML 页）；
+ *     · 表现为日志中 `源失败：python#0（下载内容为 HTML 拦截页...）`；
+ *     · `probe.ts` 探测时本来就没传 forceGithub（用默认 UA），所以探测
+ *       阶段 USTC "可达"，下载阶段才撞墙 —— 探/下不一致。
+ *
+ *   修复后：`buildUserAgentHeaders(source.url)` 只**基于 URL 判断** UA：
+ *     - GitHub 官方 / 代理 → 浏览器 UA（`isGithubBrowserUaUrl` 真）；
+ *     - 普通镜像 → 默认 UA（保留 Node.js fetch 默认 UA，不写 UA 头）。
+ *   这与 `probe.ts` 一致，也符合 `user-agent.ts` 的设计意图
+ *   （"不能把浏览器 UA 无差别应用到所有源"）。
+ *
+ *   `opts.headers` 仍可覆盖（用户显式优先）。若用户希望把某个第三方
+ *   镜像伪装成浏览器 UA，可在 `opts.headers` 里显式写 `User-Agent`。
+ *
+ * 【关于 `forceGithub` 参数的未来使用】
+ *   保留 `shouldUseGithubBrowserUa(url, forceGithub)` 的 forceGithub 形参
+ *   ——目前没有调用方传 true，但保留以便未来"明确知道整组源都是 GitHub、
+ *   但 URL 判断不出"的场景显式传递。
+ */
 function buildSourceHeaders(
     source: DownloadSource,
     opts: DownloadOptions,
 ): Record<string, string> {
     return {
-        ...buildUserAgentHeaders(source.url, opts.isGithub === true),
+        ...buildUserAgentHeaders(source.url),
         ...(opts.headers ?? {}),
     };
 }
@@ -621,26 +699,50 @@ async function aria2Download(opts: DownloadOptions): Promise<DownloadResult> {
         const s = await stat(opts.savePath)
             .then((st) => st.size)
             .catch(() => 0);
-        if (opts.rejectHtml) {
-            await assertDownloadedFileNotHtml(opts.savePath);
+        // ── 0 字节文件不短路（本次新增） ──
+        //
+        // 0 字节残留常见于：上次下载中断（aria2 `-c` / fetch 中途每写字节）、
+        // 空归档、或者上一次失败后 `rm` 没跑成。若短路为"复用"，会直接把
+        // 空文件交给上层 → 上层解压 → 一定失败。
+        //
+        // 因为 `--allow-overwrite=false` 时 aria2 `-c` 对 0 字节文件的行
+        // 为在个别版本上会报"已有完整文件 / 文件已存在"，所以：
+        //   - 不短路 → 落到 aria2 从 0 写；aria2 仍拒写 → 抛错 → 由
+        //     `download()` 的 catch 走到 fetch 后端重下（fetch 侧
+        //     `existing.size > 0` 已经保证了不会短路到 0 字节）。
+        if (s > 0) {
+            if (opts.rejectHtml) {
+                await assertDownloadedFileNotHtml(opts.savePath);
+            }
+            return {
+                url: opts.sources[0]!.url,
+                savePath: opts.savePath,
+                size: s,
+                reused: true,
+                source: opts.sources[0]!,
+                backend: "aria2",
+            };
         }
-        return {
-            url: opts.sources[0]!.url,
-            savePath: opts.savePath,
-            size: s,
-            reused: true,
-            source: opts.sources[0]!,
-            backend: "aria2",
-        };
     }
 
     const urlsFile = join(
         tmpdir(),
         `unigen-aria2-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`,
     );
+    // ── TAB 分隔（本次修复） ──
+    //
+    // aria2 `-i input-file` 的官方语法：
+    //   · 每行一条任务；
+    //   · 同一任务多 URI 用 **TAB** 分隔（`foo.zip` 从多个镜像并行抓）。
+    //
+    // 之前用 `\n` 分隔 → aria2 把 3 个镜像当成 3 个独立任务（同 basename），
+    // 互相同名覆盖 → 只留最后一个，且三条都白跑。
+    //
+    // 本仓 sources 天然是"同一归档的多源镜像"（同 basename）；按 TAB 分隔后
+    // 一条任务话、aria2 内部多连接并发拉取（跨连接带宽优势）。
     await writeFile(
         urlsFile,
-        opts.sources.map((s) => s.url).join("\n") + "\n",
+        opts.sources.map((s) => s.url).join("\t") + "\n",
         "utf8",
     );
 
@@ -773,7 +875,13 @@ async function aria2Download(opts: DownloadOptions): Promise<DownloadResult> {
         url: opts.sources[0]!.url,
         savePath: finalPath,
         size: fileStat.size,
-        reused: existedBefore,
+        // ── reused 语义对齐 fetch（本次修复） ──
+        //
+        // 走到这里的一定是"已走 aria2 下载路径"（短路分支已在上面
+        // `if (s > 0)` 里提前 return）。旧代码 `reused: existedBefore` 会把
+        // "0 字节残留 → aria2 从 0 重下成功"的 case 误标为"复用"，与 fetch
+        // 侧 `reused: false`（走完写盘路径必为 false）语义不一致。
+        reused: false,
         source: opts.sources[0]!,
         backend: "aria2",
     };
@@ -997,10 +1105,44 @@ async function fetchSingleSource(
     if (opts.rejectHtml && contentType.includes("text/html")) {
         await safeBodyCancel(res);
         await rm(savePath, { force: true }).catch(() => undefined);
+        // 根据 HTTP 状态码给出更精准的诊断（旧消息一概说"UA 被识别"，
+        // 掩盖了 404 与 403 / 200 语义不同的真相）：
+        //   - 404：更可能是"路径不存在"——例如国内镜像（USTC / NYIST）
+        //     未必收录 GitHub 的 `LatestRelease/xxx` 这种 GitHub 专有语法；
+        //     这类不是 UA 问题，换 UA 也能不上。
+        //   - 403：更可能是 UA / Referer 被防盗链机制识别。
+        //   - 200：更可能是 GitHub 代理被限流或 UA 被识别后返回的拦截页。
+        //   - 其它 3xx：正常不应到这里（fetch 已 redirect: follow），但防御性
+        //     描述留一圈信息，便于排障。
+        const statusHint =
+            res.status === 404
+                ? "（HTTP 404：路径不存在，镜像可能未收录该资源或路径语法不匹配）"
+                : res.status === 403
+                    ? "（HTTP 403：被拒绝，UA / Referer 可能被识别）"
+                    : res.status === 200
+                        ? "（HTTP 200：返回 HTML 内容页，代理可能被限流或 UA 被识别）"
+                        : `（HTTP ${res.status}）`;
         throw new Error(
-            "下载内容为 HTML 拦截页（代理被限流或 UA 被识别），" +
+            `下载内容为 HTML 拦截页${statusHint}，` +
             `源：${source.label ?? source.url}`,
         );
+    }
+
+    // 7. skipExisting + 已完整：直接返回
+    if (
+        appendMode &&
+        totalBytes > 0 &&
+        resolvedStartAt === totalBytes
+    ) {
+        await safeBodyCancel(res);
+        return {
+            url: source.url,
+            savePath,
+            size: resolvedStartAt,
+            reused: true,
+            source,
+            backend: "fetch",
+        };
     }
 
     // 7. skipExisting + 已完整：直接返回
@@ -1174,7 +1316,10 @@ async function fetchDownload(opts: DownloadOptions): Promise<DownloadResult> {
  *   - 默认后端为 **fetch**（Node.js 内置，稳定性优先）；
  *   - 指定 `backend: "auto"` 或 `"aria2"` 时才会探测 aria2c；
  *     `auto` 在 aria2 失败时自动回退 fetch；
- *   - `isGithub + isChina` 时自动注入 github 代理，并把代理放在原始源之前；
+ *   - `isGithub + isChina` 时自动注入 github 代理；**就地展开**——
+ *     镜像源保持原位置，`github.com` 源在其原位被前置 proxy
+ *     （即 `[ustc, nyist, proxy1↦gh, proxy2↦gh, …, github 原链]`），
+ *     与"镜像优先"策略一致；
  *   - aria2 失败后默认回退到 fetch 完整执行一次 failover；
  *     **取消不属于"失败"**，不会回退（否则会用同一个已中止的 signal
  *     再跑一遍必然立即失败的流程，既浪费又污染错误归因）；

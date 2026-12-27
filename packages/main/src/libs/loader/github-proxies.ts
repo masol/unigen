@@ -13,6 +13,12 @@
 //
 // 注意：本文件只包含“前缀式/换源式”的 Release 资产；
 //       gitclone.com 等仅 clone 用的以 enabled:false 保留，不参与下载。
+//
+// `shturl.` 项：原 `baseUrl` 为 `https://shturl.` —— **单段 FQDN（末尾带点）**
+// 是根域级别的非法域名（DNS 查 `shturl.` 永远 NXDOMAIN），每条 produced URL
+// 必失败。本次 `enabled: false` 关闭之，避免每次 isChina 下载浪费一次空 DNS
+// 请求；条目本身保留，如果日后确认域名（如 `shturl.cc` / 类似），可改回
+// `enabled: true` 并修正 `baseUrl`。
 
 export interface GithubProxy {
     /** 名称（用于日志 / onSourceChange label） */
@@ -64,7 +70,10 @@ export const GITHUB_PROXIES: readonly GithubProxy[] = [
         name: "shturl.",
         baseUrl: "https://shturl.",
         mode: "prefix",
-        note: "域名末尾带点（FQDN），部分网络不可用",
+        enabled: false,
+        note:
+            "域名无效（`shturl.` 单段 FQDN 无法 DNS 解析；原 baseUrl 疑似写漏后缀）。" +
+            "已启用为 false 避免每次浪费一次必然失败；若确认正确域名再改回 enabled:true 并修 baseUrl。",
     },
     { name: "gh-proxy.net", baseUrl: "https://gh-proxy.net", mode: "prefix" },
     { name: "ghproxy.link", baseUrl: "https://ghproxy.link", mode: "prefix" },

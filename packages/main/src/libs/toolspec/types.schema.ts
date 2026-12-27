@@ -259,6 +259,15 @@ export const toolSpecExecSchema = z
         mode: toolSpecExecModeSchema,
         inlineFlag: z.string().min(1).optional(),
         tempSuffix: z.string().min(1).optional(),
+        /**
+         * 当前**没有项目**时，用命令行直接传入内联代码的 argv 模板。
+         *
+         * 仅用于 `stdin-temp` / `script-file` 等脚本模式：无项目时不会把
+         * `code` 写到主进程 cwd 的 `.unigen/scripts/`，而是用本模板展开，
+         * 通过 `${code}` 把代码作为 argv 直接交给运行时（例如
+         * `node -e ...` / `uv run --no-project python -c ...`）。
+         */
+        noProjectArgvTemplate: z.array(z.string()).optional(),
         argvTemplate: z.array(z.string()),
         cwd: toolSpecCwdSchema.optional(),
         /**
