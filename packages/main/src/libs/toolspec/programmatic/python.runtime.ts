@@ -468,16 +468,23 @@ let ourUvPythonValue: string | undefined;
  * 里已经是新路径，process.env.UV_PYTHON 还残留旧路径，旧代码
  * `if (!process.env.UV_PYTHON?.trim())` 会因"非空 → 跳过"而让旧值继续生效）；
  * 非我们设的 → 不动。
+ *
+ * 返回值：
+ *   - `true`  → `process.env.UV_PYTHON` 现在指向 `executablePath`
+ *               （本次新设 / 或覆盖了我们自己之前设的值）；
+ *   - `false` → 尊重了用户显式设置，未改动 `process.env.UV_PYTHON`
+ *               （调用方据此决定不要把 managed Python 的目录叠到 PATH 上）。
  */
-function setUvPythonIfOurs(executablePath: string): void {
+function setUvPythonIfOurs(executablePath: string): boolean {
     const current = process.env.UV_PYTHON?.trim();
     if (current) {
         const isOurs = weSetUvPython && current === ourUvPythonValue;
-        if (!isOurs) return;
+        if (!isOurs) return false;
     }
     process.env.UV_PYTHON = executablePath;
     weSetUvPython = true;
     ourUvPythonValue = executablePath;
+    return true;
 }
 
 /**
@@ -576,6 +583,12 @@ export async function recordManagedPythonPath(
  * 由 `getReadyBinDirs`（python engine ready 时）调；**只读不写**（用户原则：
  * 运行期哪怕文件不存在也不"补救"）。
  *
+ * 返回值（本轮新增）：
+ *   - 成功应用（`UV_PYTHON` 由我们指向该解释器）→ **返回可执行文件绝对路径**，
+ *     供 `getReadyBinDirs` 把其所在 `bin` 目录补进子进程 PATH；
+ *   - `missing` / `invalid` / **用户显式设置了 `UV_PYTHON`（非我们设的）** →
+ *     **返回 `undefined`**（不把 managed Python 叠到 PATH 上 —— 尊重用户意图）。
+ *
  * 行为矩阵（**不**校验 `record.version === PYTHON_DEFAULT_VERSION`）：
  *   - `ok` → `setUvPythonIfOurs(record.executablePath)`；
  *     · **不做** version 检查：record 里是绝对路径、指向存在的 managed
@@ -583,6 +596,8 @@ export async function recordManagedPythonPath(
  *       也没有坏处（uv 即使走 fallback 也只能找到旧版本，因为新版本还没装）。
  *       若真的重装，`recordManagedPythonPath` 会重新写新版本、覆写 record，
  *       下一次 `getReadyBinDirs` 会读新值。
+ *     · 若 `process.env.UV_PYTHON` 是用户显式设置的（非我们设的），
+ *       `setUvPythonIfOurs` 会尊重它（返回 `false`）→ 本函数返回 `undefined`；
  *   - `invalid`（含历史 `.venv` 污染 / 目录外 / 路径失效 / JSON 坏）
  *       → **删除**文件 + warn + `clearUvPythonIfOurs`；
  *   - `missing`（文件不存在）→ 静默 + `clearUvPythonIfOurs`。
@@ -590,12 +605,14 @@ export async function recordManagedPythonPath(
  * 后两者之后，uv 会走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）——
  * 与上一版一致，但**不再**写错持久化。
  */
-export async function applyPersistedPythonPath(): Promise<void> {
+export async function applyPersistedPythonPath(): Promise<
+    string | undefined
+> {
     const probe = await probePersistentPythonPath();
 
     if (probe.kind === "ok") {
-        setUvPythonIfOurs(probe.record.executablePath);
-        return;
+        const applied = setUvPythonIfOurs(probe.record.executablePath);
+        return applied ? probe.record.executablePath : undefined;
     } else if (probe.kind === "invalid") {
         Logger.warn(
             `[toolspec:python] 持久化记录无效：${probe.reason}（将删除文件）`,
@@ -605,6 +622,7 @@ export async function applyPersistedPythonPath(): Promise<void> {
     }
     // missing / invalid → fallback：清掉我们的 UV_PYTHON。
     clearUvPythonIfOurs();
+    return undefined;
 }
 
 export async function pythonApplyPostExtract(

@@ -25,6 +25,7 @@ const NODE_DIST_BASE = {
     china: [
         "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release",
         "https://mirrors.ustc.edu.cn/node",
+        "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/",
     ],
 };
 

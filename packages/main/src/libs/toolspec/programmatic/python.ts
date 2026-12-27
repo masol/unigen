@@ -17,12 +17,11 @@ import type { ToolSpec } from "../types.js";
 
 // ── 常量（供 runtime hook 复用；导出） ───────────────────────────
 
-export const UV_VERSION = "0.13.9";
-
 export const UV_BINARY_BASE = {
-    official: "https://github.com/astral-sh/uv/releases/download",
+    official: "https://github.com/astral-sh/uv/releases/latest/download",
     china: [
-        "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv",
+        "https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease",
+        "https://mirror.nyist.edu.cn/github-release/astral-sh/uv/LatestRelease",
     ],
 } as const;
 
@@ -73,7 +72,7 @@ for (const [key, asset] of Object.entries(UV_ASSETS)) {
 function buildArchivePath(): Record<string, string> {
     const out: Record<string, string> = {};
     for (const t of targets) {
-        out[t.key] = `${UV_VERSION}/uv-${t.target}.${t.archive}`;
+        out[t.key] = `uv-${t.target}.${t.archive}`;
     }
     return out;
 }

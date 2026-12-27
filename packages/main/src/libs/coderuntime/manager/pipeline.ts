@@ -728,9 +728,147 @@ export class Pipeline {
             deriveArchiveFilename(orderedUrls[0]!, ext),
         );
 
-        const sources = buildArchiveSources(engineId, orderedUrls);
+        // ── 中国区下载策略（两段式）─────────────────────────────
+        //
+        // 【历史踩坑】
+        //   原始实现：`download({ sources: orderedUrls, isGithub: handler.isGithubArchive })`。
+        //   - isChina=true 时 `orderedUrls` 已经按「中国镜像在前，官方源在后」
+        //     排好（如 python：`[mirrors.ustc.edu.cn/.../uv/..., github.com/...]`）。
+        //   - 但 `isGithub=true` 会让 downloader 把 github URL 展开成一批
+        //     gh-proxy 代理源并**前置**到源列表头部（实测日志：
+        //     `[Downloader] fetch 尝试源 1/18：python#1 | gh-proxy.com` —
+        //     首位是 gh-proxy 而非中国镜像）。
+        //   → 用户投诉：「为什么走 gh-proxy 而不是国内镜像？」
+        //
+        //   上一轮修复（错误）：isChina + 首源非 github 时把 `isGithub` 置
+        //   false，想要「只用中国源」。结果：
+        //   - 当前 USTC 上的 uv 0.13.9 URL 404；
+        //   - github 直连在国内网络 fetch failed；
+        //   - 又没 gh-proxy 兜底 → 整个下载失败。
+        //   → 用户投诉：「为什么走直连了？」
+        //
+        // 【本轮的解法：两段式】
+        //   isChina 且两类源都有时：
+        //     pass 1：只试「非 github 源」（中国镜像），isGithub=false（不
+        //             展开代理）—— 404 会快速失败，不做无谓重试；
+        //     pass 2：只试「github 源」，isGithub=handler.isGithubArchive
+        //             → 沿用 downloader 的 gh-proxy 展开兜底。
+        //   这样「中国镜像优先」与「gh-proxy 兜底」两个诉求都满足。
+        //
+        //   其它情况（isChina=false / 没有一类源）跟历史一致：单 pass。
+        const isChina = stableConfig().get("isChina") === true;
+
+        const isGithubUrl = (url: string): boolean => {
+            try {
+                const host = new URL(url).hostname.toLowerCase();
+                return host === "github.com" || host.endsWith(".github.com");
+            } catch {
+                return false;
+            }
+        };
+
+        const nonGithubUrls = orderedUrls.filter((u) => !isGithubUrl(u));
+        const githubUrls = orderedUrls.filter((u) => isGithubUrl(u));
+        const twoPass =
+            isChina && nonGithubUrls.length > 0 && githubUrls.length > 0;
+
         let usedSourceLabel: string | undefined;
 
+        // 进度回调（pass 1 / pass 2 / 单 pass 三个分支共用，避免三份重复）。
+        const onProgress = (snap: unknown): void => {
+            try {
+                const percent = (
+                    snap as { percent?: number } | undefined
+                )?.percent;
+                if (
+                    typeof percent !== "number" ||
+                    !Number.isFinite(percent) ||
+                    percent <= 0
+                ) {
+                    return;
+                }
+                const clamped = Math.max(0, Math.min(100, percent));
+                const progress = 10 + Math.round(clamped * 0.45);
+                const msg = `正在下载 ${engineId} ${clamped.toFixed(1)}%`;
+                this.status.persistProgress(
+                    engineId,
+                    "downloading",
+                    msg,
+                    progress,
+                );
+                safeReport(taskId, "downloading", msg, progress);
+            } catch (error) {
+                Logger.warn(
+                    `[CodeRuntime] ${engineId} 下载进度回调异常：${errorMessage(error)}`,
+                );
+            }
+        };
+
+        if (twoPass) {
+            // ── pass 1：中国镜像（isGithub=false，不展开 gh-proxy）──
+            const pass1Sources = buildArchiveSources(
+                engineId,
+                nonGithubUrls,
+            );
+            try {
+                await download({
+                    sources: pass1Sources,
+                    savePath,
+                    skipExisting: true,
+                    parallelStreams: 3,
+                    isGithub: false,
+                    signal,
+                    onSourceChange: (source) => {
+                        usedSourceLabel = source.label;
+                    },
+                    onProgress,
+                });
+                context.savePath = savePath;
+                if (usedSourceLabel) {
+                    Logger.log(
+                        `[CodeRuntime] ${engineId} 归档下载源` +
+                        `（pass 1 中国镜像）：${usedSourceLabel}`,
+                    );
+                }
+                return;
+            } catch (error) {
+                if (signal.aborted) throw error;
+                Logger.warn(
+                    `[CodeRuntime] ${engineId} pass 1（中国镜像）失败：` +
+                    `${errorMessage(error)}；进入 pass 2（github + gh-proxy 兜底）。`,
+                );
+            }
+
+            // ── pass 2：github 源 + gh-proxy（由 handler.isGithubArchive 展开）──
+            const pass2Sources = buildArchiveSources(
+                engineId,
+                githubUrls,
+            );
+            usedSourceLabel = undefined;
+            await download({
+                sources: pass2Sources,
+                savePath,
+                skipExisting: true,
+                parallelStreams: 3,
+                isGithub: handler.isGithubArchive === true,
+                signal,
+                onSourceChange: (source) => {
+                    usedSourceLabel = source.label;
+                },
+                onProgress,
+            });
+            context.savePath = savePath;
+            if (usedSourceLabel) {
+                Logger.log(
+                    `[CodeRuntime] ${engineId} 归档下载源` +
+                    `（pass 2 github 经 gh-proxy 兜底）：${usedSourceLabel}`,
+                );
+            }
+            return;
+        }
+
+        // ── 单 pass：isChina=false / 只有一类源 / 非 github 归档 ──
+        const sources = buildArchiveSources(engineId, orderedUrls);
         await download({
             sources,
             savePath,
@@ -741,32 +879,7 @@ export class Pipeline {
             onSourceChange: (source) => {
                 usedSourceLabel = source.label;
             },
-            onProgress: (snap) => {
-                try {
-                    const percent = snap?.percent;
-                    if (
-                        typeof percent !== "number" ||
-                        !Number.isFinite(percent) ||
-                        percent <= 0
-                    ) {
-                        return;
-                    }
-                    const clamped = Math.max(0, Math.min(100, percent));
-                    const progress = 10 + Math.round(clamped * 0.45);
-                    const msg = `正在下载 ${engineId} ${clamped.toFixed(1)}%`;
-                    this.status.persistProgress(
-                        engineId,
-                        "downloading",
-                        msg,
-                        progress,
-                    );
-                    safeReport(taskId, "downloading", msg, progress);
-                } catch (error) {
-                    Logger.warn(
-                        `[CodeRuntime] ${engineId} 下载进度回调异常：${errorMessage(error)}`,
-                    );
-                }
-            },
+            onProgress,
         });
         if (usedSourceLabel) {
             Logger.log(
@@ -838,7 +951,12 @@ export class Pipeline {
             EXTRACT_PROGRESS_BASE,
             true,
         );
-        safeReport(taskId, "extracting", message, EXTRACT_PROGRESS_BASE);
+        safeReport(
+            taskId,
+            "extracting",
+            message,
+            EXTRACT_PROGRESS_BASE,
+        );
 
         await clearDir(rootDir);
 
@@ -936,17 +1054,8 @@ export class Pipeline {
         }
 
         if (!executables[primaryName]) {
-            // ── 诊断（本轮新增）：列举 rootDir 实际内容，帮助"一次 log
-            //    定位"到底是解压失败 / stripPrefix 不对 / locate 逻辑错 ──
-            //
-            // 典型 case：python 在 Windows 上失败 → fallback 系统 uv →
-            // status.executablePath 变成 `.local\bin\uv.exe`（见
-            // getReadyBinDirs 产出），于是 `which -a uv` 找不到我们的 uv。
-            // 看 rootDir 里有什么能直接分辨：
-            //   - 看到 `uv.exe` → locate 正常，真因在别步（向上 go 一层 log）
-            //   - 看到 `uv-x86_64-pc-windows-msvc/` 子目录 → `stripPrefix`
-            //     错了（`uv.exe` 在子目录里）。
-            //   - 看到空 / 只有 cache → 解压本身没产出 / 早就 clearDir 了。
+            // ── 诊断：列举 rootDir 实际内容，帮助"一次 log 定位"到底是
+            //    解压失败 / stripPrefix 不对 / locate 逻辑错 ──
             let rootDirEntries: string[] = [];
             try {
                 rootDirEntries = await fs.readdir(rootDir);
@@ -961,7 +1070,9 @@ export class Pipeline {
                     ? "（空）"
                     : `[${rootDirEntries.length}] ` +
                     `${rootDirEntries.slice(0, 40).join(", ")}` +
-                    (rootDirEntries.length > 40 ? `, …（共 ${rootDirEntries.length} 项）` : "");
+                    (rootDirEntries.length > 40
+                        ? `, …（共 ${rootDirEntries.length} 项）`
+                        : "");
             throw new Error(
                 `[${engineId}] 解压后未找到主可执行文件（primaryExecutable=${primaryName}）。` +
                 `extractStripPrefix / locateExecutables 可能不正确。` +

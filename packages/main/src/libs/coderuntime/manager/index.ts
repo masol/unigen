@@ -63,9 +63,14 @@
 //     - `applyPersistedPythonPath()` **只读**持久化 `.uv-python.json`
 //       决定是否设 `process.env.UV_PYTHON`（**不在运行期 probe / 写文件**
 //       —— 用户原则："只在安装时记录"，运行期只用持久化记录或退回 uv 默认）。
+//     - **把 `applyPersistedPythonPath()` 返回的 managed Python 可执行文件的
+//       `dirname`（即 `interpreters/<cpython-...>/bin`）加入 dirs** ——
+//       `UV_PYTHON_BIN_DIR`（= `.../python`）里 uv 默认只写版本化 shim
+//       （`python3.15`），不保证 `python` / `python3` 无版本别名；把 managed
+//       解释器自己的 `bin` 补进 PATH 才能让 bash 等工具直接命中 `python`。
 //   `UV_PYTHON_BIN_DIR` 在 `python.runtime.ts` 里被指向 `codeRuntimeDir("python")`
-//   （uv 二进制所在目录）—— 该目录已在 PATH 里（来自 `dirname(executePath)`），
-//   shim 就会落在那里，无需再加新 PATH 条目。
+//   （uv 二进制所在目录）—— 该目录已在 PATH 里（来自 `dirname(executablePath)`），
+//   shim 就会落在那里。
 //
 // 【`dirname(executablePath)` 退化过滤 — 上一轮新增】
 //   用户在 Windows 上实测的前一轮：PATH 第 6 位出现单独的 `/` 条目。
@@ -302,7 +307,15 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     /**
      * 已就绪工具运行时的可执行文件所在目录列表（去重）。
      *
-     * （前略 —— 与上一版相同，见下方 python 分支的改动点）
+     * 来源：
+     *   - 每个 `enabled && status.state === "ready"` 引擎的
+     *     `status.executablePath` 所在目录（`bash` 除外，见文件头注释）；
+     *   - `python` 引擎就绪时额外包含：
+     *       · `uv tool install` 的 shim 目录（`<packages>/uv/bin`）；
+     *       · uv managed Python 的 `bin` 目录（来自 `.uv-python.json` 记录的
+     *         `executablePath` 的 dirname）。
+     *
+     * 结果带约 5 秒 TTL 缓存；`disableEngine` / `uninstallEngine` 主动失效。
      */
     async getReadyBinDirs(): Promise<string[]> {
         const now = Date.now();
@@ -365,6 +378,13 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         //   ③ `applyPersistedPythonPath()`：**只读** `.uv-python.json` →
         //      命中则设 `process.env.UV_PYTHON=<abs>`；miss/invalid → 清掉
         //      UV_PYTHON 让 uv 走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
+        //   ④ 把 ③ 返回的 managed Python 可执行文件所在 `bin` 目录补进 PATH。
+        //      `UV_PYTHON_BIN_DIR`（= `<...>/python`）里 uv 默认只写版本化 shim
+        //      （如 `python3.15`），不保证有 `python` / `python3` 无版本别名 →
+        //      bash 等非 uv-provider 工具直接调 `python` 会落到系统 python /
+        //      找不到。managed 解释器目录（`interpreters/<cpython-...>/bin`）
+        //      里三份别名声齐全，补进 PATH 最稳。仅当 ③ 成功应用（且用户未
+        //      显式覆盖 `UV_PYTHON`）时才加。
         //
         // ③ 是**只读**操作（用户原则："只在安装时记录"，运行期哪怕文件不
         // 存在也不"补救" —— 否则 runtime probe 结果一旦被 cwd / 环境劫持
@@ -395,11 +415,26 @@ export class CodeRuntimeManager implements CodeRuntimeService {
                     );
                 }
 
-                // **只读**：命中 → 设 UV_PYTHON；miss/invalid → clear UV_PYTHON。
+                // **只读**：命中 → 设 UV_PYTHON 并返回 managed Python 绝对路径；
+                // miss/invalid / 用户显式覆盖 → 返回 undefined 且清掉我们的 UV_PYTHON。
                 // **不**会写持久化文件（唯一写入口是 pythonApplyPostExtract
                 // 里 recordManagedPythonPath 的那一次）。
+                //
+                // 返回值用途：把 managed Python 的 `bin` 目录补进 PATH（见 ④）。
                 try {
-                    await applyPersistedPythonPath();
+                    const managedPython =
+                        await applyPersistedPythonPath();
+                    if (managedPython) {
+                        const pyBinDir = dirname(managedPython);
+                        if (
+                            pyBinDir &&
+                            !isDegenerateBinDir(pyBinDir) &&
+                            !seen.has(pyBinDir)
+                        ) {
+                            seen.add(pyBinDir);
+                            dirs.push(pyBinDir);
+                        }
+                    }
                 } catch (error) {
                     Logger.warn(
                         `[CodeRuntime] applyPersistedPythonPath 失败` +
