@@ -23,10 +23,9 @@
 //   因此 spec 里**不**为 ffmpeg 增加 script-file 模式（与 blender/gimp
 //   的脚本化诉求不同：后两者本来就需要写 Python / Scheme 决策逻辑）。
 //
-// 【提示（面向 LLM）精简】
-//   - run_ffmpeg：去掉"接口就是 ffmpeg 语法"这类自明句；保留路径约定
-//     + 覆盖策略 + 优先 probe_media 两条；
-//   - probe_media：精简为"用 ffprobe 取结构化元数据，优先它"。
+// 【提示（面向 LLM）】
+//   两段式：run_ffmpeg = 「本工具 vs bash」+「args / 路径 / 覆盖」，每段
+//   都是一个决策点；probe_media = 「优先本工具，不要 run_ffmpeg -i」。
 //
 // 【PATH 注入约定】
 //   run_ffmpeg / probe_media 自身不需要走 PATH；但 spec 声明了 `ffprobe`
@@ -125,12 +124,11 @@ export const ffmpegSpec: ToolSpec = {
         {
             name: "run_ffmpeg",
             description:
-                "使用 ffmpeg 处理音视频：转码、裁剪、拼接、抽帧、提取/替换音轨、改分辨率/码率、封装转换、" +
-                "滤镜等。**音视频执行工具**——音频/视频处理用本工具，不要用 bash 拼 ffmpeg。\n\n" +
-                "**参数**：`args` 直接写 ffmpeg 参数（不含可执行文件本身）；先用 `probe_media` 看输入，再决定 " +
-                "`args`（避免反复 `-i` 探查）。\n\n" +
-                "**路径**：cwd 为项目根（有项目时）；相对路径基于项目解析。**覆盖**：默认 `fail`（输出已存在" +
-                "时直接失败）；要覆盖显式传 `on_conflict: \"overwrite\"`（或在 args 里加 `-y`）。",
+                "音视频处理用本工具（转码、裁剪、拼接、抽帧、提取/替换音轨、改分辨率/码率、封装转换、滤镜）—— " +
+                "不要用 bash 拼 ffmpeg。\n\n" +
+                "**参数**：`args` 直接写 ffmpeg 参数（不含可执行文件本身）；先用 `probe_media` 探查输入再决定参数。\n\n" +
+                "**路径 / 覆盖**：cwd 为项目根（有项目时），相对路径基于项目解析；默认 `fail`（输出已存在" +
+                "直接失败），要覆盖显式传 `on_conflict: \"overwrite\"`（或 args 里加 `-y`）。",
             inputSchema: {
                 type: "object",
                 required: ["args"],
@@ -172,9 +170,9 @@ export const ffmpegSpec: ToolSpec = {
         {
             name: "probe_media",
             description:
-                "读取媒体文件元信息（时长、分辨率、编码、帧率、音轨/字幕轨）。**优先使用本工具**，而不是 " +
-                "`run_ffmpeg -i <file>`——结构化 JSON 结果，便于决定 `run_ffmpeg` 参数。\n\n" +
-                "基于 ffprobe；接受本地路径（相对项目根）与 http(s) / rtsp 等网络 URL。",
+                "读取媒体文件元信息（时长、分辨率、编码、帧率、音轨/字幕轨）。**优先用本工具**而不是 " +
+                "`run_ffmpeg -i <file>` —— 结构化 JSON，便于决定 `run_ffmpeg` 参数。\n\n" +
+                "接受本地路径（相对项目根）与 http(s)/rtsp 等 URL。",
             inputSchema: {
                 type: "object",
                 required: ["path"],
@@ -182,7 +180,7 @@ export const ffmpegSpec: ToolSpec = {
                     path: {
                         type: "string",
                         description:
-                            "媒体文件路径；相对项目根。也接受 http(s) / rtsp 等网络 URL。",
+                            "媒体文件路径；相对项目根。也接受 http(s)/rtsp 等 URL。",
                     },
                     timeout_ms: {
                         type: "integer",

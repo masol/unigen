@@ -12,6 +12,9 @@
 //   - 默认 `-i`（无头） + `-b` Script-Fu 批处理；
 //   - 实际脚本路径通过 `(load "...")` 注入；
 //   - script 字符串会写入项目内 `.unigen/scripts/` 并保留。
+//
+// 【提示（面向 LLM）】
+//   3 段：脚本优先（强约束）/ 输出&参数 / headless 开关。
 
 import type { ToolSpec } from "../types.js";
 
@@ -97,23 +100,23 @@ export const gimpSpec: ToolSpec = {
             name: "run_gimp",
             description:
                 "通过 Script-Fu 批量控制 GIMP。**默认无头（-i）**。\n\n" +
-                "**脚本化（强制优先）**：优先用 `write_file` 把 Script-Fu 脚本写入项目内文件，再传 `script_path`（相对项目根，可审计、可复用）。" +
-                "只有一次性短小脚本才传 `script` 字符串——工具会把它写入项目内 `.unigen/scripts/` 并保留，最终结果会返回脚本路径。\n\n" +
-                "**输出路径由脚本控制**（例如 `gimp-file-save` / `file-png-save`）；" +
-                "`args` 会放在 GIMP 参数最前面（极少使用）。\n\n" +
-                "**可选**：`headless: false` 关闭 `-i`，打开 GUI（通常仅调试用）。",
+                "**脚本优先（强制）**：先 write_file 把 Script-Fu 写到项目内文件，再传 `script_path`；" +
+                "仅一次性短脚本用 `script`（工具会写入项目 `.unigen/scripts/` 并保留）。\n\n" +
+                "**输出 / 参数**：输出路径由脚本控制（如 `gimp-file-save` / `file-png-save`）；" +
+                "`args` 放在 GIMP CLI 参数最前（极少用）。\n\n" +
+                "**开关**：`headless: false` 关闭 `-i` 打开 GUI（通常仅调试）。",
             inputSchema: {
                 type: "object",
                 properties: {
                     script_path: {
                         type: "string",
                         description:
-                            "项目根下的相对路径 Script-Fu 脚本；与 `script` 二选一，推荐优先使用。",
+                            "项目根下的相对路径 Script-Fu 脚本；与 `script` 二选一，**优先**。",
                     },
                     script: {
                         type: "string",
                         description:
-                            "内联 Script-Fu 脚本内容；与 `script_path` 二选一。若提供，会写入项目内 `.unigen/scripts/` 并保留。",
+                            "内联 Script-Fu 脚本；与 `script_path` 二选一。若提供，会写入项目内 `.unigen/scripts/` 并保留。",
                     },
                     args: {
                         type: "array",

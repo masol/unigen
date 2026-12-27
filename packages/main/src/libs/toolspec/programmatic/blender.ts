@@ -5,7 +5,7 @@
 // 脚本执行模式：
 //   - 默认 --background（无头） + --factory-startup；
 //   - 脚本内容若以字符串提供，会写入项目内 .unigen/scripts/ 并保留；
-//   - 推荐 LLM 先 write_file 再传 script_path，便于审计 / 复用。
+//   - 推荐 LLM 先 write_file 再传 script_path。
 //
 // 平台说明：
 //   - Windows / Linux 走下载归档（zip / tar.xz）；
@@ -34,6 +34,10 @@
 //   的内部工具 bin 目录（npm / uv / ffmpeg 等），让子进程可以直接调用
 //   这些二进制。Blender 的 PATH 前置（Windows DLL）优先级仍然保留
 //   （先于 manager 注入），语义上无冲突。
+//
+// 【提示（面向 LLM）】
+//   保留 4 段决策点：脚本优先 / 输出控制 / 参数传递 / headless&factory_startup。
+//   删去重复说明（"可审计/可复跑"之类叙述性重复）。
 
 import type { ToolSpec } from "../types.js";
 
@@ -119,12 +123,11 @@ export const blenderSpec: ToolSpec = {
             name: "run_blender",
             description:
                 "通过 Python 脚本批量控制 Blender。**默认无头（--background）且 --factory-startup**。\n\n" +
-                "**优先用脚本文件**：先 write_file 把 Python 脚本写到项目内（如 `scripts/render.py`），再" +
-                "传 `script_path`（相对项目根，可审计 / 可复跑）；仅一次性测试用短脚本用 `script` 字符串——" +
-                "工具也会把内联脚本写到项目内 `.unigen/scripts/` 并保留，结果返回脚本路径。\n\n" +
-                "**输出**：由脚本控制（如 `bpy.ops.export_scene.gltf(filepath=...)`）；`args` 传到 `--` " +
-                "之后供脚本解析。\n\n" +
-                "**可选**：`factory_startup: false` 用用户配置/插件；`background: false` 打开 GUI（仅调试）。",
+                "**脚本优先**：先 write_file 写 `.py` 到项目内（如 `scripts/render.py`），再传 " +
+                "`script_path`；仅一次性短脚本用 `script`（工具也会写入项目 `.unigen/scripts/` 并保留）。\n\n" +
+                "**输出 / 参数**：由脚本控制（如 `bpy.ops.export_scene.gltf(filepath=...)`）；`args` 传到 " +
+                "`--` 之后供脚本解析。\n\n" +
+                "**开关**：`factory_startup: false` 用用户配置/插件；`background: false` 打开 GUI（仅调试）。",
             inputSchema: {
                 type: "object",
                 properties: {

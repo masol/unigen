@@ -2,7 +2,7 @@
 //
 // 内建工具的 hook 实现：集中在此处，不进 tool-factory。
 //
-// 当前两个典型 hook：
+// 当前 hook：
 //   - aria2 的 `--header` 循环：把 input.headers（对象）展开为多个
 //     `--header "k: v"` 参数（**不处理 checksum**：那由 argvTemplate 的
 //     `${if:checksum}` 条件块负责，避免重复追加）；
@@ -10,7 +10,17 @@
 //     `msys2_shell.cmd -defterm -no-start -here -msys2 -c "<cmd>"` ——
 //     **不动 argv 结构**；
 //   - python / nodejs / ffmpeg 的错误提示：ModuleNotFoundError / EACCES /
-//     ffmpeg args 顺序等。
+//     ffmpeg args 顺序等；
+//   - bash 的**描述展开**（本轮新增）：把 `run_bash.description` 中的
+//     `${sys.brief}` 替换为 `bash.runtime.ts#buildBashSystemBrief()`
+//     的输出 —— OS / 架构 / 包管理器 / MSYS2 说明。
+//
+// 【为什么 `resolveDescription` 走 hooks 而不硬编码在 tool-factory 里】
+//   - `tool-factory` 只做「spec → ToolDefinition」的通用转换，不感知具体
+//     工具；
+//   - 环境简介的文案与 `bash.ts` 的 `${sys.brief}` 强绑定，应与 bash 的
+//    其它 hook 内聚在 `builtin-hooks` / `bash.runtime` 里；
+//   - 其它 spec 未写 `${sys.brief}` → 该 hook 是**完全无副作用**的透传。
 //
 // 【关于 MSYS2 的 PATH —— 已在 spec 里通过 env 解决】
 //
@@ -28,6 +38,7 @@
 //   **本文件**回到只有「参数重写」这一件纯转换 —— 不掺任何 env hack。
 
 import {
+    buildBashSystemBrief,
     msys2BuildCommandArgs,
 } from "./programmatic/bash.runtime.js";
 import type {
@@ -72,6 +83,26 @@ async function bashMsys2Rewrite(
     if (!command) return undefined;
     const rewritten = await msys2BuildCommandArgs(ctx.executable, command);
     return rewritten ?? undefined;
+}
+
+/**
+ * bash 的 `run_bash` description 展开：`${sys.brief}` → 本机环境简介。
+ *
+ * - 仅对 `toolName === "run_bash"` 生效；
+ * - 描述中没有占位符 → **完全透传**（对所有其它 tool / spec 无副作用）；
+ * - `buildBashSystemBrief()` 内部有 module 级缓存 + 包管理器 sync 缓存，
+ *   多次 tool 创建（register / unregister）不会重复扫 PATH。
+ */
+function bashDescription(
+    toolName: string,
+    description: string,
+): string {
+    if (toolName !== "run_bash") return description;
+    if (!description.includes("${sys.brief}")) return description;
+    return description.replace(
+        "${sys.brief}",
+        buildBashSystemBrief(),
+    );
 }
 
 /** nodejs：`Cannot find module` / `MODULE_NOT_FOUND` → 提示加 dependencies。 */
@@ -146,5 +177,6 @@ export function assembleBuiltinHooks(): ToolFactoryHooks {
             hints.push(...(ffmpegErrorHint(toolName, input, result) ?? []));
             return hints.length > 0 ? hints : undefined;
         },
+        resolveDescription: bashDescription,
     };
 }

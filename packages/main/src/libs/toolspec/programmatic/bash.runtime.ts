@@ -34,8 +34,15 @@
 import { stableConfig } from "$libs/store/stable.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
-import { promises as fs } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { promises as fs, statSync } from "node:fs";
+import { release as osRelease } from "node:os";
+import {
+    basename,
+    dirname,
+    isAbsolute,
+    join,
+    resolve as resolvePath,
+} from "node:path";
 import { findSystemExecutable } from "../../coderuntime/system.js";
 import type { PostExtractContext } from "../../coderuntime/types.js";
 import {
@@ -109,16 +116,19 @@ const MACOS_PACKAGE_MANAGERS = [
     { binary: "port", info: { name: "port", installCommand: "port install <package>", updateIndexCommand: "port selfupdate", searchCommand: "port search <keyword>" } },
 ] as const;
 
+/** Windows 上 MSYS2 内的包管理器（固定，无探测分支）。 */
+const MSYS2_PACKAGE_MANAGER_INFO: PackageManagerInfo = {
+    name: "pacman",
+    installCommand: "pacman -S --noconfirm <package>",
+    updateIndexCommand: "pacman -Syu --noconfirm",
+    searchCommand: "pacman -Ss <keyword>",
+};
+
 export async function detectPackageManager(): Promise<PackageManagerInfo | null> {
     if (!packageManagerPromise) {
         packageManagerPromise = (async () => {
             if (process.platform === "win32") {
-                return {
-                    name: "pacman",
-                    installCommand: "pacman -S --noconfirm <package>",
-                    updateIndexCommand: "pacman -Syu --noconfirm",
-                    searchCommand: "pacman -Ss <keyword>",
-                };
+                return MSYS2_PACKAGE_MANAGER_INFO;
             }
             const candidates = process.platform === "darwin"
                 ? MACOS_PACKAGE_MANAGERS
@@ -143,6 +153,170 @@ export async function detectPackageManager(): Promise<PackageManagerInfo | null>
         });
     }
     return packageManagerPromise;
+}
+
+// ── 面向 LLM 的「本机环境」简介（run_bash description 用） ──────
+//
+// 目的：让 LLM 一眼看清目标机器（OS / 架构 / 包管理器），避免写脚本时：
+//   - 用错路径语法（`/c/Users/...` vs `/home/...`）；
+//   - 猜错包管理器（apt / dnf / pacman / brew）；
+//   - 混淆架构（x64 vs arm64 的二进制 / 镜像名）。
+//
+// 【为什么新增 `detectPackageManagerSync` 而不复用 async 版】
+//   `tool-factory.ts#createToolsFromSpec`（生成 ToolDefinition 描述时）
+//   是**同步**函数；`detectPackageManager` 里的 `findSystemExecutable` 走
+//   `fs.stat` / `fs.access`（async）→ 无法在同步上下文中 await。
+//
+//   因此新增同步版：只在 PATH + 常见安装目录里做 `statSync`，**复用相同的
+//   候选表**（`LINUX_PACKAGE_MANAGERS` / `MACOS_PACKAGE_MANAGERS`）、**复用
+//   MSYS2 判定的常量**（`MSYS2_PACKAGE_MANAGER_INFO`）。module 级缓存
+//   保证首次扫描成本只付一次（随后记）——与 async 版 memoize 语义一致。
+//   `findSystemExecutable` 里的"可执行权限"判定对比 async 版略粗（只
+//   `isFile()`），但这里只是给 LLM 的提示，不是正确性依赖。
+
+let packageManagerSyncCache: { value: PackageManagerInfo | null } | null = null;
+
+function collectSyncSearchDirs(): string[] {
+    const sep = process.platform === "win32" ? ";" : ":";
+    const fromEnv = (process.env.PATH ?? "")
+        .split(sep)
+        .map((s) => s.trim().replace(/^"(.*)"$/, "$1"))
+        .filter((s) => s.length > 0 && isAbsolute(s));
+
+    const extra =
+        process.platform === "darwin"
+            ? ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+            : process.platform === "linux"
+                ? ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/snap/bin"]
+                : [];
+
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const dir of [...fromEnv, ...extra]) {
+        const normalized = resolvePath(dir);
+        if (seen.has(normalized)) continue;
+        seen.add(normalized);
+        out.push(normalized);
+    }
+    return out;
+}
+
+function fileExistsSync(target: string): boolean {
+    try {
+        return statSync(target).isFile();
+    } catch {
+        return false;
+    }
+}
+
+function findPackageManagerSync(): PackageManagerInfo | null {
+    if (process.platform === "win32") {
+        return MSYS2_PACKAGE_MANAGER_INFO;
+    }
+    const candidates =
+        process.platform === "darwin"
+            ? MACOS_PACKAGE_MANAGERS
+            : LINUX_PACKAGE_MANAGERS;
+    const dirs = collectSyncSearchDirs();
+    for (const candidate of candidates) {
+        for (const dir of dirs) {
+            if (fileExistsSync(join(dir, candidate.binary))) {
+                return candidate.info;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * 同步版包管理器探测（供 `buildBashSystemBrief` 使用）。
+ *
+ * 首次调用执行一次 `statSync` 扫描（PATH + 常见安装目录），之后读缓存。
+ */
+export function detectPackageManagerSync(): PackageManagerInfo | null {
+    if (!packageManagerSyncCache) {
+        packageManagerSyncCache = { value: findPackageManagerSync() };
+    }
+    return packageManagerSyncCache.value;
+}
+
+function osLabel(): string {
+    switch (process.platform) {
+        case "win32":
+            return "Windows";
+        case "darwin":
+            return "macOS";
+        case "linux":
+            return "Linux";
+        case "freebsd":
+            return "FreeBSD";
+        default:
+            return process.platform;
+    }
+}
+
+function archLabel(): string {
+    // Node `process.arch` 常见值：x64 / arm64 / ia32 / arm / ppc64 / s390x。
+    // 括号给出常见的体系结构别称（LLM 更容易对应 `uname -m` 的输出）。
+    const alias: Record<string, string> = {
+        x64: "x86_64",
+        arm64: "aarch64",
+        ia32: "x86",
+        arm: "armv7",
+    };
+    const a = alias[process.arch];
+    return a ? `${process.arch} (${a})` : process.arch;
+}
+
+let bashSystemBriefCache: string | undefined;
+
+/**
+ * 面向 LLM 的「本机环境」简介（`run_bash` description 里的 `${sys.brief}`）。
+ *
+ * 输出 1 段，力求精简（LLM 阅读成本敏感）：
+ *   - OS 名称 + 内核 / 系统版本；
+ *   - 架构（Node `process.arch` + 常见别称）；
+ *   - bash 提供方式（Windows → MSYS2；其它 → 系统 bash）；
+ *   - 本机包管理器；给「安装 / 更新索引 / 搜索」命令。
+ *
+ * 内容稳定（OS / arch 不变，包管理器有 module 级缓存），因此本函数
+ * 也做一次 module 级缓存，避免每次 tool 注册时重复执行 `os.release()`
+ * 这类系统调用。
+ */
+export function buildBashSystemBrief(): string {
+    if (bashSystemBriefCache !== undefined) return bashSystemBriefCache;
+
+    const os = osLabel();
+    const arch = archLabel();
+    const rel = osRelease();
+
+    if (process.platform === "win32") {
+        bashSystemBriefCache =
+            `OS=${os} ${rel}，arch=${arch}。` +
+            `Windows 上 bash 由 MSYS2 提供（POSIX 语法；路径形如 \`/c/Users/...\`）。` +
+            `MSYS2 内的包用 \`pacman -S --noconfirm <pkg>\`（索引更新 \`pacman -Syu\`，` +
+            `搜索 \`pacman -Ss <kw>\`）。` +
+            `Windows 系统级运行时（Node.js / Python 等）请优先用本应用的内置工具（已在 PATH）。`;
+        return bashSystemBriefCache;
+    }
+
+    const pm = detectPackageManagerSync();
+    if (pm) {
+        const parts = [
+            `安装：\`${pm.installCommand}\``,
+            pm.updateIndexCommand ? `更新索引：\`${pm.updateIndexCommand}\`` : undefined,
+            pm.searchCommand ? `搜索：\`${pm.searchCommand}\`` : undefined,
+        ].filter((x): x is string => Boolean(x));
+        bashSystemBriefCache =
+            `OS=${os} ${rel}，arch=${arch}，系统 bash（\`bash -lc\`）。` +
+            `本机包管理器：${pm.name} —— ${parts.join("，")}。`;
+        return bashSystemBriefCache;
+    }
+
+    bashSystemBriefCache =
+        `OS=${os} ${rel}，arch=${arch}，系统 bash（\`bash -lc\`）。` +
+        `未在 PATH 中探测到常见包管理器（apt-get / dnf / pacman / zypper / apk / yum / brew）。`;
+    return bashSystemBriefCache;
 }
 
 // ── MSYS2 postExtract（未改） ───────────────────────────────────

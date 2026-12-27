@@ -41,7 +41,9 @@
 //
 // 【提示（面向 LLM）】
 //   - 文字精简：只保留模型真正需要的选择规则 + 脚本化建议 + 路径/超时
-//     约束；
+//     约束 + 本机环境（占位符 `${sys.brief}`，由 `builtin-hooks.ts`
+//     的 `resolveDescription` 调 `bash.runtime.ts#buildBashSystemBrief`
+//     展开：OS / 架构 / 包管理器 / MSYS2 说明）；
 //   - 强调**优先用脚本文件**（write_file 落盘 → 传脚本给 bash），与
 //     blender / gimp / godot 对齐；内联 command 适合一次性短命令。
 
@@ -165,17 +167,15 @@ export const bashSpec: ToolSpec = {
         {
             name: "run_bash",
             description:
-                "在本机 bash 中执行命令。**兜底工具**——有专门工具能做的（文件读写/搜索、HTTP、" +
-                "数据转换、图像/音视频、格式校验、包管理、数据库等）一律用专门工具，不要用 bash 拼 " +
-                "`cat`/`sed`/`awk`/`find` 或临时脚本替代；只有无专门工具、或任务本身就是 shell " +
-                "命令（构建、测试、安装依赖、系统诊断）时才用本工具。\n\n" +
-                "**优先用脚本**：先 write_file 把逻辑写到项目内脚本（如 `scripts/build.sh`），再 " +
-                "`run_bash` `bash scripts/build.sh`；仅一次性短命令用 `command`。脚本文件保留在项目里，" +
-                "便于审计 / 复跑。\n\n" +
-                "**路径**：默认 cwd 为项目根；跨目录用 `cd <dir> && ...`。**超时**：默认 5 分钟，按需显式传 " +
-                "`timeout_ms`。\n\n" +
-                "**可用命令**：已启用的内置工具（node / npm / uv / python / ffmpeg / aria2 等）已自动加入 " +
-                "PATH，可直接按裸名调用（如 `npm install`、`uv run`、`ffmpeg -i`）——无需绝对路径。",
+                "在当前机器上执行 shell 命令。**兜底工具** —— 专属工具能做的（文件/搜索、HTTP、数据转换、" +
+                "图像/音视频、格式校验等）一律用专属工具，不要用 bash 拼 `cat`/`sed`/`awk`/`find` 或临时" +
+                "脚本替代；只有任务本身就是 shell 命令（构建、测试、安装依赖、系统诊断）时才用本工具。\n\n" +
+                "**本机环境**：${sys.brief}\n\n" +
+                "**优先用脚本**：先把逻辑 write_file 到项目内脚本（如 `scripts/build.sh`），再 `run_bash` " +
+                "运行它；仅一次性短命令用 `command`。\n\n" +
+                "**路径 / 超时**：cwd 默认项目根；`timeout_ms` 默认 5 分钟。\n\n" +
+                "**可用命令**：已启用的内置工具（node / npm / uv / python / ffmpeg / aria2 等）已加入 PATH，" +
+                "可直接按裸名调用（如 `npm install`、`uv run`、`ffmpeg -i`）——无需绝对路径。",
             inputSchema: {
                 type: "object",
                 required: ["command"],
@@ -183,7 +183,7 @@ export const bashSpec: ToolSpec = {
                     command: {
                         type: "string",
                         description:
-                            "要执行的 bash 命令。复杂/多步逻辑先 write_file 写入脚本再运行本工具，不要用 bash 替代专门工具。",
+                            "要执行的 bash 命令。复杂逻辑先 write_file 到脚本后再运行；不要用 bash 替代专属工具。",
                     },
                     timeout_ms: {
                         type: "integer",

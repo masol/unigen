@@ -79,6 +79,14 @@
 //     - 此时通常是运行时测试 / 一次性内联验证，没有“项目文件”这个审计载体；
 //     - 主进程 cwd 可能是任意目录，落 `.unigen/scripts` 会干扰预料外目录；
 //     - 直接走 `-e` / `-c` 不产生项目内副作用。
+//
+// 【description 的动态解析（本轮新增）】
+//   `ToolFactoryHooks.resolveDescription`（同步）在创建每个 ToolDefinition
+//   时对 `tool.description` 求值一次。典型案例：`run_bash` 的
+//   `${sys.brief}` 占位符由 `builtin-hooks.ts` 展开为 OS / 架构 / 包管理器
+//   的「本机环境」简介。
+//
+//   缺省 / 未提供 hook 时描述原样透传 —— 对已有 spec 零影响。
 
 import { acquireProjectWithNull } from "$libs/project/acquire.js";
 import { getRunnerContextWithNull } from "$libs/project/controllers/tls.js";
@@ -134,6 +142,24 @@ export interface ToolFactoryHooks {
         input: Record<string, unknown>,
         result: { exit_code: number; stdout: string; stderr: string },
     ) => string[] | undefined;
+
+    /**
+     * 创建 ToolDefinition 前解析 / 展开描述文本。
+     *
+     * - **必须同步**：`createToolsFromSpec` 目前是同步函数；若将来需要
+     *   async 展开（例如网络探测），应改成 `async` 并 await 调用点
+     *   （`ToolRegistrar.register` / `unregister`）。
+     * - 返回值直接作为 `ToolDefinition.description`。
+     * - **未提供 / 未使用 → 原样透传** `tool.description`（零副作用）。
+     *
+     * 典型用途：把 spec 中难以静态表述的「本机环境」注入到描述里
+     * （见 `builtin-hooks.ts#bashDescription` —— 将 `${sys.brief}` 展开为
+     * OS / 架构 / 包管理器信息）。
+     */
+    resolveDescription?: (
+        toolName: string,
+        description: string,
+    ) => string;
 }
 
 export interface ToolExecContext {
@@ -987,9 +1013,39 @@ export function createToolsFromSpec(
             continue;
         }
 
+        // ── description 动态展开（本轮新增） ──
+        //
+        // 由 hooks.resolveDescription 提供（同步）。缺省时**原样透传** ——
+        // 对未使用该 hook 的 spec 零影响（包括 run_python / run_node /
+        // run_ffmpeg 等，它们的描述里没有 `${sys.brief}`）。
+        //
+        // 典型用途：`run_bash` 的描述里 `${sys.brief}` 占位符 → 由
+        // `builtin-hooks.ts` 展开为 OS / 架构 / 包管理器的「本机环境」简介
+        // （见 `bash.runtime.ts#buildBashSystemBrief`）。
+        //
+        // 为什么不做 async：`createToolsFromSpec` 是同步函数，且本 hook 的
+        // 输出对进程生命周期是稳定的（OS / arch 不变，包管理器探测结果
+        // 做 module 级缓存）—— 无需动态重算，也就不需要 async 化。
+        let description = tool.description;
+        if (ctx.hooks?.resolveDescription) {
+            try {
+                description = ctx.hooks.resolveDescription(
+                    tool.name,
+                    tool.description,
+                );
+            } catch (error) {
+                Logger.warn(
+                    `[toolspec] ${ctx.spec.id}/${tool.name} 的 resolveDescription 失败，` +
+                    `回退到原描述：${error instanceof Error ? error.message : String(error)
+                    }`,
+                );
+                description = tool.description;
+            }
+        }
+
         const def: ToolDefinition<unknown, unknown> = {
             name: tool.name,
-            description: tool.description,
+            description,
             inputSchema,
             outputSchema: buildOutputSchema(tool),
             execute: makeExecute(tool, ctx) as unknown as ToolDefinition<

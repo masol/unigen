@@ -13,6 +13,9 @@
 //   - 通过 `--path .` 在项目根运行 GDScript；
 //   - 优先推荐先 write_file 再传 `script_path`；内联 `script` 会写入
 //     项目内 `.unigen/scripts/` 并保留。
+//
+// 【提示（面向 LLM）】
+//   与 blender/gimp 对齐：脚本优先 / 执行方式 / headless 开关。
 
 import type { ToolSpec } from "../types.js";
 
@@ -86,23 +89,24 @@ export const godotSpec: ToolSpec = {
         {
             name: "run_godot",
             description:
-                "通过 GDScript 批量控制 Godot 项目。默认无头（--headless）。\n\n" +
-                "优先：用 write_file 将 GDScript 写入项目内文件，再传 script_path（相对项目根；可审计、可复用）。" +
-                "仅一次性短脚本用 script；工具写入项目内 .unigen/scripts/ 并保留，结果返回脚本路径。\n\n" +
-                "执行：在项目根运行 godot --headless --path . --script <script>；args 置于 -- 后，由脚本解析。\n\n" +
-                "headless: false 关闭 --headless，仅调试用。",
+                "通过 GDScript 批量控制 Godot 项目。**默认无头（--headless）**。\n\n" +
+                "**脚本优先**：先 write_file 把 GDScript 写到项目内 `.gd`（如 `scripts/task.gd`），再传 " +
+                "`script_path`；仅一次性短脚本用 `script`（工具会写入项目 `.unigen/scripts/` 并保留）。\n\n" +
+                "**执行 / 参数**：在项目根运行 `godot --headless --path . --script <script>`；`args` 置于 " +
+                "`--` 之后由脚本解析。\n\n" +
+                "**开关**：`headless: false` 关闭 `--headless`（仅调试）。",
             inputSchema: {
                 type: "object",
                 properties: {
                     script_path: {
                         type: "string",
                         description:
-                            "项目根下的相对路径 GDScript 脚本。与 script 必须二选一；优先使用。",
+                            "项目根下的相对路径 GDScript 脚本；与 `script` 二选一；**优先**使用。",
                     },
                     script: {
                         type: "string",
                         description:
-                            "内联 GDScript 脚本内容。与 script_path 必须二选一；仅用于一次性短脚本。提供时写入项目内 .unigen/scripts/ 并保留。",
+                            "内联 GDScript 脚本内容；与 `script_path` 二选一；仅一次性短脚本。提供时会写入项目 `.unigen/scripts/` 并保留。",
                     },
                     args: {
                         type: "array",
@@ -115,7 +119,7 @@ export const godotSpec: ToolSpec = {
                         type: "boolean",
                         default: true,
                         description:
-                            "是否追加 --headless。默认 true；false 打开窗口，仅调试用。",
+                            "是否追加 --headless。默认 true；false 打开窗口，仅调试。",
                     },
                     timeout_ms: {
                         type: "integer",

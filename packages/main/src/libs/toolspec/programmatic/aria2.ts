@@ -13,22 +13,11 @@
 //   无项目时必须传绝对路径（`shared.ts#resolveRuntimePath` 会退化到
 //   `process.cwd()` 并打 warn）。因此 `allowNoProject: true`：无项目时
 //   仍允许调用（用户用绝对路径即可），有项目时默认 cwd 为项目根。
-//   之前此字段误写成 `false`，会导致无项目时调用被直接拒绝，与文档
-//   注释“未打开项目时必须传绝对路径”的语义冲突。本次修正。
 //
-// 【提示（面向 LLM）精简】
-//   - 去掉「**这是 Agent 的文件下载工具**」冗余句（`aria2_download` 名
-//     已自明）；
-//   - 保留「大文件优先用本工具（不要用 bash 拼 curl/wget）」一句引导；
-//   - 保留路径 / headers 敏感头两大实用约束；
-//   - 增加「批量下载请写脚本」一句，与 scripts 保留审计策略对齐；
-//   - 去掉 `timeout_ms` 面描述里的「默认 30 分钟」重复（已在 inputSchema
-//     中通过 default 表意）。
-//
-// 【关于「脚本化」不做成 spec 侧形态】
-//   下载工具的输入语义是「URL + save_path」，已经很窄，写成 shell
-//   脚本反而要 LLM 自己转义 / 拼 URL lint —— 增加出错面。仅在说明
-//   里引导「多 URL 循环下载 → 写脚本」，具体落地由 LLM 走 bash 完成。
+// 【提示（面向 LLM）】
+//   只保留 4 段（"下载优先本工具"一句 / 路径约定 / 批量下载建议 /
+//   敏感头）—— 每段都对应一个 LLM **决策点**。删掉"\+这是 Agent 的
+//   文件下载工具"这类自明句。
 
 import type { ToolSpec } from "../types.js";
 
@@ -90,12 +79,12 @@ export const aria2Spec: ToolSpec = {
         {
             name: "aria2_download",
             description:
-                "使用 aria2 多线程下载文件。**下载用本工具**——大文件（模型、数据集、压缩包、二进制依赖等）" +
-                "优先本工具，不要用 bash 拼 curl/wget。\n\n" +
-                "**路径**：`save_path` 相对项目根解析（未打开项目时必须传绝对路径）；父目录不存在时自动创建。\n\n" +
-                "**批量**：多个 URL 依次下载时，先 write_file 写入项目内脚本（记录 URL + 路径），再用 " +
-                "`run_bash` 跑到 `aria2c`（或循环调用本工具）——脚本保留便于审计。\n\n" +
-                "**敏感头**：`headers` 中的 Authorization / Cookie / `*token*` 在返回的 `command` 字段里会脱敏为 " +
+                "使用 aria2 多线程下载文件。**下载优先用本工具**—— 大文件（模型、数据集、压缩包、二进制依赖等）" +
+                "不要用 bash 拼 curl/wget。\n\n" +
+                "**路径**：`save_path` 相对项目根解析（无项目时必须绝对路径）；父目录不存在会自动创建。\n\n" +
+                "**批量**：多个 URL 依次下载时，先 write_file 写入项目内脚本（记录 URL + 路径），再 " +
+                "`run_bash` 跑到 `aria2c`（或循环调用本工具）。\n\n" +
+                "**敏感头**：`headers` 中的 Authorization / Cookie / `*token*` 在返回的 `command` 字段会脱敏为 " +
                 "`***`。",
             inputSchema: {
                 type: "object",

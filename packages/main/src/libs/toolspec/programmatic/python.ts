@@ -9,9 +9,10 @@
 //   同 nodejs.ts：已启用的内置工具 bin 目录由 tool-factory 统一前置到
 //   PATH，run_python 子进程可直接按裸名调用 ffmpeg / npm 等。
 //
-// 【提示（面向 LLM）精简】
-//   与 `run_node` 完全对齐 —— 只保留 4 段（选择规则 / 脚本推荐 / 依赖 /
-//   路径 & 超时），去掉重复表达。
+// 【提示（面向 LLM）】
+//   描述压缩原则：只保留**决策相关**的信息（兜底原则 / 脚本优先 /
+//   依赖字段 / 路径&超时）。删掉"便于审计/复跑""跨目录用 cd"这类冗余
+//   表达 —— 模型天然会用正确写法，重复约束只会稀释注意力。
 
 import type { ToolSpec } from "../types.js";
 
@@ -145,13 +146,12 @@ export const pythonSpec: ToolSpec = {
         {
             name: "run_python",
             description:
-                "在隔离的 Python 运行时（uv）中执行 Python 代码。**兜底工具**——有专门工具能做的（文件读写/" +
-                "搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）用专门工具；能用现有工具组合" +
-                "完成的，不要写代码。只有找不到现成工具时，才用本工具自行编写代码。\n\n" +
-                "**优先用脚本**：先 write_file 把代码写到项目内脚本（如 `scripts/task.py`），再传 " +
-                "`script_path` 运行；仅一次性测试用短片段用 `code`。\n\n" +
-                "**依赖**：需要额外 Python 包时填 `dependencies`，不要自行执行 `pip install`。\n\n" +
-                "**路径**：默认 cwd 为项目根。**超时**：默认 5 分钟，按需显式传 `timeout_ms`。",
+                "在隔离的 Python 运行时（uv）中执行 Python 代码。**兜底工具** —— 专属工具能做的（文件/搜索、" +
+                "HTTP、数据转换、图像/音视频、格式校验等）用专属工具；能用现有工具组合完成的，不要写代码。\n\n" +
+                "**优先用脚本**：先 write_file 写到项目内 `.py`（如 `scripts/task.py`），再传 `script_path`；" +
+                "仅一次性片段用 `code`。\n\n" +
+                "**依赖**：需要额外 Python 包时填 `dependencies`（自动注入 `uv run`），不要自行 `pip install`。\n\n" +
+                "**路径 / 超时**：cwd 默认项目根；`timeout_ms` 默认 5 分钟。",
             inputSchema: {
                 type: "object",
                 properties: {
@@ -163,7 +163,7 @@ export const pythonSpec: ToolSpec = {
                     code: {
                         type: "string",
                         description:
-                            "内联 Python 代码；与 `script_path` 二选一。仅用于一次性测试用短片段。",
+                            "内联 Python 代码；与 `script_path` 二选一。仅用于一次性片段。",
                     },
                     dependencies: {
                         type: "array",

@@ -10,9 +10,9 @@
 //   tool-factory 统一前置到 PATH，因此 run_node 的子进程同样可以直接
 //   按裸名执行 `ffmpeg` / `uv` 等。spec 侧无需特殊处理。
 //
-// 【提示（面向 LLM）精简】
-//   与 `run_python` 完全对齐：只保留选择规则 + 脚本化建议 + 依赖 + 超时
-//   四段，去掉多余的同义重复。
+// 【提示（面向 LLM）】
+//   与 run_python 对齐：只保留决策相关的信息（兜底原则 / 脚本优先 /
+//   依赖字段 / 路径&超时）。删掉重复表达。
 
 import type { ToolSpec } from "../types.js";
 
@@ -173,14 +173,13 @@ export const nodejsSpec: ToolSpec = {
         {
             name: "run_node",
             description:
-                "在隔离的 Node.js 运行时中执行 JavaScript 代码。**兜底工具**——有专门工具能做的（文件读写/" +
-                "搜索、HTTP、数据转换、图像/音视频、格式校验、包管理、数据库等）用专门工具；能用现有工具组合" +
-                "完成的，不要写代码。只有找不到现成工具时，才用本工具自行编写代码。\n\n" +
-                "**优先用脚本**：先 write_file 把代码写到项目内脚本（如 `scripts/task.mjs`），再传 " +
-                "`script_path` 运行；仅一次性测试用短代码才可以用 `code`。\n\n" +
-                "**依赖**：需要额外 npm 包时填 `dependencies`（自动写回项目 package.json），不要自行执行 " +
-                "`npm install`。\n\n" +
-                "**路径**：默认 cwd 为项目根。**超时**：默认 5 分钟，按需显式传 `timeout_ms`。",
+                "在隔离的 Node.js 运行时中执行 JavaScript 代码。**兜底工具** —— 专属工具能做的（文件/搜索、" +
+                "HTTP、数据转换、图像/音视频、格式校验等）用专属工具；能用现有工具组合完成的，不要写代码。\n\n" +
+                "**优先用脚本**：先 write_file 写到项目内 `.mjs`（如 `scripts/task.mjs`），再传 " +
+                "`script_path`；仅一次性片段用 `code`。\n\n" +
+                "**依赖**：需要额外 npm 包时填 `dependencies`（自动 `npm install --save` 到项目 " +
+                "package.json），不要自行 `npm install`。\n\n" +
+                "**路径 / 超时**：cwd 默认项目根；`timeout_ms` 默认 5 分钟。",
             inputSchema: {
                 type: "object",
                 properties: {
@@ -192,7 +191,7 @@ export const nodejsSpec: ToolSpec = {
                     code: {
                         type: "string",
                         description:
-                            "内联 Node.js 代码；与 `script_path` 二选一。仅用于一次性测试用短代码。",
+                            "内联 Node.js 代码；与 `script_path` 二选一。仅用于一次性片段。",
                     },
                     dependencies: {
                         type: "array",
