@@ -634,13 +634,53 @@ export class Pipeline {
 
         const isChina = stableConfig().get("isChina") === true;
 
+        // ── 探测方法统一为 `GET`（与 downloader 首次请求行为一致） ──
+        //
+        // 历史：`probeUrls` 默认 `GET_RANGE`（带 `Range: bytes=0-0`）→
+        //   某些镜像对 Range 请求回复 416 / HTML → 被 probe 判为"不可达"；
+        //   而 downloader 首次请求（`startAt === 0` 时）**不带 Range** → 200 +
+        //   文件 → 下载成功。出现 "probe 说均不可达、download 却成功" 的矛盾。
+        //
+        // 修复：显式传 `method: "GET"`（不带 Range、读完 headers + 首块即
+        //   cancel）→ 与 downloader 首次下载一致。见 `$libs/loader/probe.ts`
+        //   文件头「本轮改动」注释。
+        const probeOptions = {
+            timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
+            signal,
+            method: "GET" as const,
+        };
+
+        /**
+         * 打印每个 URL 的探测结果（尤其是失败原因）。
+         *
+         * 只有总数（X/Y 可达）而不说"哪个 URL、因何不可达" —— 曾长期
+         * 阻塞判断"到底谁挂了"。这里补 per-URL 日志：可达的用 `debug`（如
+         * 果总 log 会吵，但 debug 已带 filtering）；不可达的用 `warn`（让
+         * 用户能在日志里一眼看到）。
+         */
+        const logReachableCount = (probed: readonly { url: string; reachable: boolean; latencyMs: number; status?: number; error?: string }[]) => {
+            for (const r of probed) {
+                if (r.reachable) {
+                    Logger.debug(
+                        `[CodeRuntime] ${engineId} 源可达：` +
+                        `${r.url}（${r.latencyMs}ms，status=${r.status ?? "?"}）`,
+                    );
+                } else {
+                    Logger.warn(
+                        `[CodeRuntime] ${engineId} 源不可达：` +
+                        `${r.url}` +
+                        (r.status ? `（status=${r.status}）` : "") +
+                        (r.error ? `（${r.error}）` : ""),
+                    );
+                }
+            }
+        };
+
         if (urls.length > 1) {
             if (isChina) {
                 try {
-                    const probed = await probeUrls(urls, {
-                        timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
-                        signal,
-                    });
+                    const probed = await probeUrls(urls, probeOptions);
+                    logReachableCount(probed);
                     const reachableCount = probed.filter(
                         (r) => r.reachable && Boolean(r.url),
                     ).length;
@@ -666,10 +706,8 @@ export class Pipeline {
                 }
             } else {
                 try {
-                    const probed = await probeUrls(urls, {
-                        timeoutMs: DOWNLOAD_PROBE_TIMEOUT_MS,
-                        signal,
-                    });
+                    const probed = await probeUrls(urls, probeOptions);
+                    logReachableCount(probed);
                     const sorted = sortByLatency(probed);
                     const reachable = sorted.filter(
                         (r) => r.reachable && Boolean(r.url),

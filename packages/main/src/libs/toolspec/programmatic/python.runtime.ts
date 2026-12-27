@@ -633,11 +633,33 @@ export async function pythonApplyPostExtract(
         (spec.install.postExtractParams?.pythonVersion as string | undefined) ??
         PYTHON_DEFAULT_VERSION;
 
+    // ── 可观测性：显式打印 uv 的镜像源配置 ──
+    //
+    // 用途：用户问"是否走国内镜像" → 从日志一眼能看出。
+    //   之前只有通用的一条 "通过 uv 安装 Python xxx..."，看不出走的是
+    //   国内还是国外；若失败则更难判断。
+    //
+    // 注意：这是**环境变量层面**的确认，不是 uv 的实际 HTTP 请求 URL 确认。
+    //   uv 会按 `UV_PYTHON_INSTALL_MIRROR` 拼下载 URL（缺省是 github release
+    //   的 `releases/download`）。若想进一步确认，可以在 uv 命令后加
+    //   `--verbose`，但那会额外打一层噪音。
+    //
+    // `buildUvEnv()` 只调用一次并同时传给 execa 与日志 —— 避免两次计算
+    //   两份 env 之间可能的漂移。
+    const installEnv = buildUvEnv();
+    Logger.log(
+        `[toolspec:python] 安装 Python ${version} 使用的镜像配置：` +
+        `UV_PYTHON_INSTALL_DIR=${installEnv.UV_PYTHON_INSTALL_DIR ?? "(unset)"}；` +
+        `UV_PYTHON_INSTALL_MIRROR=${installEnv.UV_PYTHON_INSTALL_MIRROR ?? "(官方源 GitHub)"}；` +
+        `UV_DEFAULT_INDEX=${installEnv.UV_DEFAULT_INDEX ?? "(官方源 PyPI)"}；` +
+        `isChina=${stableConfig().get("isChina") === true}`,
+    );
+
     Logger.log(`[toolspec:python] 通过 uv 安装 Python ${version}...`);
     await execa(ctx.executablePath, ["python", "install", version], {
         reject: true,
         windowsHide: true,
-        env: buildUvEnv(),
+        env: installEnv,
         timeout: 15 * 60 * 1000,
         cancelSignal: ctx.signal,
     });

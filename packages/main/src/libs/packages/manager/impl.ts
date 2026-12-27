@@ -613,7 +613,26 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (binDir) prependPath(env, binDir);
 
-    env.UV_INSTALL_DIR = codeRuntimeDir("python", "bin");
+    // ── Bug 修复 A：`UV_INSTALL_DIR` ──
+    //
+    // 上一版写的是 `codeRuntimeDir("python", "bin")` —— **从未存在**（我们从
+    // archive 手工解压 uv 二进制，没走 `uv self install`，不会创建 `bin/`）。
+    // 与 `python.runtime.ts#buildUvEnv` 里同名 env 的语义
+    // （`codeRuntimeDir("python")` = uv 二进制所在目录）**不一致**。
+    // 虽然 `UV_INSTALL_DIR` 对 `uv tool install` 不是核心变量（`UV_TOOL_BIN_DIR`
+    // 才是），但保留不一致会导致未来依赖时踩雷。改为与 buildUvEnv 对齐。
+    env.UV_INSTALL_DIR = codeRuntimeDir("python");
+
+    // ── Bug 修复 B：`UV_PYTHON_PREFERENCE` ──
+    //
+    // `uv tool install` 需要优先选 managed Python（我们装的 3.15.2），否则
+    // 可能走系统 python —— 与 `python.runtime.ts#buildUvEnv` 里设的
+    // `UV_PYTHON_PREFERENCE=managed` 不一致。
+    // 该 env 影响 `uv tool install` 建 venv 时选哪个 Python。
+    // **用户显式设置优先**（与 buildUvEnv 同款语义）。
+    if (!env.UV_PYTHON_PREFERENCE?.trim()) {
+        env.UV_PYTHON_PREFERENCE = "managed";
+    }
 
     // ⚠️ `uv tool install` 读这两个变量，不读 `UV_INSTALL_DIR`。
     env.UV_TOOL_BIN_DIR = uvToolBinDir();
@@ -626,13 +645,6 @@ function uvEnv(binDir?: string): NodeJS.ProcessEnv {
     //
     // 语义：仅当用户**未显式设置**时，才注入国内镜像；避免静默覆盖用户
     // 显式设置（企业内网镜像 / 自定义源等）。
-    //
-    // `UV_INDEX_URL`：已废弃（新版 uv 会打印 deprecation warning）但保留
-    // 兼容旧版本。uv 二进制现在通过 `releases/latest/download` /
-    // `LatestRelease` 下载（**无固定版本号**，版本随发布日期伸缩）；
-    // 不再有 `UV_VERSION` 常量可用于「适配到什么版本」的判断。仍然保留
-    // `UV_INDEX_URL` 是为了尽力覆盖可能被镜像 / 旧 uv 消费的路径，长期
-    // 可在确认新版 uv 完全忽略该变量后再移除。
     if (stableConfig().get("isChina")) {
         if (!env.UV_PYTHON_INSTALL_MIRROR?.trim()) {
             const mirror = firstNonEmpty(PYTHON_BUILD_STANDALONE_MIRROR.china);
@@ -916,11 +928,30 @@ const uvImpl: PackageImpl = {
         //    位置放在 `--force` 之后、`spec.package` 之前，避免与 package
         //    位置参数 / extras 的潜在交互。
         const extraArgs = spec.installArgs ?? [];
+        // ── 可观测性：显式记录 env 里的镜像与 Python 偏好 ──
+        //
+        // 用户日志里可直接确认是不是走国内 pypi（`UV_DEFAULT_INDEX` 有值
+        //   即国内，或来自用户显式 process.env 的同名 set）。
+        // 与 `python.runtime.ts#buildUvEnv` 保持同一份语义 —— 只在此处 log
+        //   一次（`uvEnv` 本身被 `probe` / `uninstall` 多处调用，作为工具
+        //   函数不宜打 log —— 会刷屏）。
+        //
+        // env 的构造只做一次：传给 `runCommand` 与 log 共用，避免重复计算。
+        //   注意 `runCommand` 内部会 `{ ...env }` clone 后 prepend manager
+        //   dirs —— **不 mutate 我们传进去的这个对象**，所以 log 之后取值是
+        //   稳定的。
+        const env = uvEnv(dirname(uv));
+        Logger.log(
+            `[packages:uv] uv tool install ${spec.package}：` +
+            `UV_DEFAULT_INDEX=${env.UV_DEFAULT_INDEX ?? "(官方源 PyPI)"}；` +
+            `UV_PYTHON_PREFERENCE=${env.UV_PYTHON_PREFERENCE ?? "(unset)"}；` +
+            `isChina=${stableConfig().get("isChina") === true}`,
+        );
         const result = await runCommand({
             executable: uv,
             args: ["tool", "install", "--force", ...extraArgs, spec.package],
             cwd: process.cwd(),
-            env: uvEnv(dirname(uv)),
+            env,
             timeoutMs: DEFAULT_TIMEOUT_MS,
             stdin: "ignore",
         });
