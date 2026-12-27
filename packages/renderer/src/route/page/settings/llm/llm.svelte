@@ -66,7 +66,9 @@
   const fuseIndex = $derived(new PinyinFuseSearch(searchItems));
 
   const fuseResult = $derived.by(() => {
-    const q = searchStore.searchQuery.trim();
+    // 防御：searchQuery 理论上永远是 string，但若上游注入的 store 是旧实例
+    // 或着其它病态状态，直接 trim 会抛 "Cannot read properties of undefined"。
+    const q = (searchStore.searchQuery ?? "").trim();
     if (!q) {
       const providerIds = new Set(configStore.providers.map((p) => p.id));
       const modelKeys = new Set<string>();
@@ -109,7 +111,8 @@
   // ---------- 过滤后的提供商 ----------
   let filteredProviders = $derived.by(() => {
     const tab = searchStore.activeFunctionTab;
-    const abilityFilter = searchStore.activeAbilityFilters;
+    // 防御：与 searchQuery 同理，避免 undefined 上做 .length 访问
+    const abilityFilter = searchStore.activeAbilityFilters ?? [];
 
     let list = configStore.providers.filter((p) => {
       const textMatch = fuseResult.providerIds.has(p.id);
@@ -128,8 +131,8 @@
 
   function getVisibleModels(provider: Provider): Model[] {
     const tab = searchStore.activeFunctionTab;
-    const abilityFilter = searchStore.activeAbilityFilters;
-    const q = searchStore.searchQuery.trim();
+    const abilityFilter = searchStore.activeAbilityFilters ?? [];
+    const q = (searchStore.searchQuery ?? "").trim();
 
     let list = provider.models.filter((m) => {
       const textMatch = q

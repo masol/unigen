@@ -12,11 +12,18 @@
     baseUrl = $bindable(""),
     maxConn = $bindable<number | undefined>(),
     proxyUrl = $bindable(""),
+    onMaxConnUserInput,
   }: {
     protocol?: ProviderProtocol;
     baseUrl?: string;
     maxConn?: number;
     proxyUrl?: string;
+    /**
+     * 用户主动改写 maxConn 时被调用（用于区分"外部推断写入"和"用户手动输入"，
+     * 使 ProviderConfigDialog 能判断何时才应该停止自动推断）。
+     * 注意：不是每次值变化都触发——仅限输入框的 oninput 事件。
+     */
+    onMaxConnUserInput?: () => void;
   } = $props();
 </script>
 
@@ -55,6 +62,8 @@
           const raw = (e.currentTarget as HTMLInputElement).value;
           const num = raw ? parseInt(raw) : undefined;
           maxConn = num != null && !Number.isNaN(num) ? num : undefined;
+          // 只有用户在输入框里主动键入才标记"已手动决定"
+          onMaxConnUserInput?.();
         }}
         placeholder="不限制"
         class="rounded-xl"

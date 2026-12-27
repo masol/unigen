@@ -2,12 +2,10 @@
 //
 // Python（uv）运行时 hook：
 //   - uv 环境变量隔离（buildUvEnv，含中国区镜像）；
-//   - `uv python install` 后处理；
+//   - `uv python install` 后处理 → **唯一**的"记录 managed Python 路径"时机；
 //   - 把 uv 路径类 env 同步到 `process.env`（syncUvProcessEnv），
 //     让 run_bash / run_node 等「非 uv provider」工具也能找到 uv managed python；
-//   - 持久化管理 Python 解释器实际路径（ensureManagedPythonRecorded /
-//     .uv-python.json → `process.env.UV_PYTHON`），消除「每次靠 env
-//     推导」的 4 层隐式猜测。
+//   - 持久化管理 Python 解释器实际路径（.uv-python.json → `process.env.UV_PYTHON`）。
 
 import { stableConfig } from "$libs/store/stable.js";
 import {
@@ -17,8 +15,10 @@ import {
 } from "$libs/utils/sys/dir.js";
 import Logger from "electron-log/main.js";
 import { execa } from "execa";
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import type { PostExtractContext } from "../../coderuntime/types.js";
 import type { ToolSpec } from "../types.js";
 import {
@@ -31,6 +31,8 @@ function firstNonEmpty(list: readonly string[]): string | undefined {
     return list.map((s) => s.trim()).find(Boolean);
 }
 
+// ── uv 路径类 env ──────────────────────────────────────────────
+
 /**
  * uv 的路径类环境变量（全部指向应用数据目录，不污染用户 home）。
  *
@@ -40,37 +42,19 @@ function firstNonEmpty(list: readonly string[]): string | undefined {
  *     ├── uv                    ← 归档解压后 uv 二进制本体
  *     ├── uvx                   ← uv 自带 tool runner
  *     ├── cache/                ← UV_CACHE_DIR
- *     └── interpreters/         ← UV_PYTHON_INSTALL_DIR（managed CPython）
- *           ├── cpython-3.15.2-linux-x86_64-gnu/   ← 具体版本
- *           └── cpython-3.15-linux-x86_64-gnu      ← 版本别名 symlink
+ *     ├── interpreters/         ← UV_PYTHON_INSTALL_DIR（managed CPython）
+ *     │     ├── cpython-3.15.2-linux-x86_64-gnu/   ← 具体版本
+ *     │     └── cpython-3.15-linux-x86_64-gnu      ← 版本别名 symlink
+ *     ├── python / python3 / python3.15            ← uv 写的 shim（UV_PYTHON_BIN_DIR）
+ *     └── .uv-python.json       ← 持久化记录（见下方 pythonPathRecordFile）
  *
  * 为什么 `UV_PYTHON_BIN_DIR` 要设为 `codeRuntimeDir("python")`（uv 二进制所在），
  * 而不是 `codeRuntimeDir("python","bin")`：
- *
- *   1. **`<runtime>/code/python/bin` 这个目录从来不存在** —— 我们从 archive
- *      手工解压 uv，没走 `uv self install`，历史代码里 `UV_INSTALL_DIR =
- *      <..>/python/bin` 是笔误/残留（实测 `ls <runtime>/code/python/` 只有
- *      `cache/ interpreters/ uv uvx`）。把一个不存在的目录设成
- *      `UV_PYTHON_BIN_DIR` 完全靠 uv 会不会自动 mkdir —— **不可接受的
- *      脆弱性**；
- *   2. 指向 `codeRuntimeDir("python")` 时，shim 与 `uv` / `uvx` 同目录：
- *        · 目录**一定存在**（uv 就在那里）；
- *        · `getReadyBinDirs()` 已经返回它（来自 `dirname(executablePath)`
- *          即 `<runtime>/code/python/uv → <runtime>/code/python`）→ 不需要
- *          额外加任何 PATH 条目；
- *        · shim 文件名 `python` / `python3` / `python3.15` 与 `uv` / `uvx`
- *          **没有同名冲突**。
- *
- *   - `UV_INSTALL_DIR`         ：uv self-installer 落点（我们不使用；值仅
- *                                作为语义对齐，指向 uv 二进制实际所在）。
- *
- *   - `UV_PYTHON_BIN_DIR`      ：`uv python install` 写出的 python **shim**
- *                                （`python` / `python3` / `python3.15` 等）目录。
- *
- *   - `UV_PYTHON_INSTALL_DIR`  ：managed CPython 落点。uv 依据它扫描 managed
- *                                列表，`uv run` 找不到时会 fallback 到系统 python。
- *
- *   - `UV_CACHE_DIR`           ：uv 缓存。
+ *   - `<runtime>/code/python/bin` **从来不存在**（我们从 archive 手工解压 uv，
+ *     没走 `uv self install` —— 实测 `ls` 只有 `cache/ interpreters/ uv uvx`）；
+ *   - `codeRuntimeDir("python")` **一定存在**（uv/uvx 就在那）且**已在 PATH**里
+ *     （来自 `dirname(executablePath)`）→ 不需要额外条目；
+ *   - shim 文件名 `python`/`python3`/`python3.15` 与 `uv`/`uvx` 无冲突。
  */
 function computeUvPaths(): {
     installDir: string;
@@ -88,20 +72,14 @@ function computeUvPaths(): {
 }
 
 /**
- * 把 uv 的路径类环境变量同步到 `process.env`。
+ * 把 uv 的路径类环境变量同步到 `process.env`（幂等）。
  *
- * 目的：让**所有**子进程（不只 `envProvider: "uv"` 的 `run_python`）都能
- * 读到这套路径。
- *
- * 为什么需要：
- *   - `run_python` 通过 `buildUvEnv()` 拿 `UV_PYTHON_INSTALL_DIR`，能定位
- *     managed python；
- *   - `run_bash` / `run_node` 的 `envProvider` 是 `"none"`，`exec.env` 里
- *     也没这些 key，一旦执行 `uv run` 就会 fallback 到
- *     `~/.local/share/uv/python`（默认）→ **找不到**我们在应用目录里装的
- *     managed python → 改用系统 python；
- *   - execa 默认 `extendEnv: true` → 子进程自动继承 `process.env`；把
- *     这套路径同步到 `process.env` 即可覆盖「从 shell 直接跑 uv」的场景。
+ * 目的：让**所有**子进程都能读到这套路径。
+ *   - `run_python` 通过 `buildUvEnv()` 拿了 `UV_PYTHON_INSTALL_DIR` → OK；
+ *   - `run_bash` / `run_node` 的 `envProvider` 是 `"none"`，`exec.env` 也没这些 key，
+ *     靠 execa 的 `extendEnv: true` 从 `process.env` 继承 → 若 process.env
+ *     没这些 → `uv run` 会 fallback 到 `~/.local/share/uv/python`（默认）找不到
+ *     我们装的 managed python → 用系统 python。
  */
 export function syncUvProcessEnv(): void {
     const paths = computeUvPaths();
@@ -109,24 +87,17 @@ export function syncUvProcessEnv(): void {
     process.env.UV_PYTHON_BIN_DIR = paths.pythonBinDir;
     process.env.UV_PYTHON_INSTALL_DIR = paths.pythonInstallDir;
     process.env.UV_CACHE_DIR = paths.cacheDir;
-    // 只在未设置时补 `python-preference=managed`（默认值）：防用户全局
-    // `~/.config/uv/uv.toml` 的 `python-preference = "system"` 把 uv
-    // 导向系统 python；用户 shell / input.env 显式设值则尊重。
     if (!process.env.UV_PYTHON_PREFERENCE?.trim()) {
         process.env.UV_PYTHON_PREFERENCE = "managed";
     }
 }
 
 /**
- * uv 执行环境（所有 uv 调用统一走这里）。
- *
- * 全部 UV_* 环境变量指向应用数据目录，不污染用户 home。
+ * uv 执行环境（所有正常 uv 调用统一走这里）。
  *
  * 中国区镜像（与 `packages/manager/impl.ts#uvEnv` 语义对齐）：
- *   - **用户显式设置优先**，只在缺失时注入国内镜像；
- *   - 早期实现是**无条件覆盖**（`env.UV_PYTHON_INSTALL_MIRROR = mirror`），
- *     若用户已在 shell / `input.env` 里设了企业内网镜像会被静默改掉 ——
- *     与 impl.ts 的约定漂移，本次统一。
+ *   - **用户显式设置优先**，只在缺失时注入国内镜像（上一版里"无条件覆盖"
+ *     的写法与 impl.ts 语义漂移，已修）。
  */
 export function buildUvEnv(
     overrides?: Record<string, string>,
@@ -139,7 +110,6 @@ export function buildUvEnv(
     env.UV_PYTHON_INSTALL_DIR = paths.pythonInstallDir;
     env.UV_CACHE_DIR = paths.cacheDir;
 
-    // 只在未设置时补 `managed`（见 syncUvProcessEnv 里相同理由）。
     if (!env.UV_PYTHON_PREFERENCE?.trim()) {
         env.UV_PYTHON_PREFERENCE = "managed";
     }
@@ -164,46 +134,61 @@ export function buildUvEnv(
     return env;
 }
 
+// ── 纯文本路径判：在 dir 之下？ ────────────────────────────────────
+//
+// 用于「拒绝任何不在 interpreters/ 之下的持久化路径」——即上一版把
+// `/home/masol/projects/unigen/.venv/bin/python` 写进持久化的污染源。
+//
+// 语义：`relative(dir, target)` 不以 `..` 开头 且非跨盘绝对路径。
+// 注意不能用 `rel.startsWith("..")`（会把 `..foo` 这种合法目录误拒），
+// 必须切第一段比较。
+
+function isUnder(dir: string, target: string): boolean {
+    const rel = relative(resolvePath(dir), resolvePath(target));
+    if (rel === "") return true;
+    if (isAbsolute(rel)) return false;
+    return rel.split(/[\\/]/)[0] !== "..";
+}
+
 // ── 持久化管理 Python 解释器实际路径 ────────────────────────────
 //
-// 为什么需要持久化：之前所有路径决策都依赖 env 推导（`UV_PYTHON_INSTALL_DIR`
-// → uv 扫描 → uv 挑版本 → uv 启动），期间 4 层都可能在用户环境下被干扰
-// （`~/.config/uv/uv.toml` / `python-preference` / `--no-project` 交互 /
-// `VIRTUAL_ENV` 残留 / 未来 uv 命名规则变化）。一旦某个环节漂移，症状就是
-// "uv 装完毕后就找不到自己安装的那个 python，用系统 python"。
+// ── 设计约束（**本轮修正**）──
 //
-// 持久化方案：**一次性记录 `uv python find <version>` 输出的绝对路径**，
-// 之后通过 `UV_PYTHON=<abs>` 环境变量传给 uv —— 一条绝对路径直接跳过所有
-// "选哪个 python" 的推理。
+// 用户复盘：上一版在**运行期**（`getReadyBinDirs` → `ensureManagedPythonRecorded`）
+// 也会「探测 + 写持久化」。当时的错误行为：
 //
-// 为什么用 `uv python find` 而不是自己 `readdir(interpreters)`：
-//   - `uv python find` 是 uv 官方「查路径」命令，尊重所有当前 env / 配置；
-//   - 不依赖 uv 的目录命名规则（`cpython-3.15.2-linux-x86_64-gnu` 这种
-//     命名可能随 uv 版本演化）；
-//   - 不用自己实现"哪个目录是最新"的逻辑。
+//   1. `uv python find 3.15.2` **没设 cwd** → 当主进程 cwd = 用户项目目录
+//      （`~/projects/unigen`）时，uv 扫描到 `~/projects/unigen/.venv` → 把**项目
+//      级**虚拟环境的 python 返回（`/home/.../projects/unigen/.venv/bin/python`）；
+//   2. 于是把项目 venv 的 python 写进持久化 → **固化了错误**；
+//   3. 下次 5 秒 TTL 过期重算，读到错记录 → 再写错 → **无法恢复**。
 //
-// 文件位置：`<runtime>/code/python/.uv-python.json`。
-//   - `<runtime>/code/python/` 与 `uv`、`uvx`、`cache/`、`interpreters/` 同目录
-//     （语义内聚）；
+// 正确原则（用户明确）：**只在安装时记录**。其它时间——**哪怕文件不存在**——
+// 也只读不写，让 uv 走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
+//
+// 修正后：
+//   - `recordManagedPythonPath`（**只** `pythonApplyPostExtract` 调）：
+//       probe（**隔离 env + cwd=tmpdir**）→ write 文件 → set UV_PYTHON。
+//   - `applyPersistedPythonPath`（**每次** `getReadyBinDirs` 调）：
+//       只读 → 命中则 set UV_PYTHON；miss/invalid 则 clear UV_PYTHON → 走 fallback。
+//       **不 probe、不写**。
+//   - 读/写都过 `isUnder(interpreters/)` 门禁：**绝不**接受 base 外的路径。
+//   - `probePersistentPythonPath` 返回判别联合（missing / invalid / ok），invalid 时**删除**
+//     垃圾文件（上一版留下的 `.venv/bin/python` 一读就会被 invalid → 删 → 自动自愈）。
+//
+// ── 文件位置 ──
+//   `<runtime>/code/python/.uv-python.json`
+//   - 与 `uv`、`uvx`、`cache/`、`interpreters/` 同目录（语义内聚）；
 //   - `uninstallEngine('python')` 用 `fs.rm(codeRuntimeDir("python"))` → 自动删；
-//   - 不动 `codeRuntimeStatus` schema（避免摊开 `types/appconfig.ts` /
-//     `manager/types.ts` / `manager/status.ts` 等改动）。
+//   - 不动 `codeRuntimeStatus` schema。
 
-/**
- * 持久化记录 schema。
- *
- * `version` 用于未来 `PYTHON_DEFAULT_VERSION` 升级时触发重探：
- * 版本变 → 记录失效 → 重新 `uv python find <newVersion>`。
- */
 interface PythonPathRecord {
     version: string;
     executablePath: string;
     recordedAt: number;
 }
 
-/**
- * 持久化文件：`<runtime>/code/python/.uv-python.json`。
- */
+/** 持久化文件：`<runtime>/code/python/.uv-python.json`。 */
 function pythonPathRecordFile(): string {
     return join(codeRuntimeDir("python"), ".uv-python.json");
 }
@@ -222,66 +207,103 @@ function isPythonPathRecord(v: unknown): v is PythonPathRecord {
 }
 
 /**
- * 读持久化记录；无效 / 损坏 / 路径不存在 → `null`。
+ * 读持久化记录的判别联合。
  *
- * **安全容错重点**：三条"文件不完整"路径：
- *   1. 文件不存在（ENOENT）→ 静默返回 null（正常首次）;
- *   2. 文件存在但 JSON 坏 / schema 无效 → warn + null；
- *   3. 文件有效但 `executablePath` 已不存在（`uv python uninstall` /
- *      手工清）→ warn + null。
+ * 为什么用判别联合（而不是 `null`）：调用方需要区分
+ *   - `missing`  → 文件本来就不存在（首次 / 卸载后 / 用户手删） → **只** clear UV_PYTHON，不写不怨；
+ *   - `invalid`  → 文件在但**是垃圾**（JSON 坏 / schema 错 / 路径失效 / **base 外**）→
+ *                  **删除**它（否则每次 getReadyBinDirs 都重复读到同一份垃圾 + warn 刷屏） → clear。
+ *   - `ok`       → 有效 → 用。
  *
- * 所有 null 路径都让上游走 `uv python find` 重探（"退一步再猜"）——
- * 这与"旧环境兼容"是同一个语义。
+ * 所有 non-ok 路径都把 `process.env.UV_PYTHON` 清掉（若仍是我们设的）→ 让
+ * uv 走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
  */
-async function readPersistentPythonPath(): Promise<PythonPathRecord | null> {
+type PythonPathProbe =
+    | { kind: "missing" }
+    | { kind: "invalid"; reason: string }
+    | { kind: "ok"; record: PythonPathRecord };
+
+async function probePersistentPythonPath(): Promise<PythonPathProbe> {
     const file = pythonPathRecordFile();
     let raw: string;
     try {
         raw = await fs.readFile(file, "utf8");
     } catch (error) {
-        // ENOENT 是首次安装的正常态，不 warn；其余（EACCES 等）打条日志。
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-            Logger.warn(
-                `[toolspec:python] 读取持久化文件失败（忽略）：` +
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return { kind: "missing" };
+        return {
+            kind: "invalid",
+            reason:
+                `读取失败（${code ?? "unknown"}）：` +
                 `${error instanceof Error ? error.message : String(error)}`,
-            );
-        }
-        return null;
+        };
     }
+
     let parsed: unknown;
     try {
         parsed = JSON.parse(raw);
     } catch {
-        Logger.warn(`[toolspec:python] 持久化文件 JSON 损坏：${file}`);
-        return null;
+        return { kind: "invalid", reason: "JSON 损坏" };
     }
     if (!isPythonPathRecord(parsed)) {
-        Logger.warn(
-            `[toolspec:python] 持久化文件字段无效：${file}（已忽略）`,
-        );
-        return null;
+        return { kind: "invalid", reason: "schema 不符" };
     }
+
+    // ⚠️ **关键门禁**：必须落在 `interpreters/` 之下。
+    //   上一版的 bug 就是把 `~/projects/unigen/.venv/bin/python` 写进了持久化
+    //   —— 这里**必须**拒绝（否则每次 getReadyBinDirs 都踩）。
+    if (!isUnder(codeRuntimePythonInterpretersDir(), parsed.executablePath)) {
+        return {
+            kind: "invalid",
+            reason:
+                `路径不在 interpreters/ 之下：${parsed.executablePath} ` +
+                `（expected under ${codeRuntimePythonInterpretersDir()}）`,
+        };
+    }
+
     try {
         await fs.access(parsed.executablePath);
     } catch {
-        Logger.warn(
-            `[toolspec:python] 持久化的 python 路径已失效：` +
-            `${parsed.executablePath}`,
-        );
-        return null;
+        // ⚠️ 这里**不能**在模板字符串里嵌套反引号（如 "`uv python uninstall`"）
+        // —— 会提前闭合外层模板字符串，让后面的分词成为代码表达式。
+        //    保持纯文本描述即可。
+        return {
+            kind: "invalid",
+            reason:
+                `路径已失效（可能被 uv python uninstall 或手工清除）：` +
+                `${parsed.executablePath}`,
+        };
     }
-    return parsed;
+
+    return { kind: "ok", record: parsed };
 }
 
 /**
  * 原子写持久化记录（tmp + rename）。
- * 写入失败不抛——上游只需知道"没用上持久化"，因果由 warn 日志承担。
+ *
+ * tmp 名**必须**唯一：上一版用 `Date.now()` 做后缀，同毫秒并发（多个
+ * `getReadyBinDirs` 同时进）会撞同一个 tmp → 只有第 1 个 rename 成功，其余
+ * 5 个报 `ENOENT`（用户日志里贴的 6 条）。加 `randomBytes(4)`。
+ *
+ * 写前再过一次 base 门禁（source 防御）：**绝不**把 `interpreters/` 之外的
+ * 路径写盘。
  */
 async function writePersistentPythonPath(
     record: PythonPathRecord,
 ): Promise<void> {
+    if (!isUnder(codeRuntimePythonInterpretersDir(), record.executablePath)) {
+        Logger.error(
+            `[toolspec:python] 拒绝持久化 interpreters/ 之外的路径：` +
+            `${record.executablePath}`,
+        );
+        return;
+    }
+
     const file = pythonPathRecordFile();
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const tmp =
+        `${file}.${process.pid}.${Date.now()}.` +
+        `${randomBytes(4).toString("hex")}.tmp`;
+
     try {
         await fs.mkdir(codeRuntimeDir("python"), { recursive: true });
         await fs.writeFile(tmp, JSON.stringify(record, null, 2), "utf8");
@@ -292,27 +314,77 @@ async function writePersistentPythonPath(
         );
     } catch (error) {
         Logger.warn(
-            `[toolspec:python] 写持久化文件失败：${error instanceof Error ? error.message : String(error)
-            }`,
+            `[toolspec:python] 写持久化文件失败：` +
+            `${error instanceof Error ? error.message : String(error)}`,
         );
         await fs.unlink(tmp).catch(() => undefined);
     }
 }
 
 /**
+ * 删除无效持久化文件（`probePersistentPythonPath` 返回 `invalid` 时调）。
+ * 幂等：ENOENT 静默（别人已删）。
+ */
+async function deletePersistentPythonPathFile(): Promise<void> {
+    const file = pythonPathRecordFile();
+    try {
+        await fs.unlink(file);
+        Logger.log(`[toolspec:python] 已删除无效的持久化文件：${file}`);
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+        Logger.warn(
+            `[toolspec:python] 删除持久化文件失败：` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+}
+
+/**
  * 通过 `uv python find <version>` 探测实际可执行文件路径。
  *
- * 传入 `env` 应为 `buildUvEnv()`（含 `UV_PYTHON_INSTALL_DIR` 等）——
- * `uv python find` 会读这些 env 决定去哪个 `interpreters/` 找。
+ * ── **必须**隔离环境（本次核心修复） ─────────────────────────
  *
- * 失败返回 `null`（不抛错，让调用方决定是否继续写）。
+ * `uv python find` 的解析顺序（uv 文档）：
+ *   1. `--python` / `UV_PYTHON`
+ *   2. 激活的 virtualenv（`VIRTUAL_ENV` / `CONDA_PREFIX`）
+ *   3. **当前目录找 `pyproject.toml` / `.venv`**  ← 上一版的坑
+ *   4. 其它
+ *
+ * 上一版没指定 cwd → 主进程 cwd = `~/projects/unigen` 时，uv 直接把
+ * `~/projects/unigen/.venv/bin/python` 返回，我把它写进持久化。
+ *
+ * 修复：
+ *   - `cwd: os.tmpdir()`（破坏「从 cwd 往上找 pyproject.toml/.venv」）；
+ *   - 删掉 env 里能劫持的入口：`UV_PYTHON`（否则 find 立即返回它）、
+ *     `VIRTUAL_ENV`、`CONDA_PREFIX`、`PYENV_VERSION`、`UV_PROJECT_ENVIRONMENT`；
+ *   - `UV_PYTHON_PREFERENCE=only-managed`（**绝不** fallback 到 system / venv / conda）；
+ *   - `UV_PYTHON_DOWNLOADS=never`（防 find 顺手联网装）；
+ *   - 结果再过一次 `isUnder(interpreters/)` 兜底（防上面任何隔离失效）。
+ *
+ * 失败返回 `null`（不抛错）→ 调用方按 `recordManagedPythonPath` 的规则处理。
  */
 async function resolveManagedPython(
     uvExecutablePath: string,
     version: string,
-    env: NodeJS.ProcessEnv,
     signal?: AbortSignal,
 ): Promise<string | null> {
+    // 隔离 env：不从 buildUvEnv() 出发（它含 process.env.UV_PYTHON，会直接
+    // 让 find 返回当前值而跳过扫描）。
+    const env: NodeJS.ProcessEnv = { ...process.env };
+
+    delete env.UV_PYTHON;
+    delete env.VIRTUAL_ENV;
+    delete env.CONDA_PREFIX;
+    delete env.PYENV_VERSION;
+    delete env.UV_PROJECT_ENVIRONMENT;
+
+    // 确保 uv 只扫**我们**的 interpreters/
+    env.UV_PYTHON_INSTALL_DIR = codeRuntimePythonInterpretersDir();
+    env.UV_PYTHON_BIN_DIR = codeRuntimeDir("python");
+    env.UV_CACHE_DIR = codeRuntimeUvCacheDir();
+    env.UV_PYTHON_PREFERENCE = "only-managed";
+    env.UV_PYTHON_DOWNLOADS = "never";
+
     try {
         const result = await execa(
             uvExecutablePath,
@@ -323,9 +395,12 @@ async function resolveManagedPython(
                 stdin: "ignore",
                 timeout: 15_000,
                 env,
+                // cwd **必须**是"绝对没有项目"的目录（见上方注释）。
+                cwd: tmpdir(),
                 ...(signal ? { cancelSignal: signal } : {}),
             },
         );
+
         if (result.exitCode !== 0) {
             Logger.warn(
                 `[toolspec:python] uv python find ${version} 失败（exit=${result.exitCode}）：` +
@@ -333,14 +408,33 @@ async function resolveManagedPython(
             );
             return null;
         }
-        // Windows 上 uv 的 stdout 可能带 BOM；剥掉再当路径用。
-        const path = result.stdout.trim().replace(/^\uFEFF/, "");
+
+        // **取 stdout 最后一行**（更鲁棒：兼容某些 uv 版本在前面 echo 一行
+        // 信息、或输出带多余行；单行时等价于原样）。
+        //   逐行处理：`.split(/\r?\n/)` → 去掉空行 → 取最后一行。
+        //   Windows 上的 `\r` 由 split 的 `\r?\n` 一并处理；
+        //   BOM 靠 `.replace(/^\uFEFF/, "")` 处理。
+        const lines = result.stdout
+            .split(/\r?\n/)
+            .map((l) => l.replace(/^\uFEFF/, "").trim())
+            .filter((l) => l.length > 0);
+        const path = lines.length > 0 ? lines[lines.length - 1]! : "";
         if (!path) {
             Logger.warn(
                 `[toolspec:python] uv python find ${version} 输出为空。`,
             );
             return null;
         }
+
+        // 最终兜底：无论上面哪层隔离失效，**不能**接受目录外的路径。
+        if (!isUnder(codeRuntimePythonInterpretersDir(), path)) {
+            Logger.warn(
+                `[toolspec:python] uv python find 返回了解释器目录之外的路径：` +
+                `${path}（拒绝；expected under ${codeRuntimePythonInterpretersDir()}）。`,
+            );
+            return null;
+        }
+
         try {
             await fs.access(path);
         } catch {
@@ -352,40 +446,33 @@ async function resolveManagedPython(
         return path;
     } catch (error) {
         Logger.warn(
-            `[toolspec:python] uv python find ${version} 异常：${error instanceof Error ? error.message : String(error)
-            }`,
+            `[toolspec:python] uv python find ${version} 异常：` +
+            `${error instanceof Error ? error.message : String(error)}`,
         );
         return null;
     }
 }
 
-/**
- * 标记 `process.env.UV_PYTHON` 是否由我们设置过（及其值）。
- *
- * 语义：
- *   - `weSetUvPython === true` 且 `process.env.UV_PYTHON === ourUvPythonValue`
- *     → 我们自己设的，**允许**覆盖 / 清理；
- *   - 否则（用户 shell / input.env 设的其它值）→ **尊重用户，不动**。
- */
+// ── process.env.UV_PYTHON 归属记账 ────────────────────────────────
+//
+// 语义：
+//   - 我们自己设的（weSetUvPython && current === ourUvPythonValue）→ **允许**覆盖 / 清理；
+//   - 非我们设的（用户 shell / input.env / 别人改的）→ **尊重，不动**。
 let weSetUvPython = false;
 let ourUvPythonValue: string | undefined;
 
 /**
  * 在**尊重用户显式意图**的前提下，把 `process.env.UV_PYTHON` 指向给定路径。
  *
- * - 空 → 设；
- * - 当前值是我们自己设的（`weSetUvPython && current === ourUvPythonValue`）→
- *   允许覆（**uninstall → reinstall 场景的关键**：重装后 `persisted` 里已经
- *   是新路径，但 `process.env.UV_PYTHON` 还残留旧路径——旧代码
- *   `if (!process.env.UV_PYTHON?.trim())` 会因为"非空 → 跳过"而让旧值继续
- *   生效 → `uv run` 报 python not found）；
- * - 当前值不是我们设的（用户手动 / shell / input.env 设的）→ **不动**。
+ * 当前值是我们自己设的 → 允许覆（**uninstall → reinstall 场景**：重装后持久化
+ * 里已经是新路径，process.env.UV_PYTHON 还残留旧路径，旧代码
+ * `if (!process.env.UV_PYTHON?.trim())` 会因"非空 → 跳过"而让旧值继续生效）；
+ * 非我们设的 → 不动。
  */
 function setUvPythonIfOurs(executablePath: string): void {
     const current = process.env.UV_PYTHON?.trim();
     if (current) {
-        const isOurs =
-            weSetUvPython && current === ourUvPythonValue;
+        const isOurs = weSetUvPython && current === ourUvPythonValue;
         if (!isOurs) return;
     }
     process.env.UV_PYTHON = executablePath;
@@ -394,12 +481,11 @@ function setUvPythonIfOurs(executablePath: string): void {
 }
 
 /**
- * 若 `process.env.UV_PYTHON` 仍是**我们设的**那个值 → 清掉它。
+ * 若 `process.env.UV_PYTHON` 仍是我们设的那个值 → 清掉。
  *
- * 用于「探测失败」：目标 python 已不存在 → 清零 `UV_PYTHON` 让 uv 退回
- * `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
- *
- * 用户手动改过的（current !== ourUvPythonValue）**不动**。
+ * 用于：
+ *   - 持久化 miss / invalid（走 fallback）；
+ *   - `probe` 失败（探测不到新版本，让 uv 用旧 managed 或系统 python 兜底）。
  */
 function clearUvPythonIfOurs(): void {
     if (
@@ -409,78 +495,116 @@ function clearUvPythonIfOurs(): void {
     ) {
         return;
     }
-    // ⚠️ 先存值再 clear —— 否则下面日志里打印的是 `undefined`（早一轮的
-    //    实现踩过这个坑）。
+    // 先存值再 clear —— 否则下面日志打印的是 undefined（上一版踩过）。
     const previous = ourUvPythonValue;
     delete process.env.UV_PYTHON;
     weSetUvPython = false;
     ourUvPythonValue = undefined;
     Logger.warn(
-        `[toolspec:python] 已清除失效的 process.env.UV_PYTHON（原值：` +
-        `${previous}）。`,
+        `[toolspec:python] 已清除失效的 process.env.UV_PYTHON（原值：${previous}）。`,
     );
 }
 
+// ── 记录（**只**安装时调用） ────────────────────────────────────
+
+const recordInflight = new Map<string, Promise<void>>();
+
 /**
- * 确保 `process.env.UV_PYTHON` 指向 uv 管理的 Python 实际路径。
+ * 记录 managed Python 的实际路径。
+ *
+ * **只能在 `pythonApplyPostExtract`（uv python install 刚结束的时刻）调用**。
+ * 其它时间不要调 —— 你不在"刚装完"的确定上下文里，探到什么都可能是错的。
  *
  * 流程：
- *   1. 读持久化记录：version 匹配 + 路径存在 → 命中 → `setUvPythonIfOurs`
- *      → 复用（跳过探测）；
- *   2. 否则 `uv python find <version>` 现场探测：
- *        · 成功 → 写持久化 → `setUvPythonIfOurs(found)`；
- *        · 失败 → `clearUvPythonIfOurs()`（若还握着我们的旧值）→ 让 uv
- *          退回 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）；
+ *   1. 隔离 env + cwd=tmpdir 下跑 `uv python find <version>`（见
+ *      `resolveManagedPython`）；
+ *   2. 成功 → base 校验 → 写持久化 → `setUvPythonIfOurs(found)`；
+ *   3. 失败 → **不写、不清**（保留上次有效记录 —— 重装同版本时，上次的
+ *      记录仍然是对的）。
  *
- * 幂等：
- *   - 持久化命中路径 → 只读 1 次文件 + `fs.access`（无 spawn uv）；
- *   - 与 `getReadyBinDirs` 的 5 秒 TTL 缓存协同 → 每 5 秒最多触发一次，
- *     且这次也是纯读盘（快）。
- *
- * `version` 缺省 `PYTHON_DEFAULT_VERSION`。
- *   ⚠️ 若未来 spec 的 `install.postExtractParams.pythonVersion` 与
- *   `PYTHON_DEFAULT_VERSION` **不一致**，调用点必须显式传 `options.version`
- *   —— 否则持久化的 `version` 字段会与当前 spec 想要的不一致，会引发
- *   "升级后拿不到新版"的微妙 bug。`pythonApplyPostExtract` 已正确传了；
- *   `getReadyBinDirs` 处走缺省（**现状两者同源**）。
+ * in-flight Map 去重：防并发（正常情况下安装只调 1 次；防御性）。
  */
-export async function ensureManagedPythonRecorded(
+export async function recordManagedPythonPath(
     uvExecutablePath: string,
     options?: { version?: string; signal?: AbortSignal },
 ): Promise<void> {
     const version = options?.version ?? PYTHON_DEFAULT_VERSION;
     const signal = options?.signal;
+    const key = `${uvExecutablePath}::${version}`;
 
-    // 1. 持久化命中（version 匹配 + 路径存在）
-    const persisted = await readPersistentPythonPath();
-    if (persisted && persisted.version === version) {
-        setUvPythonIfOurs(persisted.executablePath);
-        return;
-    }
+    const existing = recordInflight.get(key);
+    if (existing) return existing;
 
-    // 2. 现场探测
-    const env = buildUvEnv();
-    const found = await resolveManagedPython(
-        uvExecutablePath,
-        version,
-        env,
-        signal,
-    );
-    if (!found) {
-        Logger.warn(
-            `[toolspec:python] 未能定位 uv managed Python ${version}；` +
-            `UV_PYTHON 交由 uv 默认选择逻辑（UV_PYTHON_INSTALL_DIR 扫描）。`,
+    const task = (async () => {
+        Logger.log(
+            `[toolspec:python] 记录 managed Python ${version} 路径...`,
         );
-        clearUvPythonIfOurs();
-        return;
-    }
+        const found = await resolveManagedPython(
+            uvExecutablePath,
+            version,
+            signal,
+        );
+        if (!found) {
+            Logger.warn(
+                `[toolspec:python] 未能定位 managed Python ${version}` +
+                `（uv python find 失败 / 返回非 managed / base 外）；` +
+                `不写持久化，后续由 uv 走自身 fallback。`,
+            );
+            return;
+        }
+        await writePersistentPythonPath({
+            version,
+            executablePath: found,
+            recordedAt: Date.now(),
+        });
+        setUvPythonIfOurs(found);
+    })();
 
-    await writePersistentPythonPath({
-        version,
-        executablePath: found,
-        recordedAt: Date.now(),
-    });
-    setUvPythonIfOurs(found);
+    recordInflight.set(key, task);
+    try {
+        await task;
+    } finally {
+        recordInflight.delete(key);
+    }
+}
+
+// ── 应用（**只读**，每次运行期） ──────────────────────────────────
+
+/**
+ * 从持久化读取 managed Python 路径并同步到 `process.env.UV_PYTHON`。
+ *
+ * 由 `getReadyBinDirs`（python engine ready 时）调；**只读不写**（用户原则：
+ * 运行期哪怕文件不存在也不"补救"）。
+ *
+ * 行为矩阵（**不**校验 `record.version === PYTHON_DEFAULT_VERSION`）：
+ *   - `ok` → `setUvPythonIfOurs(record.executablePath)`；
+ *     · **不做** version 检查：record 里是绝对路径、指向存在的 managed
+ *       python——即使 `PYTHON_DEFAULT_VERSION` 在升级后变了，用旧的绝对路径
+ *       也没有坏处（uv 即使走 fallback 也只能找到旧版本，因为新版本还没装）。
+ *       若真的重装，`recordManagedPythonPath` 会重新写新版本、覆写 record，
+ *       下一次 `getReadyBinDirs` 会读新值。
+ *   - `invalid`（含历史 `.venv` 污染 / 目录外 / 路径失效 / JSON 坏）
+ *       → **删除**文件 + warn + `clearUvPythonIfOurs`；
+ *   - `missing`（文件不存在）→ 静默 + `clearUvPythonIfOurs`。
+ *
+ * 后两者之后，uv 会走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）——
+ * 与上一版一致，但**不再**写错持久化。
+ */
+export async function applyPersistedPythonPath(): Promise<void> {
+    const probe = await probePersistentPythonPath();
+
+    if (probe.kind === "ok") {
+        setUvPythonIfOurs(probe.record.executablePath);
+        return;
+    } else if (probe.kind === "invalid") {
+        Logger.warn(
+            `[toolspec:python] 持久化记录无效：${probe.reason}（将删除文件）`,
+        );
+        await deletePersistentPythonPathFile();
+        // fallthrough
+    }
+    // missing / invalid → fallback：清掉我们的 UV_PYTHON。
+    clearUvPythonIfOurs();
 }
 
 export async function pythonApplyPostExtract(
@@ -500,12 +624,11 @@ export async function pythonApplyPostExtract(
         cancelSignal: ctx.signal,
     });
 
-    // 安装后立即探测 + 持久化实际路径。
-    // 必须在此处做（而不是只在 `getReadyBinDirs` 里兜底）：这里刚装完，
-    // 状态最确定；且这一步成功后，`ensureEngine` 完成的下一瞬——用户
-    // 可立即调 `run_python` 或 `run_bash`——`UV_PYTHON` 已经在
-    // `process.env` 里，无需再走现场探测。
-    await ensureManagedPythonRecorded(ctx.executablePath, {
+    // 安装后**立刻**记录 —— **唯一**的"写持久化"时刻。
+    // 此刻上下文最确定（刚执行完 `uv python install`）→ 隔离 env 的 `uv python
+    // find` 会返回它刚装的。完成后 `process.env.UV_PYTHON` 已指向实际路径，
+    // 用户下一瞬可调 `run_python` / `run_bash` 直接命中。
+    await recordManagedPythonPath(ctx.executablePath, {
         version,
         signal: ctx.signal,
     });

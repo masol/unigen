@@ -13,10 +13,16 @@ export class SearchStore {
     activeFunctionTab = $state<ModelAbility | null>(null);
     activeAbilityFilters = $state<string[]>([]);
 
+    /**
+     * 说明：防御性写法 `?? ""` / `?.length ?? 0` 是为了避免病态输入（例如
+     * 旧的、字段缺失的实例）让 derived 求值直接抛错。它们不会破坏响应式，
+     * 因为 `this.searchQuery` / `this.activeAbilityFilters` 本身仍是被读取的
+     * `$state` 字段。
+     */
     isFiltering = $derived(
-        this.searchQuery.trim() !== "" ||
+        (this.searchQuery ?? "").trim() !== "" ||
         this.activeFunctionTab !== null ||
-        this.activeAbilityFilters.length > 0,
+        (this.activeAbilityFilters?.length ?? 0) > 0,
     );
 
     /**
@@ -65,6 +71,17 @@ export class SearchStore {
     }
 }
 
-const KEY = Symbol.for('unigen.renderer.searchStore');
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const searchStore: SearchStore = ((globalThis as any)[KEY] ??= new SearchStore());
+/**
+ * Module-level 单例。
+ *
+ * 为什么不再使用 `((globalThis as any)[Symbol.for(...)] ??= new SearchStore())`：
+ *  1. 在 Vite / ESM 环境下，`export const` 本身就是单例——每次 import 同一模块
+ *     得到的就是同一个对象，不需要人工"注入 globalThis"。
+ *  2. 该缓存会**保留上一份旧实例**：在 HMR 或跨构建缓存场景中，旧实例的字段
+ *     可能已与当前代码期望不同（例如缺字段），随后读取 `searchQuery` 得到
+ *     `undefined`，在 `.trim()` 处直接抛出
+ *     `Cannot read properties of undefined (reading 'trim')`。
+ *  3. 只有"跨 realm / 跨 bundle 必须共享同一实例"才需要该模式；本项目没有
+ *     这种需求。
+ */
+export const searchStore = new SearchStore();

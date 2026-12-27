@@ -58,13 +58,14 @@
 //   `uv tool install` 的 shim 目录（`UV_TOOL_BIN_DIR`）**仅当 `python`
 //   engine enabled 且 status ready 时**加入。
 //
-//   **本轮新增**：`python` engine ready 时把 uv 路径类 env 同步到
-//   `process.env`（`syncUvProcessEnv`），并确保 managed Python 路径被
-//   持久化记录 + `UV_PYTHON` 被设置（`ensureManagedPythonRecorded`）。
-//   `UV_PYTHON_BIN_DIR` 在 `python.runtime.ts` 里被指向
-//   `codeRuntimeDir("python")`（uv 二进制所在目录）—— 该目录已在 PATH
-//   里（来自 `dirname(executablePath)`），shim 就会落在那里，无需再加
-//   新 PATH 条目。
+//   **本轮新增**：`python` engine ready 时调
+//     - `syncUvProcessEnv()` 把 uv 路径类 env 同步到 `process.env`；
+//     - `applyPersistedPythonPath()` **只读**持久化 `.uv-python.json`
+//       决定是否设 `process.env.UV_PYTHON`（**不在运行期 probe / 写文件**
+//       —— 用户原则："只在安装时记录"，运行期只用持久化记录或退回 uv 默认）。
+//   `UV_PYTHON_BIN_DIR` 在 `python.runtime.ts` 里被指向 `codeRuntimeDir("python")`
+//   （uv 二进制所在目录）—— 该目录已在 PATH 里（来自 `dirname(executePath)`），
+//   shim 就会落在那里，无需再加新 PATH 条目。
 //
 // 【`dirname(executablePath)` 退化过滤 — 上一轮新增】
 //   用户在 Windows 上实测的前一轮：PATH 第 6 位出现单独的 `/` 条目。
@@ -126,11 +127,11 @@ import { ToolRegistrar } from "./registrar.js";
 import { RuntimeResolver } from "./runtime.js";
 import { SpecCache } from "./spec.js";
 import { StatusManager } from "./status.js";
-// uv 路径类 env 同步 + managed Python 路径持久化。
+// uv 路径类 env 同步 + managed Python 路径**只读**应用。
 // 方向与既有 `createEngineFromSpec` / `ToolRegistrar` 的 import 一致
 // （coderuntime → toolspec）；不引入新层依赖。
 import {
-    ensureManagedPythonRecorded,
+    applyPersistedPythonPath,
     syncUvProcessEnv,
 } from "$libs/toolspec/programmatic/python.runtime.js";
 
@@ -156,9 +157,6 @@ async function pathExists(target: string): Promise<boolean> {
  * 判定（保守 — 宁可**少**加个目录，也不把垃圾塞进 PATH）：
  *   - 空串 / `.` / `..` / `/` / `\`；
  *   - Windows：驱动根（`C:\` / `C:/` / `C:`）、UNC 根（`\\server\share`）。
- *
- * 注意：只按**整值**判；`/opt/foo`、`C:\Users\…` 这类正常目录**不**受
- * 影响。
  */
 function isDegenerateBinDir(dir: string): boolean {
     if (!dir) return true;
@@ -171,9 +169,7 @@ function isDegenerateBinDir(dir: string): boolean {
         return true;
     }
     if (process.platform === "win32") {
-        // 驱动根：`C:\`、`C:/` 或裸 `C:`。
         if (/^[A-Za-z]:[\\/]?$/.test(dir)) return true;
-        // UNC 根：`\\server\share`（可选尾分隔符）。
         if (/^[\\/]{2}[^\\/]+[\\/][^\\/]+[\\/]?$/.test(dir)) return true;
     }
     return false;
@@ -189,17 +185,10 @@ export interface EnsureEngineOptions {
     registerTool?: RegisterToolFn;
 }
 
-/**
- * `uninstallEngine` 的返回值。
- */
 export interface UninstallEngineResult {
-    /** 是否删除了可执行文件根目录（含原来是否存在的判断）。 */
     removedRoot: boolean;
-    /** 是否删除了下载缓存目录（含原来是否存在的判断）。 */
     removedDownload: boolean;
-    /** 两项都不存在时 `true`；用于幂等性判断。 */
     alreadyAbsent: boolean;
-    /** 磁盘删除失败的项（人类可读）；空数组表示全部成功。 */
     failedRemovals: string[];
 }
 
@@ -226,22 +215,12 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     #inflight = new Map<string, Promise<CodeRuntimeEngineStatus>>();
     #controllers = new Map<string, AbortController>();
 
-    /**
-     * 懒安装的「同引擎并发去重」表。
-     */
     #pending = new Map<string, Promise<void>>();
 
-    /**
-     * `init()` 的进行中 / 已完成 promise。
-     */
     #initPromise: Promise<void> | null = null;
 
-    /**
-     * `getReadyBinDirs()` 的 TTL 缓存。
-     */
     #binDirsCache: { dirs: string[]; expiresAt: number } | null = null;
 
-    /** `getReadyBinDirs()` 缓存 TTL（毫秒）。 */
     readonly #BIN_DIRS_TTL_MS = 5_000;
 
     // ── spec 加载 ────────────────────────────────────────────────
@@ -264,9 +243,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         await this.refreshSpecs();
     }
 
-    /**
-     * 删除外部 spec。
-     */
     async removeToolspec(
         id: string,
     ): Promise<{ deleted: boolean; reason?: string }> {
@@ -307,9 +283,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         return this.#status.read(engineId);
     }
 
-    /**
-     * 当前平台是否有内置归档。
-     */
     async hasDefaultArchive(engineId: string): Promise<boolean> {
         const loaded = await this.#specs.get(engineId);
         if (!loaded) return false;
@@ -329,43 +302,7 @@ export class CodeRuntimeManager implements CodeRuntimeService {
     /**
      * 已就绪工具运行时的可执行文件所在目录列表（去重）。
      *
-     * 扫描逻辑：
-     *   - 遍历 `codeRuntime.engines` 的 enabled 项；
-     *   - **跳过 `id === "bash"`** —— 它的 dirname (`<userData>/runtime/
-     *     code/bash/msys64`) 是 MSYS2 发行版根目录而非 tool-bin（且它在
-     *     Windows 上经 MSYS2 的 cygpath 会变成 `/` 进 PATH）。详见文件
-     *     头注释。
-     *   - 读取 `#status.read(id)`，仅当 `state === "ready"` 且有
-     *     `executablePath` 时取其 dirname；
-     *   - **退化过滤**：`dirname` 命中退化值（`/`、`\`、`.`、`..`、
-     *     Windows 驱动根、UNC 根）→ 丢掉，并打 warn；若 `status.
-     *     installedRoot` 有效且不同于它 → 兜底用 `installedRoot`；
-     *   - 去重后返回；
-     *   - **仅当 `python` engine enabled 且 ready** 时额外追加
-     *     `codeRuntimePackageRoot("uv", "bin")`（`UV_TOOL_BIN_DIR`，
-     *     `uv tool install` 出的 shim 目录；排最后 → 优先级低于 engine
-     *     dirname），**并且**：
-     *       · 调 `syncUvProcessEnv()` 把 uv 路径类 env 同步到 `process.env`；
-     *       · 调 `ensureManagedPythonRecorded()` 确保 managed Python 路径被
-     *         持久化记录 + `process.env.UV_PYTHON` 已设置（否则 bash 里
-     *         `uv run` 会 fallback 到 `~/.local/share/uv/python` → 用系统
-     *         python）。
-     *
-     * `uv python install` 出的 shim（`python` / `python3` / `python3.15`
-     * 等）由 `python.runtime.ts` 里的 `UV_PYTHON_BIN_DIR =
-     * codeRuntimeDir("python")` 定向，落在 `<runtime>/code/python` ——
-     * 该目录本来就在本方法返回的 dirs 里（来自 python engine 的
-     * `dirname(executablePath)`），**无需额外条目**。
-     *
-     * 注意：
-     *   - **只**读取 `status.executablePath`（primaryExecutable 的位置）；
-     *   - **不**过滤「已在 process.env.PATH 里出现的目录」——那个判定
-     *     是 `prependDirsToPath` 的语义；
-     *   - **不**加 npm 装的包的 bin：npm 包 bin 散落在**每个 spec 独立
-     *     prefix**（`codeRuntimePackageRoot("npm", spec.id)`），没法统一
-     *     枚举、且它们主要走 MCP / packages 层消费 —— 有意不加。
-     *
-     * 详见 `types.ts#CodeRuntimeService.getReadyBinDirs`。
+     * （前略 —— 与上一版相同，见下方 python 分支的改动点）
      */
     async getReadyBinDirs(): Promise<string[]> {
         const now = Date.now();
@@ -380,27 +317,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
         for (const [id, engineCfg] of Object.entries(engines)) {
             if (!engineCfg?.enabled) continue;
-
-            // ── skip bash ──
-            //
-            // bash 的 `executablePath` 是 `<userData>/runtime/code/bash/
-            // msys64/msys2_shell.cmd`；`dirname` 得 `<…>/bash/msys64` ——
-            // MSYS2 **发行版**根目录（不是 tool-bin）。并且：Windows 上
-            // 它会在 MSYS2 的 `/etc/profile` 做 `cygpath -p` 之后变成
-            // **`/`**（PATH 里出现一单独的 `/` —— 那是**垃圾**，两轮前
-            // 用户实测观测到的既成事实）。
-            //
-            // 不进 PATH 的正确性：
-            //   1. `bash` 命令本身由 MSYS2 默认 PATH (`/usr/bin/bash`)
-            //      提供 —— 与这里无关；
-            //   2. `msys2_shell.cmd`（我们 spec 的 primaryExecutable）是
-            //      由 execa **绝对路径** 直接 exec —— 不靠 PATH 找；
-            //   3. bash 作为一个「runtime」不该再向 PATH 贡献「调度其他
-            //      tool 的 bin」 —— 那是 nodejs / python / ffmpeg / aria2
-            //      各自 dirname 的活儿。
-            //
-            // 别的 engine（nodejs / python / ffmpeg / aria2 / 外部 JSON）
-            // 的 dirname 都是真正的 tool-bin 目录 —— 不入此 skip。
             if (id === "bash") continue;
 
             const status = this.#status.read(id);
@@ -410,7 +326,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
             let dir = dirname(exePath);
 
-            // ── 退化过滤 + installedRoot 兜底（详见文件头） ──
             if (isDegenerateBinDir(dir)) {
                 Logger.warn(
                     `[CodeRuntime] getReadyBinDirs: engine "${id}" 的 ` +
@@ -439,37 +354,24 @@ export class CodeRuntimeManager implements CodeRuntimeService {
             }
         }
 
-        // ── python engine 的两个额外 shim 目录 + UV env 同步 + managed
-        //    Python 路径持久化 ──
+        // ── `uv tool install` 的 shim 目录 + uv env 同步 + managed Python
+        //    路径只读应用 ──
         //
         // 仅当 `python` engine `enabled` 且 `state === "ready"` 时：
-        //
         //   ① `UV_TOOL_BIN_DIR` = `codeRuntimePackageRoot("uv", "bin")`
         //      `uv tool install` 出来的工具的 shim。
+        //   ② `syncUvProcessEnv()`：把 UV_* 路径类 env 同步到 `process.env`
+        //      （`UV_PYTHON_INSTALL_DIR` 等）。
+        //   ③ `applyPersistedPythonPath()`：**只读** `.uv-python.json` →
+        //      命中则设 `process.env.UV_PYTHON=<abs>`；miss/invalid → 清掉
+        //      UV_PYTHON 让 uv 走 `UV_PYTHON_INSTALL_DIR` 扫描（"以前的猜"）。
         //
-        //   ② `syncUvProcessEnv()`：把 `UV_*` 路径类 env 同步到
-        //      `process.env`（`UV_PYTHON_INSTALL_DIR` 等）。
+        // ③ 是**只读**操作（用户原则："只在安装时记录"，运行期哪怕文件不
+        // 存在也不"补救" —— 否则 runtime probe 结果一旦被 cwd / 环境劫持
+        // 就会被永久固化、无法恢复）。
         //
-        //   ③ `ensureManagedPythonRecorded(executablePath)`：确保 managed
-        //      python 的实际可执行路径已被持久化（`<runtime>/code/python/
-        //      .uv-python.json`）+ `process.env.UV_PYTHON` 已被设置。
-        //
-        // ③ 是「一次性确定路径、之后直接使用持久化绝对路径」的机制 ——
-        // 这是**本轮架构级改进**：
-        //   - 之前所有路径决策都依赖 env 推导（`UV_PYTHON_INSTALL_DIR` →
-        //     uv 扫描 → uv 挑版本 → uv 启动），中间 4 层都可能被干扰
-        //     （`~/.config/uv/uv.toml` 的 `python-preference`、`--no-project`
-        //     的交互、`VIRTUAL_ENV` 残留、未来 uv 命名规则变化）；
-        //   - 一旦某环节漂移，症状就是"uv 装完找不到自己装的 python，
-        //     用系统 python"；
-        //   - 持久化方案：装完立即记录 `uv python find <ver>` 输出的**绝对
-        //     路径**；之后每次 `getReadyBinDirs`（cache miss 时，5 秒 TTL）
-        //     读该文件 → 设 `process.env.UV_PYTHON=<abs>` → uv 看到绝对路径
-        //     → **跳过所有"选哪个 python"的推理**。
-        //
-        // 首次读盘 + 若持久化 miss → spawn `uv python find`；后者正常情况
-        // 不会触发（`pythonApplyPostExtract` 已完成安装 + 记录）；15 秒超时
-        // 保护 + 失败不抛（降级到"uv 默认选择逻辑"）。
+        // 步骤 ③ 不应变慢：命中路径 = 1 次 `readFile` + 1 次 `fs.access`（无
+        // spawn uv）；miss = 仅 ENOENT → 直接 clear → 不 probe。
         const pythonEnabled = engines.python?.enabled === true;
         if (pythonEnabled) {
             const pythonStatus = this.#status.read("python");
@@ -493,16 +395,16 @@ export class CodeRuntimeManager implements CodeRuntimeService {
                     );
                 }
 
-                const uvExecutable = pythonStatus.executablePath;
-                if (uvExecutable) {
-                    try {
-                        await ensureManagedPythonRecorded(uvExecutable);
-                    } catch (error) {
-                        Logger.warn(
-                            `[CodeRuntime] ensureManagedPythonRecorded 失败` +
-                            `（忽略，uv 将走默认选择逻辑）：${errorMessage(error)}`,
-                        );
-                    }
+                // **只读**：命中 → 设 UV_PYTHON；miss/invalid → clear UV_PYTHON。
+                // **不**会写持久化文件（唯一写入口是 pythonApplyPostExtract
+                // 里 recordManagedPythonPath 的那一次）。
+                try {
+                    await applyPersistedPythonPath();
+                } catch (error) {
+                    Logger.warn(
+                        `[CodeRuntime] applyPersistedPythonPath 失败` +
+                        `（忽略，uv 将走默认选择逻辑）：${errorMessage(error)}`,
+                    );
                 }
             }
         }
@@ -512,7 +414,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
             expiresAt: now + this.#BIN_DIRS_TTL_MS,
         };
 
-        // 诊断：让「到底哪些目录进了 PATH」可 grep（每 5 秒最多一条）。
         Logger.debug(
             `[CodeRuntime] getReadyBinDirs → ` +
             `${dirs.length === 0
@@ -526,11 +427,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     // ── 工具执行入口 ────────────────────────────────────────────
 
-    /**
-     * 断言引擎 ready 并返回 `ReadyRuntime`。
-     *
-     * **第一行必须校验 enabled**。
-     */
     async assertReady(engineId: string): Promise<ReadyRuntime> {
         const enabled =
             stableConfig().get("codeRuntime")?.engines?.[engineId]
@@ -581,9 +477,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         );
     }
 
-    /**
-     * 工具调用入口：懒安装 + 等待就绪。
-     */
     async ensureEngineReadyOrThrow(
         engineId: string,
         opts: EnsureEngineReadyOptions = {},
@@ -614,7 +507,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
         await this.#registrar.unregister(engineId);
 
-        // 停用后 `getReadyBinDirs` 缓存应立即失效（把窗口压到 0）。
         this.#binDirsCache = null;
 
         if (!abortedInstall) {
@@ -634,9 +526,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     // ── 卸载（删除已安装产物） ──────────────────────────────────
 
-    /**
-     * 卸载某个 engine 的**已安装产物**。
-     */
     async uninstallEngine(
         engineId: string,
     ): Promise<UninstallEngineResult> {
@@ -698,7 +587,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
         });
         this.#status.resetProgressThrottle(engineId);
 
-        // 卸载完成后同样强制失效 `getReadyBinDirs` 缓存。
         this.#binDirsCache = null;
 
         if (failedRemovals.length > 0) {
@@ -850,12 +738,6 @@ export class CodeRuntimeManager implements CodeRuntimeService {
 
     // ── 启动编排 ────────────────────────────────────────────────
 
-    /**
-     * 应用启动编排：归一化状态 → 加载 spec → 对每个已启用 id 跑
-     * `ensureEngine`。
-     *
-     * **一次性语义**：进程生命周期内只跑一次。
-     */
     async init(opts: CodeRuntimeInitOptions = {}): Promise<void> {
         if (this.#initPromise) return this.#initPromise;
 

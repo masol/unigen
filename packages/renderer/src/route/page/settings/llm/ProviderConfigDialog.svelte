@@ -56,15 +56,78 @@
 
   const isEditMode = !!config?.id;
 
+  // ─────────────────────────────────────────────
+  // 最大并发推断
+  //   · 远程端点 → DEFAULT_MAX_CONN（60）
+  //   · 本地端点（localhost / 127.x / ::1 / 0.0.0.0）→ LOCAL_MAX_CONN（3）
+  //   · 端点变动：仅当用户尚未手动决定过 maxConn 时自动重算
+  //   · 用户主动写入（输入框键入 / 选中带 maxconn 的预设）后不再自动覆盖
+  // ─────────────────────────────────────────────
+  const DEFAULT_MAX_CONN = 60;
+  const LOCAL_MAX_CONN = 3;
+
+  /**
+   * 端点是否指向本机。
+   * 允许多种书写：带协议 / 不带协议、端口号可选、IPv4(127.x)/IPv6(::1)。
+   * 解析失败一律按"非本地"处理，避免脏输入误触发本地限制。
+   */
+  function isLocalEndpoint(url: string): boolean {
+    if (!url) return false;
+    try {
+      // 允许用户仅输入主机名（如 "localhost:11434"），自动补 http:// 便于 URL 解析
+      const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(url)
+        ? url
+        : `http://${url}`;
+      const host = new URL(candidate).hostname.toLowerCase();
+      if (host === "localhost" || host === "0.0.0.0") return true;
+      if (host === "::1" || host === "[::1]") return true;
+      if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  /** 依据端点推断默认最大并发 */
+  function inferMaxConn(url: string): number {
+    return isLocalEndpoint(url) ? LOCAL_MAX_CONN : DEFAULT_MAX_CONN;
+  }
+
+  const initialBaseUrl = config?.baseUrl ?? "";
+
   // ── 单一输入源：名称即搜索词；选预设时应用其连接配置 ──
   let providerId = $state(config?.id ?? "");
   let protocol = $state<ProviderProtocol | undefined>(
     config?.protocol ?? allProtocols.openai,
   );
-  let baseUrl = $state(config?.baseUrl ?? "");
+  let baseUrl = $state(initialBaseUrl);
   let apiKey = $state(config?.apiKey ?? "");
-  let maxConn = $state<number | undefined>(config?.maxConn ?? 1);
+  let maxConn = $state<number | undefined>(
+    config?.maxConn ?? inferMaxConn(initialBaseUrl),
+  );
   let proxyUrl = $state(config?.proxyUrl ?? "");
+
+  /**
+   * 用户是否已"手动决定"maxConn（含：现存 config 里已有值 / 输入框键入 / 选中
+   * 带 maxconn 的预设）。一旦为 true，后续 baseUrl 变动不再自动覆盖。
+   */
+  let maxConnTouched = config?.maxConn !== undefined;
+
+  /**
+   * 上一次检查过的端点。仅在 baseUrl 真正变化时才触发重新推断，
+   * 避免初始化/无关渲染引起的误覆盖。
+   */
+  let lastCheckedBaseUrl = "";
+
+  // 端点变动时才检查一次；且仅在用户尚未手动决定 maxConn 时重新推断。
+  $effect(() => {
+    const nextUrl = baseUrl;
+    if (nextUrl === lastCheckedBaseUrl) return;
+    lastCheckedBaseUrl = nextUrl;
+    if (!maxConnTouched) {
+      maxConn = inferMaxConn(nextUrl);
+    }
+  });
 
   // 官网链接以 baseUrl（稳定锚点）为唯一来源派生
   const websiteUrl = $derived(findPresetByBaseUrl(baseUrl)?.website ?? "");
@@ -125,14 +188,23 @@
   /**
    * 用户点击 / 回车选中某个预设项。
    * providerId 由 ComboboxSearch 的 bind:value 自动写入；这里只应用连接配置。
+   * 若预设带 maxconn，则视作"用户已决定"，之后端点变动不再覆盖该值。
    */
   function handlePresetSelect(item: ComboboxItem) {
     const preset = findPreset(item.id);
     if (!preset) return;
     protocol = preset.protocol as ProviderProtocol;
     baseUrl = preset.baseUrl;
-    maxConn = preset.maxconn;
+    if (preset.maxconn != null) {
+      maxConn = preset.maxconn;
+      maxConnTouched = true;
+    }
     if (preset.apiKey) apiKey = preset.apiKey;
+  }
+
+  /** 用户在并发输入框中主动改写 → 标记"已手动决定" */
+  function handleMaxConnUserInput() {
+    maxConnTouched = true;
   }
 
   /** 提供商名称中禁止出现的片段 */
@@ -342,7 +414,13 @@
   <!--╭─────────────────────────────────────────────────────╮ -->
   <!-- │ [子组件 → ConnectionSection.svelte]                  │ -->
   <!-- ╰─────────────────────────────────────────────────────╯ -->
-  <ConnectionSection bind:protocol bind:baseUrl bind:maxConn bind:proxyUrl />
+  <ConnectionSection
+    bind:protocol
+    bind:baseUrl
+    bind:maxConn
+    bind:proxyUrl
+    onMaxConnUserInput={handleMaxConnUserInput}
+  />
 
   <!--╭─────────────────────────────────────────────────────╮ -->
   <!-- │ [子组件 → HeaderEntriesSection.svelte]               │ -->
