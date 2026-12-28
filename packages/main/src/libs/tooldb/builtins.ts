@@ -49,6 +49,11 @@ import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
 import { buildBuiltinProcTools } from "./tools/proc/index.js";
+import { prologAssertTool } from "./tools/prolog/assert.js";
+import { prologFetchTool } from "./tools/prolog/fetch.js";
+import { prologQueryTool } from "./tools/prolog/query.js";
+import { prologRetractTool } from "./tools/prolog/retract.js";
+import { prologSearchTool } from "./tools/prolog/search.js";
 import { gpuInfoTool } from "./tools/system/gpu.js";
 import { systemLiveTool } from "./tools/system/live.js";
 import { systemOverviewTool } from "./tools/system/overview.js";
@@ -186,5 +191,11 @@ export function getBuiltinTools(
         setCronerTool,
         sendMessageTool,
         queryMessageQueueTool,
+        // prolog:
+        prologAssertTool,
+        prologFetchTool,
+        prologQueryTool,
+        prologRetractTool,
+        prologSearchTool,
     ] as ToolDefinition<unknown, unknown>[];
 }
