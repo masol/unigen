@@ -35,10 +35,11 @@ import { createEnsureMcpToolDef } from "./tools/meta-tools/ensure-mcp.js";
 import { createInvokeToolDef } from "./tools/meta-tools/invoke.js";
 import {
     loadSkillToolDef,
+    manageProjectKnowledgeBaseToolDef,
     queryAllKnowledgeToolDef,
     queryKnowledgeToolDef,
     searchKnowledgeBasesToolDef,
-    searchSkillsToolDef,
+    searchSkillsToolDef
 } from "./tools/meta-tools/rag/index.js";
 import { SearchMcpToolDef } from "./tools/meta-tools/search-mcp.js";
 import { createSearchToolDef } from "./tools/meta-tools/search.js";
@@ -77,6 +78,7 @@ export function getMetaTools(
         SearchMcpToolDef,
         searchSkillsToolDef,
         loadSkillToolDef,
+        manageProjectKnowledgeBaseToolDef,
         searchKnowledgeBasesToolDef,
         queryKnowledgeToolDef,
         queryAllKnowledgeToolDef,

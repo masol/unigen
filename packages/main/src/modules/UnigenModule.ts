@@ -10,6 +10,7 @@ import { syncMcpCatalogFromDataCenter } from '$libs/mcp/catalog/store.js';
 import { McpRoute } from '$libs/mcp/index.js';
 import { bootMcpTools } from '$libs/mcp/sync.js';
 import { PackageManagerService } from '$libs/packages/service.js';
+import { SwiplManager } from '$libs/prolog/manager.js';
 import {
     getGlobalEmbeddingService,
     getGlobalRerankService,
@@ -90,9 +91,15 @@ function collectSearchDegradationWarnings(): TaskWarning[] {
 
 class UnigenModule implements AppModule {
     async enable({ app }: ModuleContext): Promise<void> {
+        const swipl = new SwiplManager({
+            // 若你的构建把 worker 放到别处，覆盖这里；否则用默认 `__dirname/swipl.worker.js`
+            // resolveWorkerScript: () => path.join(process.resourcesPath, 'swipl.worker.js'),
+        });
         appLife.setMcpRoute(new McpRoute())
         appLife.setCoderuntime(new CodeRuntimeManager())
         appLife.setGlobalToolDB(new GlobalToolDB())
+        appLife.setSwipl(swipl);
+        appLife.beforeQuit.tapPromise('swipl', () => swipl.shutdown());
         // 通道管理器的注册**必须**在 `appLife.channels.init()` 之前完成；
         // 该实例本身是惰性的——`init()` 才会读配置、扫描并启动通道。
         appLife.setChannels(new ChannelManager())

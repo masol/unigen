@@ -8,22 +8,51 @@
 /** 一条 Prolog 知识库条目：事实或规则。 */
 export type PrologClauseKind = 'fact' | 'rule';
 
+/**
+ * 一条 Prolog 知识库条目。
+ *
+ * - 事实（`fact`）：`head` 即完整事实；`body` 为空。
+ * - 规则（`rule`）：`head` 是头部，`body` 是规则体。
+ *
+ * ## 身份键
+ *
+ * 身份键就是 `head` 本身（**不含**末尾的 `.`）。
+ * 它承担了以下三件事：
+ *  - 存在性 / 去重检查（"存在即报错"的判据）；
+ *  - `retractClause(head)` 的精确定位；
+ *  - 检索入口（"找到了关于 `ancestor(X, Y)` 的所有条目"）。
+ *
+ * ⚠️ `head` 的规范化（去首尾空白、去尾部句点）由 `normalizeClausePart()`
+ *    统一处理；主进程/worker/调用方不得各自发明规范化规则。
+ *
+ * ⚠️ head 内**不得**包含 `:-`（主体部分应放到 `body`）。
+ */
 export interface PrologClause {
-    /** 稳定 id，由上层（DB）分配；用于 retract 与引用。 */
-    readonly id: string;
-    readonly kind: PrologClauseKind;
-    /** 形如 `parent/2` 的 functor/arity 字符串；仅用于展示与检索。 */
-    readonly functor: string;
-    readonly arity: number;
     /**
-     * 完整 prolog 源码（**含句尾句号**）。
-     * 例如：
-     *  - `parent(alice, bob).`
-     *  - `ancestor(X, Y) :- parent(X, Y).`
+     * 规则/事实的头部文本，**不含**终止句点。
+     * 例：
+     *  - `parent(alice, bob)`
+     *  - `ancestor(X, Y)`
      */
-    readonly source: string;
-    /** 自然语言语义描述；用于混合检索/重排（“归一表”侧）。 */
+    readonly head: string;
+    readonly kind: PrologClauseKind;
+    /**
+     * 规则的 body（仅 `kind === 'rule'` 时有意义）。
+     * 例：`parent(X, Y)`。
+     *
+     * 事实应省略此字段；若误填会被 `toPrologSource()` 拒绝。
+     */
+    readonly body?: string;
+    /** 自然语言定义/语义描述（"这条东西是什么"）。 */
     readonly description?: string;
+    /**
+     * 发现这条事实/规则的背景与理由，由 LLM 撰写。
+     *
+     * 用途：未来调整/撤回时能追溯"当时为什么这么写"。
+     * 与 `description` 的区别：`description` 描述内容本身；
+     * `rationale` 描述写入时的推理上下文。
+     */
+    readonly rationale?: string;
     /** 上层自由元信息，不参与 prolog 语义。 */
     readonly meta?: Readonly<Record<string, unknown>>;
 }
@@ -46,8 +75,11 @@ export interface PrologQueryOptions {
     /** 最大返回解数量；不推荐设过大（会底在内存中）。 */
     readonly maxSolutions?: number;
     /**
-     * 查询超时（毫秒）。由主进程侧使用 `p-timeout` 包装 worker 调用实现；
-     * **不会传到 worker 内部**（prolog 的执行是同步 CPU-bound 的）。
+     * 查询超时（毫秒）。
+     *
+     * ⚠️ 当前 manager 侧实际使用的是 `SwiplManagerOptions.rpcTimeoutMs`，
+     *    本字段尚未接线。保留它是因为查询级 timeout 是合理的诉求，
+     *    后续可由 manager 透传（`Math.min(rpcTimeoutMs, timeoutMs)`）。
      */
     readonly timeoutMs?: number;
 }
@@ -57,7 +89,9 @@ export type PrologValidationSeverity = 'error' | 'warning';
 export interface PrologValidationIssue {
     readonly severity: PrologValidationSeverity;
     readonly message: string;
-    readonly clauseId?: string;
+    /** 若问题可定位到某条目，回填其 head。 */
+    readonly head?: string;
+    /** 原始 source 片段（如语法错误那一段）。 */
     readonly source?: string;
 }
 

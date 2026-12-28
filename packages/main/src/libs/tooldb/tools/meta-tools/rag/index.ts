@@ -1,16 +1,16 @@
-
-
 export {
     loadSkillById
-} from "./skill.js"
+} from "./skill.js";
 
 export {
     queryAllKnowledge, queryKnowledgeByIds
-} from "./knowledge.js"
+} from "./knowledge.js";
 
 export {
     loadSkillTool,
     loadSkillToolDef,
+    manageProjectKnowledgeBaseToolDef,
+    manageProjectKnowledgeBaseToolName,
     queryAllKnowledgeTool,
     queryAllKnowledgeToolDef,
     queryKnowledgeTool,
@@ -19,6 +19,6 @@ export {
     searchKnowledgeBasesToolDef,
     searchSkillsTool,
     searchSkillsToolDef
-} from "./tools.js"
+} from "./tools.js";
 
-export { type ChunkOutput } from './shared.js'
+export { type ChunkOutput } from "./shared.js";

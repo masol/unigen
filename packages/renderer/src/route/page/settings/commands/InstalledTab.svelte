@@ -214,7 +214,7 @@
   onMount(() => {
     // init 幂等：仅在首次挂载时兜底拉取全局命令；
     // 项目级命令由 store 的 `project:loaded` hook 主动触发（与本界面无关）。
-    void commandsStore.init();
+    // void commandsStore.init();
   });
 
   // 仅在父组件请求“重新拉取”（安装/卸载成功后）时触发。

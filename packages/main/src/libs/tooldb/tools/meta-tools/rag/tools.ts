@@ -11,7 +11,7 @@ import {
     queryAllKnowledgeToolName,
     queryKnowledgeToolName,
     searchKnowledgeBasesToolName,
-    searchSkillsToolName
+    searchSkillsToolName,
 } from "../names.js";
 import {
     listAllKnowledgeBases,
@@ -19,6 +19,15 @@ import {
     queryKnowledgeById,
     searchKnowledgeCatalogAcross,
 } from "./knowledge.js";
+import {
+    createProjectKnowledgeBase,
+    deleteProjectKnowledgeBase,
+    getProjectKnowledgeBase,
+    removeProjectKnowledgeFile,
+    updateProjectKnowledgeBase,
+    writeProjectKnowledgeFile,
+    type ProjectKbSnapshot,
+} from "./project-kb-store.js";
 import { DEFAULT_LIMIT, rerankCandidates } from "./shared.js";
 import {
     candidateSearchText,
@@ -28,16 +37,17 @@ import {
     type SkillSearchCandidate,
 } from "./skill.js";
 
+export const manageProjectKnowledgeBaseToolName =
+    "manage_project_knowledge";
+
 const NO_SKILL_HINT =
-    "No matching skill found. Rephrase the capability description, or confirm " +
-    "the capability is provided as a skill. Do not retry with synonyms.";
+    "No matching skill. Rephrase the capability description; do not retry synonyms.";
 
 const NO_KB_HINT =
-    `No matching knowledge base found for this topic. The knowledge base stores personal preferences, project constraints, historical decisions, and private facts — not general reference — so a general concept may not be covered here. Rephrase the topic, or if you already know the base id, call query_knowledge directly. To search across all bases without choosing one, use query_all_knowledge.`;
+    "No matching knowledge base. Rephrase the topic, use scope to widen search, or leave query empty to list available bases.";
 
 const NO_KB_CHUNK_HINT =
-    "No knowledge chunks retrieved. The knowledge base may be empty, or the " +
-    "query does not match its content.";
+    "No chunks found. The knowledge base may be empty or the query does not match its content.";
 
 const skillRefSchema = z.object({
     id: z.string(),
@@ -63,10 +73,13 @@ const loadSkillOutputSchema = z.object({
     hint: z.string().optional(),
 });
 
+const scopeSchema = z.enum(["project", "global"]);
+
 const kbRefSchema = z.object({
     id: z.string(),
     name: z.string(),
     description: z.string(),
+    scope: scopeSchema,
 });
 
 const kbSearchOutputSchema = z.object({
@@ -82,10 +95,12 @@ const chunkOutputSchema = z.object({
     title: z.string(),
     source: z.string(),
     metadata: z.unknown().optional(),
+    scope: scopeSchema.optional(),
 });
 
 const queryKnowledgeOutputSchema = z.object({
     kbId: z.string().optional(),
+    scope: scopeSchema.optional(),
     chunks: z.array(chunkOutputSchema),
     error: z.string().optional(),
     hint: z.string().optional(),
@@ -97,6 +112,28 @@ const queryAllKnowledgeOutputSchema = z.object({
     hint: z.string().optional(),
 });
 
+const manageProjectKnowledgeBaseOutputSchema = z.object({
+    ok: z.boolean(),
+    id: z.string().optional(),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    files: z.array(z.string()).optional(),
+    meta: z.record(z.string(), z.unknown()).optional(),
+    disabled: z.boolean().optional(),
+    deleted: z.boolean().optional(),
+    error: z.string().optional(),
+    hint: z.string().optional(),
+});
+
+function scopeField() {
+    return z
+        .enum(["all", "global", "project"])
+        .optional()
+        .describe(
+            "Scope: all (default), project (editable), or global (read-only).",
+        );
+}
+
 function buildSearchSkillsInputSchema() {
     const isChina = stableConfig().get("isChina");
 
@@ -105,8 +142,8 @@ function buildSearchSkillsInputSchema() {
             .string()
             .min(1)
             .describe(
-                `Description of the capability or task scenario, e.g. "extract tables from PDF steps", "code review workflow". Do not pass a skill name. Use concise keywords for the query.` +
-                (isChina ? " Prefer Chinese keywords for the query." : ""),
+                `Capability or task scenario keywords (e.g. "extract PDF tables", "code review workflow"). Do not pass a skill name.` +
+                (isChina ? " Prefer Chinese keywords." : ""),
             ),
         limit: z
             .number()
@@ -114,14 +151,12 @@ function buildSearchSkillsInputSchema() {
             .min(1)
             .max(20)
             .optional()
-            .describe(`Maximum number of skills to return. Default 8.`),
+            .describe("Maximum number of skills to return. Default 8."),
         searchInternet: z
             .boolean()
             .optional()
             .describe(
-                `Whether to also search the public internet skill catalog. Default false. ` +
-                `When true, results may include web skills whose id starts with "webskill:". ` +
-                `Load them with load_skill exactly like local skills.`,
+                `Also search the public internet skill catalog. Default false. Internet ids may start with "webskill:" and load with the same load_skill. When true, internet results set relevance order; same-name local skills replace them in place.`,
             ),
     });
 }
@@ -131,7 +166,7 @@ const loadSkillInputSchema = z.object({
         .string()
         .min(1)
         .describe(
-            "Skill id returned by search_skills. May be a local id or a webskill:... internet id. Do not construct it yourself.",
+            "Skill id returned by search_skills (local id or webskill:... internet id). Do not construct it yourself.",
         ),
     path: z
         .string()
@@ -139,7 +174,7 @@ const loadSkillInputSchema = z.object({
         .min(1)
         .optional()
         .describe(
-            `Only when the skill body or description instructs loading an extension file. Path relative to the skill directory; must not be absolute or escape the directory. When set, returns that file's content instead of the skill body. Omit on the first call.`,
+            "Only when the skill body/description asks for an extension file. Relative path inside the skill directory; must not be absolute or escape the directory. Returns that file's content instead of the skill body. Omit on first call.",
         ),
 });
 
@@ -148,7 +183,11 @@ const searchKnowledgeBasesInputSchema = z.object({
         .string()
         .trim()
         .describe(
-            `Topic covered by the target knowledge base, e.g. "project architecture conventions", "user writing preferences", "deployment constraints". This is a topic, not a specific question — use query_knowledge or query_all_knowledge for questions. Leave empty to list all available knowledge bases and assess whether any covers a topic of interest.`,
+            "Topic covered by the knowledge base, not a specific question. " +
+            "Leave empty (\"\") to list every available base in the given scope " +
+            "(returns id/name/description/scope); combine with scope='project' to " +
+            "list project KBs. Use query_knowledge or query_all_knowledge for " +
+            "questions inside a base.",
         ),
     limit: z
         .number()
@@ -157,17 +196,22 @@ const searchKnowledgeBasesInputSchema = z.object({
         .max(20)
         .optional()
         .describe("Maximum number of knowledge bases to return. Default 8."),
+    scope: scopeField(),
 });
 
 const queryKnowledgeInputSchema = z.object({
     id: z
         .string()
         .min(1)
-        .describe("Knowledge-base id returned by search_knowledge_bases. Do not construct it yourself."),
+        .describe(
+            "Knowledge-base id returned by search_knowledge_bases. Do not construct it yourself.",
+        ),
     query: z
         .string()
         .min(1)
-        .describe(`Natural-language question to search within this knowledge base, e.g. "what is the API versioning policy".`),
+        .describe(
+            `Natural-language question inside this knowledge base, e.g. "what is the API versioning policy".`,
+        ),
     limit: z
         .number()
         .int()
@@ -175,13 +219,16 @@ const queryKnowledgeInputSchema = z.object({
         .max(20)
         .optional()
         .describe("Maximum number of chunks to return. Default 8."),
+    scope: scopeField(),
 });
 
 const queryAllKnowledgeInputSchema = z.object({
     query: z
         .string()
         .min(1)
-        .describe(`Natural-language expression of the information gap or preference question, e.g. "project convention for error log format", "preferred commit message style", "deployment constraints for this service". Do not put tool usage, schema definitions, or generic concept questions here.`),
+        .describe(
+            `Information gap or preference question, e.g. "project convention for error log format", "preferred commit message style". Do not pass tool usage, schemas, or general concept questions.`,
+        ),
     limit: z
         .number()
         .int()
@@ -189,6 +236,65 @@ const queryAllKnowledgeInputSchema = z.object({
         .max(20)
         .optional()
         .describe("Maximum number of chunks to return. Default 8."),
+    scope: scopeField(),
+});
+
+const manageProjectKnowledgeBaseInputSchema = z.object({
+    action: z
+        .enum(["get", "create", "update", "delete", "write_file", "remove_file"])
+        .describe(
+            "Project-level KB operation. Global KBs are read-only. This tool " +
+            "operates on one KB per call — to list ids, call search_knowledge_bases " +
+            "with scope='project' and an empty query.",
+        ),
+    id: z
+        .string()
+        .optional()
+        .describe(
+            "Project KB id returned by search_knowledge_bases (scope='project'). " +
+            "Required for every action except create.",
+        ),
+    name: z
+        .string()
+        .optional()
+        .describe("KB name. Required for create; optional for update."),
+    description: z
+        .string()
+        .optional()
+        .describe("KB description. Required for create; optional for update."),
+    meta: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .describe(
+            "Arbitrary JSON object stored in project KB meta.json — use it as a " +
+            "document-store table (nested objects/arrays allowed). Reserved keys " +
+            "name/desc/files/disabled are managed by fields. Meta is not indexed " +
+            "for retrieval; use file content for semantic search.",
+        ),
+    replaceMeta: z
+        .boolean()
+        .optional()
+        .describe(
+            "For update: replace all arbitrary meta keys instead of shallow merge. Default false.",
+        ),
+    file: z
+        .string()
+        .optional()
+        .describe(
+            "Relative file path in this KB (e.g. book.md). Required for write_file/remove_file; optional for create with content (default content.md).",
+        ),
+    content: z
+        .string()
+        .optional()
+        .describe(
+            "Text content of the file. Required for write_file; optional for " +
+            "create (written to `file` or content.md). write_file replaces unless " +
+            "mode=append. Use this to store an entire book or document verbatim.",
+        ),
+    mode: z
+        .enum(["replace", "append"])
+        .optional()
+        .describe("write_file mode. Default replace."),
 });
 
 type SearchSkillsInput = z.infer<ReturnType<typeof buildSearchSkillsInputSchema>>;
@@ -204,6 +310,12 @@ type QueryKnowledgeInput = z.infer<typeof queryKnowledgeInputSchema>;
 type QueryKnowledgeOutput = z.infer<typeof queryKnowledgeOutputSchema>;
 type QueryAllKnowledgeInput = z.infer<typeof queryAllKnowledgeInputSchema>;
 type QueryAllKnowledgeOutput = z.infer<typeof queryAllKnowledgeOutputSchema>;
+type ManageProjectKnowledgeBaseInput = z.infer<
+    typeof manageProjectKnowledgeBaseInputSchema
+>;
+type ManageProjectKnowledgeBaseOutput = z.infer<
+    typeof manageProjectKnowledgeBaseOutputSchema
+>;
 
 function toSkillRefOutput(candidate: SkillSearchCandidate): SkillRefOutput {
     if (isWebSkillCandidate(candidate)) {
@@ -223,13 +335,37 @@ function toSkillRefOutput(candidate: SkillSearchCandidate): SkillRefOutput {
     };
 }
 
+function toManageOutput(
+    snapshot: ProjectKbSnapshot,
+): ManageProjectKnowledgeBaseOutput {
+    return {
+        ok: true,
+        id: snapshot.id,
+        name: snapshot.name,
+        description: snapshot.description,
+        files: snapshot.files,
+        meta: snapshot.meta,
+        ...(snapshot.disabled !== undefined
+            ? { disabled: snapshot.disabled }
+            : {}),
+    };
+}
+
+function requireKbId(id: string | undefined): string {
+    const trimmed = id?.trim() ?? "";
+    if (!trimmed) {
+        throw new Error("id is required for this action.");
+    }
+    return trimmed;
+}
+
 export const searchSkillsToolDef: ToolDefinition<
     SearchSkillsInput,
     SearchSkillsOutput
 > = {
     name: searchSkillsToolName,
     description:
-        'Search the skill index for a reusable capability. Use when you need a procedure, method, workflow, or best practice for a node, or when unsure whether an existing skill covers it. Do not use to find tools (use search_tools) or facts/preferences (use query_all_knowledge). Describe the capability or task scenario using concise keywords; do not guess skill names. Returns: id, name, description, ranked by relevance. On a hit, call load_skill with the id. Do not infer skill content from name. Set searchInternet: true to also search the public internet skill catalog; internet skill ids use the webskill: prefix and are loaded with the same load_skill interface. When searchInternet is true, internet results define the relevance order; if a local skill has the same name as an internet result, the local version is shown at that position instead (no duplicate), and remaining local skills are appended after internet results.',
+        "Search reusable skills for a capability, procedure, method, or workflow. Do not use for tools (search_tools) or facts/preferences (query_all_knowledge). Use capability keywords, not guessed skill names. Returns id/name/description; on hit call load_skill with id. Set searchInternet:true to also search the public catalog; internet ids may use webskill: and load with the same load_skill.",
     get inputSchema() {
         return buildSearchSkillsInputSchema();
     },
@@ -255,12 +391,6 @@ export const searchSkillsToolDef: ToolDefinition<
             hints.push(`Skill search failed: ${message}.`);
         }
 
-        // web 与本地候选进入同一次 rerank；rerankCandidates 在 rerank
-        // 未启用 / 失败 / 空文本时按输入顺序回退到前 limit 个。
-        // 该输入顺序以网络检索结果为主排序（本地 search score 不可靠）：
-        // 本地同名项已由 searchSkillsAcross 占位到网络结果原本的位置，
-        // 未匹配到网络的本地项追加在尾部。因此 rerank 失效时仍能保证
-        // 高相关网络结果优先、本地同名项不被截断。
         const reranked = await rerankCandidates(
             query,
             candidates,
@@ -274,7 +404,7 @@ export const searchSkillsToolDef: ToolDefinition<
             hints.push(NO_SKILL_HINT);
             if (!searchInternetEnabled) {
                 hints.push(
-                    "If the capability may come from the public internet skill catalog, retry with searchInternet: true.",
+                    "If the capability may be in the public internet catalog, retry with searchInternet:true.",
                 );
             }
         }
@@ -291,7 +421,8 @@ export const loadSkillToolDef: ToolDefinition<
     LoadSkillOutput
 > = {
     name: loadSkillToolName,
-    description: `Load a skill body, or read an extension file inside a loaded skill's directory. Use when search_skills returned a matching id and you need the body to follow the method. Do not guess content from name, and do not construct an id without search_skills. Web skill ids returned by search_skills with searchInternet: true are downloaded and installed automatically on first load; keep using this exact same interface. Returns: with no path, the skill body in text; with path, the Markdown content of that file relative to the skill directory, not the skill body.`,
+    description:
+        "Load a skill body, or an extension file inside its directory. Use only with an id from search_skills; do not guess content or ids. Web skill ids install automatically on first load and use the same interface. No path: returns the skill body in text. With path: returns that relative file's Markdown instead of the body.",
     inputSchema: loadSkillInputSchema,
     outputSchema: loadSkillOutputSchema,
     execute: async ({ id, path: relativePath }) => {
@@ -301,7 +432,7 @@ export const loadSkillToolDef: ToolDefinition<
             return {
                 found: false,
                 error: errorMessage(error),
-                hint: `Confirm the id comes from search_skills and that path is a relative path inside the skill directory.`,
+                hint: "Confirm the id comes from search_skills and path is a relative path inside the skill directory.",
             };
         }
     },
@@ -312,22 +443,28 @@ export const searchKnowledgeBasesToolDef: ToolDefinition<
     SearchKnowledgeBasesOutput
 > = {
     name: searchKnowledgeBasesToolName,
-    description: `The knowledge base stores personal preferences and private knowledge — user preferences, project constraints, historical decisions, and private facts — not tool manuals or general reference. This tool searches its catalog, not chunks: it returns available knowledge bases with their id, name, and description. Use when (1) a fact, constraint, historical decision, or preference is needed but you don't know which base covers it, so the base must be located before calling query_knowledge; (2) you want to confirm whether a topic is already covered by an existing base; or (3) query is empty, to list all available bases and assess coverage. Do not use to retrieve chunks — call query_knowledge (one known base) or query_all_knowledge (all bases, when the target is unknown) — for tool usage (use search_skills or the tool schema), or for general concept questions, since this knowledge base is private, not an encyclopedia. Returns: id, name, description per base; all entries when query is empty, otherwise ranked by relevance.`,
+    description:
+        "Search the knowledge-base catalog (not chunks): returns id, name, description, and scope. KBs store private preferences, project constraints, historical decisions, and facts—not general reference or tool manuals. Use when the base covering a topic is unknown, to confirm coverage, or with an empty query to list every available base in the given scope. scope: all (default), project (editable), global (read-only). Then call query_knowledge for one base or query_all_knowledge across bases. To create/update/delete KBs or write files/meta, use manage_project_knowledge.",
     inputSchema: searchKnowledgeBasesInputSchema,
     outputSchema: kbSearchOutputSchema,
-    execute: async ({ query, limit }) => {
+    execute: async ({ query, limit, scope }) => {
         try {
             await ensureSearch();
 
             const finalLimit = limit ?? DEFAULT_LIMIT;
+            const selectedScope = scope ?? "all";
             const q = query.trim();
 
             if (!q) {
-                const all = await listAllKnowledgeBases(finalLimit);
+                const all = await listAllKnowledgeBases(
+                    finalLimit,
+                    selectedScope,
+                );
                 const knowledgeBases = all.map((item) => ({
                     id: String(item.row.id),
                     name: String(item.row.name),
                     description: String(item.row.description),
+                    scope: item.scope,
                 }));
                 return {
                     knowledgeBases,
@@ -341,6 +478,7 @@ export const searchKnowledgeBasesToolDef: ToolDefinition<
             const candidates = await searchKnowledgeCatalogAcross(
                 q,
                 finalLimit,
+                selectedScope,
             );
 
             const reranked = await rerankCandidates(
@@ -354,6 +492,7 @@ export const searchKnowledgeBasesToolDef: ToolDefinition<
                 id: String(item.row.id),
                 name: String(item.row.name),
                 description: String(item.row.description),
+                scope: item.scope,
             }));
 
             return {
@@ -371,7 +510,7 @@ export const searchKnowledgeBasesToolDef: ToolDefinition<
             );
             return {
                 knowledgeBases: [],
-                hint: `Knowledge-base catalog search failed: ${message}. Retry later; if it persists, rephrase the topic. If the target base is already known, call query_knowledge directly; otherwise use query_all_knowledge to search across all available bases without selecting one first.`,
+                hint: `Knowledge-base catalog search failed: ${message}. Retry later or use query_all_knowledge.`,
             };
         }
     },
@@ -382,27 +521,30 @@ export const queryKnowledgeToolDef: ToolDefinition<
     QueryKnowledgeOutput
 > = {
     name: queryKnowledgeToolName,
-    description: `Retrieve chunks from one specified knowledge base. Use when you already have a knowledge-base id from search_knowledge_bases and the fact or preference is known to live in that base. Do not call without an id, and do not probe multiple bases one by one when the target is uncertain; use query_all_knowledge instead. Returns: chunks ranked by relevance, each with kbId, kbName, chunkId, text, title, source, metadata.`,
+    description:
+        "Retrieve chunks from one knowledge base (by id). Use an id from search_knowledge_bases. When the target base is uncertain, use query_all_knowledge instead of probing bases one by one. Returns relevant chunks with kbId, kbName, chunkId, text, title, source, metadata, and scope.",
     inputSchema: queryKnowledgeInputSchema,
     outputSchema: queryKnowledgeOutputSchema,
-    execute: async ({ id, query, limit }) => {
+    execute: async ({ id, query, limit, scope }) => {
         try {
             await ensureSearch();
             const result = await queryKnowledgeById(
                 id,
                 query,
                 limit ?? DEFAULT_LIMIT,
+                scope ?? "all",
             );
 
             return {
                 kbId: result.kbId,
+                scope: result.scope,
                 chunks: result.chunks,
             };
         } catch (error) {
             return {
                 chunks: [],
                 error: errorMessage(error),
-                hint: `Call search_knowledge_bases first to obtain a valid id.`,
+                hint: "Call search_knowledge_bases first to obtain a valid id.",
             };
         }
     },
@@ -413,15 +555,18 @@ export const queryAllKnowledgeToolDef: ToolDefinition<
     QueryAllKnowledgeOutput
 > = {
     name: queryAllKnowledgeToolName,
-    description: `Retrieve chunks from all available knowledge bases. The knowledge base stores personal preferences, project constraints, historical decisions, and private facts — not tool manuals or general reference. Use when any of the following holds: (1) a fact, constraint, or historical decision required to complete the current node is missing from context; (2) more than one valid approach exists and user preference or project convention decides which; (3) you need to confirm whether a claim is consistent with an established preference or constraint. Do not use for tool usage (use search_skills or the tool schema), and do not defer to post-failure correction — this tool provides preferences and private constraints before action. Returns: chunks ranked by relevance across all bases, each with kbId, kbName, chunkId, text, title, source, metadata.`,
+    description:
+        "Retrieve chunks across available knowledge bases. Use when a required fact, constraint, or historical decision is missing, when a preference/convention decides the approach, or when checking consistency. KBs store private preferences and constraints—not tool manuals or general reference. scope filters all/project/global. Returns ranked chunks across all matching KBs; if you know exactly one target KB, prefer query_knowledge with its id. Do not use for tool usage (use search_skills or the tool schema).",
     inputSchema: queryAllKnowledgeInputSchema,
     outputSchema: queryAllKnowledgeOutputSchema,
-    execute: async ({ query, limit }) => {
+    execute: async ({ query, limit, scope }) => {
         try {
             await ensureSearch();
             const chunks = await queryAllKnowledge(
                 query,
                 limit ?? DEFAULT_LIMIT,
+                0,
+                scope ?? "all",
             );
 
             return {
@@ -435,7 +580,100 @@ export const queryAllKnowledgeToolDef: ToolDefinition<
             return {
                 chunks: [],
                 error: errorMessage(error),
-                hint: `Confirm the knowledge bases are available; if the target base is known, prefer search_knowledge_bases + query_knowledge.`,
+                hint: "Confirm knowledge bases are available; if the target id is known, prefer search_knowledge_bases + query_knowledge.",
+            };
+        }
+    },
+};
+
+export const manageProjectKnowledgeBaseToolDef: ToolDefinition<
+    ManageProjectKnowledgeBaseInput,
+    ManageProjectKnowledgeBaseOutput
+> = {
+    name: manageProjectKnowledgeBaseToolName,
+    description:
+        "Manage only project-level knowledge bases; global KBs are read-only. Actions: get (returns id/name/description/files/arbitrary meta), create (name and description required; optional id/meta/file/content — pass content directly to seed the KB with a whole document/book), update (name/description/meta), delete, write_file (whole-document input — replace or append), remove_file. Arbitrary meta is a JSON object stored in meta.json — treat a KB's meta as a document store (tables/records). Reserved keys name/desc/files/disabled are managed by fields; meta is not indexed for retrieval. To list existing project KBs, call search_knowledge_bases with scope='project' and an empty query, then pass the returned id here.",
+    inputSchema: manageProjectKnowledgeBaseInputSchema,
+    outputSchema: manageProjectKnowledgeBaseOutputSchema,
+    execute: async (input) => {
+        try {
+            switch (input.action) {
+                case "get": {
+                    const id = requireKbId(input.id);
+                    return toManageOutput(
+                        await getProjectKnowledgeBase(id),
+                    );
+                }
+                case "create": {
+                    return toManageOutput(
+                        await createProjectKnowledgeBase({
+                            id: input.id,
+                            name: input.name ?? "",
+                            description: input.description ?? "",
+                            meta: input.meta,
+                            file: input.file,
+                            content: input.content,
+                        }),
+                    );
+                }
+                case "update": {
+                    const id = requireKbId(input.id);
+                    if (
+                        input.name === undefined &&
+                        input.description === undefined &&
+                        input.meta === undefined &&
+                        !input.replaceMeta
+                    ) {
+                        throw new Error(
+                            "update requires name, description, or meta.",
+                        );
+                    }
+                    return toManageOutput(
+                        await updateProjectKnowledgeBase({
+                            id,
+                            name: input.name,
+                            description: input.description,
+                            meta: input.meta,
+                            replaceMeta: input.replaceMeta,
+                        }),
+                    );
+                }
+                case "delete": {
+                    const id = requireKbId(input.id);
+                    await deleteProjectKnowledgeBase(id);
+                    return { ok: true, id, deleted: true };
+                }
+                case "write_file": {
+                    const id = requireKbId(input.id);
+                    return toManageOutput(
+                        await writeProjectKnowledgeFile({
+                            id,
+                            file: input.file ?? "",
+                            content: input.content ?? "",
+                            mode: input.mode,
+                        }),
+                    );
+                }
+                case "remove_file": {
+                    const id = requireKbId(input.id);
+                    return toManageOutput(
+                        await removeProjectKnowledgeFile({
+                            id,
+                            file: input.file ?? "",
+                        }),
+                    );
+                }
+                default:
+                    return {
+                        ok: false,
+                        error: `Unknown action: ${String(input.action)}`,
+                    };
+            }
+        } catch (error) {
+            return {
+                ok: false,
+                error: errorMessage(error),
+                hint: "Use search_knowledge_bases with scope:'project' for project ids. Global KBs are read-only.",
             };
         }
     },

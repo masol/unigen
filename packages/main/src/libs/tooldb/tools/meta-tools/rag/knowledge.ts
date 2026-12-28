@@ -15,6 +15,7 @@ import {
     parseMetadata,
     rerankCandidates,
     type ChunkOutput,
+    type KnowledgeScope,
     type Scope,
 } from "./shared.js";
 
@@ -67,10 +68,11 @@ async function resolveKbTable(
 export async function searchKnowledgeCatalogAcross(
     query: string,
     limit: number,
+    scope: KnowledgeScope = "all",
 ): Promise<ScopedKbCatalog[]> {
     const candidateLimit = Math.max(limit * CANDIDATE_MULTIPLIER, limit);
-    const project = await getProjectLance();
-    const global = getOpenedGlobalSearch();
+    const project = scope !== "global" ? await getProjectLance() : null;
+    const global = scope !== "project" ? getOpenedGlobalSearch() : null;
 
     const jobs: Array<() => Promise<ScopedKbCatalog[]>> = [];
 
@@ -118,22 +120,23 @@ export async function searchKnowledgeCatalogAcross(
  */
 export async function listAllKnowledgeBases(
     limit: number,
+    scope: KnowledgeScope = "all",
 ): Promise<ScopedKbCatalog[]> {
-    const project = await getProjectLance();
-    const global = getOpenedGlobalSearch();
+    const project = scope !== "global" ? await getProjectLance() : null;
+    const global = scope !== "project" ? getOpenedGlobalSearch() : null;
 
     const out: ScopedKbCatalog[] = [];
     const seen = new Set<string>();
 
     const collect = (
         entries: KbCatalogRow[],
-        scope: Scope,
+        entryScope: Scope,
     ): boolean => {
         for (const row of entries) {
             const id = String(row.id);
             if (seen.has(id)) continue;
             seen.add(id);
-            out.push({ scope, row });
+            out.push({ scope: entryScope, row });
             if (out.length >= limit) return false;
         }
         return true;
@@ -151,28 +154,35 @@ export async function listAllKnowledgeBases(
     return out;
 }
 
-async function findKbById(id: string): Promise<FoundKb | null> {
-    const project = await getProjectLance();
-    if (project) {
-        const entry = await project.search.kb.getCatalogEntry(id);
-        if (entry) {
-            const table = await resolveKbTable(project.search.kb, id);
-            if (!table) {
-                throw new Error(`知识库加载失败: ${id}`);
+async function findKbById(
+    id: string,
+    scope: KnowledgeScope = "all",
+): Promise<FoundKb | null> {
+    if (scope !== "global") {
+        const project = await getProjectLance();
+        if (project) {
+            const entry = await project.search.kb.getCatalogEntry(id);
+            if (entry) {
+                const table = await resolveKbTable(project.search.kb, id);
+                if (!table) {
+                    throw new Error(`知识库加载失败: ${id}`);
+                }
+                return { scope: "project", entry, table };
             }
-            return { scope: "project", entry, table };
         }
     }
 
-    const global = getOpenedGlobalSearch();
-    if (global) {
-        const entry = await global.kb.getCatalogEntry(id);
-        if (entry) {
-            const table = await resolveKbTable(global.kb, id);
-            if (!table) {
-                throw new Error(`知识库加载失败: ${id}`);
+    if (scope !== "project") {
+        const global = getOpenedGlobalSearch();
+        if (global) {
+            const entry = await global.kb.getCatalogEntry(id);
+            if (entry) {
+                const table = await resolveKbTable(global.kb, id);
+                if (!table) {
+                    throw new Error(`知识库加载失败: ${id}`);
+                }
+                return { scope: "global", entry, table };
             }
-            return { scope: "global", entry, table };
         }
     }
 
@@ -188,6 +198,7 @@ function toChunkOutput(item: ScopedChunk): ChunkOutput {
         title: String(item.row.title ?? ""),
         source: String(item.row.source ?? ""),
         metadata: parseMetadata(item.row.metadata),
+        scope: item.scope,
     };
 }
 
@@ -195,8 +206,9 @@ export async function queryKnowledgeById(
     id: string,
     query: string,
     limit: number,
-): Promise<{ kbId: string; chunks: ChunkOutput[] }> {
-    const found = await findKbById(id);
+    scope: KnowledgeScope = "all",
+): Promise<{ kbId: string; scope: Scope; chunks: ChunkOutput[] }> {
+    const found = await findKbById(id, scope);
     if (!found) {
         throw new Error(`知识库不存在: ${id}`);
     }
@@ -223,6 +235,7 @@ export async function queryKnowledgeById(
 
     return {
         kbId: found.entry.id,
+        scope: found.scope,
         chunks: reranked.map(toChunkOutput),
     };
 }
@@ -236,6 +249,7 @@ export async function queryKnowledgeByIds(
     ids: readonly string[],
     query: string,
     limit: number,
+    scope: KnowledgeScope = "all",
 ): Promise<ChunkOutput[]> {
     const uniqueIds = [
         ...new Set(ids.map((id) => id.trim()).filter(Boolean)),
@@ -248,7 +262,7 @@ export async function queryKnowledgeByIds(
         uniqueIds,
         async (id): Promise<ScopedChunk[]> => {
             try {
-                const found = await findKbById(id);
+                const found = await findKbById(id, scope);
                 if (!found) {
                     Logger.warn(`[ToolDB] 知识库不存在，已跳过: ${id}`);
                     return [];
@@ -288,18 +302,20 @@ export async function queryKnowledgeByIds(
 }
 
 /**
- * 汇总项目级与全局"可用"的知识库表。
+ * 汇总项目级与全局“可用”的知识库表。
  *
  * 名称来自 KbRegistry.listCatalogEntries()（稳定排序），而不是从已加载表
  * 里猜测。表未加载时先懒加载——启动期 restore() 已覆盖主要路径，这里
  * 是检索入口的防御层：某个库 restore 时失败被跳过，或项目级/全局注册表
  * 未走 restore，仍然可以自愈。懒加载失败的库 warn 并跳过，不阻断其它库。
  */
-async function collectKbEntries(): Promise<
+async function collectKbEntries(
+    scope: KnowledgeScope = "all",
+): Promise<
     Array<{ scope: Scope; kbId: string; kbName: string; table: KbTable }>
 > {
-    const project = await getProjectLance();
-    const global = getOpenedGlobalSearch();
+    const project = scope !== "global" ? await getProjectLance() : null;
+    const global = scope !== "project" ? getOpenedGlobalSearch() : null;
 
     const result: Array<{
         scope: Scope;
@@ -343,10 +359,11 @@ export async function queryAllKnowledge(
     query: string,
     limit: number,
     offset = 0,
+    scope: KnowledgeScope = "all",
 ): Promise<ChunkOutput[]> {
     if (limit <= 0 || offset < 0) return [];
 
-    const entries = await collectKbEntries();
+    const entries = await collectKbEntries(scope);
     if (entries.length === 0) return [];
 
     // 全局分页：每个库至少要召回到 offset + limit，
@@ -358,7 +375,7 @@ export async function queryAllKnowledge(
     );
 
     const jobs = entries.map(
-        ({ scope, kbId, kbName, table }) =>
+        ({ scope: entryScope, kbId, kbName, table }) =>
             async (): Promise<ScopedChunk[]> => {
                 const rows = await table.searchChunks(query, {
                     limit: candidateLimit,
@@ -366,7 +383,7 @@ export async function queryAllKnowledge(
                 });
                 return rows.map(
                     (row): ScopedChunk => ({
-                        scope,
+                        scope: entryScope,
                         kbId,
                         kbName,
                         row,

@@ -1,4 +1,5 @@
 // packages/main/src/libs/tooldb/tools/meta-tools/rag/shared.ts
+// packages/main/src/libs/tooldb/tools/meta-tools/rag/shared.ts
 import { LanceDB } from "$libs/project/controllers/lance/index.js";
 import { getRunnerContext } from "$libs/project/controllers/tls.js";
 import {
@@ -9,6 +10,8 @@ import Logger from "electron-log/main.js";
 
 export type Scope = "project" | "global";
 
+export type KnowledgeScope = Scope | "all";
+
 /** 检索返回的统一 chunk 结构，供 query_* 族工具和 local agent 复用。 */
 export interface ChunkOutput {
     kbId: string;
@@ -18,6 +21,7 @@ export interface ChunkOutput {
     title: string;
     source: string;
     metadata?: unknown;
+    scope?: Scope;
 }
 
 export const DEFAULT_LIMIT = 8;
