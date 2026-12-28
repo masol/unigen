@@ -1,4 +1,5 @@
 import nodePath from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pTimeout from 'p-timeout';
 import {
     spawn as spawnThreadsWorker,
@@ -46,7 +47,10 @@ export interface SwiplWorkerTransport {
         options: SwiplWorkerQueryOptions,
     ): Promise<PrologQueryResult>;
 
-    validate(key: string): Promise<PrologValidationReport>;
+    validate(
+        key: string,
+        sources?: readonly string[],
+    ): Promise<PrologValidationReport>;
 
     explain(
         key: string,
@@ -97,9 +101,12 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
         return this.rpc(worker.query(key, queryText, options));
     }
 
-    async validate(key: string): Promise<PrologValidationReport> {
+    async validate(
+        key: string,
+        sources?: readonly string[],
+    ): Promise<PrologValidationReport> {
         const worker = await this.getWorker();
-        return this.rpc(worker.validate(key));
+        return this.rpc(worker.validate(key, sources));
     }
 
     async explain(
@@ -156,15 +163,25 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
     }
 }
 
+/**
+ * 定位同目录的 swipl.worker.js。
+ *
+ * 主进程产物是 ESM（vite.config.js 显式 output.format = "es"），
+ * ESM 环境下没有 __dirname，改用 import.meta.url 还原当前 chunk 的
+ * 绝对目录，再拼接 worker 文件名：
+ *
+ *   dist/index.js                    ← 主进程入口
+ *   dist/swipl.worker.js             ← vite 多入口构建输出的 worker
+ *
+ * 两者同层，由 rollupOptions.input 显式声明。
+ *
+ * ⚠️ 若改换 output.format 或输出目录，两处必须同步：
+ *   - vite.config.js 的 rollupOptions.output
+ *   - 这里的文件名拼接
+ */
 function resolveDefaultWorkerScript(): string {
-    // CJS 构建里 __dirname 可用；ESM 构建里没有 __dirname，请自定义。
-    if (typeof __dirname === 'string' && __dirname.length > 0) {
-        return nodePath.join(__dirname, 'swipl.worker.js');
-    }
-    throw new Error(
-        '[SwiplWorkerClient] 无法自动解析 swipl worker 脚本路径（当前运行环境无 __dirname）；' +
-        '请通过 `SwiplManagerOptions.resolveWorkerScript` 提供自定义解析器。',
-    );
+    const here = nodePath.dirname(fileURLToPath(import.meta.url));
+    return nodePath.join(here, 'swipl.worker.js');
 }
 
 async function safePromise(inner: Promise<unknown>): Promise<void> {

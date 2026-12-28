@@ -13,6 +13,31 @@ export function normalizeClausePart(part: string): string {
 }
 
 /**
+ * 从 head 中提取 functor 名（谓词名）。
+ *
+ * 用途：
+ *   - SQLite `prolog_clauses.predicate` 列存储；
+ *   - 支持"按谓词查询"（如找出所有 `ancestor` 关系），
+ *     避免每次都用 LIKE 匹配 head —— 属性查询更快、索引友好。
+ *
+ * 形态：
+ *   - `ancestor(X, Y)`         → `ancestor`
+ *   - `parent(alice, bob)`     → `parent`
+ *   - `lists:member(X, Y)`     → `lists:member`（带 module 限定）
+ *   - `foo`（无括号）           → `foo`
+ *
+ * 注意：本函数**不做** `:-` 检查（head 不应含 `:-` 是 `toPrologSource`
+ * 的职责），也不校验 functor 是否合法 atom —— 只做最小提取。
+ */
+export function extractPrologPredicate(head: string): string {
+    const normalized = normalizeClausePart(head);
+    if (!normalized) return '';
+    const openIdx = normalized.indexOf('(');
+    if (openIdx < 0) return normalized;
+    return normalized.slice(0, openIdx).trim();
+}
+
+/**
  * 将一条 `PrologClause` 序列化为可直接被 SWIPL `load_files` 接受的 prolog 源文本。
  *
  * 规则：`<head> :- <body>.`

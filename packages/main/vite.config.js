@@ -2,6 +2,7 @@ import { getNodeMajorVersion } from "@app/electron-versions";
 import { spawn } from "child_process";
 import electronPath from "electron";
 import { builtinModules } from "module";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "url";
 import rootPkg from "../../package.json" assert { type: "json" };
@@ -20,11 +21,19 @@ export default /**
     outDir: "dist",
     assetsDir: ".",
     target: `node${getNodeMajorVersion()}`,
-    lib: {
-      entry: path.resolve(__dirname, "src/index.ts"),
-      formats: ["es"],
-    },
+
+    // ❌ 原 build.lib 已删：lib 模式会无视 rollupOptions.input，
+    //    导致 swipl.worker 入口不被构建。
+    //    多入口走下面的 rollupOptions.input。
     rollupOptions: {
+      input: {
+        index: path.resolve(__dirname, "src/index.ts"),
+        "swipl.worker": path.resolve(
+          __dirname,
+          "src/libs/prolog/worker/entry.ts",
+        ),
+      },
+
       // 1️⃣ 动态且绝对安全的 External 配置
       external: [
         "electron",
@@ -37,11 +46,22 @@ export default /**
         /^(better-sqlite3|@lancedb\/lancedb|node-llama-cpp)/,
         // 匹配现代符合 ESM 规范的 node: 前缀内置模块
         /^node:/,
+
+        // swipl-wasm（含 dist/swipl/swipl-bundle.js）：不能 inline，
+        // 否则那 ~50MB base64 bundle 会被 Cook 进 worker chunk。
+        /^swipl-wasm(\/|$)/,
+
+        // threadsx（含 threadsx/worker 子路径）：字符串 external 只精确
+        // 匹配 id，subpath 需要 regex 才 external。
+        /^threadsx(\/|$)/,
       ],
+
       output: {
+        format: "es",
         entryFileNames: "[name].js",
       },
     },
+
     emptyOutDir: true,
     reportCompressedSize: false,
   },

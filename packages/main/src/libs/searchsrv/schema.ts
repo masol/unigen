@@ -26,6 +26,16 @@ export const KB_CATALOG_TABLE = "kb_catalog";
 export const MCP_CATALOG_TABLE = "mcp_catalog";
 
 /**
+ * Prolog clause 检索表。
+ *
+ * 与其他表不同，prolog 采用**一张共享表 + instance_id 过滤**：
+ *  - 单 instance 规模小（千到万级 clause）；
+ *  - 避免每 instance 一张表带来的动态表管理复杂度（对比 KbRegistry）；
+ *  - `WHERE instance_id = ?` + btree 索引（与 tool 的 server_id 模式同构）。
+ */
+export const PROLOG_TABLE = "prolog_clause";
+
+/**
  * tool 表上 "所属 MCP server" 的列名。
  *
  * 非 MCP 工具（builtin / 其它）使用 `TOOL_NO_SERVER_ID`（空串）占位。
@@ -106,6 +116,33 @@ export function getMcpCatalogSchema(vecSize: number): Schema {
         vectorField(vecSize),
         new Field("name", new Utf8(), false),
         new Field("description", new Utf8(), false),
+        new Field("text", new Utf8(), false),
+        new Field("metadata", new Utf8(), false),
+        new Field("created_at", new Utf8(), false),
+        new Field("updated_at", new Utf8(), false),
+    ]);
+}
+
+/**
+ * Prolog clause 检索表 schema。
+ *
+ * 语义：
+ *  - `id` / `instance_id`：定位（id 是 sha1 hashed，跨 instance 唯一）；
+ *  - `head` / `predicate` / `kind` / `body`：结构化字段（支持按谓词/前缀
+ *    过滤；`body` fact 用空串占位，rule 为规则体）；
+ *  - `text`：description + head + body 线性化（仅用于 embedding / FTS）；
+ *  - `metadata`：JSON（description / rationale / meta），命中后解包给调用方；
+ *  - `created_at` / `updated_at`：审计时间戳。
+ */
+export function getPrologSchema(vecSize: number): Schema {
+    return new Schema([
+        new Field("id", new Utf8(), false),
+        vectorField(vecSize),
+        new Field("instance_id", new Utf8(), false),
+        new Field("head", new Utf8(), false),
+        new Field("predicate", new Utf8(), false),
+        new Field("kind", new Utf8(), false),
+        new Field("body", new Utf8(), false),
         new Field("text", new Utf8(), false),
         new Field("metadata", new Utf8(), false),
         new Field("created_at", new Utf8(), false),

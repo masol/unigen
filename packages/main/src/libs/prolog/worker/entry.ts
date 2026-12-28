@@ -28,7 +28,8 @@ expose({
     query: (key: string, queryText: string, options: SwiplWorkerQueryOptions) =>
         host.query(key, queryText, options),
 
-    validate: (key: string) => host.validate(key),
+    validate: (key: string, sources?: readonly string[]) =>
+        host.validate(key, sources),
 
     explain: (key: string, queryText: string, options: SwiplWorkerQueryOptions) =>
         host.explain(key, queryText, options),

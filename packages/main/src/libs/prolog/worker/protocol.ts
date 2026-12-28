@@ -30,7 +30,19 @@ export type SwiplWorkerProtocol = {
         options: SwiplWorkerQueryOptions,
     ): Promise<PrologQueryResult>;
 
-    validate(key: string): Promise<PrologValidationReport>;
+    /**
+     * 校验 clause 源。
+     *
+     * - **不传 `sources`**：按 worker 内存中的 `inst.sources` 校验（当前 pool）。
+     * - **传 `sources`**：先装入给定源（等价于替换 `inst.sources`），再校验
+     *   —— 用于 `assertClauses` 的候选状态验证（一次性完成「清空+加载候选+
+     *   捕获加载失败+收集 warning」，避免先 rebuild 再 validate 的双重加载，
+     *   并让语法/加载错误统一进入 `issues` 通道）。
+     */
+    validate(
+        key: string,
+        sources?: readonly string[],
+    ): Promise<PrologValidationReport>;
 
     explain(
         key: string,

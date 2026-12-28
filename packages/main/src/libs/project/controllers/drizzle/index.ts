@@ -14,8 +14,14 @@
 //   chat.ts     — 会话 / 消息 / Trace
 //   list.ts     — 蓝图统一列表
 //   content.ts  — getContent / setContent 多态入口
+//   prolog.ts   — Prolog 真相源（clause + instance meta）
+//
+// 门面只做接口转发，不承载业务逻辑。新增领域时按同模式加即可。
 
 import { type MetagRow, type NewMetagRow } from '$libs/blueprint/metag/is.js';
+import type {
+    PrologClause,
+} from '$libs/prolog/types.js';
 import * as schema from '$libs/utils/db/schema/index.js';
 import { throwNotfound, throwNotimplement, throwPrecondition } from "$libs/utils/err.js";
 import type { Capability, NewCapability } from "$types/blueprint/capability.js";
@@ -89,6 +95,20 @@ import {
     getMetagTimestamps,
     upcertMetag,
 } from './metag.js';
+import {
+    deletePrologClause,
+    getPrologClause,
+    getPrologInstanceMeta,
+    listPrologClauses,
+    listPrologClausesByHeadPrefix,
+    listPrologClausesByPredicate,
+    listPrologInstanceIds,
+    replaceAllPrologClauses,
+    searchPrologClausesByHeadContains,
+    setPrologInstanceMeta,
+    upsertPrologClause,
+    type PrologClauseRow,
+} from './prolog.js';
 import type { DrizzleDBType } from "./type.js";
 
 const dbName = 'db.sqlite';
@@ -100,6 +120,18 @@ export class PrjDB extends BaseProjectController implements EmbedKVStore {
     private dqlite: Database.Database | null = null;
     private db: DrizzleDBType | null = null;
     private subKeys: Set<string> = new Set();
+
+    /**
+     * 正在执行中的 `open()` 的 Promise。
+     *
+     * 由 `ensureOpen()` 使用：并发调用时第二个来者复用第一个 promise，
+     * 避免两个 tool 同时首次触发 open 造成 SQLite WAL 锁竞争 /
+     * `forceClose` 互相打断。
+     *
+     * 与 `db` 的区别：`db` 是"打开完成的产物"，`#opening` 是"打开
+     * 正在进行中的过程"；两者同时为 null 表示"未打开且没人打开"。
+     */
+    #opening: Promise<void> | null = null;
 
     constructor(ctx: IProjectContext) {
         super(ctx);
@@ -116,6 +148,31 @@ export class PrjDB extends BaseProjectController implements EmbedKVStore {
     ensureDB(): DrizzleDBType {
         if (!this.db) throwPrecondition("Drizzle数据库未初始化。");
         return this.db;
+    }
+
+    /**
+     * 按需打开数据库（create on demand）。
+     *
+     * 设计目标：让任何 tool / 服务层可以无前置地直接使用 PrjDB，而
+     * 不必依赖"应用启动编排会 open"这一强前置条件。
+     *
+     * 语义：
+     *   - db 已打开 → 直接 return（O(1)，纯内存判断）；
+     *   - 正在打开中 → 复用同一个 Promise，避免并发 `open()`；
+     *   - 否则 → 走 `open(true)`：先 `ensureDir` 后建库、迁移。
+     *
+     * bCreate 选择 true：项目新建后首次写入 DB 时若不可达 `db.sqlite`，
+     * 应自动创建目录 + 建库 + 迁移，与"被动 / create on demand"的
+     * 总体原则一致（不引入任何项目级初始化钩子）。
+     */
+    async ensureOpen(): Promise<void> {
+        if (this.db) return;
+        if (this.#opening) return this.#opening;
+
+        this.#opening = this.open(true).finally(() => {
+            this.#opening = null;
+        });
+        return this.#opening;
     }
 
     /* ──────────── 连接生命周期 ──────────── */
@@ -349,5 +406,88 @@ export class PrjDB extends BaseProjectController implements EmbedKVStore {
 
     listTracesByMessage(messageId: string): TraceNode[] {
         return listTracesByMessage(this.ensureDB(), messageId);
+    }
+
+    /* ──────────── Prolog (真相源：clause + instance meta) ──────────── */
+
+    /**
+     * 按 head 幂等 upsert 一条 clause。
+     * 存在则整体替换，不存在则新增。instance 行不存在时自动创建。
+     */
+    upcertPrologClause(instanceId: string, clause: PrologClause): PrologClauseRow {
+        return upsertPrologClause(this.ensureDB(), instanceId, clause);
+    }
+
+    getPrologClause(instanceId: string, head: string): PrologClauseRow | null {
+        return getPrologClause(this.ensureDB(), instanceId, head);
+    }
+
+    /** 按 head 删除一条 clause；返回是否命中。 */
+    rmPrologClause(instanceId: string, head: string): boolean {
+        return deletePrologClause(this.ensureDB(), instanceId, head);
+    }
+
+    /**
+     * 列出某 instance 的全部 clause（**按写入顺序** = rowid 升序）。
+     *
+     * 顺序即 Prolog 子句顺序（语义相关：影响求解顺序与 cut 行为），
+     * 因此不能用 head 字母序兜底 —— 见 prolog.ts 文件头注释。
+     */
+    listPrologClauses(instanceId: string): PrologClauseRow[] {
+        return listPrologClauses(this.ensureDB(), instanceId);
+    }
+
+    /**
+     * 枚举当前项目 DB 中所有 prolog instance id（源：prolog_instances 表）。
+     *
+     * 供 PrologSyncService.syncDirtyInstances 扫描、以及 UI 展示用。
+     * 例：`new Set(getPrologInstanceIds())` 快速判断某 instance 是否存在。
+     */
+    listPrologInstanceIds(): string[] {
+        return listPrologInstanceIds(this.ensureDB());
+    }
+
+    /**
+     * 按谓词名（functor）查询，如找出所有 `ancestor` 关系。
+     * 走 predicate 列索引，是"按符号查询"的首选路径。
+     */
+    listPrologClausesByPredicate(instanceId: string, predicate: string): PrologClauseRow[] {
+        return listPrologClausesByPredicate(this.ensureDB(), instanceId, predicate);
+    }
+
+    /** 按 head 前缀匹配（如 `parent(` 找所有 parent facts）。 */
+    listPrologClausesByHeadPrefix(instanceId: string, prefix: string): PrologClauseRow[] {
+        return listPrologClausesByHeadPrefix(this.ensureDB(), instanceId, prefix);
+    }
+
+    /**
+     * 按 head 包含片段（如"含 alice"）查询。
+     * 注意走 LIKE '%…%' 无法用索引，仅作辅助查询；规模化检索应在 LanceDB。
+     */
+    searchPrologClausesByHeadContains(instanceId: string, fragment: string): PrologClauseRow[] {
+        return searchPrologClausesByHeadContains(this.ensureDB(), instanceId, fragment);
+    }
+
+    /**
+     * 全量替换某 instance 的 clause 池。
+     * 事务包裹：清空 + 写入 + instance.updatedAt 刷新。
+     */
+    replacePrologClauses(
+        instanceId: string,
+        clauses: readonly PrologClause[],
+    ): void {
+        replaceAllPrologClauses(this.ensureDB(), instanceId, clauses);
+    }
+
+    getPrologInstanceMeta(instanceId: string): Record<string, unknown> {
+        return getPrologInstanceMeta(this.ensureDB(), instanceId);
+    }
+
+    /** 浅合并 patch 到 instance 级 meta。返回合并后的完整对象。 */
+    setPrologInstanceMeta(
+        instanceId: string,
+        patch: Record<string, unknown>,
+    ): Record<string, unknown> {
+        return setPrologInstanceMeta(this.ensureDB(), instanceId, patch);
     }
 }

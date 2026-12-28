@@ -116,3 +116,29 @@ export interface PrologProofResult {
     readonly solutions: readonly PrologProofSolution[];
     readonly truncated: boolean;
 }
+
+/**
+ * 同步状态（存储在 KV：`ProjectDbKeys.prologSyncState(instanceId)`）。
+ *
+ * 描述 SQLite → LanceDB → main.pl 三个存储的同步进度：
+ *  - `sqliteRev`：最近一次 SQLite 写入的 revision 标签（`iso#random` 格式，
+ *    见 `PrologStore` 的 markDirty）；
+ *  - `lanceRev`：LanceDB 最近一次同步完成的 revision（== 同步时 input 的
+ *    sqliteRev）；
+ *  - `plRev`：main.pl 最近一次 flush 的 revision（由 instance.flush 写，
+ *    等同当时 sqliteRev；用于精确判断 main.pl 是否 stale）；
+ *  - `dirty`：是否存在"SQLite 写入尚未同步到 LanceDB"（显式布尔，热路径
+ *    检查时比比较字符串快）；
+ *  - `lastSyncedAt`：LanceDB 最近一次成功同步的时间（审计 / UI 展示用）。
+ *
+ * 不变量（任意时刻应成立）：
+ *   - dirty === true  → sqliteRev !== lanceRev（或有 NULL lanceRev 且数据非空）
+ *   - dirty === false → sqliteRev === lanceRev（若有数据）
+ */
+export interface PrologSyncState {
+    readonly sqliteRev: string;
+    readonly lanceRev: string | null;
+    readonly plRev: string | null;
+    readonly dirty: boolean;
+    readonly lastSyncedAt: string | null;
+}
