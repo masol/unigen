@@ -24,6 +24,12 @@ expose({
     query: (key: string, queryText: string, options: SwiplWorkerQueryOptions) =>
         host.query(key, queryText, options),
 
+    assertClauses: (key: string, clauses: readonly string[]) =>
+        host.assertClauses(key, clauses),
+
+    retractClauses: (key: string, targets: readonly string[]) =>
+        host.retractClauses(key, targets),
+
     releaseInstance: (key: string) => host.releaseInstance(key),
 
     shutdown: () => host.shutdown(),

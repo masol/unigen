@@ -38,6 +38,10 @@ export interface SwiplWorkerTransport {
         options: SwiplWorkerQueryOptions,
     ): Promise<PrologQueryResult>;
 
+    assertClauses(key: string, clauses: readonly string[]): Promise<number>;
+
+    retractClauses(key: string, targets: readonly string[]): Promise<number>;
+
     releaseInstance(key: string): Promise<void>;
 
     shutdown(): Promise<void>;
@@ -78,6 +82,16 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
     ): Promise<PrologQueryResult> {
         const worker = await this.getWorker();
         return this.rpc(worker.query(key, queryText, options));
+    }
+
+    async assertClauses(key: string, clauses: readonly string[]): Promise<number> {
+        const worker = await this.getWorker();
+        return this.rpc(worker.assertClauses(key, clauses));
+    }
+
+    async retractClauses(key: string, targets: readonly string[]): Promise<number> {
+        const worker = await this.getWorker();
+        return this.rpc(worker.retractClauses(key, targets));
     }
 
     async releaseInstance(key: string): Promise<void> {

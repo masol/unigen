@@ -2,28 +2,43 @@ import type { ISessionService } from '$types/blueprint/services.js';
 import type { PrologQueryOptions, PrologQueryResult } from './types.js';
 
 export interface SwiplService {
-    ensureSwipl(
-        basePath: string,
-        instanceId?: string,
-    ): Promise<SwiplInstance>;
-    releaseSwipl(basePath: string, instanceId?: string): Promise<void>;
+    /**
+     * 以 .pl 文件为单位获取（或创建）Prolog 实例。
+     * 文件路径即实例身份；同一文件的多次调用共享同一实例。
+     */
+    ensureSwipl(filePath: string): Promise<SwiplInstance>;
+    releaseSwipl(filePath: string): Promise<void>;
     shutdown(): Promise<void>;
 }
 
 /**
- * 一个项目的 Swipl 实例代理。
+ * 一个 .pl 文件对应的 Prolog 实例代理。
  *
- * 新模型下实例不再持有 clause 池、不再写数据库；它只负责：
- *   - 读取磁盘上的 .pl 文件（由 LLM 维护）；
- *   - 在每次 query 前保证 worker 中加载的是最新文件；
- *   - 转发 query 到 SWI-Prolog worker。
+ * 实例不持有持久状态；知识分两层：
+ *   1. 文件层：磁盘上的 .pl 文件（真相源，LLM 维护）——每次操作前自动同步；
+ *   2. 动态层：assertClauses 注入 / retractClauses 删除的会话级临时子句，
+ *      叠加在文件层之上；任何文件重载（内容变化或 forceReload）都会清空它。
  */
 export interface SwiplInstance extends ISessionService {
-    readonly basePath: string;
-    readonly instanceId: string;
+    readonly filePath: string;
 
     query(
         query: string,
         options?: PrologQueryOptions,
     ): Promise<PrologQueryResult>;
+
+    /**
+     * 向 user 模块逐条 assertz 一组子句（动态层）。
+     * 某条失败时抛错（错误信息含该子句原文），此前已成功的子句保留。
+     * 返回成功 assertz 的子句数。
+     */
+    assertClauses(clauses: readonly string[]): Promise<number>;
+
+    /**
+     * 按子句模式从 user 模块 retract 匹配的子句（模式中的变量是通配符），
+     * 返回实际删除的子句总数。目标不存在视为成功（no-op）。
+     * 只作用于动态层：文件加载的静态子句删除会报错——请直接编辑 .pl 文件
+     * （否则下次文件同步它们必然"复活"）。
+     */
+    retractClauses(targets: readonly string[]): Promise<number>;
 }

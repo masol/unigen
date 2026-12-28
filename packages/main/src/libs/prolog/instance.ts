@@ -3,10 +3,7 @@ import type { ISessionServices } from '$types/blueprint/services.js';
 import Logger from 'electron-log/main.js';
 import { promises as fs } from 'node:fs';
 import type { SwiplInstance } from './api.js';
-import {
-    getPrologMainFileFromBasePath,
-    makePrologInstanceKey,
-} from './paths.js';
+import { makePrologFileKey } from './paths.js';
 import type {
     PrologQueryOptions,
     PrologQueryResult,
@@ -19,7 +16,11 @@ import type { SwiplWorkerQueryOptions } from './worker/protocol.js';
  * 对业务方仍然只暴露 `SwiplInstance`；生命周期相关方法只给管理器使用。
  */
 export interface ManagedSwiplInstance extends SwiplInstance {
-    ensureReady(): Promise<void>;
+    /**
+     * 同步磁盘文件到 worker。
+     * forceReload=true 时无视内容比较，强制重载（会清空动态子句层）。
+     */
+    ensureReady(forceReload?: boolean): Promise<void>;
     isReusable(): boolean;
     tryRevive(): boolean;
     registerToSession(services: ISessionServices | null): void;
@@ -27,9 +28,9 @@ export interface ManagedSwiplInstance extends SwiplInstance {
 }
 
 export interface SwiplInstanceImplConfig {
-    readonly basePath: string;
-    readonly instanceId: string;
-    /** worker 侧实例槽位 key（`${逻辑 key}#${uuid}`）。 */
+    /** 实例对应的 .pl 文件绝对路径（实例身份）。 */
+    readonly filePath: string;
+    /** worker 侧实例槽位 key（`${文件 key}#${uuid}`）。 */
     readonly workerKey: string;
     readonly workerClient: SwiplWorkerTransport;
     readonly closeGraceMs: number;
@@ -42,35 +43,45 @@ export function createSwiplInstance(
     return new SwiplInstanceImpl(config);
 }
 
+/** 文件变化检测用的 stat 快照。 */
+interface FileStatSnapshot {
+    readonly mtimeMs: number;
+    readonly size: number;
+}
+
 /**
- * 单个 Prolog 会话的客户端实现。
+ * 单个 Prolog 会话（一个 .pl 文件）的客户端实现。
  *
- * 新模型（文件即真相）：
- *  - 不再有 clause 池 / SQLite / main.pl 快照；
- *  - `mainFile` 是 LLM 维护的 .pl 文件；
- *  - 每次 ensureReady / query 前读取文件内容，与上次已加载内容比较，
- *    变化则用 `rebuildInstance` 替换 worker 中的 user 模块；
- *  - 文件不存在视为空知识库（首次也走 ensureInstance(null)）。
+ * 知识分两层：
+ *  - 文件层：`filePath` 是 LLM 维护的 .pl 文件（真相源）。每次操作前检测文件：
+ *    先用 stat（mtimeMs+size）做廉价变化检测，未变化直接复用 worker 现状；
+ *    变化则读取全文，与上次已加载内容比较，不同才用 `rebuildInstance`
+ *    替换 worker 中的 user 模块。stat 快照取自读取之前，读取后发生的
+ *    变化下次必然被 stat 差异捕获，不会漏检；
+ *  - 动态层：assertClauses / retractClauses 直接改 worker 内的 user 模块，
+ *    用于不重载文件的增量测试；任何文件重载（内容变化或 forceReload）都会清掉它。
  *
- * 并发：文件同步通过 `syncChain` 串行化，避免并发 query 同时触发
- * rebuild；query 本身不串行（与旧实现保持一致的 worker 并发行为）。
+ * 并发：文件同步、动态层操作与查询全部通过 `syncChain` 串行化。
+ * 查询 goal 依赖引擎级全局变量（nb_setval/nb_getval/nb_current）做解数
+ * 计数与截断标记，同一 wasm 引擎上的查询一旦交错就会互踩状态；串行化
+ * 把这一隐式假设变成显式保证。不同文件实例各持独立引擎，仍可并行。
  */
 class SwiplInstanceImpl implements ManagedSwiplInstance {
-    readonly basePath: string;
-    readonly instanceId: string;
+    readonly filePath: string;
     readonly type: string;
 
     private readonly workerKey: string;
     private readonly workerClient: SwiplWorkerTransport;
     private readonly closeGraceMs: number;
     private readonly onDestroyed: (instance: ManagedSwiplInstance) => void;
-    private readonly mainFile: string;
 
     /** worker 侧是否已 ensureInstance 创建 SWIPL wasm 模块。 */
     private initialized = false;
     /** 上次成功加载到 worker 的文件文本。 */
     private loadedContent: string | null = null;
-    /** 文件同步串行链。 */
+    /** 上次同步成功时（读取前）捕获的文件 stat 快照；null 表示文件不存在。 */
+    private lastSyncStat: FileStatSnapshot | null = null;
+    /** 文件同步、动态层操作与查询的串行链。 */
     private syncChain: Promise<void> = Promise.resolve();
 
     private closeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -84,32 +95,26 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     private sessionRegistrations = 0;
 
     constructor(config: SwiplInstanceImplConfig) {
-        this.basePath = config.basePath;
-        this.instanceId = config.instanceId;
-        this.type = makeSwiplServiceType(config.basePath, config.instanceId);
+        this.filePath = config.filePath;
+        this.type = makeSwiplServiceType(config.filePath);
 
         this.workerKey = config.workerKey;
         this.workerClient = config.workerClient;
         this.closeGraceMs = config.closeGraceMs;
         this.onDestroyed = config.onDestroyed;
-
-        this.mainFile = getPrologMainFileFromBasePath(
-            config.basePath,
-            config.instanceId,
-        );
     }
 
     // --------------------------------------------------------------------------
     // ManagedSwiplInstance
     // --------------------------------------------------------------------------
 
-    ensureReady(): Promise<void> {
+    ensureReady(forceReload = false): Promise<void> {
         if (!this.isReusable()) {
             return Promise.reject(
                 new Error('[SwiplInstance] 实例正在销毁或已销毁'),
             );
         }
-        return this.enqueueSync(() => this.#syncFromFile());
+        return this.enqueueSync(() => this.#syncFromFile(forceReload));
     }
 
     isReusable(): boolean {
@@ -142,7 +147,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
 
         this.clearCloseTimer();
 
-        // 排到同步链末尾：避免"销毁"与在途文件同步打架。
+        // 排到同步链末尾：避免"销毁"与在途文件同步/动态操作/查询打架。
         this.destroyPromise = this.syncChain.then(async () => {
             try {
                 await this.workerClient.releaseInstance(this.workerKey);
@@ -151,6 +156,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
             } finally {
                 this.initialized = false;
                 this.loadedContent = null;
+                this.lastSyncStat = null;
                 this.sessionRegistrations = 0;
                 this.destroyed = true;
                 this.onDestroyed(this);
@@ -181,18 +187,46 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         query: string,
         options?: PrologQueryOptions,
     ): Promise<PrologQueryResult> {
-        // 查询前确保 worker 中的 user 模块与磁盘文件一致。
-        await this.ensureReady();
-        return this.workerClient.query(
-            this.workerKey,
-            query,
-            toWorkerQueryOptions(options),
-        );
+        this.assertReusable();
+        // 查询同样入链：先保证 worker 中的 user 模块与磁盘文件一致
+        // （forceReload=true 时强制重载并清空动态子句层），再执行查询，
+        // 避免同一 wasm 引擎上的查询交错（见类注释）。
+        return this.enqueueSync(async () => {
+            await this.#syncFromFile(options?.forceReload === true);
+            return this.workerClient.query(
+                this.workerKey,
+                query,
+                toWorkerQueryOptions(options),
+            );
+        });
+    }
+
+    async assertClauses(clauses: readonly string[]): Promise<number> {
+        this.assertReusable();
+        // 与文件同步同链串行：先保证文件层最新，再叠加动态子句。
+        return this.enqueueSync(async () => {
+            await this.#syncFromFile();
+            return this.workerClient.assertClauses(this.workerKey, clauses);
+        });
+    }
+
+    async retractClauses(targets: readonly string[]): Promise<number> {
+        this.assertReusable();
+        return this.enqueueSync(async () => {
+            await this.#syncFromFile();
+            return this.workerClient.retractClauses(this.workerKey, targets);
+        });
     }
 
     // --------------------------------------------------------------------------
     // 内部实现
     // --------------------------------------------------------------------------
+
+    private assertReusable(): void {
+        if (!this.isReusable()) {
+            throw new Error('[SwiplInstance] 实例正在销毁或已销毁');
+        }
+    }
 
     private enqueueSync<R>(fn: () => Promise<R>): Promise<R> {
         const task = this.syncChain.then(fn);
@@ -204,12 +238,57 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         return task;
     }
 
-    async #readFileContent(): Promise<string> {
+    /**
+     * stat 廉价检测：mtimeMs+size 与上次同步一致即视为文件未变化。
+     * 误判只朝"多读一次"方向发生（快照取自读取之前，见 #readFileStat），
+     * 不会漏掉真实变化。
+     * 注意：mtime 粒度极粗的文件系统（个别网络挂载为秒级）上，同一粒度内
+     * 等长改写理论上可能漏检；本地盘为毫秒级，风险可忽略。
+     */
+    async #isFileUnchanged(): Promise<boolean> {
         try {
-            return await fs.readFile(this.mainFile, 'utf8');
+            const st = await fs.stat(this.filePath);
+            return (
+                this.lastSyncStat !== null &&
+                st.mtimeMs === this.lastSyncStat.mtimeMs &&
+                st.size === this.lastSyncStat.size
+            );
         } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            if (code === 'ENOENT') return '';
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                return this.lastSyncStat === null;
+            }
+            return false; // 其它 stat 异常：走慢路径重读兜底
+        }
+    }
+
+    /**
+     * 读取文件内容，并返回「读取前」捕获的 stat 快照。
+     * 快照时间点早于读取，因此读取之后发生的变化一定会让下次 stat 检测
+     * 失配（宁可多读一次，不可漏检）；ENOENT 视为空内容（文件尚未创建）。
+     */
+    async #readFileStat(): Promise<{
+        content: string;
+        stat: FileStatSnapshot | null;
+    }> {
+        try {
+            const st = await fs.stat(this.filePath);
+            try {
+                const content = await fs.readFile(this.filePath, 'utf8');
+                return {
+                    content,
+                    stat: { mtimeMs: st.mtimeMs, size: st.size },
+                };
+            } catch (err) {
+                // stat 成功但读取间隙文件被删除：等同文件不存在。
+                if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                    return { content: '', stat: null };
+                }
+                throw err;
+            }
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                return { content: '', stat: null };
+            }
             throw err;
         }
     }
@@ -217,11 +296,26 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     /**
      * 读取磁盘文件并与 worker 中已加载的内容比较：
      *  - 首次：ensureInstance（创建 SWIPL wasm 模块）；
-     *  - 内容变化：rebuildInstance（替换 user 模块，清旧 clause）；
-     *  - 无变化：跳过。
+     *  - 内容变化或 forceReload：rebuildInstance（替换 user 模块，清旧 clause
+     *    与动态子句层）；
+     *  - stat 未变化：连读取都跳过（快路径）。
      */
-    async #syncFromFile(): Promise<void> {
-        const content = await this.#readFileContent();
+    async #syncFromFile(forceReload = false): Promise<void> {
+        // 快路径：stat 未变化时跳过读取与重建（首次同步或强制重载不走）。
+        if (!forceReload && this.initialized && (await this.#isFileUnchanged())) {
+            return;
+        }
+
+        let content: string;
+        let stat: FileStatSnapshot | null;
+        try {
+            ({ content, stat } = await this.#readFileStat());
+        } catch (err) {
+            // 读取失败：废弃快照，下次仍然重查，错误每次如实上抛。
+            this.lastSyncStat = null;
+            throw err;
+        }
+        this.lastSyncStat = stat;
         const hasContent = content.trim().length > 0;
 
         if (!this.initialized) {
@@ -233,21 +327,36 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
             this.loadedContent = content;
 
             Logger.debug(
-                `[Prolog] 实例 [${this.instanceId}] 已初始化，文件=${this.mainFile}`,
+                `[Prolog] 实例 [${this.filePath}] 已初始化`,
             );
             return;
         }
 
-        if (this.loadedContent === content) return;
+        if (!forceReload && this.loadedContent === content) return;
 
-        await this.workerClient.rebuildInstance(
-            this.workerKey,
-            hasContent ? [content] : [],
-        );
+        try {
+            await this.workerClient.rebuildInstance(
+                this.workerKey,
+                hasContent ? [content] : [],
+            );
+        } catch (err) {
+            // rebuild 失败：worker 侧 user 模块可能已被清空（applySources 先清
+            // 后装，失败时模块停留在空状态）。此处必须同时作废 stat 快照与
+            // 已加载内容标记，否则：
+            //   1) 下一次同步命中 stat 快路径直接返回，本实例从此在"空知识库"
+            //      上执行所有 query/assert/retract，静默返回错误结果；
+            //   2) 文件里真实的加载错误再也不复现（错误被永久吞掉）。
+            // 作废后，后续每次同步都会重读文件并重试 rebuild，直到成功。
+            this.lastSyncStat = null;
+            this.loadedContent = null;
+            throw err;
+        }
         this.loadedContent = content;
 
         Logger.debug(
-            `[Prolog] 实例 [${this.instanceId}] 已按最新文件重载`,
+            forceReload
+                ? `[Prolog] 实例 [${this.filePath}] 已按请求强制重载（动态子句层已清空）`
+                : `[Prolog] 实例 [${this.filePath}] 已按最新文件重载`,
         );
     }
 
@@ -280,15 +389,16 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
 /**
  * 构造 session services 容器里用于寻址本 instance 的 type 字符串。
  *
- * 具体编码走 `makePrologInstanceKey`，`swipl:` 前缀用于与其它服务类型隔离。
+ * 实例身份就是 .pl 文件路径；`swipl:` 前缀用于与其它服务类型隔离。
  */
-export function makeSwiplServiceType(
-    basePath: string,
-    instanceId: string,
-): string {
-    return `swipl:${makePrologInstanceKey(basePath, instanceId)}`;
+export function makeSwiplServiceType(filePath: string): string {
+    return `swipl:${makePrologFileKey(filePath)}`;
 }
 
+/**
+ * 转发到 worker 的查询选项子集。
+ * forceReload 是实例侧行为（触发 ensureReady(force)），不进线协议。
+ */
 function toWorkerQueryOptions(
     options?: PrologQueryOptions,
 ): SwiplWorkerQueryOptions {

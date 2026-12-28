@@ -27,6 +27,7 @@ import { writeFileTool } from "./tools/fs/write_file.js";
 import { clarifyTool } from "./tools/interaction/clarify.js";
 import { notifyTool } from "./tools/interaction/notify_user.js";
 import { confirmTool } from "./tools/interaction/user_confirm.js";
+import { prologAssertTool, prologRetractTool } from "./tools/logic/mutate.js";
 import { prologQueryTool } from "./tools/logic/query.js";
 import { z3CheckTool } from "./tools/logic/z3check.js";
 import { renderImageTool } from "./tools/media/renderimage.js";
@@ -190,6 +191,8 @@ export function getBuiltinTools(
         queryMessageQueueTool,
         // logic:
         prologQueryTool,
+        prologAssertTool,
+        prologRetractTool,
         z3CheckTool,
     ] as ToolDefinition<unknown, unknown>[];
 }

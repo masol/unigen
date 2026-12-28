@@ -1,15 +1,21 @@
-// packages/main/src/libs/tooldb/tools/prolog/query.ts
+// packages/main/src/libs/tooldb/tools/logic/query.ts
 import { acquireProject } from "$libs/project/acquire.js";
+import { resolvePrologFileInsideBasePath } from "$libs/prolog/paths.js";
 import { appLife } from "$libs/utils/tapable/applife.js";
 import { z } from "zod";
 import type { ToolDefinition } from "../../type.js";
 
 const inputSchema = z.object({
-    instanceId: z.string().default("default").describe(
-        "Prolog 实例 id；缺省 'default'。" +
-        "对应文件：<meta>/prolog/main.pl（default）或 main.<id>.pl。",
+    file: z.string().optional().describe(
+        "相对项目根的 .pl 文件路径；缺省 <meta>/prolog/main.pl。" +
+        "⚠️ 文件路径即实例身份：file:'main.pl' 会解析为 <项目根>/main.pl，" +
+        "与缺省的 <meta>/prolog/main.pl 是两个互不可见的独立实例。" +
+        "要读写同一份知识，所有调用必须使用完全相同的 file 参数" +
+        "（要么都省略走缺省，要么都写同一路径）。" +
+        "每个文件对应一个独立的 Prolog 实例；文件是知识的真相源，" +
+        "每次操作前自动同步其最新内容到推理引擎。",
     ),
-    query: z.string().min(1).describe(
+    query: z.string().trim().min(1).describe(
         "Prolog goal，如 'ancestor(X, Y)'。变量首字母大写（或 _）；" +
         "带不带末尾句点都可以。支持标准 SWI-Prolog goal 语法（合取 / 内置谓词等）。",
     ),
@@ -18,6 +24,11 @@ const inputSchema = z.object({
         .describe("最多返回多少解；超过上限时 truncated=true。"),
     once: z.boolean().default(false).describe(
         "只取首个解后停止（对应 Prolog once/1 语义）；此时 truncated 恒为 false。",
+    ),
+    forceReload: z.boolean().default(false).describe(
+        "查询前强制重新加载 .pl 文件（默认 false）。" +
+        "用途：清掉 prolog_assert 注入的会话级子句，回到纯文件状态。" +
+        "文件内容一变本来就会自动重载，平时无需手动强制。",
     ),
 });
 
@@ -40,23 +51,31 @@ export const prologQueryTool: ToolDefinition<
     name: "prolog_query",
     description:
         "用 SWI-Prolog 执行 goal，返回变量绑定。" +
-        "\n- 数据来源：LLM 自己维护的 .pl 文件（<meta>/prolog/main.pl 或 main.<id>.pl）；" +
-        "工具每次查询前会自动读取文件最新内容并注入推理引擎。" +
-        "\n- 写入/删除不再提供专用工具：直接编辑对应 .pl 文件即可（可在文件中写注释）。" +
-        "\n- 用于推导 'ancestor(X, Y)'、反查支撑 'parent(X, alice)'、约束验证。" +
-        "\n- 无解 → solutions=[]（goal 不成立）；goal 语法错误或运行异常 → 工具报错（不会伪装成空解）。" +
-        "\n- maxSolutions 限制解数，truncated=true 表示还有更多；once=true 只取首个解。",
+        "\n- 知识源是 LLM 维护的 .pl 文件（缺省 <meta>/prolog/main.pl，" +
+        "可用 file 指定项目内其它 .pl 文件）：每次查询前自动同步文件最新内容，" +
+        "长期知识直接编辑文件即可（可写注释）。" +
+        "\n- 会话级临时子句用 prolog_assert / prolog_retract 增删；" +
+        "文件重载（内容变化或 forceReload=true）后消失。" +
+        "\n- 无解 → solutions=[]（goal 不成立）；goal 语法错误或运行异常 → " +
+        "工具报错（不会伪装成空解）。" +
+        "\n- maxSolutions 限制解数，truncated=true 表示还有更多；once=true 只取首个解。" +
+        "\n- file 参数即实例身份：省略与写 'main.pl' 不是同一个实例，" +
+        "混用会导致 assert 的内容查询不到。",
     inputSchema,
     outputSchema,
-    execute: async ({ instanceId, query, maxSolutions, once }) => {
+    execute: async ({ file, query, maxSolutions, once, forceReload }) => {
         const prj = acquireProject();
 
-        // instanceId 归一：与 SwiplManager 内部口径统一。
-        const id = instanceId.trim() || "default";
+        // file 归一：解析成项目内绝对路径，作为实例身份。
+        const filePath = resolvePrologFileInsideBasePath(prj.path, file);
 
-        const instance = await appLife.swipl.ensureSwipl(prj.path, id);
+        const instance = await appLife.swipl.ensureSwipl(filePath);
 
-        const result = await instance.query(query, { maxSolutions, once });
+        const result = await instance.query(query, {
+            maxSolutions,
+            once,
+            forceReload,
+        });
 
         return {
             solutions: result.solutions.map((s) => ({

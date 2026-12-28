@@ -5,7 +5,7 @@ import {
     createSwiplInstance,
     type ManagedSwiplInstance,
 } from './instance.js';
-import { makePrologInstanceKey } from './paths.js';
+import { makePrologFileKey } from './paths.js';
 import {
     SwiplWorkerClient,
     type SwiplWorkerTransport,
@@ -22,8 +22,9 @@ const DEFAULT_CLOSE_GRACE_MS = 5 * 60_000;
 /**
  * SWI-Prolog 服务管理器。
  *
- * 新模型下不再依赖 PrjDB / SQLite：实例只是"某个 .pl 文件 + 一个 worker 槽位"，
- * 文件由 LLM 维护，instance 在 query 前自行读取同步。
+ * 实例身份就是 .pl 文件路径：实例 = 「某个 .pl 文件 + 一个 worker 槽位」。
+ * 文件由 LLM 维护，实例在每次操作前自行读取同步；另有会话级动态子句层
+ * （assertClauses / retractClauses），文件重载时被清空。
  */
 export class SwiplManager implements SwiplService {
     private readonly workerClient: SwiplWorkerTransport;
@@ -74,15 +75,10 @@ export class SwiplManager implements SwiplService {
         );
     }
 
-    async ensureSwipl(
-        basePath: string,
-        instanceId?: string,
-    ): Promise<SwiplInstance> {
+    async ensureSwipl(filePath: string): Promise<SwiplInstance> {
         this.assertNotDisposed();
 
-        // 空串 / 纯空白按"未指定"处理，统一归一化到 'default'。
-        const id = instanceId?.trim() || 'default';
-        const key = makePrologInstanceKey(basePath, id);
+        const key = makePrologFileKey(filePath);
 
         const existingRef = this.instanceRefs.get(key);
         let instance = existingRef?.deref();
@@ -99,14 +95,14 @@ export class SwiplManager implements SwiplService {
         }
 
         if (!instance) {
-            instance = this.createInstance(key, basePath, id);
+            instance = this.createInstance(key, filePath);
         }
 
         if (!instance.tryRevive()) {
             if (this.instanceRefs.get(key)?.deref() === instance) {
                 this.instanceRefs.delete(key);
             }
-            instance = this.createInstance(key, basePath, id);
+            instance = this.createInstance(key, filePath);
             instance.tryRevive();
         }
 
@@ -130,12 +126,8 @@ export class SwiplManager implements SwiplService {
         return instance;
     }
 
-    async releaseSwipl(
-        basePath: string,
-        instanceId?: string,
-    ): Promise<void> {
-        const id = instanceId?.trim() || 'default';
-        const key = makePrologInstanceKey(basePath, id);
+    async releaseSwipl(filePath: string): Promise<void> {
+        const key = makePrologFileKey(filePath);
 
         const ref = this.instanceRefs.get(key);
         if (!ref) return;
@@ -179,18 +171,16 @@ export class SwiplManager implements SwiplService {
 
     private createInstance(
         key: string,
-        basePath: string,
-        instanceId: string,
+        filePath: string,
     ): ManagedSwiplInstance {
         let ref: WeakRef<ManagedSwiplInstance> | null = null;
 
-        // worker 侧的实例 key：`${逻辑 key}#${uuid}`。
-        // 加 UUID 使同一逻辑 instance 被 destroy 后重建时得到全新 worker 槽位。
+        // worker 侧的实例 key：`${文件 key}#${uuid}`。
+        // 加 UUID 使同一文件对应的实例被 destroy 后重建时得到全新 worker 槽位。
         const workerKey = `${key}#${randomUUID()}`;
 
         const instance = createSwiplInstance({
-            basePath,
-            instanceId,
+            filePath,
             workerKey,
             workerClient: this.workerClient,
             closeGraceMs: this.closeGraceMs,

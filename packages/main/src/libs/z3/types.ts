@@ -1,18 +1,19 @@
 export type Z3Status = 'sat' | 'unsat' | 'unknown' | 'error';
 
 export interface Z3CheckOptions {
-    /** 本次执行超时（毫秒）。缺省由实现决定（默认 30000）。 */
+    /** 本次执行超时（毫秒）。缺省 30000；文件内 (set-option :timeout ...) 会覆盖此值。 */
     timeoutMs?: number;
-    /** 追加给 z3 CLI 的额外参数。 */
-    extraArgs?: readonly string[];
 }
 
 export interface Z3CheckResult {
+    /**
+     * 最终求解状态。脚本含多个 (check-sat) 时取最后一条结果；
+     * 任何 (error "...") 均视为 error（即使其后仍有结果行）。
+     */
     status: Z3Status;
-    stdout: string;
-    stderr: string;
-    exitCode: number | null;
-    /** 实际执行的命令（便于排障 / 记录）。 */
-    command: readonly string[];
+    /** SMT-LIB2 脚本的输出文本（check-sat 结果、model、unsat-core、error 等）。 */
+    output: string;
+    /** 执行层错误（文件读取失败、wasm 初始化/调用异常等）；正常为空串。 */
+    error: string;
     durationMs: number;
 }

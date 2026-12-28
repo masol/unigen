@@ -7,8 +7,9 @@ import type { PrologQueryResult } from '../types.js';
  * 约束依赖 `WorkerModule<any>` 的隐式索引签名判定，而 TS 只对
  * object-literal type alias 授予隐式索引签名，**不**对 interface 授予。
  *
- * 新模型：worker 只负责「加载一段 prolog 源文本 + 执行 query」。
- * 所有写入/CRUD 均已移出，不再有 validate / explain / clause 池。
+ * worker 职责：「加载 .pl 源文本 + 执行 query + 会话级动态子句维护」。
+ * 动态层（assertz/retract 的子句）只活在 worker 实例里：
+ * rebuildInstance（文件重载）会将其全部清空。
  */
 export type SwiplWorkerProtocol = {
     /**
@@ -19,7 +20,8 @@ export type SwiplWorkerProtocol = {
     ensureInstance(key: string, source: string | null): Promise<void>;
 
     /**
-     * 全量替换：用给定的 source 列表替换当前实例的 user 模块。
+     * 全量替换：用给定的 source 列表替换当前实例的 user 模块
+     * （动态子句层随之清空）。
      */
     rebuildInstance(key: string, sources: readonly string[]): Promise<void>;
 
@@ -28,6 +30,19 @@ export type SwiplWorkerProtocol = {
         queryText: string,
         options: SwiplWorkerQueryOptions,
     ): Promise<PrologQueryResult>;
+
+    /**
+     * 向 user 模块逐条 assertz 一组子句（会话级动态层）。
+     * 某条失败时抛错（错误信息含该子句原文），此前已成功的保留。
+     * 返回成功 assertz 的子句数。
+     */
+    assertClauses(key: string, clauses: readonly string[]): Promise<number>;
+
+    /**
+     * 按子句模式从 user 模块 retract 所有匹配子句（模式中的变量是通配符）。
+     * 目标不存在视为 no-op；返回实际删除的子句总数。
+     */
+    retractClauses(key: string, targets: readonly string[]): Promise<number>;
 
     /** 释放指定实例。 */
     releaseInstance(key: string): Promise<void>;
