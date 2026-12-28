@@ -25,6 +25,9 @@ const DEFAULT_CLOSE_GRACE_MS = 5 * 60_000;
  * 实例身份就是 .pl 文件路径：实例 = 「某个 .pl 文件 + 一个 worker 槽位」。
  * 文件由 LLM 维护，实例在每次操作前自行读取同步；另有会话级动态子句层
  * （assertClauses / retractClauses），文件重载时被清空。
+ *
+ * basePath（项目根）由工具层在 ensureSwipl 时传入，随实例创建一次性下发
+ * 到 worker 做 NODEFS 挂载；文件身份固定属于一个项目，不存在运行期变更。
  */
 export class SwiplManager implements SwiplService {
     private readonly workerClient: SwiplWorkerTransport;
@@ -75,10 +78,14 @@ export class SwiplManager implements SwiplService {
         );
     }
 
-    async ensureSwipl(filePath: string): Promise<SwiplInstance> {
+    async ensureSwipl(
+        filePath: string,
+        basePath?: string | null,
+    ): Promise<SwiplInstance> {
         this.assertNotDisposed();
 
         const key = makePrologFileKey(filePath);
+        const projectRoot = basePath ?? null;
 
         const existingRef = this.instanceRefs.get(key);
         let instance = existingRef?.deref();
@@ -95,15 +102,14 @@ export class SwiplManager implements SwiplService {
         }
 
         if (!instance) {
-            instance = this.createInstance(key, filePath);
+            instance = this.createInstance(key, filePath, projectRoot);
         }
 
         if (!instance.tryRevive()) {
             if (this.instanceRefs.get(key)?.deref() === instance) {
                 this.instanceRefs.delete(key);
             }
-            instance = this.createInstance(key, filePath);
-            instance.tryRevive();
+            instance = this.createInstance(key, filePath, projectRoot);
         }
 
         const services = getRunnerContextWithNull()?.services ?? null;
@@ -172,6 +178,7 @@ export class SwiplManager implements SwiplService {
     private createInstance(
         key: string,
         filePath: string,
+        basePath: string | null,
     ): ManagedSwiplInstance {
         let ref: WeakRef<ManagedSwiplInstance> | null = null;
 
@@ -181,6 +188,7 @@ export class SwiplManager implements SwiplService {
 
         const instance = createSwiplInstance({
             filePath,
+            basePath,
             workerKey,
             workerClient: this.workerClient,
             closeGraceMs: this.closeGraceMs,

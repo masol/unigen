@@ -9,27 +9,21 @@ const replacementSchema = z.object({
     old_text: z
         .string()
         .min(1)
-        .describe("要替换的精确文本。必须与文件内容完全一致（含换行/缩进）。"),
+        .describe("精确匹配文本（含换行/缩进）。"),
     new_text: z
         .string()
         .default("")
-        .describe("替换后的文本。空字符串表示删除 old_text。"),
+        .describe("替换文本；空字符串表示删除 old_text。"),
     occurrence: z
         .number()
         .int()
         .positive()
         .optional()
-        .describe(
-            "要替换第几次出现的 old_text，从 1 开始。省略时要求 old_text 在文件中唯一；" +
-            "不唯一会报错，避免误替换。",
-        ),
+        .describe("替换第几次出现（从 1 开始）。省略时 old_text 必须唯一。"),
     replace_all: z
         .boolean()
         .optional()
-        .describe(
-            "为 true 时替换 old_text 的所有非重叠出现；与 occurrence 互斥。" +
-            "省略或 false 时按 occurrence/唯一性规则替换。",
-        ),
+        .describe("为 true 时替换所有非重叠出现；与 occurrence 互斥。"),
 });
 
 const inputSchema = z
@@ -39,8 +33,8 @@ const inputSchema = z
             .trim()
             .min(1)
             .describe(
-                "要编辑的文件路径。严格限制在 项目目录 内：优先传相对路径；" +
-                "绝对路径必须位于 项目目录 内。文件不存在时，仅当未提供 replacements 且提供 append_text 时允许创建。",
+                "文件路径，限制在项目目录内；优先相对路径，绝对路径也必须在项目目录内。" +
+                "文件不存在时，仅当未提供 replacements 且提供 append_text 才创建。",
             ),
         replacements: z
             .array(replacementSchema)
@@ -48,21 +42,22 @@ const inputSchema = z
             .max(50)
             .optional()
             .describe(
-                "一次调用可包含多个不重叠的替换。与 append_text 至少提供一个。",
+                "精确替换列表，基于原始文件内容计算；多个替换不得重叠。" +
+                "与 append_text 至少提供一个。文件不存在时不可用。",
             ),
         append_text: z
             .string()
             .min(1)
             .optional()
             .describe(
-                "追加到文件末尾的文本。可与 replacements 同时使用；追加发生在所有替换之后。" +
-                "与 replacements 至少提供一个。",
+                "追加到文件末尾，在所有替换之后执行。" +
+                "文件不存在时，仅当未提供 replacements 且提供本字段才创建新文件。",
             ),
     })
     .refine(
         (v) => v.replacements !== undefined || v.append_text !== undefined,
         {
-            message: "必须提供 replacements 或 append_text 至少之一。",
+            message: "至少提供 replacements 或 append_text。",
             path: ["replacements"],
         },
     );
@@ -136,12 +131,12 @@ async function readTextIfExists(
 export const editFileTool: ToolDefinition<EditFileInput, EditFileOutput> = {
     name: "edit_file",
     description:
-        "通过精确字符串替换和/或追加编辑文件。**cwd 是项目目录**：path 优先传相对路径。" +
-        "replacements 可包含多个不重叠替换。old_text 必须与文件内容完全一致；" +
-        "若 old_text 出现多次，必须用 occurrence 指定替换第几次，或用 replace_all 替换全部，否则报错。" +
-        "append_text 可将文本追加到文件末尾（在所有替换之后执行）。" +
-        "若文件不存在，仅当未提供 replacements 且提供 append_text 时创建新文件；其他情况报错。" +
-        "所有替换会先校验（存在性、唯一性、不重叠），全部通过后才写盘，避免半更新。",
+        "精确替换/追加编辑文件。cwd 是项目目录，path 优先相对路径。" +
+        "replacements 基于原始内容计算，可多个但不得重叠；old_text 必须完全匹配。" +
+        "若 old_text 出现多次，必须用 occurrence 指定第几次或用 replace_all 替换全部，否则报错。" +
+        "append_text 在所有替换后追加。" +
+        "文件不存在时：仅当未提供 replacements 且提供 append_text 才创建；否则报错。" +
+        "先校验全部替换再写盘。",
     inputSchema,
     outputSchema,
     execute: async ({ path, replacements, append_text }) => {

@@ -6,20 +6,21 @@
  *    `new Worker(new URL(..., import.meta.url))`）；
  *  - 主进程通过 threadsx 的 `new Worker(<路径>) + spawn(...)` 调用它；
  *  - 该文件在 worker 实例内运行，不应 import electron 相关的任何模块；
- *  - 它不处理文件系统（sources 都来自 master）。
+ *  - 它不做内容变化检测（真相源在 master 侧磁盘，master 决定何时重载）；
+ *    真实文件的读取通过 NODEFS 挂载在 worker 内直接进行。
  */
 import { expose } from 'threadsx/worker';
 import { SwiplHost } from './host.js';
-import type { SwiplWorkerQueryOptions } from './protocol.js';
+import type { SwiplLoadSpec, SwiplWorkerQueryOptions } from './protocol.js';
 
 const host = new SwiplHost();
 
 expose({
-    ensureInstance: (key: string, source: string | null) =>
-        host.ensureInstance(key, source),
+    ensureInstance: (key: string, spec: SwiplLoadSpec) =>
+        host.ensureInstance(key, spec),
 
-    rebuildInstance: (key: string, sources: readonly string[]) =>
-        host.rebuildInstance(key, sources),
+    rebuildInstance: (key: string, spec: SwiplLoadSpec) =>
+        host.rebuildInstance(key, spec),
 
     query: (key: string, queryText: string, options: SwiplWorkerQueryOptions) =>
         host.query(key, queryText, options),

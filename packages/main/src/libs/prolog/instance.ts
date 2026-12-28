@@ -9,7 +9,10 @@ import type {
     PrologQueryResult,
 } from './types.js';
 import type { SwiplWorkerTransport } from './worker-client.js';
-import type { SwiplWorkerQueryOptions } from './worker/protocol.js';
+import type {
+    SwiplLoadSpec,
+    SwiplWorkerQueryOptions,
+} from './worker/protocol.js';
 
 /**
  * 管理器内部使用的实例协作面。
@@ -30,6 +33,8 @@ export interface ManagedSwiplInstance extends SwiplInstance {
 export interface SwiplInstanceImplConfig {
     /** 实例对应的 .pl 文件绝对路径（实例身份）。 */
     readonly filePath: string;
+    /** 项目根绝对路径（worker 侧 NODEFS 挂载用）；null 表示不挂载。 */
+    readonly basePath: string | null;
     /** worker 侧实例槽位 key（`${文件 key}#${uuid}`）。 */
     readonly workerKey: string;
     readonly workerClient: SwiplWorkerTransport;
@@ -55,9 +60,11 @@ interface FileStatSnapshot {
  * 知识分两层：
  *  - 文件层：`filePath` 是 LLM 维护的 .pl 文件（真相源）。每次操作前检测文件：
  *    先用 stat（mtimeMs+size）做廉价变化检测，未变化直接复用 worker 现状；
- *    变化则读取全文，与上次已加载内容比较，不同才用 `rebuildInstance`
- *    替换 worker 中的 user 模块。stat 快照取自读取之前，读取后发生的
- *    变化下次必然被 stat 差异捕获，不会漏检；
+ *    变化则读取全文，与上次已加载内容比较，不同才触发 worker 重载。
+ *    master 读取的内容仅用于变化检测与无挂载时的行内装载降级；
+ *    worker 侧挂载了项目根（NODEFS）时直接从挂载路径读取真实磁盘文件，
+ *    文件内的相对加载（consult('utils.pl') 等）因此可用。stat 快照取自
+ *    读取之前，读取后发生的变化下次必然被 stat 差异捕获，不会漏检；
  *  - 动态层：assertClauses / retractClauses 直接改 worker 内的 user 模块，
  *    用于不重载文件的增量测试；任何文件重载（内容变化或 forceReload）都会清掉它。
  *
@@ -70,6 +77,8 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     readonly filePath: string;
     readonly type: string;
 
+    /** 项目根（NODEFS 挂载用）；null 表示不挂载。 */
+    private readonly basePath: string | null;
     private readonly workerKey: string;
     private readonly workerClient: SwiplWorkerTransport;
     private readonly closeGraceMs: number;
@@ -77,7 +86,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
 
     /** worker 侧是否已 ensureInstance 创建 SWIPL wasm 模块。 */
     private initialized = false;
-    /** 上次成功加载到 worker 的文件文本。 */
+    /** 上次触发装载时 master 读到的文件文本（变化检测基线）。 */
     private loadedContent: string | null = null;
     /** 上次同步成功时（读取前）捕获的文件 stat 快照；null 表示文件不存在。 */
     private lastSyncStat: FileStatSnapshot | null = null;
@@ -98,6 +107,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         this.filePath = config.filePath;
         this.type = makeSwiplServiceType(config.filePath);
 
+        this.basePath = config.basePath;
         this.workerKey = config.workerKey;
         this.workerClient = config.workerClient;
         this.closeGraceMs = config.closeGraceMs;
@@ -294,8 +304,8 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     }
 
     /**
-     * 读取磁盘文件并与 worker 中已加载的内容比较：
-     *  - 首次：ensureInstance（创建 SWIPL wasm 模块）；
+     * 读取磁盘文件并与 worker 中已装载的内容比较：
+     *  - 首次：ensureInstance（创建 SWIPL wasm 模块并装载知识）；
      *  - 内容变化或 forceReload：rebuildInstance（替换 user 模块，清旧 clause
      *    与动态子句层）；
      *  - stat 未变化：连读取都跳过（快路径）。
@@ -321,7 +331,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         if (!this.initialized) {
             await this.workerClient.ensureInstance(
                 this.workerKey,
-                hasContent ? content : null,
+                this.makeLoadSpec(hasContent, content),
             );
             this.initialized = true;
             this.loadedContent = content;
@@ -337,11 +347,11 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         try {
             await this.workerClient.rebuildInstance(
                 this.workerKey,
-                hasContent ? [content] : [],
+                this.makeLoadSpec(hasContent, content),
             );
         } catch (err) {
-            // rebuild 失败：worker 侧 user 模块可能已被清空（applySources 先清
-            // 后装，失败时模块停留在空状态）。此处必须同时作废 stat 快照与
+            // rebuild 失败：worker 侧 user 模块可能已被清空（装载先清后装，
+            // 失败时模块停留在空状态）。此处必须同时作废 stat 快照与
             // 已加载内容标记，否则：
             //   1) 下一次同步命中 stat 快路径直接返回，本实例从此在"空知识库"
             //      上执行所有 query/assert/retract，静默返回错误结果；
@@ -358,6 +368,15 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
                 ? `[Prolog] 实例 [${this.filePath}] 已按请求强制重载（动态子句层已清空）`
                 : `[Prolog] 实例 [${this.filePath}] 已按最新文件重载`,
         );
+    }
+
+    /** 组装下发到 worker 的装载输入。 */
+    private makeLoadSpec(hasContent: boolean, content: string): SwiplLoadSpec {
+        return {
+            filePath: this.filePath,
+            basePath: this.basePath,
+            source: hasContent ? content : null,
+        };
     }
 
     private scheduleDestroy(): void {

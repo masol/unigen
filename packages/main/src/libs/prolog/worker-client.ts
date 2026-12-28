@@ -8,6 +8,7 @@ import {
 } from 'threadsx';
 import type { PrologQueryResult } from './types.js';
 import type {
+    SwiplLoadSpec,
     SwiplWorkerProtocol,
     SwiplWorkerQueryOptions,
 } from './worker/protocol.js';
@@ -28,9 +29,9 @@ type SwiplWorkerProxy = Awaited<ReturnType<typeof spawnSwiplWorker>>;
  * `SwiplInstanceImpl` 只依赖本接口，不依赖具体线程实现，便于测试和替换。
  */
 export interface SwiplWorkerTransport {
-    ensureInstance(key: string, source: string | null): Promise<void>;
+    ensureInstance(key: string, spec: SwiplLoadSpec): Promise<void>;
 
-    rebuildInstance(key: string, sources: readonly string[]): Promise<void>;
+    rebuildInstance(key: string, spec: SwiplLoadSpec): Promise<void>;
 
     query(
         key: string,
@@ -65,14 +66,14 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
         this.rpcTimeoutMs = rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     }
 
-    async ensureInstance(key: string, source: string | null): Promise<void> {
+    async ensureInstance(key: string, spec: SwiplLoadSpec): Promise<void> {
         const worker = await this.getWorker();
-        await this.rpc(worker.ensureInstance(key, source));
+        await this.rpc(worker.ensureInstance(key, spec));
     }
 
-    async rebuildInstance(key: string, sources: readonly string[]): Promise<void> {
+    async rebuildInstance(key: string, spec: SwiplLoadSpec): Promise<void> {
         const worker = await this.getWorker();
-        await this.rpc(worker.rebuildInstance(key, sources));
+        await this.rpc(worker.rebuildInstance(key, spec));
     }
 
     async query(

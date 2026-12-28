@@ -47,6 +47,7 @@ function sessionOrderKey(s: Pick<ChatSession, 'createdAt' | 'updatedAt'>): numbe
 //
 // 自动重命中的「前缀保留」必须覆盖**所有**会改写标题的自动路径：
 //   1. `autoTitle(id, rawTitle)` —— 语义明确的专用入口；
+//      同时也是自动标题**持久化到后端**的唯一通道（服务端已不再自行生成标题）；
 //   2. `upsertSession({ id, title: rawTitle, ... })` —— 通用 upsert 路径
 //      （外部调用者不知道前缀存在，直接传原始新标题）。
 // 手动改名走 `updateSessionTitle`（置 titleManual = true），此后不再维护前缀，
@@ -366,6 +367,7 @@ class SessionStore {
             //   2) 通过底层 updateSessTitle 持久化，**不要走 updateSessionTitle** ——
             //      后者会把 titleManual 置 true，等于宣告「这是用户手动改的标题」，
             //      会导致 autoTitle 从此对这条会话失效，自动前缀就永远无法补内容。
+            //      manual 显式传 false（自动语义，与服务端缺省一致）；
             //   3) 整个外部失败（config 读/写失败、updateSessTitle 失败等）只 warn 不阻塞：
             //      会话成功建出来了、列表能看到，失去的只是这枚前缀；
             //      比让用户「点了新建、什么也没发生、还以为点错了」要友好得多。
@@ -376,6 +378,7 @@ class SessionStore {
                 await safeApi().project.updateSessTitle({
                     id: newSession.id,
                     title: prefixed,
+                    manual: false,
                 })
                 newSession.title = prefixed
                 log.info(
@@ -447,7 +450,19 @@ class SessionStore {
         return false;
     }
 
-    // 自动更新title，不调用主进程，而是采用相同算法。
+    /**
+     * 自动更新 title，并持久化到后端。
+     *
+     * 服务端已移除自动标题生成（旧实现为截取用户输入前 N 个字符），
+     * 客户端是标题自动生成的唯一真源，因此本方法必须把标题回写后端：
+     *   - `manual: false`（自动语义）：服务端在用户已手动改名时会静默跳过，
+     *     与本地的 `session.titleManual` 守卫形成双保险，
+     *     覆盖多窗口等场景下本地标志过期的情况；
+     *   - fire-and-forget：保持同步签名，调用方无需 await；失败只 warn ——
+     *     本地标题已更新，仅在下一次 reload 时会回退为旧标题，属可接受降级；
+     *   - 标题未变化时跳过写入：消息流可能高频触发本方法，
+     *     判等短路避免重复打 RPC。
+     */
     autoTitle(sid: string, newTitle: string): void {
         const session = this.#sessions.find((s) => s.id === sid)
         if (!session || session.titleManual) return;
@@ -460,14 +475,23 @@ class SessionStore {
         //     不去凭空补一枚 —— 补一枚需要对「会话属于哪枚 seq」做额外持久化，
         //     在没有该链路前属于超出本需求范围的行为。
         const prefix = extractSeqPrefix(session.title)
-        session.title = withSeqPrefix(prefix, newTitle)
+        const finalTitle = withSeqPrefix(prefix, newTitle)
+        if (finalTitle === session.title) return
+
+        session.title = finalTitle
+
+        safeApi().project.updateSessTitle({ id: sid, title: finalTitle, manual: false })
     }
 
     async updateSessionTitle(id: string, newTitle: string): Promise<boolean> {
         log.debug(`[SessionStore] updateSessionTitle() called, id=${id}`)
         this.#isUpdating = true
         try {
-            await safeApi().project.updateSessTitle({ id, title: newTitle })
+            // 用户手动改名：必须显式传 manual: true。
+            // 服务端对 manual: false 的写入有「已手动改名则静默跳过」的保护；
+            // 若这里漏传，用户的第二次手动改名会被服务端吞掉
+            // （本地已改、库未改，reload 后标题回退）。
+            await safeApi().project.updateSessTitle({ id, title: newTitle, manual: true })
             const session = this.#sessions.find((s) => s.id === id)
             if (session) {
                 session.title = newTitle

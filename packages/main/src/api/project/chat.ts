@@ -125,13 +125,20 @@ const updateSessionExtra = os
 const updateSessTitle = os
     .input(z.object({
         id: z.string(),
-        title: z.string()
+        title: z.string(),
+        // 是否用户手动改名。
+        //   - true : 直接落库，并把 titleManual 置 true，此后自动改题不再覆盖；
+        //   - false/缺省（自动改题）：服务端在用户已手动改名时静默跳过。
+        // 标题自动生成的唯一真源在客户端（见 session.store.svelte.ts 的 autoTitle），
+        // 服务端不再自行截断用户输入生成标题；本 RPC 是客户端回写的唯一通道，
+        // 因此必须把 PrjDB.updateSessionTitle 的第三个参数暴露出来。
+        manual: z.boolean().optional()
     }))
     .output(z.void())
     .handler(async ({ input, context }) => {
         const ctx = context as RpcContext;
         const prjdb = PrjDB.ensure(ctx.project);
-        prjdb.updateSessionTitle(input.id, input.title);
+        prjdb.updateSessionTitle(input.id, input.title, input.manual ?? false);
     });
 
 const listMessage = os

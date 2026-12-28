@@ -1,6 +1,5 @@
 // packages/main/src/libs/blueprint/capability/local/agent/execution.ts
 
-import { ConstUntitled } from "$libs/const.js";
 import { getSmartModel } from "$libs/model/index.js";
 import type { PrjDB } from "$libs/project/controllers/drizzle/index.js";
 import { configService } from "$libs/store/index.js";
@@ -183,10 +182,10 @@ export async function executeAgent(
         const userMsgId = ctx.msgId;
 
         if (persist) {
-            prjdb.updateSessionTitle(
-                ctx.sessId,
-                truncate(ctx.cmd?.body || ConstUntitled),
-            );
+            // 注意：这里不再做服务端自动标题（旧实现为截取用户输入前 N 个字符）。
+            // 标题自动生成的唯一真源已移至客户端（session.store.svelte.ts 的
+            // autoTitle），由客户端经 updateSessTitle RPC 回写后端；
+            // 本处只负责消息落库，不再触碰 session 标题。
             const cmdArgs = isPlainObject(ctx.cmd?.args) ? ctx.cmd.args : undefined;
 
             prjdb.saveMessage({

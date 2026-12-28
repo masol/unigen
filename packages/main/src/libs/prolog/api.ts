@@ -5,8 +5,14 @@ export interface SwiplService {
     /**
      * 以 .pl 文件为单位获取（或创建）Prolog 实例。
      * 文件路径即实例身份；同一文件的多次调用共享同一实例。
+     *
+     * @param basePath 项目根的绝对路径。提供时 worker 侧用 Emscripten NODEFS
+     *   把项目根挂载进 wasm 虚拟文件系统（挂载点 /prj），.pl 文件内的相对加载
+     *   （consult('utils.pl') / use_module(...) 等）才能解析到挂载树中的
+     *   真实文件；省略时 worker 退回 open_string 行内装载，相对加载不可用。
      */
-    ensureSwipl(filePath: string): Promise<SwiplInstance>;
+    ensureSwipl(filePath: string, basePath?: string | null): Promise<SwiplInstance>;
+
     releaseSwipl(filePath: string): Promise<void>;
     shutdown(): Promise<void>;
 }

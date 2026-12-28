@@ -14,6 +14,9 @@
 //       · agent 的子节点是常规 trace 树（input / reasoning / tool / output / 子 agent）；
 //       · tool 的子节点仅出现在 tool 内部触发了可独立展示的子能力时
 //         （典型是 run_cap 启动的 PAC agent），语义与 agent.children 完全一致。
+//   - 会话标题：服务端不生成自动标题。标题自动生成的唯一真源在客户端
+//     （renderer session.store 的 autoTitle），经 updateSessionTitle(manual=false)
+//     回写；title_manual 守卫保证用户手动改题后不会被任何自动写入覆盖。
 
 import { ConstUntitled } from "$libs/const.js";
 import {
@@ -43,21 +46,6 @@ import type { DrizzleDBType } from "./type.js";
 /* ============================================================
  *  Sessions
  * ============================================================ */
-
-const AUTO_TITLE_MAX = 30;
-
-/**
- * 从用户消息内容推导自动标题。
- * - 折叠连续空白为单空格
- * - 截断到 AUTO_TITLE_MAX，超长补 '…'
- * - 空字符串返回空（调用方应判空）
- */
-function deriveAutoTitle(content: string): string {
-    const trimmed = (content ?? "").replace(/\s+/g, " ").trim();
-    if (!trimmed) return "";
-    if (trimmed.length <= AUTO_TITLE_MAX) return trimmed;
-    return trimmed.slice(0, AUTO_TITLE_MAX) + "…";
-}
 
 export function createSession(
     db: DrizzleDBType,
@@ -230,7 +218,9 @@ function rowToSession(row: typeof sessions.$inferSelect): ChatSession {
  * 幂等保存消息 (以 id 为键的 upsert)。
  *
  * - 不存在: 插入 + 会话 messageCount += 1 + lastMessageAt 刷新
- *           + 若为 user 消息且会话仍未手动改题/标题为空，则自动生成标题
+ *           （服务端不生成标题：标题由客户端 autoTitle 经
+ *             updateSessionTitle(manual=false) 回写，
+ *             title_manual 守卫保证不覆盖用户手动改题）
  * - 已存在: 覆盖主体字段 (content/isError/agent/timestamp/files/mode/extra)，不改 messageCount
  */
 export function saveMessage(
@@ -293,23 +283,6 @@ export function saveMessage(
                 })
                 .where(eq(sessions.id, msg.sessionId))
                 .run();
-
-            // 自动标题：首条 user 消息驱动，且未被用户手动改过
-            if (msg.role === "user") {
-                const auto = deriveAutoTitle(msg.content);
-                if (auto) {
-                    tx.update(sessions)
-                        .set({ title: auto })
-                        .where(
-                            and(
-                                eq(sessions.id, msg.sessionId),
-                                eq(sessions.titleManual, false),
-                                eq(sessions.title, "")
-                            )
-                        )
-                        .run();
-                }
-            }
         }
     });
 
