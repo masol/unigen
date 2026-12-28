@@ -48,7 +48,12 @@ export const prologQueryTool: ToolDefinition<
     outputSchema,
     execute: async ({ instanceId, query, maxSolutions, once }) => {
         const prj = acquireProject();
-        const instance = await appLife.swipl.ensureSwipl(prj.path, instanceId);
+
+        // instanceId 归一：与其它 prolog_* 工具及 SwiplManager 内部口径统一
+        // （zod 的 .default() 只在 undefined 生效，挡不住 "" / 纯空白）。
+        const id = instanceId.trim() || "default";
+
+        const instance = await appLife.swipl.ensureSwipl(prj.path, id);
 
         const result = await instance.query(query, { maxSolutions, once });
 

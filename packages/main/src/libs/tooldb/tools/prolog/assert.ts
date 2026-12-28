@@ -90,7 +90,19 @@ export const prologAssertTool: ToolDefinition<
     outputSchema,
     execute: async ({ instanceId, clauses, onExisting }) => {
         const prj = acquireProject();
-        const instance = await appLife.swipl.ensureSwipl(prj.path, instanceId);
+
+        // instanceId 归一：与 SwiplManager.ensureSwipl 内部口径
+        // （`instanceId?.trim() || 'default'`）保持一致，**并且**与
+        // prolog_fetch / prolog_retract / prolog_search 对齐 —— 那三个
+        // 工具是直读 PrjDB / LanceDB，没有 manager 的 trim 兜底。
+        //
+        // 不归一会出现"写读不一致"：LLM 传 "" 时本工具会写到 'default'
+        // （manager 归一），而 fetch 用 "" 去查会返回空、retract 会全报
+        // missing。zod 的 `.default('default')` 只在 undefined 生效，
+        // 挡不住 "" / 纯空白。
+        const id = instanceId.trim() || "default";
+
+        const instance = await appLife.swipl.ensureSwipl(prj.path, id);
 
         const prologClauses: PrologClause[] = clauses.map((c) => ({
             head: c.head,

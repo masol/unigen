@@ -54,6 +54,14 @@ export const prologSearchTool: ToolDefinition<
         const prj = acquireProject();
         const lanceDB = LanceDB.ensure(prj);
 
+        // instanceId 归一：本工具的两处 instance 级寻址都直连存储，不经过
+        // SwiplManager 的 trim 兜底：
+        //   - `syncService.syncInstance(id)` 读 kv `prolog:sync:<id>`；
+        //   - `table.searchClauses(id, ...)` 按 instance 分区过滤。
+        // 传 "" 时会在 'prolog:sync:' 与空 instance 分区上操作，得到空结果；
+        // 而 prolog_assert 传 "" 实际写入的是 'default'。
+        const id = instanceId.trim() || "default";
+
         // on demand：先按需打开检索库，再判断是否可用。
         //
         // 说明：原代码直接 `if (!lanceDB.opened) throwPrecondition(...)`，
@@ -75,17 +83,17 @@ export const prologSearchTool: ToolDefinition<
         // 也别让 LLM 空手而归。
         try {
             const syncService = getPrologSyncService(prj);
-            await syncService.syncInstance(instanceId);
+            await syncService.syncInstance(id);
         } catch (err) {
             Logger.warn(
-                `[Prolog] prolog_search 前同步失败（instance=${instanceId}），` +
+                `[Prolog] prolog_search 前同步失败（instance=${id}），` +
                 `继续用当前索引检索:`,
                 err,
             );
         }
 
         const table = lanceDB.search.prolog;
-        const rows = await table.searchClauses(instanceId, query, {
+        const rows = await table.searchClauses(id, query, {
             limit,
         });
 

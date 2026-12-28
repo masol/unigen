@@ -110,27 +110,52 @@ export class SwiplHost implements SwiplWorkerProtocol {
         // `#rollbackWorkerToCurrent`）。
         const targetSources = sources !== undefined ? sources : inst.sources;
 
-        // 1. 语法 / 语义校验：全量重新应用一次 source 列表。
-        //    本轮加载中 eager 收集 SWI 侧通过 message_hook/3 上报的 warning
-        //    （singleton variable / redefined / 语法告警等），见下方说明。
+        // ── 1a. 装告警采集钩子（与下面的 load 分两个 try） ──
         //
-        //    ⚠ 时序关键：`prepareValidationHooks` 必须在 `applySources`
-        //    之前调用 —— 因为 `applySources` 内部的 `loadPrologSource` 才是
-        //    产生 warning 的阶段，hook 必须先于加载就位才可能被触发。
+        // ⚠️ 为什么必须隔离：
         //
-        //    `applySources` 内的 `clearUserModule` 已经**排除** `message_hook/3`
-        //    （见 clearUserModule 实现），所以 hook 在这里装配后不会被
-        //    紧接着的 clear 连根拔除。
+        // hook 装载（`nb_setval/2` + `asserta/1`）与"clause 源 load 失败"
+        // 是**两件完全不同的事**。旧实现把两者塞进同一个 try，一旦 hook
+        // 装不上（wasm 版本不支持、`asserta/1` 受限等），就会掉进 catch，
+        // 被当成 clause 语法错误：
+        //   · 推出一条 severity='error' → validation.ok=false；
+        //   · assertClauses 走**原子回滚**分支（accepted 恒为空）；
+        //   · LLM 每次提交都被拒，且文案是 nb_current/2 之类与它写的
+        //     clause 毫无关系的内容，无法自助修正。
+        // 结果是 prolog_assert 在那种环境下**永久不可用**。
+        //
+        // 隔离后：hook 装不上只降级为"不收集 warning"，load / 校验主路径
+        // 照常执行。warning 属于增强（见 prepareValidationHooks 注释），
+        // 没有任何 error 语义依赖它。
+        //
+        // ⚠ 时序：仍必须在 applySources 之前 —— 产生 warning 的是 load
+        // 阶段。applySources 内的 clearUserModule 已排除 message_hook/3，
+        // 所以紧接着的 clear 不会把刚装的 hook 拔掉。
+        let hooksReady = false;
         try {
-            inst.swipl.prolog.query(prepareValidationHooks()).once();
+            // await：与 loadPrologSource 同理由 —— 确保 asserta 在 load
+            // 之前真正落定，不依赖 swipl-wasm 的同步执行细节。
+            await inst.swipl.prolog.query(prepareValidationHooks()).once();
+            hooksReady = true;
+        } catch (err) {
+            console.warn(
+                '[SwiplWorker] 告警采集钩子装载失败（降级为不收集 warning）:',
+                (err as Error)?.message ?? String(err),
+            );
+        }
+
+        // ── 1b. 语法 / 语义校验：全量重新应用一次 source 列表 ──
+        try {
             await this.applySources(inst, targetSources);
-            const warnings = collectValidationWarnings(inst.swipl);
-            for (const w of warnings) {
-                issues.push({
-                    severity: 'warning',
-                    message: w.message,
-                    ...(w.source !== undefined ? { source: w.source } : {}),
-                });
+            if (hooksReady) {
+                const warnings = collectValidationWarnings(inst.swipl);
+                for (const w of warnings) {
+                    issues.push({
+                        severity: 'warning',
+                        message: w.message,
+                        ...(w.source !== undefined ? { source: w.source } : {}),
+                    });
+                }
             }
         } catch (err) {
             // 2. 加载失败：定位出具体的 clause 源片段，用于给 LLM 提供 source 提示。
@@ -146,7 +171,7 @@ export class SwiplHost implements SwiplWorkerProtocol {
                 ...(failing.source !== undefined ? { source: failing.source } : {}),
             });
 
-            // 3. 若 discover 出了多个候选失败 source（语法歧义或多条联合冲突），
+            // 3. 若 discover 出了多个"各自单独就非法"的候选 source，
             //    一并报出以便 LLM 定位到具体的 clause。
             for (const s of failing.others) {
                 issues.push({
@@ -291,13 +316,15 @@ export class SwiplHost implements SwiplWorkerProtocol {
      *
      * 做法：
      *   1. 清空 user；
-     *   2. 若一条 source 单独 load 即合并进失败（即本身非法），则记录为该
-     *      条的 source（若已有主 message，字面匹配不必要，靠"这条单独失败"
-     *      即可判定）；
-     *   3. 单独 load 都成功但整体仍是合并失败 → 属于"跨 source 冲突"
-     *      （重定义谓词、singleton 报告等）；
-     *      此时 `source` 返回 undefined，但 `others` 列出所有可能与冲突相关
-     *      的源片段，由上层 / LLM 进一步排查。
+     *   2. 逐条单独 load：单独 load 失败的那条即"本身非法"，作为 `source`
+     *      回给上层（第一条失败进 `source`，其余进 `others`）；
+     *   3. 若所有 source 单独 load 都能过（属于"只有合到一起才失败"的
+     *      跨条冲突），`source` 为 undefined，`others` 为空 —— 此时上层只有
+     *      error message 一条线索，由 LLM 通读整批 clause 自行排查。
+     *
+     * 说明：`others` **不**在"全部单独成功"时把整批 source 都塞进去 ——
+     * 否则几百条 clause 的库每次失败都会把 issues 刷满，反而淹没真正的
+     * error。
      *
      * 目标不是精准定位（SWI 的 error 上下文不总带源），只是**给出足够
      * 的候选线索**——LLM 有能力读一遍就能定位。
@@ -390,8 +417,8 @@ function escapePrologString(s: string): string {
  *    warns list（即便 hook 只装一次）。
  *  - 仅捕获 `Kind = warning`（error 由加载抛错另行处理）。
  *  - 若 wasm 版本不支持这些谓词，`prepareValidationHooks`/`collect` 会抛错，
- *    上层（validate）的 catch 只记录 message 不阻断 error 路径—— warning
- *    属于增强，失败/不支持走降级（warnings 空数组），不影响主流程。
+ *    上层（validate）的 try 把它降级为"不收集 warning"（见 validate 的
+ *    1a 段注释）—— warning 属于增强，失败/不支持不影响 error 主路径。
  *
  * ⚠️ 幂等守卫的前提是 **`message_hook/3` 不被 `clearUserModule` 清掉** ——
  * 见 `clearUserModule` 的排除逻辑。若该前提破坏，后续 validate 会因"守卫

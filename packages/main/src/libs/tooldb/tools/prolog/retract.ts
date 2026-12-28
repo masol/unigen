@@ -40,6 +40,13 @@ export const prologRetractTool: ToolDefinition<
         const prj = acquireProject();
         const prjDB = PrjDB.ensure(prj);
 
+        // instanceId 归一：本工具的"存在性预检"直读 SQLite（元数据表按
+        // instanceId 精确匹配）。不归一的话，LLM 传 "" 会查出空集 → 全部
+        // 落入 missing 并**提前返回**（连 ensureSwipl 都不调），表现为
+        // "删不掉、也不报错"；而同样传 "" 的 prolog_assert 实际写在
+        // 'default' 里。
+        const id = instanceId.trim() || "default";
+
         // on demand：确保项目 db 已打开（同 prolog_fetch 的理由）。
         // 走 `ensureOpen` 后，即使第一次触达 PrjDB 也按 create on demand
         // 建库、迁移，然后返回"全量 missing"而不是 precondition 错误。
@@ -51,7 +58,7 @@ export const prologRetractTool: ToolDefinition<
         // 注意：`existing` 用的是 prjDB 直接读 SQLite（真相源），比
         // instance.clauses 更权威；但两者在正常写入路径下应一致。
         const existing = new Set(
-            prjDB.listPrologClauses(instanceId).map((r) => r.head),
+            prjDB.listPrologClauses(id).map((r) => r.head),
         );
 
         const targets: string[] = [];
@@ -69,10 +76,7 @@ export const prologRetractTool: ToolDefinition<
             return { removed: [], missing };
         }
 
-        const instance = await appLife.swipl.ensureSwipl(
-            prj.path,
-            instanceId,
-        );
+        const instance = await appLife.swipl.ensureSwipl(prj.path, id);
 
         // 一次批量删除：1 次 worker rebuild + 1 次 main.pl 写盘。
         //

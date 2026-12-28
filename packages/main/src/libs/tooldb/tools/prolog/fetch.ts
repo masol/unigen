@@ -55,6 +55,12 @@ export const prologFetchTool: ToolDefinition<
         const prj = acquireProject();
         const prjDB = PrjDB.ensure(prj);
 
+        // instanceId 归一：本工具直读 SQLite（元数据表按 instanceId 精确
+        // 匹配），不经过 SwiplManager 的 trim 兜底。若不归一，LLM 传 ""
+        // 时会在 `instance_id = ''` 上查出空结果 —— 而同样传 "" 的
+        // prolog_assert 实际把数据写进了 'default'，表现为"写成功却读不到"。
+        const id = instanceId.trim() || "default";
+
         // on demand：本项目可能从未写过 Prolog 事实/规则，db.sqlite 尚
         // 未创建；`listPrologClauses` 直接 `ensureDB()` 会抛 precondition。
         // `ensureOpen` 幂等 + O(1)，走 open(true) 建库 + 迁移，本工具返回
@@ -66,13 +72,13 @@ export const prologFetchTool: ToolDefinition<
 
         let rows: PrologClauseRow[];
         if (useFilter && mode === "predicate") {
-            rows = prjDB.listPrologClausesByPredicate(instanceId, kw);
+            rows = prjDB.listPrologClausesByPredicate(id, kw);
         } else if (useFilter && mode === "headPrefix") {
-            rows = prjDB.listPrologClausesByHeadPrefix(instanceId, kw);
+            rows = prjDB.listPrologClausesByHeadPrefix(id, kw);
         } else if (useFilter && mode === "headContains") {
-            rows = prjDB.searchPrologClausesByHeadContains(instanceId, kw);
+            rows = prjDB.searchPrologClausesByHeadContains(id, kw);
         } else {
-            rows = prjDB.listPrologClauses(instanceId);
+            rows = prjDB.listPrologClauses(id);
         }
 
         const fellBackToAll = mode !== "all" && !useFilter;
