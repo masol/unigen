@@ -74,7 +74,7 @@ export const KNOWN_PROVIDERS: KnownProvider = [
                 label: "文心一言 (百度智能云)",
                 protocol: allProtocols.openaiCompatible,
                 baseUrl: "https://qianfan.baidubce.com/v2",
-                website: "https://baidu.com",
+                website: "https://console.bce.baidu.com/qianfan/ais/console/apiKey",
                 note: "知识增强的大语言模型",
                 maxconn: 30
             },

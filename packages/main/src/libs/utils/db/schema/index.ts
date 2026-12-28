@@ -3,5 +3,4 @@ export * from './kvstore.js'
 export * from './capability.js'
 export * from './chat.js'
 export * from './metag.js'
-export * from './prolog.js'
 

@@ -27,6 +27,8 @@ import { writeFileTool } from "./tools/fs/write_file.js";
 import { clarifyTool } from "./tools/interaction/clarify.js";
 import { notifyTool } from "./tools/interaction/notify_user.js";
 import { confirmTool } from "./tools/interaction/user_confirm.js";
+import { prologQueryTool } from "./tools/logic/query.js";
+import { z3CheckTool } from "./tools/logic/z3check.js";
 import { renderImageTool } from "./tools/media/renderimage.js";
 import { selfHistoryTool } from "./tools/memory/data.js";
 import { kvStoreTool } from "./tools/memory/kv.js";
@@ -49,11 +51,6 @@ import { webFetchTool } from "./tools/net/web_fetch.js";
 import { webSearchTool } from "./tools/net/web_search.js";
 import { execTool } from "./tools/proc/exec.js";
 import { buildBuiltinProcTools } from "./tools/proc/index.js";
-import { prologAssertTool } from "./tools/prolog/assert.js";
-import { prologFetchTool } from "./tools/prolog/fetch.js";
-import { prologQueryTool } from "./tools/prolog/query.js";
-import { prologRetractTool } from "./tools/prolog/retract.js";
-import { prologSearchTool } from "./tools/prolog/search.js";
 import { gpuInfoTool } from "./tools/system/gpu.js";
 import { systemLiveTool } from "./tools/system/live.js";
 import { systemOverviewTool } from "./tools/system/overview.js";
@@ -191,11 +188,8 @@ export function getBuiltinTools(
         setCronerTool,
         sendMessageTool,
         queryMessageQueueTool,
-        // prolog:
-        prologAssertTool,
-        prologFetchTool,
+        // logic:
         prologQueryTool,
-        prologRetractTool,
-        prologSearchTool,
+        z3CheckTool,
     ] as ToolDefinition<unknown, unknown>[];
 }
