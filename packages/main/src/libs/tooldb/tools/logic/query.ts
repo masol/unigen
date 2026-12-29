@@ -27,6 +27,12 @@ const inputSchema = z.object({
         "查询前强制重新加载主文件；会清空会话级临时子句。" +
         "文件内容变化通常会自动重载，非必要不设置。",
     ),
+    timeoutMs: z.number().int().positive().optional().describe(
+        "本次查询超时（毫秒），缺省不设超时。" +
+        "swipl-wasm 构建不含 library(time)，无法精确按墙钟中断；" +
+        "内部按毫秒估算推理步数上限（call_with_inference_limit/3）作为保底，" +
+        "超限以工具错误返回，避免死循环挂死 worker 线程。",
+    ),
 });
 
 const outputSchema = z.object({
@@ -51,27 +57,31 @@ export const prologQueryTool: ToolDefinition<
 装载规则：
 - 主文件中静态写死的 consult/reconsult/ensure_loaded/use_module/:- [File] 会递归预装其引用文件；引用路径相对主文件目录，且必须在主文件目录树内。查询期这些指令被中和，不重复装载。
 - library(...) 是 SWI 内置库，不参与项目预装，照常生效。
-- 同一谓词在多个被预装文件中都有定义时，后装载的文件会覆盖先前的定义（SWI 的交叉重定义语义，不是子句合并，只保留一份）——请把同一谓词的子句集中在一个 .pl 文件里。
+- 同一谓词**不得**在多个被预装文件里各有子句：SWI 的跨文件重定义是整体覆盖（只保留后加载文件的那份，先装载文件的子句静默消失），工具对这种情况显式报错并给出涉及的文件。请把同一谓词的子句集中到一个 .pl；若确实要分散在多个文件，请引用该谓词的文件给该谓词写 :- multifile 谓词名/元数 声明（声明后各文件的子句才真正合并）。
 - 动态/含变量装载（如 consult(X)）、include/1、以及越界引用（绝对路径或 .. 逃出主文件目录）都不支持自动预装，会显式报错；此类知识请直接写入文件。
 - 引用目标缺失，或同 basename 不同路径冲突时，显式报错。
 - 可在 query 中用 use_module(library(...)) 装载 clpfd/clpb/clpq/clpr（clpbnr 不可用）。库运算符（#=、ins、=:= 等）在库装载后才定义，而 query 整体一次解析，因此“装载库 + 使用运算符”须拆成两次调用。库装载在会话内持久，重载知识不清除；换 file 即换实例，需重新装载。
 
 沙箱与临时子句：
-- wasm 沙箱无法访问宿主文件系统；知识只能经 file 参数或文件内静态装载引用进入。
+- wasm 沙箱**只读**访问宿主文件系统：主文件所在目录（知识目录）会被物化成 /prj 的只读内存快照（查询期可 consult('/prj/xxx.pl') 读文件，快照在装载/重载时刷新；写操作只落在沙箱内存，不会改动真实磁盘）。要用新知识：用文件编辑工具改 .pl，下次查询自动检测变化并重载；或 prolog_assert 写会话级临时子句（重载即消失）。
+- wasm 沙箱无法直接读项目外任意文件；知识只能经 file 参数或文件内静态装载引用进入。
 - 会话级临时子句由 prolog_assert/prolog_retract 维护；重载（文件变化或 forceReload=true）后消失。
 
 返回与错误：
-- 无解返回 solutions=[]；goal 语法错误、运行异常或 .pl 语法错误时工具报错，不伪装成空解。`,
+- 无解返回 solutions=[]；goal 语法错误、运行异常或 .pl 语法错误时工具报错，不伪装成空解。
+- 主文件不存在会显式报错（不会静默当作空知识库）。
+- timeoutMs 按推理步数估算做保底中断（wasm 构建无 library(time)），超限以工具错误返回，避免死循环挂死 worker。`,
     inputSchema,
     outputSchema,
-    execute: async ({ file, query, maxSolutions, once, forceReload }) => {
+    execute: async ({ file, query, maxSolutions, once, forceReload, timeoutMs }) => {
         const prj = acquireProject();
         const filePath = resolvePrologFileInsideBasePath(prj.path, file);
-        const instance = await appLife.swipl.ensureSwipl(filePath, prj.path);
+        const instance = await appLife.swipl.ensureSwipl(filePath);
         const result = await instance.query(query, {
             maxSolutions,
             once,
             forceReload,
+            timeoutMs,
         });
         return {
             solutions: result.solutions.map((s) => ({

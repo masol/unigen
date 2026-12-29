@@ -19,8 +19,10 @@ import type { PrologQueryResult } from '../types.js';
  * 动态层（assertz/retract 的子句）只活在 worker 实例里：
  * rebuildInstance（文件重载）会将其全部清空。
  *
- * NODEFS 项目根挂载（若当前 swipl-wasm 构建暴露 FS/NODEFS）与知识装载
- * **解耦**：挂载只是让查询期能按 /prj 访问真实文件，不参与装载。
+ * 宿主文件系统**只读**：/prj 是知识目录的只读内存快照（由 worker 在装载时
+ * 从磁盘拷贝，见 engine.ts 的 refreshReadOnlySnapshot），wasm 里的任何写
+ * 操作只落在沙箱内存，不会触达真实磁盘。LLM 改文件走主进程编辑工具，知识
+ * 变化由 master 的内容变化检测 → rebuildInstance 带进来。
  */
 
 /** 静态引用预装文件（master 扫描主文件的静态装载引用推导）。 */
@@ -33,23 +35,14 @@ export type SwiplIncludeFile = {
 
 /** 一次装载的输入。 */
 export type SwiplLoadSpec = {
-    /** .pl 文件真实绝对路径（实例身份）。 */
+    /** .pl 文件真实绝对路径（实例身份）；其所在目录即 /prj 只读快照的根。 */
     readonly filePath: string;
-    /**
-     * 项目根真实绝对路径：worker 尽力用 Emscripten NODEFS 把它挂载进 wasm
-     * 虚拟文件系统（挂载点 /prj），供查询期访问真实文件。
-     *
-     * ⚠️ 与知识装载解耦（见文件头注释）：知识一律走虚拟会话目录；挂载失败
-     * 只意味着 /prj 不可用，不影响主文件/引用文件装载。null 表示不挂载。
-     *
-     * ⚠️ swipl-wasm 的默认构建下 FS/NODEFS 可能被 Emscripten DCE 裁剪。
-     */
-    readonly basePath: string | null;
     /**
      * .pl 主文件内容快照（master 读取，**已中和静态装载指令**）。
      *
      * 写入虚拟 FS 的 /inline/<basename> 后 load_files；
-     * null 表示空知识库（master 读到空内容或文件不存在）——此时不 load_files。
+     * null 表示空知识库（master 读到空内容）——此时不 load_files。
+     * 文件不存在会在 master 侧报错（不再被静默当作空知识库）。
      */
     readonly source: string | null;
     /**
@@ -108,4 +101,12 @@ export type SwiplWorkerProtocol = {
 export type SwiplWorkerQueryOptions = {
     readonly maxSolutions?: number;
     readonly once?: boolean;
+    /**
+     * 查询超时（毫秒）；缺省不设超时。
+     *
+     * swipl-wasm 构建不含 library(time)，无法精确按墙钟中断；worker 侧按
+     * 毫秒估算推理步数上限，经 call_with_inference_limit/3 注入。超限时
+     * 由 Prolog 层中断并以工具错误返回，而不是卡死 worker 线程。
+     */
+    readonly timeoutMs?: number;
 };

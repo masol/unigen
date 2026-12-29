@@ -28,8 +28,9 @@ const DEFAULT_CLOSE_GRACE_MS = 5 * 60_000;
  * （引用集由 master 对主文件文本扫描推导，见 instance.ts）；另有会话级
  * 动态子句层（assertClauses / retractClauses），重载时被清空。
  *
- * basePath（项目根）由工具层在 ensureSwipl 时传入，随实例创建一次性下发
- * 到 worker 做 NODEFS 挂载；文件身份固定属于一个项目，不存在运行期变更。
+ * 宿主文件系统只读：/prj 是知识目录的内存快照（见 engine.ts），写操作只落在
+ * 沙箱内存。LLM 改文件走主进程编辑工具，下一次 ensureSwipl/query 的自同步
+ * 会检测到变化并重载，从而在 query 时看到更新后的知识。
  */
 export class SwiplManager implements SwiplService {
     private readonly workerClient: SwiplWorkerTransport;
@@ -80,14 +81,10 @@ export class SwiplManager implements SwiplService {
         );
     }
 
-    async ensureSwipl(
-        filePath: string,
-        basePath?: string | null,
-    ): Promise<SwiplInstance> {
+    async ensureSwipl(filePath: string): Promise<SwiplInstance> {
         this.assertNotDisposed();
 
         const key = makePrologFileKey(filePath);
-        const projectRoot = basePath ?? null;
 
         const existingRef = this.instanceRefs.get(key);
         let instance = existingRef?.deref();
@@ -104,14 +101,14 @@ export class SwiplManager implements SwiplService {
         }
 
         if (!instance) {
-            instance = this.createInstance(key, filePath, projectRoot);
+            instance = this.createInstance(key, filePath);
         }
 
         if (!instance.tryRevive()) {
             if (this.instanceRefs.get(key)?.deref() === instance) {
                 this.instanceRefs.delete(key);
             }
-            instance = this.createInstance(key, filePath, projectRoot);
+            instance = this.createInstance(key, filePath);
         }
 
         const services = getRunnerContextWithNull()?.services ?? null;
@@ -180,7 +177,6 @@ export class SwiplManager implements SwiplService {
     private createInstance(
         key: string,
         filePath: string,
-        basePath: string | null,
     ): ManagedSwiplInstance {
         let ref: WeakRef<ManagedSwiplInstance> | null = null;
 
@@ -190,7 +186,6 @@ export class SwiplManager implements SwiplService {
 
         const instance = createSwiplInstance({
             filePath,
-            basePath,
             workerKey,
             workerClient: this.workerClient,
             closeGraceMs: this.closeGraceMs,

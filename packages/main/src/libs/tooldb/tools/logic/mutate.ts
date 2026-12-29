@@ -47,7 +47,7 @@ export const prologAssertTool: ToolDefinition<
     execute: async ({ file, clauses }) => {
         const prj = acquireProject();
         const filePath = resolvePrologFileInsideBasePath(prj.path, file);
-        const instance = await appLife.swipl.ensureSwipl(filePath, prj.path);
+        const instance = await appLife.swipl.ensureSwipl(filePath);
         const asserted = await instance.assertClauses(clauses);
         return { asserted };
     },
@@ -87,7 +87,7 @@ export const prologRetractTool: ToolDefinition<
     execute: async ({ file, targets }) => {
         const prj = acquireProject();
         const filePath = resolvePrologFileInsideBasePath(prj.path, file);
-        const instance = await appLife.swipl.ensureSwipl(filePath, prj.path);
+        const instance = await appLife.swipl.ensureSwipl(filePath);
         const retracted = await instance.retractClauses(targets);
         return { retracted };
     },

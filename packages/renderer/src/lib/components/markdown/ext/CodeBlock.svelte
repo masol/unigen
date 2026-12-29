@@ -14,9 +14,12 @@
      永远有意义 —— 直接无条件显示。
      "滚动到下方"是否可用只需看 `rect.bottom > vpBottom + tolerance`
      （该条件已隐含"代码块够长"）。
-     按钮顺序（左→右）：[滚动到上方] [滚动到下方] [复制]。
-     "滚动到下方"到底时**禁用而非卸载**，保持布局稳定、可预期。
-     "滚动到上方 / 下方"按钮只在浮动工具栏内显示，header 内不重复。
+     浮动工具栏按钮顺序（左→右）：[滚动到上方] [滚动到下方] [复制]。
+     header 按钮顺序（左→右）：[收起] [滚动到下方] [复制]。
+     - "滚动到下方"在 header 与浮动工具栏里都有，位置都在「复制」左侧，
+       布局一致、肌肉记忆一致；到底时**禁用而非卸载**，保持布局稳定、可预期。
+     - "滚动到上方"只在浮动工具栏内显示：header 可见时代码块顶部就在可见
+       区域，无需"滚到上方"；浮动出现 = header 消失 = 顶部在上方，才有意义。
   注意事项：
   - 外层容器含 `contain:[layout_style]`，会为 `position: fixed` 后代创建新的
     包含块。因此浮动工具栏必须渲染在容器外（同级 siblings），并通过 $effect
@@ -239,8 +242,9 @@
 
   // ── 浮动工具栏 / 方向性滚动可用性状态 ────────────────
   // floatingVisible  : header 已滚出可见区域顶部、而代码块仍任意可见
-  // showScrollBottom : 浮动出现后，代码块底部是否还在可见区域下方
+  // showScrollBottom : 代码块底部是否还在可见区域下方
   //                    （该条件已隐含"代码块够长"）
+  //                    header 内的「滚动到下方」与浮动工具栏共用此状态。
   // floatingTop/Right: 浮动工具栏在视口坐标系下的位置
   //
   // 注：无 isLong / showScrollTop 状态 —— 浮动出现 = header 消失
@@ -360,6 +364,7 @@
 
     // "滚动到下方"是否可用：代码块底部是否还在可见区域下方。
     // 不需要 isLong 判断 —— 该条件本身已隐含"代码块够长"。
+    // header 内的「滚动到下方」与浮动工具栏共用此状态。
     showScrollBottom = rect.bottom > vpBottom + SCROLL_EDGE_TOLERANCE;
 
     const headerRect = headerEl?.getBoundingClientRect();
@@ -539,7 +544,11 @@
 
   <!--
     header：普通文档流元素。
-    "滚动到开头 / 结尾"按钮只在浮动工具栏内显示，避免一个操作两个入口。
+    按钮顺序（左→右）：[收起] [滚动到下方] [复制]。
+    - 「滚动到下方」与浮动工具栏的「下」按钮对应（都在「复制」左侧），
+      布局一致、肌肉记忆一致；代码块底部已在可见区域内时禁用。
+    - 「滚动到上方」只在浮动工具栏内显示：header 可见时顶部就在可见区域，
+      无需"滚到上方"；浮动出现 = header 消失 = 顶部在上方，才有意义。
   -->
   <div
     bind:this={headerEl}
@@ -563,6 +572,19 @@
         {:else}
           <IconChevronUp size={14} stroke={1.5} />
         {/if}
+      </button>
+
+      <!-- 滚动到下方：与浮动工具栏的「下」位置对齐（复制左侧），到底时禁用 -->
+      <button
+        type="button"
+        onclick={scrollToBottom}
+        disabled={!showScrollBottom}
+        aria-label={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
+        title={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
+        tabindex={floatingVisible ? -1 : undefined}
+        class="{headerIconBtn} disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+      >
+        <IconArrowDown size={14} stroke={1.5} />
       </button>
 
       <button
@@ -603,7 +625,8 @@
     - 滚动到上方：浮动出现 = header 消失 = 顶部一定在可见区域上方，无条件可用
     - 滚动到下方：代码块底部还在可见区域下方时可用；到底时**禁用**（保持
       布局稳定），通过 opacity-30 + cursor-not-allowed 给出明确视觉反馈，
-      并带 duration-200 过渡动画
+      并带 duration-200 过渡动画。与 header 内的「滚动到下方」共用同一状态，
+      位置也在「复制」左侧，两处布局一致。
     - 复制：始终渲染，禁用逻辑与 header 一致
   z-index 用 z-100，覆盖多数 UI 库的 toast/dialog 层。
 -->

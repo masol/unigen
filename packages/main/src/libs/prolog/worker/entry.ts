@@ -7,7 +7,8 @@
  *  - 主进程通过 threadsx 的 `new Worker(<路径>) + spawn(...)` 调用它；
  *  - 该文件在 worker 实例内运行，不应 import electron 相关的任何模块；
  *  - 它不做内容变化检测（真相源在 master 侧磁盘，master 决定何时重载）；
- *    真实文件的读取通过 NODEFS 挂载在 worker 内直接进行。
+ *    宿主文件系统只读：知识目录由 worker 物化为 /prj 的只读内存快照，
+ *    写操作只落在沙箱内存，不会触达真实磁盘。
  */
 import { expose } from 'threadsx/worker';
 import { SwiplHost } from './host.js';

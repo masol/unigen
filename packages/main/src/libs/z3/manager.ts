@@ -1,6 +1,6 @@
 // packages/main/src/libs/z3/manager.ts
 import { SerializedQueue } from '$libs/utils/async-queue.js';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { init, killThreads } from 'z3-solver';
 import type { Z3Service } from './api.js';
 import type {
@@ -11,6 +11,13 @@ import type {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_MODULES = 3;
+/**
+ * 文件大小上限（字节），默认 32MB。
+ *
+ * 宽松取值：SMT-LIB2 典型文件为几百 KB~几 MB，32MB 已远超合理规模；
+ * 同时远低于 Node.js 默认字符串/堆上限，能在 OOM 之前尽早拒绝。
+ */
+const DEFAULT_MAX_BYTES = 32 * 1024 * 1024;
 
 type Z3SolverApi = Awaited<ReturnType<typeof init>>;
 
@@ -184,6 +191,18 @@ function resolveTimeoutMs(timeoutMs: number | undefined): number {
 }
 
 /**
+ * 归一文件大小上限：非法（非有限数 / <=0）一律回落到默认值。
+ * 与 resolveTimeoutMs 同构——把「未指定/非法」统一成明确的上限，
+ * 避免因 undefined / NaN 导致检查失效（NaN 会让所有比较变 false，
+ * 校验形同虚设）。
+ */
+function resolveMaxBytes(maxBytes: number | undefined): number {
+    return maxBytes && Number.isFinite(maxBytes) && maxBytes > 0
+        ? Math.floor(maxBytes)
+        : DEFAULT_MAX_BYTES;
+}
+
+/**
  * 在脚本开头注入默认超时。
  *
  * z3 的 :timeout 单位是毫秒；文件内后续的 (set-option :timeout ...)
@@ -224,10 +243,14 @@ export class Z3Manager implements Z3Service {
     private closed = false;
 
     constructor(options: Z3ManagerOptions = {}) {
-        this.maxModules = Math.max(
-            1,
-            Math.floor(options.maxModules ?? DEFAULT_MAX_MODULES),
-        );
+        // maxModules 归一：非有限数（NaN / ±Infinity）一律回落默认值。
+        // 若不校验，Math.max(1, NaN) = NaN，`pool.length >= NaN` 恒为 false，
+        // 并发请求会无限 init 新 wasm 实例（池上限失效、内存泄漏）。
+        const raw = options.maxModules;
+        const normalized = typeof raw === 'number' && Number.isFinite(raw)
+            ? Math.floor(raw)
+            : DEFAULT_MAX_MODULES;
+        this.maxModules = Math.max(1, normalized);
     }
 
     async checkFile(
@@ -235,8 +258,21 @@ export class Z3Manager implements Z3Service {
         options: Z3CheckOptions = {},
     ): Promise<Z3CheckResult> {
         const started = Date.now();
+        const maxBytes = resolveMaxBytes(options.maxBytes);
         let content: string;
         try {
+            // 先 stat 再决定是否 readFile：超限时直接拒绝，不把大文件
+            // 读入内存（readFile 本身就可能把进程打爆）。
+            const st = await stat(filePath);
+            if (st.size > maxBytes) {
+                return {
+                    status: 'error',
+                    output: '',
+                    error: `文件 ${filePath} 大小 ${st.size} 字节，` +
+                        `超过上限 ${maxBytes} 字节；请拆分或精简 .smt2 脚本。`,
+                    durationMs: Date.now() - started,
+                };
+            }
             content = await readFile(filePath, 'utf8');
         } catch (err) {
             return {
@@ -253,7 +289,20 @@ export class Z3Manager implements Z3Service {
         content: string,
         options: Z3CheckOptions = {},
     ): Promise<Z3CheckResult> {
-        return this.runScript(content, options, Date.now());
+        const started = Date.now();
+        const maxBytes = resolveMaxBytes(options.maxBytes);
+        // 文本已由调用方持有，只做长度校验（与 checkFile 对称）。
+        const bytes = Buffer.byteLength(content, 'utf8');
+        if (bytes > maxBytes) {
+            return {
+                status: 'error',
+                output: '',
+                error: `smt2 文本大小 ${bytes} 字节，超过上限 ${maxBytes} 字节；` +
+                    `请拆分或精简 .smt2 脚本。`,
+                durationMs: Date.now() - started,
+            };
+        }
+        return this.runScript(content, options, started);
     }
 
     private runScript(
@@ -274,9 +323,18 @@ export class Z3Manager implements Z3Service {
             if (this.closed) return this.closedResult(started);
 
             const { Z3 } = entry.api;
-            const cfg = Z3.mk_config();
-            const ctx = Z3.mk_context_rc(cfg);
-            Z3.del_config(cfg);
+            // cfg 一经 mk_config 创建就必须 del_config——即使 mk_context_rc
+            // 抛出（极端内存分配失败等），也要清理，避免 cfg 泄漏。
+            // 用 IIFE + try/finally 把 cfg 的生命周期关进一个作用域；同时
+            // 让 ctx 成为 const（避免 let + 未赋值分析的风险）。
+            const ctx = (() => {
+                const cfg = Z3.mk_config();
+                try {
+                    return Z3.mk_context_rc(cfg);
+                } finally {
+                    try { Z3.del_config(cfg); } catch { /* ignore */ }
+                }
+            })();
 
             let output = '';
             let error = '';

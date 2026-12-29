@@ -3,6 +3,16 @@ export type Z3Status = 'sat' | 'unsat' | 'unknown' | 'error';
 export interface Z3CheckOptions {
     /** 本次执行超时（毫秒）。缺省 30000；文件内 (set-option :timeout ...) 会覆盖此值。 */
     timeoutMs?: number;
+    /**
+     * 文件大小上限（字节）。缺省 32MB（33554432）。
+     *
+     * 仅用于防御性保护：超过上限时返回 status='error'（不读入内容，避免
+     * 大文件把进程内存打爆）。`checkFile` 用 stat 检查（不读内容），
+     * `checkSmt2` 用 Buffer.byteLength 检查（文本已在内存，只做长度校验）。
+     *
+     * 非有限数 / <=0 一律回落默认值（与 resolveTimeoutMs 同构）。
+     */
+    maxBytes?: number;
 }
 
 export interface Z3CheckResult {

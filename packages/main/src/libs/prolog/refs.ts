@@ -2,7 +2,7 @@
 import nodePath from 'node:path';
 
 /**
- * .pl 源文本的静态装载引用扫描与中性化（纯函数，无 fs / 引擎依赖）。
+ * .pl 源文本的静态装载引用扫描、中性化与谓词头提取（纯函数，无 fs / 引擎依赖）。
  *
  * 设计定位（静态引用自动预装方案）：
  *  - master 对主文件文本做正则扫描，找出「静态写死的装载指令」，推导出应
@@ -16,18 +16,22 @@ import nodePath from 'node:path';
  *    剥离后，被引文件由 worker 侧按依赖拓扑序单独 load_files，语义等价且
  *    稳定。
  *  - 只识别静态形态：consult / reconsult / ensure_loaded / use_module 的
- *    atom/字符串（带引号或裸）与列表参数，以及 `:- [文件].` 列表指令。
+ *    atom/字符串（带引号或裸）与列表参数，以及 `:- [文件].` / 行首独立
+ *    `[文件].` 列表指令。
  *  - library(...)（SWI 内置库）忽略；含变量的计算型装载（consult(X)、
  *    映射构造的列表等）跳过——引擎运行到该指令时会以 existence_error
  *    显式报错，错误可见，与工具层纪律一致；此类知识应直接写进文件。
  *  - 扫描前剥离 Prolog 注释（% 行注释与 block 注释）；扫描时另跳过带引号的
  *    atom / 字符串（含转义与引号加倍转义），避免注释与字面量内的示例代码
  *    误触发装载（见 collectQuotedSpans / isInsideQuoted）。
- *  - **指令位置约束（本轮修复）**：装载指令只有在 directive 位置（顶层
- *    `:- ... .`）才具"加载文件"语义。子句体里的 `consult(X)` 是运行时谓词
- *    调用，既不能被当作静态引用预装，更不能被中和成 `true`（那会静默改写
- *    子句体）。此前不区分位置，`foo :- consult('bar.pl').` 会被当成静态装载
- *    并在 strip 后变成 `foo :- true.`。现统一用 findDirectiveRanges 过滤。
+ *  - **指令位置约束**：装载指令只有在 directive 位置（顶层 `:- ... .`）才具
+ *    "加载文件"语义。子句体里的 `consult(X)` 是运行时谓词调用，既不能被当作
+ *    静态引用预装，更不能被中和成 `true`（那会静默改写子句体）。
+ *  - **位置约束补齐（本轮）**：行首独立的列表写法 `[a, b].` 同样要约束。
+ *    子句体换行后的 `foo :-\n    [a, b].` 会被列表正则匹配到（`[` 在行首），
+ *    而 `[1, 2]` 里的 `1` 经 refFromItem 还能过（裸 atom 字符集含数字）→ 平白
+ *    多出 `1.pl` / `2.pl` 两个"引用"，最终报"引用目标缺失"。现在无 `:-` 前缀
+ *    的列表写法要求 `[` 必须落在**顶层 term 起点**（见 isTopLevelTermStart）。
  *  - 保守优先：识别不了的形态一律跳过（宁漏勿误），由引擎在装载 / 执行期
  *    给出权威错误。
  */
@@ -49,18 +53,15 @@ export const REF_DEFAULT_EXT = '.pl';
 export const MAX_REF_DEPTH = 32;
 
 /**
- * 中性化后用来替换「已被 includeFiles 覆盖的静态装载指令」的文本。
+ * 列表式指令（带 `:-` 前缀）被中和时用的文本：`true.`。
  *
- * ⚠️ 必须是 `true.`（不带前导 `:-`）。
+ * 替换区间（见 collectStaticLoadMatches）的语义是「`:-` 之后、句点 `.`
+ * 之后」——`:-` 与它前面的空白留在区间之外，会被原样保留。原文
+ * `:- [lib/mid].` 于是变成 `:- true.`。
  *
- * 替换区间（见 collectStaticLoadMatches）的语义是「`: -` 之后、句点 `.`
- * 之后」——两个分支的 start 分别落在 `consult` 关键字 / `[` 上，`:-`
- * 与它前面的空白留在区间之外，会被原样保留。
- *
- * 曾用 `':- true.'`：原文 `:- consult(f).` 于是变成 `:- :- true.`，SWI 在
- * 读取期报 `syntax_error(operator_clash)`（未加括号的 `:- Head :- Body.`
- * 形态），导致**任何**含静态装载指令的主文件都无法加载。改回 `true.` 后
- * 原文归一为 `:- true.`，语法合法。
+ * ⚠️ 曾用 `':- true.'`：原文 `:- [a, b].` 于是变成 `:- :- true.`，SWI 在
+ * 读取期报 `syntax_error(operator_clash)`，导致**任何**含静态装载指令的
+ * 主文件都无法加载。
  *
  * 改动本常量前请务必确认替换区间是否仍「不含 `:-`」——**不含 `:-` 的区间
  * 请用 NEUTRALIZED_BARE_LIST_TEXT**。
@@ -77,6 +78,23 @@ const NEUTRALIZED_DIRECTIVE_TEXT = 'true.';
  * 替换成 `:- true.` 则落回一个合法空指令，与 `:- [...]` 形态归一。
  */
 const NEUTRALIZED_BARE_LIST_TEXT = ':- true.';
+
+/**
+ * 谓词式指令（consult/ensure_loaded/... 调用）被中和时用的文本：`true`（**不带**句点）。
+ *
+ * 替换区间是「谓词名起点、`)` 之后一位」——只覆盖调用本身，不吞掉其后的
+ * `.` / `,` / `)`。因此：
+ *  - `:- consult(lib).` → `:- true.`（句点留在区间外，原样保留）；
+ *  - `:- consult(lib), foo.` → `:- true, foo.`（逗号留在区间外）；
+ *  - `:- (consult(lib)).` → `:- (true).`（外层括号留在区间外）。
+ *
+ * ⚠️ 曾把区间延到句点之后、文本用 `true.`，导致多目标 directive 里的
+ * `consult(lib), foo.` 因 `consult(...)` 后不是 `.` 而被跳过——不中性化，
+ * SWI 加载时会执行它（相对 CWD 解析找不到 → 错误被 load_files 吞掉；或
+ * 恰好命中磁盘文件 → 重复加载）。改为只替换调用本身后，单目标结果与旧实现
+ * 完全一致（`:- true.`），多目标也被正确中和。
+ */
+const NEUTRALIZED_CALL_TEXT = 'true';
 
 // ----------------------------------------------------------------------------
 // 注释剥离
@@ -206,26 +224,37 @@ function isInsideQuoted(spans: readonly QuotedSpan[], idx: number): boolean {
 }
 
 // ----------------------------------------------------------------------------
-// directive 区间识别（装载指令只有在 directive 位置才有"加载文件"语义）
+// 顶层结构扫描：directive 区间 + term 起点
 // ----------------------------------------------------------------------------
 
+/** 顶层扫描结果：directive（`:- ... .`）区间与顶层 term 起点下标。 */
+interface TopLevelScan {
+    /** 所有 directive 区间（按 start 升序）。 */
+    readonly directives: TextRange[];
+    /** 所有顶层 term 的起始字符下标（跳过空白后；升序）。 */
+    readonly termStarts: number[];
+}
+
 /**
- * 找出文本中所有顶层 directive（`:- ... .`）的区间。
+ * 一次遍历同时产出 directive 区间与「顶层 term 起点」。
  *
- * 为什么需要：装载指令（consult/ensure_loaded/use_module）只有在 directive
- * 位置才具有"加载文件"的意义——子句体里的 `consult(X)` 是运行时谓词调用，
- * 不能当成静态引用预装，更不能被中和成 true（否则会破坏子句体）。
- * 此前不区分位置，会把 `foo :- consult('bar.pl').` 当成静态装载并替换成
- * `foo :- true.`，静默改写了程序语义。
+ * directive 为什么重要：装载指令（consult/ensure_loaded/use_module）只有在
+ * directive 位置才具有"加载文件"的意义——子句体里的 `consult(X)` 是运行时
+ * 谓词调用，不能当成静态引用预装，更不能被中和成 true（否则会破坏子句体）。
  *
- * 边界判定是保守且简单的：
+ * term 起点为什么重要：行首独立的 `[a, b].` 只在**它自己就是一个顶层 term**
+ * 时才是 consult 指令；换行缩进写在子句体里的 `[a, b]` 不是（见
+ * extractStaticLoadRefs 的列表分支）。
+ *
+ * 边界判定保守且简单：
  *  - 只认「句点之后 / 文件开头」出现的顶层 `:-`（`Head :- Body.` 里的 `:-`
  *    位于 `Head` 之后，不会被误判）；
  *  - 区间从 `:-` 起，到该 term 的顶层句点（含）止；
  *  - 引号字面量与 () / [] / {} 内的内容不参与边界判定。
  */
-function findDirectiveRanges(source: string): TextRange[] {
-    const ranges: TextRange[] = [];
+function scanTopLevel(source: string): TopLevelScan {
+    const directives: TextRange[] = [];
+    const termStarts: number[] = [];
     const n = source.length;
     let i = 0;
     let atTermStart = true;
@@ -237,6 +266,7 @@ function findDirectiveRanges(source: string): TextRange[] {
             i++;
             continue;
         }
+        if (atTermStart) termStarts.push(i);
         if (c === "'" || c === '"') {
             i = skipQuoted(source, i);
             atTermStart = false;
@@ -244,7 +274,7 @@ function findDirectiveRanges(source: string): TextRange[] {
         }
         if (atTermStart && c === ':' && source[i + 1] === '-') {
             const end = findTermEnd(source, i + 2);
-            ranges.push({ start: i, end });
+            directives.push({ start: i, end });
             i = end;
             atTermStart = true;
             continue;
@@ -264,7 +294,7 @@ function findDirectiveRanges(source: string): TextRange[] {
         atTermStart = false;
         i++;
     }
-    return ranges;
+    return { directives, termStarts };
 }
 
 /**
@@ -336,6 +366,20 @@ function isInsideDirective(pos: number, ranges: readonly TextRange[]): boolean {
     return false;
 }
 
+/** 判断下标是否恰好落在某个顶层 term 的起点上（starts 升序）。 */
+function isTopLevelTermStart(starts: readonly number[], idx: number): boolean {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const cur = starts[mid];
+        if (cur === idx) return true;
+        if (cur < idx) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return false;
+}
+
 // ----------------------------------------------------------------------------
 // 静态装载引用提取
 // ----------------------------------------------------------------------------
@@ -350,7 +394,7 @@ function isInsideDirective(pos: number, ranges: readonly TextRange[]): boolean {
 export function extractStaticLoadRefs(rawSource: string): string[] {
     const source = stripPrologComments(rawSource);
     const spans = collectQuotedSpans(source);
-    const directiveRanges = findDirectiveRanges(source);
+    const scan = scanTopLevel(source);
     const refs: string[] = [];
     const seen = new Set<string>();
 
@@ -365,7 +409,7 @@ export function extractStaticLoadRefs(rawSource: string): string[] {
         // 谓词名落在字面量内 → 不是指令（字面量内的示例代码）。
         if (isInsideQuoted(spans, m.index!)) continue;
         // 不在 directive 位置 → 子句体/运行时调用，不参与静态预装。
-        if (!isInsideDirective(m.index!, directiveRanges)) continue;
+        if (!isInsideDirective(m.index!, scan.directives)) continue;
         const openIdx = m.index! + m[0].length - 1;
         const inner = readBalancedParens(source, openIdx);
         if (inner === null) continue;
@@ -381,6 +425,18 @@ export function extractStaticLoadRefs(rawSource: string): string[] {
         // `[` 落在字面量内 → 不是指令（多行字符串里的示例代码）。
         const bracketIdx = m.index! + m[0].indexOf('[');
         if (isInsideQuoted(spans, bracketIdx)) continue;
+
+        if (m[2]) {
+            // `:- [...]`：带指令前缀，`[` 必然落在该 directive 区间内。
+            if (!isInsideDirective(bracketIdx, scan.directives)) continue;
+        } else {
+            // 行首独立 `[...].`：只有「顶层 term 起点」才是一条 consult 指令。
+            // 子句体换行后的列表（`foo :-\n    [a, b].`）是目标，不是装载指令
+            // —— 否则 `[1, 2]` 会被读成 `1.pl` / `2.pl` 两个引用，直接以
+            // "引用目标缺失"把整份知识打死。
+            if (!isTopLevelTermStart(scan.termStarts, bracketIdx)) continue;
+        }
+
         for (const item of splitTopLevel(m[3])) {
             addRef(refFromItem(item));
         }
@@ -415,7 +471,7 @@ function readBalancedParens(text: string, openIdx: number): string | null {
 }
 
 /**
- * 取实参列表的第一个实参（顶层逗号切分，尊重括号/方括号嵌套与引号）。
+ * 取实参列表的第一个实参（顶层逗号切分，尊重括号/方括号/花括号嵌套与引号）。
  * use_module(File, Imports) 这类双参调用只取第一参。
  */
 function firstTopLevelArg(inner: string): string | null {
@@ -423,7 +479,12 @@ function firstTopLevelArg(inner: string): string | null {
     return first ? first : null;
 }
 
-/** 顶层逗号切分（尊重 ()/[] 嵌套深度与引号字面量）。 */
+/**
+ * 顶层逗号切分（尊重 ()/[]/{} 嵌套深度与引号字面量）。
+ *
+ * `{}` 也参与深度计数：`foo({a, b}, c)` 的第 1 个实参是 `{a, b}`（不是
+ * `{a` 和 `b}, c` 两半）。此前只数 ()/[]，花括号里的逗号会被当成实参分隔。
+ */
 function splitTopLevel(text: string): string[] {
     const parts: string[] = [];
     let depth = 0;
@@ -436,8 +497,8 @@ function splitTopLevel(text: string): string[] {
             i = skipQuoted(text, i);
             continue;
         }
-        if (c === '(' || c === '[') depth++;
-        else if (c === ')' || c === ']') depth--;
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if (c === ')' || c === ']' || c === '}') depth--;
         else if (c === ',' && depth === 0) {
             parts.push(text.slice(start, i));
             start = i + 1;
@@ -595,7 +656,8 @@ function isEscapingRel(rel: string): boolean {
  * 工作，避免错位；对每个静态装载调用/列表指令改写为「指令头 `:-` 保留
  * + 替换为 true.」（见 NEUTRALIZED_DIRECTIVE_TEXT 的说明）；行首独立
  * `[...].`（区间内不含 `:-`）则改写为 `:- true.`（见
- * NEUTRALIZED_BARE_LIST_TEXT）。
+ * NEUTRALIZED_BARE_LIST_TEXT）；谓词式调用只替换调用本身（见
+ * NEUTRALIZED_CALL_TEXT 的说明）。
  *
  * 若 installedRefs 为空，直接返回源文本（无改写）。
  */
@@ -653,12 +715,19 @@ export function stripStaticLoadDirectives(
  * 收集静态装载指令的「文本匹配」（未过滤 installedRefs，仅做语法级识别）。
  *
  * 返回的 match.start 是「装载体起点」（谓词分支 = 谓词名处、列表分支 = `[`），
- * match.end 是「句点 `.` 之后一位」。
+ * match.end 是「指令末尾之后一位」：
+ *  - 谓词式：`(` 匹配的 `)` 之后一位（**不含**其后的 `.` / `,`）；
+ *  - 列表式：句点 `.` 之后一位。
  *
  * ⚠️ start 不在 `:-` 上，`:-` 及其前导空白/换行留在区间之外。因此替换文本
  * 不能一律用 `true.`：`:- [...]` 形态可以用（区间外有 `:-`），**行首独立
  * `[...].` 形态不行**（区间外没有 `:-`，会变成顶层事实 `true.`）——所以
  * 每条 match 自带替换文本 `text`。
+ *
+ * ⚠️ 谓词式的 end 是「调用结束」而不是「句点之后」：多目标 directive
+ * `:- consult(lib), foo.` 里 `consult(lib)` 后是 `,`，若要求句点会漏掉
+ * 中性化（SWI 加载时照样执行它）。只替换调用本身（`consult(x)` → `true`），
+ * 既覆盖单目标也覆盖多目标，且单目标结果与旧实现一致（`:- true.`）。
  *
  * 与 extractStaticLoadRefs 共用同一套语法识别（含字面量过滤、directive 位置
  * 过滤），避免两处实现漂移。
@@ -674,7 +743,7 @@ interface StaticLoadMatch {
 function collectStaticLoadMatches(rawSource: string): StaticLoadMatch[] {
     const source = stripPrologComments(rawSource);
     const spans = collectQuotedSpans(source);
-    const directiveRanges = findDirectiveRanges(source);
+    const scan = scanTopLevel(source);
 
     const matches: StaticLoadMatch[] = [];
 
@@ -686,30 +755,26 @@ function collectStaticLoadMatches(rawSource: string): StaticLoadMatch[] {
         // 字面量内的示例代码不参与中性化（否则会篡改字面量本身）。
         if (isInsideQuoted(spans, m.index)) continue;
         // 子句体里的 consult(...) 不是 directive → 不中性化。
-        if (!isInsideDirective(m.index, directiveRanges)) continue;
+        if (!isInsideDirective(m.index, scan.directives)) continue;
         const openIdx = m.index + m[0].length - 1; // '(' 在剥离后文本中的下标
         const closeIdx = findBalancedParenClose(lowerSource, openIdx);
         if (closeIdx === -1) continue;
-        // 需要 '.' 结尾
-        let j = closeIdx + 1;
-        while (j < lowerSource.length && /\s/.test(lowerSource[j])) j++;
-        if (lowerSource[j] !== '.') continue;
 
         const inner = lowerSource.slice(openIdx + 1, closeIdx);
         const firstArg = firstTopLevelArg(inner);
         const items = firstArg === null ? [] : parseArgItems(firstArg);
 
         // 将剥离后位置的 start/end 映射回原文。
-        // start 落在谓词名起点（`:-` 之外），end 是 `.` 之后一位。
+        // start 落在谓词名起点（`:-` 之外），end 是匹配的 `)` 之后一位。
         const origStart = mapToOriginalIndex(rawSource, m.index);
-        const origEnd = mapToOriginalIndex(rawSource, j) + 1;
+        const origEnd = mapToOriginalIndex(rawSource, closeIdx + 1);
         if (origStart === -1 || origEnd <= origStart) continue;
 
         matches.push({
             start: origStart,
             end: origEnd,
             items,
-            text: NEUTRALIZED_DIRECTIVE_TEXT,
+            text: NEUTRALIZED_CALL_TEXT,
         });
     }
 
@@ -722,15 +787,20 @@ function collectStaticLoadMatches(rawSource: string): StaticLoadMatch[] {
         const startInMatched = lm.index + headPrefixLen;
         // `[` 落在字面量内 → 示例代码，跳过。
         if (isInsideQuoted(spans, startInMatched)) continue;
+
+        const hasDirectivePrefix = Boolean(lm[2]);
+        if (hasDirectivePrefix) {
+            if (!isInsideDirective(startInMatched, scan.directives)) continue;
+        } else if (!isTopLevelTermStart(scan.termStarts, startInMatched)) {
+            // 子句体换行后的列表不是指令 → 绝不能中和（那会改写子句体）。
+            continue;
+        }
+
         const endInMatched = lm.index + lm[0].length;
         const origStart = mapToOriginalIndex(rawSource, startInMatched);
         const origEnd = mapToOriginalIndex(rawSource, endInMatched);
         if (origStart === -1 || origEnd <= origStart) continue;
 
-        // 有 `:-` 前缀 → `:-` 留在区间外，替换文本是 `true.`；
-        // 无前缀（行首独立 `[...].`）→ 区间外没有 `:-`，必须自带 `:-`，
-        // 否则会变成顶层事实 `true.`（对内置 true/0 定子句 → permission_error）。
-        const hasDirectivePrefix = Boolean(lm[2]);
         matches.push({
             start: origStart,
             end: origEnd,
@@ -849,7 +919,7 @@ function findBalancedParenClose(text: string, openIdx: number): number {
 export function findUnsupportedLoadDirectives(rawSource: string): string[] {
     const source = stripPrologComments(rawSource);
     const spans = collectQuotedSpans(source);
-    const ranges = findDirectiveRanges(source);
+    const ranges = scanTopLevel(source).directives;
     const problems: string[] = [];
     const seen = new Set<string>();
 
@@ -924,11 +994,250 @@ export function findUnsupportedLoadDirectives(rawSource: string): string[] {
     return problems;
 }
 
-/** 装载实参是否可静态解析：library(...) 或项目内静态字面量（含列表）。 */
+/**
+ * 装载实参是否可静态解析：library(...) 或项目内静态字面量（含列表）。
+ *
+ * ⚠️ library(...) 内部也必须是静态名（atom 或 atom/atom 路径）。
+ * 变量（library(X)）或计算项属于动态装载，SWI 在加载期抛
+ * instantiation_error 会被 load_files 吞掉 → 静默失败；此前
+ * `/^library\s*\(/` 只看前缀不看内部，会让这类动态调用漏检报错。
+ */
 function isStaticLoadTarget(arg: string): boolean {
     const t = arg.trim();
-    if (/^library\s*\(/i.test(t)) return true;
+    if (/^library\s*\(/i.test(t)) {
+        // 剥掉 library( 与尾部 )；内部保持为静态名字才视为支持。
+        const inner = t
+            .replace(/^library\s*\(/i, '')
+            .replace(/\)\s*$/, '')
+            .trim();
+        // 静态 library 名：小写字母起头 + 字母数字下划线，可含 / 分隔。
+        // 例：clpfd、swi/apply、http/http_server；变量（X、_X）或计算项
+        // （含括号/操作符/花括号等）都会被拒 → 由调用方显式报
+        // "无法静态解析"。
+        return /^[a-z][A-Za-z0-9_]*(?:\/[a-z][A-Za-z0-9_]*)*$/.test(inner);
+    }
     const items = parseArgItems(t);
     if (items.length === 0) return false;
     return items.every((item) => refFromItem(item) !== null);
+}
+
+// ----------------------------------------------------------------------------
+// 跨文件谓词头提取（用于「跨文件重定义 = 静默丢子句」的冲突检测）
+// ----------------------------------------------------------------------------
+
+/**
+ * 一个 .pl 源文件里的谓词头概览。
+ *
+ * - `heads`：文件里出现的**子句头**谓词标识（`name/arity`；DCG 为
+ *   `name//arity`），去重、出现序。
+ * - `multifile`：文件里显式声明 `:- multifile ...` 的谓词标识。
+ *
+ * 用途：实例层把各文件的 heads 聚合起来，同一标识出现在**多个文件**里就
+ * 意味着 SWI 的跨文件重定义——后装载者整体覆盖先前的定义（不是子句合并），
+ * 先装载文件的子句被静默丢弃。该情况必须显式报错，除非该标识被
+ * `:- multifile` 声明（那是 SWI 唯一允许「多文件贡献子句」的正当写法）。
+ *
+ * 提取是**保守**的：只认「以裸 atom 或引号 atom 起头、且整段就是一个
+ * 谓词头」的子句（`foo.` / `foo(X, Y).` / `foo(X) :- body.` /
+ * `foo --> body.`）。凡识别不了的形态（操作符表达式 `a + b --> ...`、
+ * 括号包裹的头、模块限定 `m:foo(X)`、变量/数字起头的项……）一律跳过
+ * ——宁漏勿误：漏了只是少了这道检查（回到从前的静默覆盖），误了会把
+ * 用户根本没错的文件判死。
+ */
+export interface ClauseIndicatorInfo {
+    readonly heads: string[];
+    readonly multifile: string[];
+}
+
+/**
+ * 提取一个源文件的谓词头概览（纯函数，可脱离引擎与 fs 测试）。
+ */
+export function extractClauseIndicatorInfo(rawSource: string): ClauseIndicatorInfo {
+    const source = stripPrologComments(rawSource);
+    const heads = new Set<string>();
+    const multifile = new Set<string>();
+
+    for (const term of splitTopLevelTerms(source)) {
+        const t = term.trim();
+        if (t.length === 0) continue;
+
+        if (/^(:-|\?-)/.test(t)) {
+            // 指令：只关心 multifile 声明（那是「允许多文件定义」的唯一豁免）。
+            for (const pi of directiveMultifileIndicators(t)) multifile.add(pi);
+            continue;
+        }
+
+        const sep = findClauseSeparator(t);
+        const headText = (sep === null ? t : t.slice(0, sep.index)).trim();
+        const head = parsePlainHead(headText);
+        if (head === null) continue;
+        heads.add(
+            sep !== null && sep.dcg
+                ? `${head.name}//${head.arity}`
+                : `${head.name}/${head.arity}`,
+        );
+    }
+
+    return { heads: [...heads], multifile: [...multifile] };
+}
+
+/**
+ * 切分顶层 term（不含结束句点）。
+ *
+ * 与 scanTopLevel 同一套边界规则：跳过引号字面量、跟踪 ()/[]/{} 深度、
+ * 顶层 `.`（且后随数字时视为小数点）为 term 结束。末尾没有句点的残段也
+ * 作为最后一个 term 返回（由调用方的保守解析处理）。
+ */
+function splitTopLevelTerms(source: string): string[] {
+    const terms: string[] = [];
+    const n = source.length;
+    let start = -1;
+    let i = 0;
+    let depth = 0;
+
+    while (i < n) {
+        const c = source[i];
+
+        if (c === "'" || c === '"') {
+            if (start === -1) start = i;
+            i = skipQuoted(source, i);
+            continue;
+        }
+        if (c === '(' || c === '[' || c === '{') {
+            if (start === -1) start = i;
+            depth++;
+            i++;
+            continue;
+        }
+        if (c === ')' || c === ']' || c === '}') {
+            if (start === -1) start = i;
+            if (depth > 0) depth--;
+            i++;
+            continue;
+        }
+        if (depth === 0 && c === '.' && !/[0-9]/.test(source[i + 1] ?? '')) {
+            if (start !== -1) terms.push(source.slice(start, i));
+            start = -1;
+            i++;
+            continue;
+        }
+        if (start === -1 && !/\s/.test(c)) start = i;
+        i++;
+    }
+    if (start !== -1) terms.push(source.slice(start));
+
+    return terms;
+}
+
+/**
+ * 在一个顶层 term 文本里找「头尾分隔符」：顶层 `:-`（规则）或 `-->`（DCG），
+ * 取最先出现者；没有则 term 就是一条事实（返回 null）。
+ */
+function findClauseSeparator(
+    termText: string,
+): { readonly index: number; readonly dcg: boolean } | null {
+    let depth = 0;
+    let i = 0;
+
+    while (i < termText.length) {
+        const c = termText[i];
+        if (c === "'" || c === '"') {
+            i = skipQuoted(termText, i);
+            continue;
+        }
+        if (c === '(' || c === '[' || c === '{') { depth++; i++; continue; }
+        if (c === ')' || c === ']' || c === '}') {
+            if (depth > 0) depth--;
+            i++;
+            continue;
+        }
+        if (depth === 0) {
+            if (c === ':' && termText[i + 1] === '-') {
+                return { index: i, dcg: false };
+            }
+            if (c === '-' && termText[i + 1] === '-' && termText[i + 2] === '>') {
+                return { index: i, dcg: true };
+            }
+        }
+        i++;
+    }
+    return null;
+}
+
+/**
+ * 解析「普通谓词头」文本：`name` 或 `name(Arg1, ..., ArgN)`，整段必须被
+ * 完整消费（头部后面不得再有别的东西）。识别不了的形态返回 null。
+ */
+function parsePlainHead(
+    headText: string,
+): { readonly name: string; readonly arity: number } | null {
+    const t = headText.trim();
+    if (t.length === 0) return null;
+
+    let i;
+    let name: string;
+    const first = t[0];
+
+    if (first === "'") {
+        const end = skipQuoted(t, 0);
+        if (end <= 1) return null;
+        try {
+            name = unquotePrologLiteral(t.slice(0, end));
+        } catch {
+            return null;
+        }
+        i = end;
+    } else if (/[a-z]/.test(first)) {
+        let j = 1;
+        while (j < t.length && /[A-Za-z0-9_]/.test(t[j])) j++;
+        name = t.slice(0, j);
+        i = j;
+    } else {
+        // 变量 / 数字 / 列表 / 括号 / 字符串 / 操作符起头：不是可静态判定的
+        // 普通谓词头，一律跳过（宁漏勿误）。
+        return null;
+    }
+
+    while (i < t.length && /\s/.test(t[i])) i++;
+
+    let arity = 0;
+    if (i < t.length && t[i] === '(') {
+        const close = findBalancedClose(t, i);
+        if (close === -1) return null;
+        const inner = t.slice(i + 1, close);
+        arity = inner.trim().length === 0 ? 0 : splitTopLevel(inner).length;
+        i = close + 1;
+        while (i < t.length && /\s/.test(t[i])) i++;
+        if (i !== t.length) return null; // `foo(X) bar` 之类 → 跳过
+    } else if (i !== t.length) {
+        return null; // `a + b`、`a = b` 这类操作符表达式 → 跳过
+    }
+
+    return { name, arity };
+}
+
+/**
+ * 从 `:- multifile ...` / `?- multifile ...` 指令文本里抽出谓词标识。
+ * 非 multifile 指令返回空数组。
+ *
+ * 兼容写法：`multifile foo/1, bar/2`、`multifile(foo/1).`、
+ * `multifile 'my pred'/1.`，以及 DCG 形式 `multifile foo//2.`
+ * （分隔符为 `//`，标识生成 `foo//2`，与 extractClauseIndicatorInfo
+ * 里 DCG 头的标识格式一致——否则 DCG 谓词在多文件定义时会被误判冲突）。
+ */
+function directiveMultifileIndicators(termText: string): string[] {
+    const body = termText.replace(/^(:-|\?-)\s*/, '');
+    if (!/^multifile\b/.test(body)) return [];
+
+    const out: string[] = [];
+    // 分隔符 `//` 必须排在 `/` 前：正则从左到右尝试，`foo//2` 时先试
+    // `\/\/` 成功；`foo/1` 时 `\/\/` 失败再回落 `\/`。
+    const re = /(?:'((?:[^'\\]|\\.|'')*)'|([a-z][A-Za-z0-9_]*))\s*(\/\/|\/)\s*(\d+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(body)) !== null) {
+        const raw = m[1] !== undefined ? m[1] : m[2];
+        const name = raw.replace(/''/g, "'").replace(/\\(.)/g, '$1');
+        out.push(`${name}${m[3]}${m[4]}`);
+    }
+    return out;
 }

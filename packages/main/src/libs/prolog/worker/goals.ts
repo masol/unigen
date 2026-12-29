@@ -9,7 +9,16 @@ import {
  *
  * ⚠️ 全文件的 goal 都要满足「自校验协议」（见 host.ts 类注释）：
  * 成功分支显式绑定 QStatus = ok、QErr = ''；异常分支由 catch/3 恢复为
- * QStatus = error + format('~w', [QCaught])。
+ * QStatus = error + format(QErr, [QCaught])。
+ *
+ * ⚠️ 错误项一律用 `~p`（不是 `~w`）渲染。
+ * `~w` 是「不引号的 write」：算符 atom 会被插入空格/换行，把本可读的错误项
+ * 写成 `context(system: <meta-call> / 1, _1522)` 这种半截断的样子（实测见过），
+ * 排查时还得反推原始 term 形状。`~p`（portray）按操作符与引号规则输出，
+ * 与 SWI 自身的报错风格一致：`context(system:<meta-call>/1,_1522)`。
+ *
+ * ⚠️ `~p` 只用于**给人看**的错误文本；需要机器回读的字段（如谓词清单的
+ * `~q` 名字）仍用各自原本的格式化，不要一起改。
  */
 
 /** swipl-wasm 的 prolog.query(text) 到底要不要在末尾带句点（方言）。 */
@@ -55,45 +64,72 @@ export function stripTrailingDot(text: string): string {
  * 要点：term_string 解析 goal；变量名映射；nb 计数器限制解数并检测截断；
  * 每条解以 RECORD_SEP 开头，于是「无解」=空串、而「一条无绑定解」=一个 RECORD_SEP。
  *
+ * inferenceLimit 非空时，把 findall 包进 call_with_inference_limit/3：
+ * swipl-wasm 构建不含 library(time)，call_with_time_limit/2 不可用；
+ * 推理步数上限是当前可用的保底中断手段。超限时 Result 非 true，显式
+ * throw，由外层 catch/3 转成 QStatus=error，而不是卡死 worker 线程。
+ * 缺省不注入——保持现有行为，不引入新约束。
+ *
  * ⚠️ 括号配平（曾配错导致所有 query 在读取阶段就失败，报
  * "Syntax error: Illegal start of term"）。本函数生成的文本必须严格满足：
- *   catch( ( term_string(...), ..., findall(QLine,
- *           ( call(QGoal), ..., ( QCount < max -> then ; else ) ),
- *           QLines), ..., QStatus = ok, QErr = '' ),
+ *   catch( ( term_string(...), ..., guardedFindall, ..., QStatus = ok, QErr = '' ),
  *          QCaught, ( QStatus = error, ... ) )
- * 即：if-then-else 的括号必须把 then / ; 两个分支都包住、在 fail 之后才闭合；
+ * 其中 guardedFindall 是 findallBlock 或 call_with_inference_limit(..., ...),
+ * 外层 if-then-else 的括号必须把 then / ; 两个分支都包住、在 fail 之后才闭合；
  * findall 恰好三参；catch 恰好三参。改动任何分支务必重新配平。
  */
-export function buildQueryGoal(goalLiteral: string, max: number, once: boolean): string {
+export function buildQueryGoal(
+    goalLiteral: string,
+    max: number,
+    once: boolean,
+    inferenceLimit?: number,
+): string {
     const markTruncated = once ? '' : "nb_setval('$swipl_q_trunc', true),";
+
+    const findallBlock = [
+        'findall(QLine,',
+        '        ( call(QGoal),',
+        "          nb_getval('$swipl_q_count', QCount),",
+        `          ( QCount < ${max}`,
+        '          ->  QCount1 is QCount + 1,',
+        "              nb_setval('$swipl_q_count', QCount1),",
+        '              findall(QKV,',
+        '                      ( member(QName=QVal, QNames),',
+        "                        format(string(QKV), '~w=~q', [QName, QVal])",
+        '                      ),',
+        '                      QKVs),',
+        `              atomic_list_concat(QKVs, '${FIELD_SEP_PROLOG}', QLine0),`,
+        `              atomic_list_concat(['${RECORD_SEP_PROLOG}', QLine0], QLine)`,
+        '          ;   ' + markTruncated,
+        '              !,',
+        '              fail',
+        '          )',
+        '        ),',
+        '        QLines)',
+    ].join('\n');
+
+    const guardedFindall = inferenceLimit !== undefined
+        ? [
+            'call_with_inference_limit((',
+            findallBlock,
+            `), ${inferenceLimit}, QLimitResult),`,
+            '( QLimitResult == true',
+            '-> true',
+            '; QLimitResult == false',
+            '-> throw(query_failed)',
+            '; QLimitResult = exception(QException)',
+            '-> throw(QException)',
+            '; throw(time_limit_exceeded(QLimitResult))',
+            ')',
+        ].join('\n')
+        : findallBlock;
 
     return [
         'catch(',
         '  ( term_string(QGoal, ' + goalLiteral + ', [variable_names(QNames)]),',
         "    nb_setval('$swipl_q_count', 0),",
         "    nb_setval('$swipl_q_trunc', false),",
-        '    findall(QLine,',
-        '            ( call(QGoal),',
-        "              nb_getval('$swipl_q_count', QCount),",
-        `              ( QCount < ${max}`,
-        '              ->  QCount1 is QCount + 1,',
-        "                  nb_setval('$swipl_q_count', QCount1),",
-        '                  findall(QKV,',
-        '                          ( member(QName=QVal, QNames),',
-        "                            format(string(QKV), '~w=~q', [QName, QVal])",
-        '                          ),',
-        '                          QKVs),',
-        `                  atomic_list_concat(QKVs, '${FIELD_SEP_PROLOG}', QLine0),`,
-        `                  atomic_list_concat(['${RECORD_SEP_PROLOG}', QLine0], QLine)`,
-        // 注意：这里【不】闭合 if-then-else 的括号——它必须同时包住 then 与
-        // ; 两个分支，在下方 fail 之后那一行才闭合。曾因在此处多了一个 ")"，
-        // 全部 query 死在 SWI 读取阶段。
-        '              ;   ' + markTruncated,
-        '                  !,',
-        '                  fail',
-        '              )',
-        '            ),',
-        '            QLines),',
+        guardedFindall + ',',
         "    atomic_list_concat(QLines, '', QOut),",
         "    ( nb_current('$swipl_q_trunc', true) -> QTrunc = true ; QTrunc = false ),",
         '    QStatus = ok,',
@@ -103,7 +139,7 @@ export function buildQueryGoal(goalLiteral: string, max: number, once: boolean):
         '  ( QStatus = error,',
         "    QOut = '',",
         '    QTrunc = false,',
-        "    format(string(QErr), '~w', [QCaught])",
+        "    format(string(QErr), '~p', [QCaught])",
         '  )',
         ')',
     ].join('\n');
@@ -132,7 +168,7 @@ export function buildAssertGoal(clauseBody: string): string {
         '  ),',
         '  QCaught,',
         '  ( QStatus = error,',
-        "    format(string(QErr), '~w', [QCaught])",
+        "    format(string(QErr), '~p', [QCaught])",
         '  )',
         ')',
     ].join('\n');
@@ -174,7 +210,7 @@ export function buildRetractGoal(patternBody: string): string {
         '  ),',
         '  QCaught,',
         '  ( QStatus = error,',
-        "    format(string(QErr), '~w', [QCaught])",
+        "    format(string(QErr), '~p', [QCaught])",
         '  )',
         ')',
     ].join('\n');
@@ -205,6 +241,9 @@ export function buildAbolishOwnedGoal(ownedPredicates: readonly string[]): strin
  * 分隔，记录之间以 RECORD_SEP 连接；QOut 为空串表示 user 模块为空。
  * 分隔符在 goal 文本里一律用 PROLOG 转义形式（FIELD_SEP_PROLOG /
  * RECORD_SEP_PROLOG），Prolog 侧解析为与 wire.ts JS 侧相同的原始字符。
+ *
+ * ⚠️ 这里名字用 `~q` 而不是 `~p`：这条记录是**机器回读**用的（engine 侧
+ * `record.slice(0, sep)` 直接当谓词名用），需要引号规范化而非人类可读性。
  */
 export function buildListUserPredicatesGoal(): string {
     return (
@@ -214,7 +253,7 @@ export function buildListUserPredicatesGoal(): string {
         `atomic_list_concat(QLines, '${RECORD_SEP_PROLOG}', QOut), ` +
         "QStatus = ok, QErr = '' ), " +
         'QCaught, ' +
-        "( QStatus = error, format(string(QErr), '~w', [QCaught]) ))"
+        "( QStatus = error, format(string(QErr), '~p', [QCaught]) ))"
     );
 }
 
@@ -223,17 +262,16 @@ export function buildListUserPredicatesGoal(): string {
 // ----------------------------------------------------------------------------
 
 /**
- * 构造「从虚拟 FS 内的挂载路径装载文件」的 goal（NODEFS 模式）。
+ * 构造「从虚拟 FS 内的挂载路径装载文件」的 goal。
  *
- * 原行内装载的三个要点在这里同样成立：
+ * 三个要点：
  *  - load_files/2 第一参数必须是「文件名 atom」，经 atom_string 转换；
  *  - if(true) 必须显式给出：默认 if(not_loaded) 会让第二次装载被静默跳过；
  *  - syntax_errors(error) 必须显式给出：默认 dec10 模式静默跳过错误子句，
  *    error 模式抛 syntax_error 异常，由外层 catch 转成 QErr 显式上抛。
  *
- * 挂载路径是虚拟 FS 内的绝对路径（/prj/...）：源文件带目录语义，
- * 文件内的相对加载（consult('utils.pl') 等）按 SWI 标准相对该文件所在
- * 目录解析，命中挂载树内的真实文件——这正是挂载方案的目的。
+ * 装入路径是虚拟 FS 内的绝对路径（/inline/...）：源文件带目录语义，
+ * 文件内的相对加载按 SWI 标准相对该文件所在目录解析。
  */
 export function buildLoadFromPathGoal(virtualPath: string): string {
     const escapedPath = escapePrologString(virtualPath);
@@ -244,23 +282,22 @@ export function buildLoadFromPathGoal(virtualPath: string): string {
         'QStatus = ok, ' +
         "QErr = '' ), " +
         'QCaught, ' +
-        "( QStatus = error, format(string(QErr), '~w', [QCaught]) ) )"
+        "( QStatus = error, format(string(QErr), '~p', [QCaught]) ) )"
     );
 }
 
 /**
- * 构造「从内存文本装载」的 goal（未挂载时的降级路径，语义与挂载功能
- * 引入前完全一致）。
+ * 构造「从内存文本装载」的 goal（FS 完全不可用时的兜底路径）。
  *
  * ⚠️ load_files/2 的第一个参数必须是「文件名 atom」，绝不能是 stream。
  * 曾实际发生：`load_files(user:StreamVar, [stream(StreamVar)])` 把 stream 项
  * 当成文件名传入，所有非空文件加载必报
  * error(type_error(atom, <stream>...))（空文件因内容为空跳过加载，反而“正常”）。
  *
- * 文件名来源：master 未挂载项目根时回退虚拟名（仅用于 source_file/1、
- * 错误信息与装载簿记，不要求磁盘上存在）。注意无论哪种形态都必须是 atom：
- * 文件名经 atom_string 由字符串字面量在 Prolog 侧转成 atom，避免手写引号
- * 转义的歧义（不带引号的 `__xxx` 在 SWI 中解析为变量，不是 atom）。
+ * 文件名来源：虚拟名（仅用于 source_file/1、错误信息与装载簿记，不要求磁盘
+ * 上存在）。注意无论哪种形态都必须是 atom：文件名经 atom_string 由字符串
+ * 字面量在 Prolog 侧转成 atom，避免手写引号转义的歧义（不带引号的 `__xxx`
+ * 在 SWI 中解析为变量，不是 atom）。
  */
 export function buildLoadFromStreamGoal(
     sourceText: string,
@@ -279,6 +316,6 @@ export function buildLoadFromStreamGoal(
         'QStatus = ok, ' +
         "QErr = '' ), " +
         'QCaught, ' +
-        "( QStatus = error, format(string(QErr), '~w', [QCaught]) ) )"
+        "( QStatus = error, format(string(QErr), '~p', [QCaught]) ) )"
     );
 }

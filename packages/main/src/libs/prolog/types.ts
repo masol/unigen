@@ -26,10 +26,17 @@ export interface PrologQueryOptions {
     /** 最大返回解数量；不推荐设过大（会在内存中堆积）。 */
     readonly maxSolutions?: number;
     /**
-     * 查询超时（毫秒）。
+     * 查询超时（毫秒）；缺省不设超时。
      *
-     * ⚠️ 当前 manager 侧实际使用的是 `SwiplManagerOptions.rpcTimeoutMs`，
-     *    本字段尚未接线。保留它是因为查询级 timeout 是合理的诉求。
+     * swipl-wasm 构建不含 library(time)，call_with_time_limit/2 不可用；
+     * 因此这里按毫秒估算推理步数上限，由 Prolog 层的
+     * call_with_inference_limit/3 触发中断（转成工具错误返回），而不是卡死
+     * worker 线程——worker 一旦卡住，同实例的后续所有操作都会排在它后面
+     * 永远等不到。
+     *
+     * 注意：这是推理步数保底，不是精确墙钟超时。RPC 层还有
+     * `SwiplManagerOptions.rpcTimeoutMs`（默认 60s）兜底，但那是通道超时、
+     * 不中断 worker 执行，二者互补而非替代。
      */
     readonly timeoutMs?: number;
     /**

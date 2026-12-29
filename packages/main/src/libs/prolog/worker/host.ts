@@ -21,11 +21,24 @@ const DEFAULT_MAX_SOLUTIONS = 16;
 const HARD_MAX_SOLUTIONS = 256;
 
 /**
+ * 把 timeoutMs 估算为 call_with_inference_limit/3 的推理步数上限。
+ *
+ * swipl-wasm 构建不含 library(time)，call_with_time_limit/2 不可用；
+ * 推理步数上限是当前可用的保底中断手段。它不是精确的墙钟超时：
+ *  - 至少 MIN_INFERENCE_LIMIT 步，避免极小 timeoutMs 误杀正常查询；
+ *  - 至多 MAX_INFERENCE_LIMIT 步，避免极大 timeoutMs 变成无上限；
+ *  - 非法值（非有限数 / <=0）一律视为「不设超时」，与缺省一致。
+ */
+const INFERENCES_PER_MS = 1000;
+const MIN_INFERENCE_LIMIT = 10_000;
+const MAX_INFERENCE_LIMIT = 50_000_000;
+
+/**
  * worker 内的实例宿主（线协议实现）。
  *
  * 职责：实例 Map 管理 + 协议方法编排（query / assert / retract 的业务语义）。
- * 单个 swipl wasm 引擎（初始化、可选 NODEFS 项目根挂载、虚拟会话写入、goal
- * 执行原语、装载与 user 模块归属记账）在 engine.ts；goal 文本构造在 goals.ts；
+ * 单个 swipl wasm 引擎（初始化、虚拟会话写入、只读快照物化、goal 执行原语、
+ * 装载与 user 模块归属记账）在 engine.ts；goal 文本构造在 goals.ts；
  * 记录编码与绑定解析在 wire.ts；错误翻译在 errors.ts。
  *
  * user 模块归属模型（核心不变式，实现见 engine.ts）：
@@ -34,7 +47,7 @@ const HARD_MAX_SOLUTIONS = 256;
  *
  * goal 执行协议（所有自校验 goal 必须遵守）：
  *  - 成功分支显式绑定 QStatus = ok, QErr = ''；
- *  - 异常分支由 catch/3 恢复：QStatus = error + format('~w', [QCaught]) 写 QErr；
+ *  - 异常分支由 catch/3 恢复：QStatus = error + format('~p', [QCaught]) 写 QErr；
  *  - swipl-wasm 的 once() 在 goal 失败/读取异常时返回 truthy 空对象（非
  *    false/null），成败必须看 QStatus；也不得依赖「catch 整体失败」做控制流。
  */
@@ -44,7 +57,7 @@ export class SwiplHost implements SwiplWorkerProtocol {
     async ensureInstance(key: string, spec: SwiplLoadSpec): Promise<void> {
         if (this.instances.has(key)) return;
 
-        const engine = await SwiplEngine.create(spec.basePath);
+        const engine = await SwiplEngine.create();
 
         // 装载失败时不注册实例：否则后续所有调用都会命中半初始化实例。
         await this.applySources(engine, spec);
@@ -65,6 +78,7 @@ export class SwiplHost implements SwiplWorkerProtocol {
         const engine = this.getInstance(key);
         const once = options?.once === true;
         const max = once ? 1 : clampMax(options?.maxSolutions);
+        const inferenceLimit = normalizeInferenceLimit(options?.timeoutMs);
 
         const goalSource = String(queryText ?? '').trim().replace(/\.\s*$/, '');
         if (goalSource.length === 0) {
@@ -75,7 +89,12 @@ export class SwiplHost implements SwiplWorkerProtocol {
         // 错误经 catch/3 转成 QErr 文本，由本方法抛出，避免"无解"与"通道异常"
         // 都表现为空结果。
         const res = await engine.runGoal(
-            buildQueryGoal(escapePrologString(goalSource), max, once),
+            buildQueryGoal(
+                escapePrologString(goalSource),
+                max,
+                once,
+                inferenceLimit,
+            ),
         );
         if (!res) {
             throw new Error(
@@ -121,7 +140,13 @@ export class SwiplHost implements SwiplWorkerProtocol {
         if (list.length === 0) return 0;
 
         let asserted = 0;
-        let before = new Set<string>();
+        // 归属记账的前置快照。null 表示快照获取失败（通道异常）——
+        // 此时无法判断哪些谓词是「本次新增」的，记账时会保守地把 after 中
+        // 所有非基线谓词都记为 owned（可能连带文件层谓词，但 abolish 对静态
+        // 谓词会失败并被忽略，仅带来少量清理开销），保证动态子句在 rebuild
+        // 时能被清掉。若沿用空 Set，absorbNewPredicates 会把所有谓词都视为
+        // "已存在"而不记账，动态子句将永不进 owned 集合、rebuild 时清不掉。
+        let before: Set<string> | null = null;
         try {
             before = new Set(await engine.listUserPredicates());
         } catch {
@@ -131,6 +156,10 @@ export class SwiplHost implements SwiplWorkerProtocol {
         // 逐条 assert：某条失败时报错并带上下文，之前已成功的子句保留
         // （增量测试语义下，"半成功 + 明确错误"比"全回滚"更好排查）。
         // 顶层指令在 goal 内显式 throw（见 goals.ts 的 buildAssertGoal），不再假成功。
+        //
+        // ⚠️ 失败路径必须补一次归属记账：此前成功的前缀子句已经进入 user 模块，
+        // 若不记账，它们不在 ownedPredicates 里 → rebuild 时 abolish 清不掉 →
+        // 与重装后的子句叠加，表现为「动态层粘住、forceReload 也清不掉」。
         for (const clause of list) {
             try {
                 await engine.runChecked(
@@ -138,17 +167,13 @@ export class SwiplHost implements SwiplWorkerProtocol {
                     `assert 失败（子句: ${clause}）`,
                 );
             } catch (err) {
+                await this.recordNewPredicates(engine, before);
                 throw enrichStaticProcedureError(err, 'assert');
             }
             asserted += 1;
         }
 
-        try {
-            const after = await engine.listUserPredicates();
-            engine.absorbNewPredicates(before, after);
-        } catch {
-            // 同上：best-effort。
-        }
+        await this.recordNewPredicates(engine, before);
         return asserted;
     }
 
@@ -189,6 +214,26 @@ export class SwiplHost implements SwiplWorkerProtocol {
             throw new Error(`[SwiplWorker] 未知实例 key=${key}（必须先调用 ensureInstance）`);
         }
         return engine;
+    }
+
+    /**
+     * 补做一次归属记账（best-effort）。
+     *
+     * before 为 null（前置快照失败）时，把 after 中所有非基线谓词记为 owned；
+     * 这样即使无法精确识别新增谓词，也不会让动态子句永久逃逸 rebuild 清理。
+     * 可能连带文件层谓词，但 abolish 对静态谓词会失败并被忽略，仅增加少量
+     * 清理开销，不改变功能语义。
+     */
+    private async recordNewPredicates(
+        engine: SwiplEngine,
+        before: ReadonlySet<string> | null,
+    ): Promise<void> {
+        try {
+            const after = await engine.listUserPredicates();
+            engine.absorbNewPredicates(before ?? new Set<string>(), after);
+        } catch {
+            // best-effort：记账失败不影响主流程；后果只是动态层谓词晚一轮回收。
+        }
     }
 
     /**
@@ -249,4 +294,23 @@ function clampMax(v: unknown): number {
         return DEFAULT_MAX_SOLUTIONS;
     }
     return Math.min(Math.floor(v), HARD_MAX_SOLUTIONS);
+}
+
+/**
+ * 把 timeoutMs 归一为推理步数上限。
+ * 非法值（非有限数 / <=0）一律视为「不设超时」，返回 undefined。
+ */
+function normalizeInferenceLimit(timeoutMs: unknown): number | undefined {
+    if (
+        typeof timeoutMs !== 'number' ||
+        !Number.isFinite(timeoutMs) ||
+        timeoutMs <= 0
+    ) {
+        return undefined;
+    }
+    const raw = timeoutMs * INFERENCES_PER_MS;
+    return Math.min(
+        MAX_INFERENCE_LIMIT,
+        Math.max(MIN_INFERENCE_LIMIT, Math.floor(raw)),
+    );
 }

@@ -9,6 +9,7 @@ import {
     PROLOG_INCLUDE_MAX_TOTAL_BYTES,
 } from './paths.js';
 import {
+    extractClauseIndicatorInfo,
     extractStaticLoadRefs,
     findUnsupportedLoadDirectives,
     MAX_REF_DEPTH,
@@ -40,7 +41,6 @@ export interface ManagedSwiplInstance extends SwiplInstance {
 
 export interface SwiplInstanceImplConfig {
     readonly filePath: string;
-    readonly basePath: string | null;
     readonly workerKey: string;
     readonly workerClient: SwiplWorkerTransport;
     readonly closeGraceMs: number;
@@ -75,6 +75,13 @@ interface IncludeCollectResult {
      */
     basenameCollisions: string[];
     /**
+     * 跨文件谓词头冲突：同一谓词标识在多个文件里各有子句定义，且未声明
+     * `:- multifile`。SWI 的跨文件重定义语义是「后装载者整体覆盖先前的
+     * 定义」（不是子句合并）→ 先装载文件的子句会被静默丢弃，直接报错
+     * （P0-7）。
+     */
+    predicateConflicts: string[];
+    /**
      * 无法自动预装的装载指令（include / 变量或计算项 consult / 越界或绝对
      * 路径引用 / 列表式指令里的同类条目等）。
      * 非空即视为装载失败：静默忽略会让用户看到"加载成功但谓词缺失"
@@ -87,7 +94,6 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     readonly filePath: string;
     readonly type: string;
 
-    private readonly basePath: string | null;
     private readonly workerKey: string;
     private readonly workerClient: SwiplWorkerTransport;
     private readonly closeGraceMs: number;
@@ -112,7 +118,6 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     constructor(config: SwiplInstanceImplConfig) {
         this.filePath = config.filePath;
         this.type = makeSwiplServiceType(config.filePath);
-        this.basePath = config.basePath;
         this.workerKey = config.workerKey;
         this.workerClient = config.workerClient;
         this.closeGraceMs = config.closeGraceMs;
@@ -257,10 +262,29 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         const byBasename = new Map<string, string[]>();
         let totalBytes = 0;
 
+        // 谓词标识 → 定义它的文件（relPath）；用于跨文件谓词头冲突检测。
+        const indicatorOwners = new Map<string, Set<string>>();
+        // 被 `:- multifile` 声明的谓词标识：这些标识允许分散在多个文件里。
+        const multifileIndicators = new Set<string>();
+
+        const recordIndicators = (relPath: string, src: string): void => {
+            const info = extractClauseIndicatorInfo(src);
+            for (const pi of info.multifile) multifileIndicators.add(pi);
+            for (const pi of info.heads) {
+                let owners = indicatorOwners.get(pi);
+                if (!owners) {
+                    owners = new Set<string>();
+                    indicatorOwners.set(pi, owners);
+                }
+                owners.add(relPath);
+            }
+        };
+
         const mainRel = toPosixRelPath(mainDir, this.filePath);
         for (const p of findUnsupportedLoadDirectives(content)) {
             unsupportedDirectives.push(`${mainRel}: ${p}`);
         }
+        recordIndicators(mainRel, content);
 
         const visit = async (absPath: string, depth: number): Promise<void> => {
             const key = makePrologFileKey(absPath);
@@ -307,6 +331,7 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
             for (const p of findUnsupportedLoadDirectives(fileContent)) {
                 unsupportedDirectives.push(`${relPath}: ${p}`);
             }
+            recordIndicators(relPath, fileContent);
 
             const base = relPath;
             const list = byBasename.get(nodePath.posix.basename(base)) ?? [];
@@ -339,56 +364,93 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
             }
         }
 
+        // 跨文件谓词头冲突：同一标识在 ≥2 个文件里各有子句，且没有
+        // `:- multifile` 声明（那是 SWI 下「多文件合并子句」的唯一正当写法）。
+        const predicateConflicts: string[] = [];
+        for (const [indicator, owners] of indicatorOwners) {
+            if (owners.size <= 1) continue;
+            if (multifileIndicators.has(indicator)) continue;
+            predicateConflicts.push(`${indicator} → ${[...owners].join(' , ')}`);
+        }
+
         return {
             files,
             snapshot,
             discovered,
             missingRefs,
             basenameCollisions,
+            predicateConflicts,
             unsupportedDirectives,
         };
     }
 
+    /**
+     * 读取主文件内容与 stat。
+     *
+     * ⚠️ 文件不存在（ENOENT）**显式报错**，不再被静默当作「空知识库」：
+     * 路径拼写错误曾让工具看起来像「知识库本来就是空的」，排障成本极高。
+     * 文件存在但内容为空（''）仍是合法空知识库。
+     */
     async #readFileStat(): Promise<{
         content: string;
-        stat: FileStatSnapshot | null;
+        stat: FileStatSnapshot;
     }> {
+        let st: FileStatSnapshot;
         try {
-            const st = await fs.stat(this.filePath);
-            try {
-                const content = await fs.readFile(this.filePath, 'utf8');
-                return {
-                    content,
-                    stat: { mtimeMs: st.mtimeMs, size: st.size },
-                };
-            } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-                    return { content: '', stat: null };
-                }
-                throw err;
-            }
+            const raw = await fs.stat(this.filePath);
+            st = { mtimeMs: raw.mtimeMs, size: raw.size };
         } catch (err) {
             if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-                return { content: '', stat: null };
+                throw new Error(
+                    `[Prolog] 主文件不存在: ${this.filePath}。` +
+                    '请先创建该 .pl 文件（或检查 file 参数是否拼写正确）；' +
+                    '知识只能从存在的文件进入引擎。',
+                    {
+                        cause: err
+                    }
+                );
             }
             throw err;
         }
+
+        let content: string;
+        try {
+            content = await fs.readFile(this.filePath, 'utf8');
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+                throw new Error(
+                    `[Prolog] 主文件在读取期间消失: ${this.filePath}。` +
+                    '请检查是否有外部进程正在删除该文件。',
+                    {
+                        cause: err
+                    }
+                );
+            }
+            throw err;
+        }
+
+        return { content, stat: st };
     }
 
     async #syncFromFile(forceReload = false): Promise<void> {
         if (!forceReload && this.initialized) {
-            // 快路径：主文件 content 整体比较（比 mtime+size 稳）。stat 只在
-            // content 读失败 / 不存在时缩短路径；正常路径都读一次看看是否
-            // 与 loadedContent 相等。.pl 文件通常很小。
-            let currentContent: string | null;
+            // 快路径：主文件 content 整体比较（比 mtime+size 稳）。
+            let currentContent: string;
             try {
                 currentContent = await fs.readFile(this.filePath, 'utf8');
             } catch (err) {
                 if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-                    currentContent = '';
-                } else {
-                    throw err;
+                    // 文件不存在 → 显式报错（不再静默当作空知识库）。
+                    throw new Error(
+                        `[Prolog] 主文件不存在: ${this.filePath}。` +
+                        '请先创建该 .pl 文件（或检查 file 参数是否拼写正确）；' +
+                        '知识只能从存在的文件进入引擎。',
+                        {
+                            cause: err
+                        }
+                    );
                 }
+                throw err;
             }
             if (currentContent === this.loadedContent) {
                 // 主文件未变：再看 includeFiles。
@@ -436,6 +498,24 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
                 `[Prolog] 主文件 ${this.filePath} 的静态引用存在同名文件冲突：` +
                 collected.basenameCollisions.join('；') +
                 '。请为重名文件之一改名（或删除其一），避免预装时相互覆盖。',
+            );
+        }
+
+        // P0-7：跨文件谓词头冲突 → 显式报错。
+        // 为什么必须报：SWI 的跨文件重定义语义是「后装载者整体覆盖先前的
+        // 定义」（不是子句合并）。同一谓词分散在两个 .pl 里时，先装载文件
+        // 的子句会被静默丢掉（实测：over_b.pl 装载后，over_a.pl 里共享谓词
+        // 的两条事实全部消失），与「文件即真相源」的直觉相反，且毫无告警。
+        if (collected.predicateConflicts.length > 0) {
+            this.lastIncludeSnapshot = null;
+            throw new Error(
+                `[Prolog] 主文件 ${this.filePath} 的静态引用中，同一谓词在多个文件里`
+                + '各有定义（SWI 跨文件重定义是整体覆盖、不是子句合并，先装载文件的'
+                + '子句会被静默丢弃）：'
+                + collected.predicateConflicts.join('；')
+                + '。请把这些子句集中到一个 .pl 文件；如确实要分散在多个文件，'
+                + '请在主文件里为它声明 `:- multifile 谓词名/元数.`（该声明下各文件'
+                + '的子句会合并）。',
             );
         }
 
@@ -525,7 +605,6 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
     ): SwiplLoadSpec {
         return {
             filePath: this.filePath,
-            basePath: this.basePath,
             source: hasContent ? content : null,
             // includeFiles 已是「依赖在前」顺序（#collectIncludeFiles 后序
             // push）；worker 侧按此顺序装载。
@@ -588,5 +667,6 @@ function toWorkerQueryOptions(
     return {
         maxSolutions: options?.maxSolutions,
         once: options?.once,
+        timeoutMs: options?.timeoutMs,
     };
 }
