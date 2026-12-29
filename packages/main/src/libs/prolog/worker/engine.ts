@@ -2,9 +2,11 @@
 import { promises as nodeFs } from 'node:fs';
 import nodePath from 'node:path';
 import SWIPL from 'swipl-wasm/dist/swipl/swipl-bundle.js';
+import { extractClauseIndicatorInfo } from '../refs.js';
 import { errorMessage } from './errors.js';
 import {
     buildAbolishOwnedGoal,
+    buildDeclareMultifileGoal,
     buildListUserPredicatesGoal,
     buildLoadFromPathGoal,
     buildLoadFromStreamGoal,
@@ -189,6 +191,42 @@ export class SwiplEngine {
     }
 
     /**
+     * 提前执行所有被装载文件（主文件与静态引用文件）中的 `:- multifile`
+     * 声明。
+     *
+     * 必须在任何 load_files 之前执行。原因：跨文件定义的谓词只有在任何定义
+     * 文件装载之前已声明为 multifile，后续文件的子句才会合并；否则 SWI 对
+     * 第二次定义执行跨文件重定义（整体覆盖），先装载文件的子句静默丢失，
+     * 之后再声明 multifile 已无法恢复。
+     *
+     * 不仅主文件，includeFiles 中的显式 `:- multifile` 也必须提前执行：
+     * 同一个谓词可能定义于多个被引用文件，声明却写在其中较晚装载的文件里。
+     */
+    private async declareMultifilePredicates(
+        spec: EngineLoadSpec,
+    ): Promise<void> {
+        const indicators = new Set<string>();
+        const scan = (source: string | null): void => {
+            if (!source) return;
+            for (const pi of extractClauseIndicatorInfo(source).multifile) {
+                indicators.add(pi);
+            }
+        };
+
+        scan(spec.inlineSource);
+        for (const includeFile of spec.includeFiles) {
+            scan(includeFile.content);
+        }
+
+        if (indicators.size === 0) return;
+
+        await this.runChecked(
+            buildDeclareMultifileGoal([...indicators]),
+            'multifile 谓词声明失败',
+        );
+    }
+
+    /**
      * 装载知识层：主文件 + 静态引用文件。
      *
      * 两条不变式：
@@ -205,6 +243,9 @@ export class SwiplEngine {
      * 在前顺序，相对加载不可用）。
      */
     async loadKnowledge(spec: EngineLoadSpec): Promise<void> {
+        // 必须在任何 load_files 之前执行，否则跨文件重定义已发生，声明太晚。
+        await this.declareMultifilePredicates(spec);
+
         const hasMain = spec.inlineSource !== null &&
             spec.inlineSource.trim().length > 0;
 

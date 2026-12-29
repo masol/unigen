@@ -319,3 +319,51 @@ export function buildLoadFromStreamGoal(
         "( QStatus = error, format(string(QErr), '~p', [QCaught]) ) )"
     );
 }
+
+// ----------------------------------------------------------------------------
+// multifile 声明（跨文件谓词合并的预声明）
+// ----------------------------------------------------------------------------
+
+/**
+ * 构造「提前声明 multifile 谓词」的 goal。
+ *
+ * 为什么需要：跨文件定义的谓词必须在装载任何定义文件之前就声明为 multifile。
+ * SWI 在第二个文件定义同一谓词时若尚未声明 multifile，会把第一个文件的子句
+ * 按跨文件重定义整体覆盖掉；等到主文件里的 `:- multifile p/n.` 在 load_files
+ * 主文件时执行已经太晚，先装载文件的子句已被静默丢弃。
+ *
+ * indicators 格式：`name/arity` 或 `name//arity`（DCG），与 refs.ts 的
+ * directiveMultifileIndicators 输出一致。
+ */
+export function buildDeclareMultifileGoal(indicators: readonly string[]): string {
+    if (indicators.length === 0) return 'true';
+
+    const calls = indicators
+        .map((indicator) => {
+            const m = /^(.+?)(\/\/|\/)(\d+)$/.exec(indicator);
+            if (!m) return null;
+            return `multifile(${quotePrologAtom(m[1])}${m[2]}${m[3]})`;
+        })
+        .filter((call): call is string => call !== null);
+
+    if (calls.length === 0) return 'true';
+
+    return [
+        'catch(',
+        `  ( ${calls.join(', ')},`,
+        '    QStatus = ok,',
+        "    QErr = ''",
+        '  ),',
+        '  QCaught,',
+        '  ( QStatus = error,',
+        "    format(string(QErr), '~p', [QCaught])",
+        '  )',
+        ')',
+    ].join('\n');
+}
+
+/** 把 atom 名转成 Prolog 单引号 atom（仅简单 atom 不加引号）。 */
+function quotePrologAtom(name: string): string {
+    if (/^[a-z][A-Za-z0-9_]*$/.test(name)) return name;
+    return "'" + name.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
+}
