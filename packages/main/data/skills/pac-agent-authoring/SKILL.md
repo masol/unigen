@@ -1,6 +1,6 @@
 ---
 name: pac-agent-authoring
-description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段（name、description、inputs/outputs、tools、skills、knowledgeBases、useTemplate、history、maxSteps 等）、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/history/fullHistory/input/tool/setting/isTruthyFlag helper、子 agent 挂载、MCP 批量工具引用、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper、isTruthyFlag、MCP 批量引用，或要求按 PAC 说明书生成/检查 .md agent 时加载。
+description: 在创建、编写、修改或审查 PAC（Prompt-as-Code）agent 定义文件（.md）时使用。覆盖 front matter 字段、Handlebars 系统提示词与用户模板、storage/fileContent/skillContent/packcode/history/fullHistory/input/tool/setting/isTruthyFlag helper、子 agent 挂载、MCP 批量工具引用、x-file 文件字段、模板渲染规则与校验清单。当用户提到 PAC agent、agent 定义、子 agent、useTemplate、fileContent、skillContent、history/fullHistory helper、isTruthyFlag、MCP 批量引用，或要求按 PAC 说明书生成/检查 .md agent 时加载。
 ---
 
 # PAC 定义文件说明书
@@ -59,6 +59,7 @@ PAC（Prompt-as-Code）用**一个 `.md` 文件定义一个 agent**。本说明�
 
 - 当本 agent **作为根运行**时：`inputs` / `outputs` 不参与组装，**运行时被忽略**。声明本身合法，改作子 agent 复用时立即生效。
 - 子 agent 的**返回是自然语言文本**，不是 JSON；父 agent 直接阅读，不做解析。
+- `inputs` 顶层字段可标 `x-file: true`（`type: string` 或 `type: array` + `items.type: string`）：运行期自动从 `inputs` 摘除该字段，路径转成 user message 附件。`disableAttachment: true` 时不转，字段保留为普通字符串。
 
 ### 2.3 能力挂载
 
@@ -93,6 +94,7 @@ PAC（Prompt-as-Code）用**一个 `.md` 文件定义一个 agent**。本说明�
 | `maxOutputTokens`     | positive int                                             | —                    | 省略则用 provider 默认                                                                |
 | `toolCallConcurrency` | positive int                                             | —                    | 省略则用 AI SDK 默认                                                                  |
 | `strict`              | boolean                                                  | —                    | 严格工具调用模式                                                                      |
+| `disableAttachment`   | boolean                                                  | `false`              | true 时不把 `ctx.files` 与 `x-file` 字段转成 user message 附件                        |
 
 **`history` 语义**：
 
@@ -111,7 +113,7 @@ PAC（Prompt-as-Code）用**一个 `.md` 文件定义一个 agent**。本说明�
 
 **保留字段**（由 `stripReserved` 剔除，**不**进入 context 根）：`name` / `description` / `inputs` / `outputs` / `tools` / `skills` / `knowledgeBases` / `userTemplate` / `userTemplatePath` / `setDefault` / `useTemplate` / `maxSteps` / `streaming` / `persist` / `reasoning` / `history` / `timeout` / `temperature` / `maxOutputTokens` / `toolCallConcurrency` / `strict` / `requireModel` / `model`。
 
-> **为什么要剔除**：`inputs` / `outputs` 在渲染 context 里已有**语义完全不同**的同名项（`inputs` = 运行期实际输入值；`outputs` = 编译期 schema）。若把 front matter 的原始值也塞进去，后者会**覆盖前者**——这是真实的数据丢失 bug，不是设计偏好。settings 类字段（`maxSteps` / `history` / `reasoning` / ...）之所以剔除，是因为它们已经过 `resolveSettings` 归一化（有默认值 / 合法性钳制 / 非法值忽略），模板里应该通过 `{{setting}}`（§4）读取归一化后的值，而不是读取可能非法的原始 fm 值。
+> **为什么剔除**：`inputs` / `outputs` 在渲染 context 里已有同名项（运行期输入值 / 编译期 schema），不 strip 会互相覆盖导致数据丢失。settings 类字段已经 `resolveSettings` 归一化，应通过 `{{setting}}` 读取。
 
 **框架预置根变量**：
 
@@ -122,7 +124,7 @@ PAC（Prompt-as-Code）用**一个 `.md` 文件定义一个 agent**。本说明�
 | `inputs`  | 结构化输入对象（父传入 / 空对象）                   | `{{inputs.field}}` 路径访问；`{{#each inputs}}` 迭代 |
 | `outputs` | 声明的 `outputs` schema（`config.outputs ?? null`） | 通常是 `{{#if outputs}}` 判定                        |
 
-**预计算值（走路径访问即可，与 helper 调用等价）**：`input` / `history`（无参形式）/ `fullHistory`（无参形式）/ `tool` / `setting`。也就是说，`{{input}}` 和 `{{{input}}}` 等价；`{{setting.maxSteps}}` 走路径访问是合法的（因为 `setting` 值预先放入了 context 根），与 `{{#with setting}}{{maxSteps}}{{/with}}` 效果一致。
+**预计算值（走路径访问即可，与 helper 调用等价）**：`input` / `history`（无参形式）/ `fullHistory`（无参形式）/ `tool` / `setting`。
 
 **保留字段以外的 front matter 字段**也直接进入 context 根（供模板直接引用）：
 
@@ -142,17 +144,13 @@ audience: 技术团队 # ← 非保留字段（自定义）
 
 ## 4. Handlebars Helper 完整清单
 
-分两类：
-
-- `input` / `storage` / `fileContent` / `skillContent` / `history` / `fullHistory` / `tool` / `setting` 由 `template.ts` 每次渲染时通过闭包注入，**按 run / 按 agent 隔离**；
-- `isTruthyFlag` 注册在 Handlebars 全局（`local/helpers.ts`），**对所有模板可见**，不依赖运行期 ctx / state / compiled。
-
 | Helper         | 语法                                                                          | 返回值             | 用途                                                                                                                                                |
 | -------------- | ----------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `input`        | `{{{input}}}`                                                                 | `string`           | 用户当前录入（结构化 inputs 序列化为 JSON，或根 agent 的 `ctx.cmd.body`）                                                                           |
 | `storage`      | `{{{storage "key"}}}`<br>`{{{storage "key" "fallback"}}}`                     | `JsonValue`        | 读 PrjDB KV 存储；缺失时回退 `setDefault` → fallback → 空串。**key 是 bare-key**                                                                    |
 | `fileContent`  | `{{{fileContent "path"}}}`                                                    | `string`           | 读文件为 UTF-8；失败时**错误信息串**替换该处，不中断渲染。见 §4.3                                                                                   |
 | `skillContent` | `{{{skillContent "skill-id"}}}`<br>`{{{skillContent "skill-id" "path"}}}`     | `string`           | 把 Skill 正文 / 扩展文件直接注入提示词。见 §4.4                                                                                                     |
+| `packcode`     | `{{{packcode}}}`<br>`{{{packcode "path"}}}`                                   | `string`           | 打包目录（默认 `meta/pac`）为 Repomix 风格 XML 文本。见 §4.6                                                                                        |
 | `history`      | `{{{history}}}`<br>`{{{history "root"}}}`<br>`{{{history "<sub-agent-id>"}}}` | `ModelMessage[]`   | 见 §4.1                                                                                                                                             |
 | `fullHistory`  | `{{{fullHistory}}}`<br>`{{{fullHistory "root"}}}`                             | `ModelMessage[]`   | 从 PrjDB 读全量历史，assistant 内容替换为 transcript。见 §4.2                                                                                       |
 | `tool`         | `{{{tool}}}`                                                                  | `string`           | 编译期生成的工具目录（描述 / 参数 / 返回要点），供 LLM 阅读                                                                                         |
@@ -161,9 +159,9 @@ audience: 技术团队 # ← 非保留字段（自定义）
 
 **关键区别**：
 
-- `input` / `history`（无参）/ `fullHistory`（无参）/ `tool` / `setting` 这些**无参 helper** 的值**同时**被预计算并放入 context 根，因此既能以 helper 语法调用，也能直接路径访问。写 `{{setting.maxSteps}}` 与 `{{#with setting}}{{maxSteps}}{{/with}}` 效果一致。
-- `storage` / `fileContent` / `skillContent` 是**纯 helper**，没有 context 兜底。它们必须按 helper 语法使用（带参形式 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}`）。**不要**写 `{{storage}}` 期望它返回什么——无参时抛错并渲染为空串。
-- `isTruthyFlag` 是**全局纯函数 helper**（注册在 Handlebars 全局，非按 run 注入；见 §4.5）。没有 context 兜底：必须通过 helper 语法调用（`{{#if (isTruthyFlag x)}}` / `{{#if (isTruthyFlag (storage "k"))}}`）。`{{#if isTruthyFlag}}`（无括号）走路径查找，**不会**调用 helper。
+- 无参 helper（`input` `history` `fullHistory` `tool` `setting`）的值已预计算进 context，`{{setting.maxSteps}}` 与 helper 调用等价。
+- `storage` `fileContent` `skillContent` `packcode` 是纯 helper，无 context 兜底，必须按 helper 语法调用；`{{storage}}` 无参会抛错并渲染空串。
+- `isTruthyFlag` 无 context 兜底，必须 `{{#if (isTruthyFlag x)}}`；`{{#if isTruthyFlag}}` 走路径查找不调用 helper。
 
 ### 4.1 `history` 的三种 scope
 
@@ -187,7 +185,7 @@ audience: 技术团队 # ← 非保留字段（自定义）
 {{/each}}
 ```
 
-**注意**：`history` / `fullHistory` 的**带参形式**必须用 helper 语法 + subexpression 括号（见 §5.2）；**无参形式**走路径访问也可以（因为预计算进了 context）。
+> 带参形式必须用 subexpression：`{{#each (history "agents/critic")}}`；无参形式可路径访问（已预计算进 context）。
 
 ### 4.2 `fullHistory`：带 trace 的 transcript 化历史
 
@@ -214,11 +212,7 @@ transcript 格式与客户端"AI MESSAGE TRANSCRIPT"完全一致，因此 LLM �
 - **不截断**：语义上是"全量"，不受 `history` front matter 字段影响。
 - **token 消耗显著更大**（每条 assistant 都被完整转录）；仅在需要 LLM 审查/反思历史中的推理路径与工具调用时使用，避免作为常规上下文注入。
 
-推荐场景：
-
-- **反思 agent**：让 LLM 读取"上一次 run 的完整过程"，从中找出推理漏洞或未处理的任务；
-- **审核 agent**：对已有回答的事实核查，需要看到工具调用的原始结果；
-- **对话式调试**：需要看到子 agent 调用了哪些子 agent / 工具。
+推荐场景：反思（审查上一轮轨迹找漏洞）、审核（事实核查需看工具调用原始结果）、调试（看子 agent 调了哪些工具）。
 
 示例：
 
@@ -272,20 +266,9 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 **与 `skills:` + `load_locskill` 的辨识**：
 
-- `{{skillContent}}` = 静态注入，**无 round-trip**，稳定的提示词前缀（对 provider cache 友好）；
-- `load_locskill` = 运行期工具调用，额外一轮 LLM round-trip；
-- 若某 Skill 几乎总是被这个 agent 使用，用 `{{skillContent}}`；若只是偶发使用，用 `skills:`；
-- **两者可以共存**：`skills:` 提供可选项，`{{skillContent}}` 强制注入必读内容。
-
-**示例**：
-
-```hbs
-# 必读规范（编译期注入）
-
-{{{skillContent "skill:report-format"}}}
-
-# 可选的其他 Skill（按需加载） 如需处理参考文献格式，可用 `load_locskill` 加载 `skill:citation-style`。
-```
+- `{{skillContent}}` = 静态注入（无 round-trip，稳定前缀，对缓存友好）；
+- `load_locskill` = 运行期工具调用（额外一轮 round-trip）；
+- 几乎总用 → `{{skillContent}}`；偶发用 → `skills:`；两者可共存。
 
 ### 4.5 `isTruthyFlag`：严格布尔归一化
 
@@ -327,6 +310,20 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 **返回值也可直接输出**（调试用）：`{{isTruthyFlag x}}` 输出 `"true"` / `"false"`。
 
+### 4.6 `packcode`：打包目录为文本
+
+无参：扫描默认 PAC 目录（`meta/pac`），按项目根为展示根打包。
+有参：扫描项目根下的指定相对路径，同样按项目根为展示根打包。
+
+```hbs
+{{{packcode}}}
+# 打包 meta/pac
+{{{packcode "src"}}}
+# 打包
+```
+
+返回 Repomix 风格 XML 字符串，适合让 LLM 一次性看到整个 PAC 目录结构。只接受相对项目根的路径，不接受绝对路径。失败时以 `[packcode 错误: ...]` 替换，不中断渲染。
+
 ---
 
 ## 5. Helper 与访问语法（**重要**）
@@ -356,7 +353,7 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 - `{{inputs.foo}}` —— `inputs` 是对象，`foo` 是其字段。**走 context 路径**。
 - `{{#each inputs}}{{@key}}={{this}}{{/each}}` —— 迭代对象字段。
-- 路径访问**不会调用 helper**。若某个值只以 helper 形式提供（`storage` / `fileContent` / `skillContent` / `isTruthyFlag`），必须显式调用：
+- 路径访问**不会调用 helper**。若某个值只以 helper 形式提供（`storage` / `fileContent` / `skillContent` / `packcode` / `isTruthyFlag`），必须显式调用：
   - 独立输出：`{{{storage "key"}}}`、`{{isTruthyFlag x}}`
   - 作为另一 helper 的参数：`{{#if (storage "key")}}`、`{{#if (isTruthyFlag (storage "k"))}}`
   - **错误**：~~`{{(storage "key")}}`~~（subexpression 只在 helper 参数位置才合法，不能单独作为输出）。
@@ -365,7 +362,7 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 ## 6. 用户消息模板：默认不写
 
-**最高优先级原则：非必要不写 `userTemplate` / `userTemplatePath`。** 下面把"什么时候真的必要"讲清楚，因为网上常见的"动态内容不要放 system prompt"的笼统说法会误导这里。
+**最高优先级原则：非必要不写 `userTemplate` / `userTemplatePath`。**
 
 ### 6.1 默认行为（无 userTemplate）
 
@@ -374,47 +371,28 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 | 子 agent（父传入 `inputs`） | `JSON.stringify(inputs, null, 2)` —— 结构化字段的 JSON |
 | 根 agent（用户原始录入）    | `ctx.cmd.body` —— 用户输入原文                         |
 
-无论 `useTemplate` 是 `false` 还是 `true`，**默认行为一致**（内部把输入原样放进 user 消息）。这是最常用、最省事、对绝大多数任务是正确选择的路径。
+无论 `useTemplate` 是 `false` 还是 `true`，**默认行为一致**（内部把输入原样放进 user 消息）。
 
 ### 6.2 动态内容应该放 system prompt 还是 user message
 
-**核心事实**：**一次 agent 调用内，system prompt 与 user message 都只渲染一次**（同一个 `renderPrompts` 调用），之后整个多步工具循环里保持不变。所以"系统提示词会带来 prompt cache 命中"这件事，与"提示词里有没有动态内容"**无关**——关键在于**跨调用**的稳定性。
+**核心事实**：**一次 agent 调用内，system prompt 与 user message 都只渲染一次**（同一个 `renderPrompts` 调用），之后整个多步工具循环里保持不变。缓存命中与否，与"提示词里有没有动态内容"无关——关键在于**跨调用**的稳定性。
 
-分三种场景：
-
-| 场景                                                                   | 建议                                                                                                                     | 理由                                                                                                                                                                                                                       |
-| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **根 agent**（每次 run 独立调用，不与别的调用共享缓存）                | 动态内容**放 system prompt**，`{{inputs.x}}` / `{{storage "k"}}` / `{{fileContent ...}}` / `{{skillContent ...}}` 都可以 | 单次 run 内 system prompt 恒定；本次 run 的多步工具循环都能命中"本次 run 内"的缓存前缀。跨 run 命中与否不重要——本次 run 已经用完了。                                                                                       |
-| **sub agent 只被调用一次**（父 run 内最多一次）                        | 同上，动态内容**放 system prompt**，不需要 userTemplate                                                                  | 与根 agent 类似：本次调用只用一次，本次内 system prompt 恒定，缓存有效。                                                                                                                                                   |
-| **sub agent 被反复多次调用**（父 run 内 2 次以上）**且有内容每次变化** | **仅把每次变化的部分下移到 user message**，其余保持 system prompt                                                        | 每次调用都是独立渲染 + 独立 provider 请求。若 system prompt 含 `{{inputs.topic}}` 而 topic 每次都不同，system prompt 每次都变 → 跨调用的缓存全部失效。把变的部分移到 user message 后，system prompt 变成常量，缓存可命中。 |
+| 场景                                                                   | 建议                                                                                                                     | 理由                                                                                                            |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| **根 agent**（每次 run 独立调用，不与别的调用共享缓存）                | 动态内容**放 system prompt**，`{{inputs.x}}` / `{{storage "k"}}` / `{{fileContent ...}}` / `{{skillContent ...}}` 都可以 | 单次 run 内 system prompt 恒定；本次 run 的多步工具循环都能命中"本次 run 内"的缓存前缀。跨 run 命中与否不重要。 |
+| **sub agent 只被调用一次**（父 run 内最多一次）                        | 同上，动态内容**放 system prompt**，不需要 userTemplate                                                                  | 本次调用只用一次，本次内 system prompt 恒定，缓存有效。                                                         |
+| **sub agent 被反复多次调用**（父 run 内 2 次以上）**且有内容每次变化** | **仅把每次变化的部分下移到 user message**，其余保持 system prompt                                                        | 若 system prompt 含 `{{inputs.topic}}` 而 topic 每次都不同，system prompt 每次都变 → 跨调用缓存全部失效。       |
 
 **判断单个 `{{XXX}}` 该放哪**：问自己——"这个 agent 在同一父 run 内多次被调用时，`XXX` 的值每次都一样吗？"
 
 - 一样 → 放 system prompt（保持缓存命中）。
 - 不一样 → 若此 agent 会被反复调用，把它放到 user message（userTemplate）；若只调用一次，仍可放 system prompt。
 
-**注意，即便是"反复调用的 sub agent"，也有一些内容适合留在 system prompt**：
+**反复调用的 sub agent 中，以下留在 system prompt**：稳定的 role / 方法 / 约束 / Few-shot；稳定的 `{{storage "user_profile"}}`；稳定的 `{{{fileContent "$style.md"}}}`；稳定的 `{{{skillContent "skill:report-format"}}}`。只有 `{{inputs.*}}` 这类**必然每次不同**的内容才是下移候选。
 
-- 稳定的 role / 方法 / 约束 / Few-shot；
-- 稳定的 `{{storage "user_profile"}}`（用户偏好通常不变）；
-- 稳定的 `{{{fileContent "$style.md"}}}`（风格指南文件很少变）；
-- 稳定的 `{{{skillContent "skill:report-format"}}}`（必读 Skill 正文，编译期固定）。
+> 两者机制上都能读 `inputs` / `storage` / `fileContent` / `skillContent`；"system 不变、user 变化"是惯例非约束。**不要为了抽象正确而过早写 userTemplate**。
 
-只有 `{{inputs.*}}` 这类**必然每次不同**的内容，才是"下移到 user message"的首要候选。
-
-### 6.3 System prompt vs user message 的分工（认知澄清）
-
-|               | System prompt                                        | User message                          |
-| ------------- | ---------------------------------------------------- | ------------------------------------- |
-| 内容          | 角色、方法、约束、Few-shot、**跨调用稳定的动态内容** | 本次调用的具体任务 / 数据             |
-| 稳定性        | 稳定（跨调用尽量一致）                               | 每次调用按设计可能不同（inputs 不同） |
-| Provider 缓存 | 跨调用可命中（前提：内容一致）                       | 跨调用通常不命中（每次都新）          |
-
-> "系统提示词在运行期不变、用户消息每次变化"是**设计惯例**，不是机制约束——两者机制上都能读 `inputs` / `storage` / `fileContent` / `skillContent`。**不要为了抽象正确而过早写 userTemplate**；只有当 §6.2 的第三种场景被触发时，才真的需要。
-
-### 6.4 何时才真的需要自定义 userTemplate
-
-（覆盖 §6.2 第三场景，以及少量"用户消息本身需要额外加工"的场景）
+### 6.3 何时才真的需要自定义 userTemplate
 
 1. **反复调用的 sub agent**：把每次变化的 inputs 下移到 user message。
 2. **自然语言包装**：user message 不是裸 JSON，而是"请就以下主题写作：{{inputs.topic}}"。
@@ -425,9 +403,9 @@ Skill 是 Markdown 文件（通常包含任务步骤、约束、示例）。有�
 
 - "我就是想把 inputs 传给 LLM" —— 默认就已经做了。
 - "我需要在提示词里引用 inputs 的某个字段" —— 用 system prompt 里的 `{{inputs.foo}}` 即可，无需改 user message。
-- "我想把动态内容放 user prompt 享受缓存" —— 单次调用的 agent 放 system prompt 一样有本次 run 内的缓存；不要为了这个虚构的理由写 userTemplate。
+- "我想把动态内容放 user prompt 享受缓存" —— 单次调用的 agent 放 system prompt 一样有本次 run 内的缓存。
 
-### 6.5 userTemplatePath 与 setDefault
+### 6.4 userTemplatePath 与 setDefault
 
 - `userTemplatePath` 指向的外部文件，**front matter 只允许 `setDefault`**（其它字段忽略）。其中键会合并到本 agent 的 `ownDefaults`；主 agent 自己的 `setDefault` **优先**。
 - `userTemplate` 与 `userTemplatePath` **不可同时声明**。
@@ -467,7 +445,7 @@ transport: { type: sse,   url: "https://...", headers: {...} }
 
 #### MCP 批量引用（`builtin` 扩展语法）
 
-当一个 MCP server 提供大量工具时，逐个写 `builtin` 条目非常冗长。`builtin.id` 内部支持以下**批量语法**（仅当字符串命中语法形态时才走批量路径；未命中则回落到既有单 id 逻辑）：
+`builtin.id` 支持以下**批量语法**（仅当字符串命中语法形态时才走批量路径；未命中则回落到既有单 id 逻辑）：
 
 | 语法                      | 语义                                                | 示例                         |
 | ------------------------- | --------------------------------------------------- | ---------------------------- |
@@ -476,7 +454,7 @@ transport: { type: sse,   url: "https://...", headers: {...} }
 | `mcp:*:*`                 | **全部 MCP server** 的全部工具（调试 / 全量暴露）   | `mcp:*:*`                    |
 | `mcpq:*:<regex>`          | **全部 MCP server** 中 `name` 匹配 `<regex>` 的工具 | `mcpq:*:^search`             |
 
-**与既有 `mcp:<name>` 简写的区别**（必须分清，否则会挂载到错误的集合）：
+**与既有 `mcp:<name>` 简写的区别**（必须分清）：
 
 | 字符串          | 段数 | 解析                                                                         |
 | --------------- | ---- | ---------------------------------------------------------------------------- |
@@ -485,7 +463,7 @@ transport: { type: sse,   url: "https://...", headers: {...} }
 | `mcp:*:*`       | 3    | **跨 server** 全部工具                                                       |
 | `mcpq:brave:^s` | 3    | `brave` server 下 name 匹配 `/^s/` 的工具                                    |
 
-**`<regex>` 规则**（务必注意）：
+**`<regex>` 规则**：
 
 - 使用 `new RegExp(pattern)`，**无 flags**；要忽略大小写只能写 `[Ss]earch` 这类字符类；
 - `pattern` 直接原样拼接进 `new RegExp`，不需要也不应该加 `/.../`：
@@ -495,26 +473,22 @@ transport: { type: sse,   url: "https://...", headers: {...} }
 
 **匹配的是 `tool_table.name`（MCP 原始函数名），不是 `llmName`**：`llmName` 是 tooldb 在跨 server 重名时自动加前缀后的调用名（`<serverId>_<name>`）。批量语法永远匹配原始名。
 
-**`alias` 语义**（与既有 `builtin` 分支一致）：
-
-- 批量命中 1 个 → 直接用 `alias` 作为 tool key；
-- 批量命中 ≥ 2 个 → 每个工具 key 为 `${alias}_${llmName}`（未传 `alias` 则为 `${llmName}`）；
-- 若最终 key 冲突，自动 `_2` / `_3` 后缀。
+**`alias` 语义**：批量命中 1 个 → key = alias；≥ 2 个 → key = `${alias}_${llmName}`（未传 alias 则为 `${llmName}`）；冲突自动加后缀。
 
 **失败兜底（重要）**：
 
 - **`builtin:<id>` 未命中** → `throwNotfound`，编译期工具加载失败 → **toast 警告 + 该工具跳过**；
 - **`mcp:<serverId>:*` / `mcpq:...` 未命中 / LanceDB 未就绪 / 全部 `getToolMeta` 返回 null** → **静默跳过**（返回空 map，不抛错）——只写一条 `Logger.warn`，**没有 toast**。
 
-因此若写完批量引用后 agent 行为异常（"工具明明该有却调不到"），第一反应应该是查 `Logger.warn` 里是否有 `未找到匹配的 MCP 工具` / `批量加载 MCP 工具失败`，并**核对 `serverId` 拼写**。这是本方案刻意的取舍：批量引用语义为"可选集合"，不应因为暂时没有对应工具就让整份 agent 定义失效。
+因此若写完批量引用后 agent 行为异常（"工具明明该有却调不到"），第一反应应该是查 `Logger.warn` 里是否有 `未找到匹配的 MCP 工具` / `批量加载 MCP 工具失败`，并**核对 `serverId` 拼写**。
 
-**最佳实践建议**：
+**最佳实践**：
 
-- **推荐批量**：server 工具数量 ≤ 20 时用 `mcp:<serverId>:*` 一次性挂载；省去逐个列举、也避免未来 MCP 更新工具集后 agent 定义需要跟进。
-- **推荐 `mcpq` 精选**：server 工具数量很大（> 30）时，全挂会让 `{{tool}}` 生成的工具目录膨胀、增大 LLM 选择负担，反而降低表现——建议用正则筛出强相关子集，或拆成多个子 agent、每个只挂 5–10 个工具。
-- **`mcp:*:*` 只用于调试**：跨 server 全量在开发期用来快速接通任意 MCP 很方便，但**不要**留在交付的 agent 定义里——`{{tool}}` 会膨胀到难以阅读，且 LLM 很容易乱选工具。
-- **`mcp_local` 不走这些语法**：局部 MCP 用 `include`（省略 = 全部，数组 = 精确列表）。不要混用——`mcp:<serverId>:*` 只对**全局工具库形态的 MCP**（tooldb 归档、`ToolTable` 可查的）生效。
-- **`mcpq` 正则尽量短**：只匹配关键前缀（如 `^search`），不要试图用正则精确描述完整工具名——MCP 工具名可能随 server 升级变化，正则过紧容易漏。
+- server 工具 ≤ 20 → `mcp:<sid>:*` 整包；
+- > 30 → `mcpq` 精选或拆子 agent（每个 5–10 个工具），避免工具目录膨胀；
+- `mcp:*:*` 仅调试，**不要留在交付定义里**；
+- `mcp_local` 用 `include`（省略=全部，数组=精确列表），**不走批量语法**；
+- `mcpq` 正则尽量短（只匹配关键前缀），MCP 工具名可能升级变化。
 
 **混合示例**：
 
@@ -544,17 +518,17 @@ tools:
 
 ### 7.3 `run_agent` 与 `return_full_trace`
 
-父 agent 通过内置的 `run_agent` 工具运行子 agent（`{ path, user_message, files?, return_full_trace? }`）。`run_agent` 默认返回子 agent 的**最终文本**；当 `return_full_trace: true` 时，返回子 agent 本次运行的**完整 transcript**（思考、工具调用、子 agent 轨迹，格式同 §4.2 的 `fullHistory`）。
+父 agent 通过内置的 `run_agent` 工具运行子 agent（`{ path, user_message, files?, return_full_trace? }`）。默认返回子 agent 的**最终文本**；`return_full_trace: true` 时返回**完整 transcript**（思考、工具调用、子 agent 轨迹，格式同 §4.2 的 `fullHistory`）。
 
-- 该选项与持久化正交：`persist: false` 时仍可在内存中拦截 report 事件组装 transcript；
+- 与持久化正交：`persist: false` 时仍可在内存中拦截 report 事件组装 transcript；
 - 返回值体积显著增大，仅供确实需要审查推理过程时开启；
-- 若 `run_agent` 本身处于某个 tool 的 trace 树中，transcript 会与客户端看到的过程**一致**（不会因为 report 转发路径不同而失真）。
+- 若 `run_agent` 处于某个 tool 的 trace 树中，transcript 与客户端看到的过程**一致**。
 
 ---
 
 ## 8. 模板的核心价值：把静态可预取内容一次性注入
 
-`storage` / `fileContent` / `skillContent` / `history` / `fullHistory` 等 helper 在**每次 agent 调用开始时**求值，把内容一次性写入 system prompt 或 user message。相比"运行期再通过工具调用读取"：
+`storage` / `fileContent` / `skillContent` / `history` / `fullHistory` 等 helper 在**每次 agent 调用开始时**求值，把内容一次性写入 system prompt 或 user message。
 
 | 需求                    | 模板方式                                | 运行期方式                 |
 | ----------------------- | --------------------------------------- | -------------------------- |
@@ -565,11 +539,11 @@ tools:
 | 反思：带 trace 的全历史 | `{{{fullHistory}}}`                     | 让 LLM 逐条调 `get_trace`  |
 | 默认值                  | `setDefault` + `storage` fallback       | LLM 自行推理"若无值则 X"   |
 
-**收益**：省 token（无 tool round-trip）、省 step（`maxSteps` 留给真正需要外部世界的工具）、降 LLM 认知负担（信息已在 prompt 里）。
+**收益**：省 token（无 round-trip）、省 step（留给外部工具）、降认知负担。
 
-**编写原则**：静态可预取 → 用 helper 注入；动态需要外部交互 → 留给运行期工具。`fullHistory` 例外——token 消耗大，只在反思/审查场景使用。
+**编写原则**：静态可预取 → 用 helper 注入；动态需要外部交互 → 留给运行期工具。`fullHistory` 例外（token 消耗大，仅反思/审查场景）。
 
-**动态内容的摆放原则**：见 §6.2。**默认放 system prompt**（单次 run 内不变、缓存有效）；只有在"sub agent 被反复调用 && 内容每次变化"时才下移到 user message。
+**动态内容摆放**：默认放 system prompt（单次 run 内不变、缓存有效）；只有"sub agent 反复调用 && 内容每次变化"时才下移到 user message。
 
 ---
 
@@ -626,13 +600,7 @@ outputs:
 > **强制约束：标题即正文起点，不夹带任何元评论。**
 ```
 
-**注意**：
-
-- 没声明 `userTemplate`——默认即把 `inputs` 传给 LLM，足够。
-- 用了 `history: 0`（无状态 worker）。
-- 用了 `{{{fileContent "#style.md"}}}`（相对 PAC 根）。
-- `{{inputs.xxx}}` 是路径访问，无需括号。
-- `{{#each ( inputs.issues )}}` 是 `#each` 的 subexpression 参数，**需要**括号。
+> 注意：未声明 `userTemplate` 时默认传 `inputs`；`history: 0` 表示无状态 worker；`{{inputs.xxx}}` 路径访问无需括号；`{{#each (inputs.issues)}}` 需要括号。
 
 ### 9.2 根 agent 骨架
 
@@ -676,12 +644,7 @@ tools:
 > **强制约束：不带开场白、不带推理日志、不用代码块整体包裹。**
 ```
 
-**注意**：
-
-- 根 agent **不写** `inputs` / `outputs`（会运行时被忽略）。
-- `useTemplate: true` 但没写任何 helper，是安全的（声明意图是"后续升级模板时不用改"）。
-- `history: -1`（多轮对话保留全量历史）。
-- `writer` 被同一父 run 反复调用（≤ 2 轮修订）——如果 `writer` 的 system prompt 里有 `{{inputs.findings}}` 这类每次可能不同的内容，考虑把变动部分放到 `writer` 自己的 userTemplate（§6.2 第三场景）。这是**主动判断**，不是必须。
+> 注意：根 agent 不写 `inputs` / `outputs`；`useTemplate: true` 但无 helper 是安全的；`writer` 被反复调用时考虑把变动内容下移到其 userTemplate（§6.2 第三场景）。
 
 ### 9.3 反思 agent（启用 fullHistory）
 
@@ -715,12 +678,7 @@ maxSteps: 3
 3. 输出 ≤ 8 条简洁的改进建议。
 ```
 
-**注意**：
-
-- `fullHistory` 从 PrjDB 读全量历史——需要 `persist: true`（默认）。
-- token 消耗大，`maxSteps` 通常不需要很大。
-- 与 `{{history}}` 使用**同一个 subexpression 括号规则**：`{{#each (fullHistory)}}`。
-- 这里 `history: 0` 是对的：`{{fullHistory}}` 不受 `settings.history` 影响（不截断），显式关闭普通 `{{history}}` 避免重复加载。
+> `fullHistory` 需要 `persist: true`（默认）；token 消耗大；`{{#each (fullHistory)}}` 需括号；`history: 0` 显式关闭普通 `{{history}}` 避免重复加载。
 
 ### 9.4 预装载 Skill 的骨架
 
@@ -764,17 +722,9 @@ inputs:
 用 `load_locskill` 加载 `skill:citation-style` 获取引用规范。
 ```
 
-**注意**：
-
-- `skills: [skill:citation-style]` 注入 `load_locskill`，LLM 可选调用；
-- `{{skillContent "skill:report-format"}}` 直接注入正文，LLM 立刻可见；
-- 两者互补，不冲突；
-- `{{{fileContent "#examples/sample-report.md"}}}` 用 `#` 前缀相对 PAC 根；
-- `{{inputs.topic}}` / `{{inputs.findings}}` 每次不同——如果这个 agent 会被反复多次调用，考虑把这些字段通过 userTemplate 传入（§6.2）；单次调用则放 system 即可。
+> `skills: [skill:citation-style]` 注入 `load_locskill` 可选调用；`{{skillContent "skill:report-format"}}` 直接注入正文；两者互补；`{{{fileContent "#examples/sample-report.md"}}}` 用 `#` 相对 PAC 根。
 
 ### 9.5 MCP 工具批量接入
-
-MCP server 往往一次提供许多工具。数量不多（≤ 20）时，用 `mcp:<serverId>:*` 一次性接入；数量很大时，用 `mcpq` 正则挑选；数量巨大且没有明确的挑选标准时，应拆成多个子 agent，每个只挂 5–10 个工具。
 
 ```markdown
 ---
@@ -807,12 +757,7 @@ tools:
 直接输出结论；引用具体路径时使用代码格式，如 `src/main/index.ts`。
 ```
 
-**注意**：
-
-- `mcp:files:*` 是"全量"——若 files server 未来新增工具，本 agent 无需改动定义即可获得，但也意味**将来可能被"误挂"无关工具**。若不希望这样，改用 `mcpq:files:<regex>` 精确挑选。
-- `mcpq:search:^search` 匹配的是**原始函数名**，正则无 flags。若原函数名不是 `search*` 前缀（比如 `navigate_web`），此条会命中 0 个工具 —— 现象是**静默跳过**、agent 没有 `srch_*` 工具可用。此时查 `Logger.warn` 里的 `未找到匹配的 MCP 工具` 并纠正正则。
-- `alias: srch` 是业务语义上的可读名。若不传 `alias`，多命中时 key 会是 `<llmName>`（如 `mcp__search__search_web`），LLM 也能用，但通常不如自定义别名清晰。
-- `mcp_local` 不要用这套语法：局部 MCP 直接用 `type: mcp_local` + `include`（数组 = 精确列表，省略 = 全部）。
+> 注意：`mcp:files:*` 是整包（未来新增工具自动获得，但也可能被误挂无关工具）；`mcpq` 匹配原始函数名，正则无 flags，前缀不对会静默跳过（查 `Logger.warn`）；`alias: srch` 让多命中的 key 为 `srch_<llmName>`；`mcp_local` 不用批量语法。
 
 ---
 
@@ -821,16 +766,16 @@ tools:
 **模板渲染**
 
 - [ ] body 里用了任何 `{{...}}` / `{{{...}}}`（包括纯路径访问 `{{inputs.topic}}`）→ `useTemplate: true`。
-- [ ] `fileContent` / `skillContent` 的字符串参数**加引号**（`"$style.md"`、`"skill:xxx"`）。
+- [ ] `fileContent` / `skillContent` / `packcode` 的字符串参数**加引号**（`"$style.md"`、`"skill:xxx"`、`"src"`）。
 - [ ] helper 作参数用了 subexpression 括号：`{{#each ( history "agents/critic" )}}`、`{{#each ( fullHistory )}}`、`{{#if ( storage "flag" )}}`、`{{#if ( isTruthyFlag ( storage "flag" ) )}}`。
 - [ ] 判断 `storage` 里持久化的开关（尤其是 `"true"` / `"false"` 字符串）时，用了 `{{#if (isTruthyFlag (storage "flag"))}}`，而不是 `{{#if (storage "flag")}}` 或字符串比较。
-- [ ] 路径访问没写成 helper 调用：写 `{{inputs.foo}}`、`{{#each inputs.issues}}`；但 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}` / `{{isTruthyFlag x}}` 必须 helper 语法。
+- [ ] 路径访问没写成 helper 调用：写 `{{inputs.foo}}`、`{{#each inputs.issues}}`；但 `{{storage "k"}}` / `{{fileContent "p"}}` / `{{skillContent "id"}}` / `{{packcode "p"}}` / `{{isTruthyFlag x}}` 必须 helper 语法。
 - [ ] 没有写 `{{(storage "key")}}` / `{{(isTruthyFlag x)}}` 这种非法输出语法；作参数用 `( storage "key" )` / `( isTruthyFlag x )`（**在别的 helper 参数位置**），独立输出用 `{{{storage "key"}}}` / `{{isTruthyFlag x}}`。
 - [ ] 若在模板里需要引用 `name` / `description` / `inputs` 等被保留字段，改用自定义 fm 字段（如 `displayName`），或从预置根变量 `{{inputs}}` / `{{setting}}` / `{{command}}` 取（**不要**写 `{{name}}`——被 strip 掉，渲染为空）。
 
 **用户模板（默认不写）**
 
-- [ ] 若声明了 `userTemplate` / `userTemplatePath`，理由充分（§6.4 的四种场景）；否则删掉，走默认透传。
+- [ ] 若声明了 `userTemplate` / `userTemplatePath`，理由充分（§6.3 的四种场景）；否则删掉，走默认透传。
 - [ ] `userTemplate` 与 `userTemplatePath` 未同时声明。
 - [ ] 外部 `userTemplatePath` 文件 front matter 只含 `setDefault`。
 - [ ] 若该 agent 会被同一父 run 反复调用，且 system prompt 里有 `{{inputs.*}}` 这类每次不同的内容，是否已考虑把变动部分下移到 userTemplate（§6.2 第三场景）。
@@ -848,6 +793,7 @@ tools:
 - [ ] 需要同一父 run 内跨调用记忆的子 agent 显式写 `history: -1` 或 `N`（**默认等效 0**）。
 - [ ] `{{history "<id>"}}` 中的 `<id>` = **编译 id**（相对 rootBase 的路径去 `.md`），**不是** `name` / `alias`。
 - [ ] 子 agent 的 `inputs` 每个字段都有 `description`；`outputs` 是"回答要点"而非严格结构。
+- [ ] `x-file` 字段只标在顶层 `properties` 的 `string` / `string[]` 字段上；`disableAttachment: true` 时字段不会被转成附件。
 
 **MCP 批量引用**（§7.1 内小节）
 

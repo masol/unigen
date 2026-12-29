@@ -6,7 +6,8 @@ import { extractArchiveTool } from "./tools/archive/extract_archive.js";
 import { installAgentTool } from "./tools/context/index.js";
 import { selfContextTool } from "./tools/context/info.js";
 import { reloadAgentTool } from "./tools/context/reload.js";
-import { runAgentTool } from "./tools/context/run.js";
+import { runLLMTool } from "./tools/context/run_llm.js";
+import { runPACAgentTool } from "./tools/context/run_pac.js";
 import { listCronerTool } from "./tools/croner/list.js";
 import { queryMessageQueueTool } from "./tools/croner/query-message-queue.js";
 import { rmCronerTool } from "./tools/croner/rm.js";
@@ -90,7 +91,8 @@ export function getMetaTools(
         // createCodeCapTool,
         // 上下文（新增）
         selfContextTool,
-        runAgentTool,
+        runLLMTool,
+        runPACAgentTool,
         installAgentTool,
         reloadAgentTool,
     ] as ToolDefinition<unknown, unknown>[];
