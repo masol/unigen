@@ -1,5 +1,5 @@
 export type { Z3Service } from './api.js';
-export { createZ3Manager, Z3Manager } from './manager.js';
+export { createZ3Manager, disposeGlobalZ3, Z3Manager } from './manager.js';
 export type { Z3ManagerOptions } from './manager.js';
 export {
     getProjectZ3Dir,
@@ -14,3 +14,4 @@ export type {
     Z3CheckResult,
     Z3Status
 } from './types.js';
+

@@ -14,11 +14,28 @@ import type {
 } from './worker/protocol.js';
 
 /**
- * 从 `spawnThreadsWorker` 得到的 proxy 类型。
+ * spawn 一个 threadsx worker proxy，并一次性创建一个 raw ThreadsWorker。
+ *
+ * ⚠️ **不要给这个函数加显式返回类型**。`SwiplWorkerProxy` 定义为
+ * `Awaited<ReturnType<typeof spawnSwiplWorker>>`——若本函数再显式声明
+ * `Promise<SwiplWorkerProxy>` 返回类型，则与 `SwiplWorkerProxy` 形成类型
+ * 环，TS 无法解开 → `SwiplWorkerProxy` 退化为 `any`，本模块所有基于它的
+ * 类型推断（`this.workerPromise` 等）失效并连带报错。
+ *
+ * 该函数只做两件事：创建 raw worker、启动 spawn。失败时 terminate raw
+ * ——`new ThreadsWorker(scriptPath)` 是同步创建的底层 Node Worker（继承
+ * EventEmitter）并已被 threadsx 注册了 `message`/`error`/`exit` 监听器；
+ * 若 spawn 失败时不 terminate raw，raw 会在 GC 前常驻、其监听器随之常驻，
+ * 累积会触发 `MaxListenersExceededWarning`。
  */
 async function spawnSwiplWorker(scriptPath: string) {
     const raw = new ThreadsWorker(scriptPath);
-    return spawnThreadsWorker<SwiplWorkerProtocol>(raw);
+    try {
+        return await spawnThreadsWorker<SwiplWorkerProtocol>(raw);
+    } catch (err) {
+        await safePromise(ThreadsThread.terminate(raw as unknown as ThreadsThread));
+        throw err;
+    }
 }
 
 type SwiplWorkerProxy = Awaited<ReturnType<typeof spawnSwiplWorker>>;
@@ -96,6 +113,16 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
     }
 
     async releaseInstance(key: string): Promise<void> {
+        // 已 shutdown：无需（也无法）通知 worker，直接 no-op。
+        // worker 从未 spawn 过：worker 侧没有该 key 的实例，同样无需通知。
+        //
+        // ⚠️ 不能省略这两条分支：`SwiplManager` 的 `FinalizationRegistry`
+        // 回调是异步的，可能在 `shutdown()` 之后触发——原实现走 getWorker()
+        // 会重新 spawn 一个全新 Worker，纯为了 `releaseInstance` 一次，
+        // 既浪费资源又不断累积泄漏的 Worker。
+        if (this.disposed) return;
+        if (!this.workerPromise) return;
+
         const worker = await this.getWorker();
         await this.rpc(worker.releaseInstance(key));
     }
@@ -114,6 +141,8 @@ export class SwiplWorkerClient implements SwiplWorkerTransport {
             await ThreadsThread.terminate(worker);
         } catch {
             // worker 尚未就绪就 shutdown 的场景：忽略错误。
+            // 注意：spawnSwiplWorker 内部已在失败路径 terminate raw，
+            // 此处无需再管 raw。
         }
     }
 

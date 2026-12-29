@@ -24,8 +24,8 @@ const HARD_MAX_SOLUTIONS = 256;
  * worker 内的实例宿主（线协议实现）。
  *
  * 职责：实例 Map 管理 + 协议方法编排（query / assert / retract 的业务语义）。
- * 单个 swipl wasm 引擎（初始化、NODEFS 项目根挂载、goal 执行原语、装载与
- * user 模块归属记账）在 engine.ts；goal 文本构造在 goals.ts；
+ * 单个 swipl wasm 引擎（初始化、可选 NODEFS 项目根挂载、虚拟会话写入、goal
+ * 执行原语、装载与 user 模块归属记账）在 engine.ts；goal 文本构造在 goals.ts；
  * 记录编码与绑定解析在 wire.ts；错误翻译在 errors.ts。
  *
  * user 模块归属模型（核心不变式，实现见 engine.ts）：
@@ -196,6 +196,10 @@ export class SwiplHost implements SwiplWorkerProtocol {
      *
      * 装载是累加语义，必须先清掉我们自己的谓词再装载，保证 rebuild
      * 后旧 clause 与动态子句层都不残留（否则 query 会看到脏数据）。
+     *
+     * includeFiles 由 master 扫描主文件静态引用推导（依赖在前、已中和装载
+     * 指令），随 spec 下发；engine.loadKnowledge 统一写入虚拟会话目录并按序
+     * 装载，再装主文件（FS 完全不可用时退回流式联合装载，失败即报不静默）。
      */
     private async applySources(
         engine: SwiplEngine,
@@ -203,17 +207,39 @@ export class SwiplHost implements SwiplWorkerProtocol {
     ): Promise<void> {
         await engine.abolishOwnedPredicates();
 
+        // abolish 之后、装载之前的 user 清单：此刻仍在的才是「没清掉、需下
+        // 一轮重试」的 owned（abolishOwnedPredicates 逐项 catch，失败静默）。
+        // 用它修剪记账集合，避免 ownedPredicates 只增不减 —— 否则每次
+        // rebuild 都会为早已消失的谓词再拼一段 abolish goal，开销与 goal
+        // 文本随历史 assert / 装载记录单调增长。
         const before = new Set(await engine.listUserPredicates());
-        await engine.loadKnowledge({
-            realPath: spec.filePath,
-            inlineSource: spec.source,
-        });
+        engine.pruneOwned(before);
+
+        try {
+            await engine.loadKnowledge({
+                realPath: spec.filePath,
+                inlineSource: spec.source,
+                includeFiles: spec.includeFiles,
+            });
+        } catch (err) {
+            // 装载中途失败（主文件语法错误、引用文件装载报错等）：已有部分
+            // 谓词进了 user 模块，但正常路径的 absorb 走不到。若此时不记账，
+            // 它们就不在 ownedPredicates 里 → 下一次 rebuild 的 abolish 清不掉
+            // → 与重装后的子句叠加成重复定义。这里补一次 best-effort 记账。
+            try {
+                const partial = await engine.listUserPredicates();
+                engine.absorbNewPredicates(before, partial);
+            } catch {
+                /* best-effort：记账失败时仍按原语义上抛原始错误 */
+            }
+            throw err;
+        }
         const after = await engine.listUserPredicates();
 
         engine.absorbNewPredicates(before, after);
         console.log(
             `[SwiplWorker] 装载完成：before=${before.size} after=${after.length} ` +
-            `owned=${engine.ownedPredicates.size}`,
+            `owned=${engine.ownedPredicates.size} includeFiles=${spec.includeFiles.length}`,
         );
     }
 }

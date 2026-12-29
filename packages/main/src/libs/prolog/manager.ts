@@ -1,3 +1,4 @@
+// packages/main/src/libs/prolog/manager.ts
 import { getRunnerContextWithNull } from '$libs/project/controllers/tls.js';
 import { randomUUID } from 'node:crypto';
 import type { SwiplInstance, SwiplService } from './api.js';
@@ -23,8 +24,9 @@ const DEFAULT_CLOSE_GRACE_MS = 5 * 60_000;
  * SWI-Prolog 服务管理器。
  *
  * 实例身份就是 .pl 文件路径：实例 = 「某个 .pl 文件 + 一个 worker 槽位」。
- * 文件由 LLM 维护，实例在每次操作前自行读取同步；另有会话级动态子句层
- * （assertClauses / retractClauses），文件重载时被清空。
+ * 主文件与其静态引用的文件由 LLM 维护，实例在每次操作前自行读取同步
+ * （引用集由 master 对主文件文本扫描推导，见 instance.ts）；另有会话级
+ * 动态子句层（assertClauses / retractClauses），重载时被清空。
  *
  * basePath（项目根）由工具层在 ensureSwipl 时传入，随实例创建一次性下发
  * 到 worker 做 NODEFS 挂载；文件身份固定属于一个项目，不存在运行期变更。

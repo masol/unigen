@@ -38,12 +38,20 @@ export function unwrapBindings(res: unknown): Bindings | null {
     if (res === true) return {};
     if (typeof res !== 'object') return null;
 
-    const obj = res as Bindings;
-    if ('done' in obj) {
+    const obj = res as Record<string, unknown>;
+    // 迭代器形态（IteratorResult：{ done: boolean, value }）才当作迭代器。
+    //
+    // ⚠️ 不能用 `'done' in obj` 判定：绑定表的键是**求解变量名**，用户写
+    // `done(X), ...` 时绑定表里就有 `done` 键，值若为真值会被误判成
+    // `{done: true}` → 返回 null → 调用方报「查询通道异常 / 未返回状态变量」，
+    // 一个完全合法的 query 被当成通道故障。
+    if (typeof obj.done === 'boolean' && 'value' in obj) {
         if (obj.done) return null;
         const value = obj.value;
         if (value === true) return {};
-        return value && typeof value === 'object' ? (value as Bindings) : null;
+        return value && typeof value === 'object'
+            ? (value as Bindings)
+            : null;
     }
     return obj;
 }

@@ -29,7 +29,7 @@ import { themeFile } from '$libs/utils/sys/dir.js';
 import { appLife } from '$libs/utils/tapable/applife.js';
 import { report, type TaskWarning } from '$libs/utils/task-progress.js';
 import { telemetryService } from '$libs/utils/telemetry/telemetry.service.js';
-import { createZ3Manager } from '$libs/z3/index.js';
+import { createZ3Manager, disposeGlobalZ3 } from '$libs/z3/index.js';
 import { nativeTheme } from 'electron';
 import Logger from 'electron-log/main.js';
 import { ensureDir } from 'fs-extra';
@@ -105,7 +105,10 @@ class UnigenModule implements AppModule {
         appLife.beforeQuit.tapPromise('swipl', () => swipl.shutdown());
 
         appLife.setZ3(z3);
-        appLife.beforeQuit.tapPromise('z3', () => z3.shutdown());
+        appLife.beforeQuit.tapPromise('z3', async () => {
+            await z3.shutdown();       // manager 级：置 closed，拒绝新请求
+            await disposeGlobalZ3();   // 进程级：kill 共享 z3 worker
+        });
         // 通道管理器的注册**必须**在 `appLife.channels.init()` 之前完成；
         // 该实例本身是惰性的——`init()` 才会读配置、扫描并启动通道。
         appLife.setChannels(new ChannelManager())

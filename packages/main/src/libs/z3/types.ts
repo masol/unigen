@@ -13,7 +13,11 @@ export interface Z3CheckResult {
     status: Z3Status;
     /** SMT-LIB2 脚本的输出文本（check-sat 结果、model、unsat-core、error 等）。 */
     output: string;
-    /** 执行层错误（文件读取失败、wasm 初始化/调用异常等）；正常为空串。 */
+    /**
+     * 执行层错误（文件读取失败、wasm 初始化/调用异常等）；正常为空串。
+     * 脚本自身的 (error ...) 不写在这里，而是出现在 output 里——
+     * status=error 且本字段为空串时，去 output 里找原因。
+     */
     error: string;
     durationMs: number;
 }

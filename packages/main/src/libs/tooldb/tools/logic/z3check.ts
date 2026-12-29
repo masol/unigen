@@ -21,14 +21,18 @@ const outputSchema = z.object({
     status: z.enum(["sat", "unsat", "unknown", "error"]).describe(
         "sat=可满足；unsat=不可满足（存在逻辑冲突）；" +
         "unknown=超时或无法判定；error=语法或执行异常。" +
-        "脚本含多个 (check-sat) 时，取最后一条结果。",
+        "status 只反映最后一个 (check-sat) 的结果；" +
+        "要同时验证多个场景时，请拆成多次调用（每次一个 check-sat），" +
+        "或解读 output 里的完整结果序列。",
     ),
     output: z.string().describe(
         "z3 输出原文（check-sat 结果、model、unsat-core 等）；" +
         "脚本自身的 (error ...) 也在这里。",
     ),
     error: z.string().describe(
-        "执行层错误（文件读取失败、调用异常等），正常为空串。",
+        "执行层错误（文件读取失败、调用异常等），正常为空串。" +
+        "脚本内的 (error ...) 不写在这里，而在 output 里——" +
+        "判断是否失败请看 status，别只看 error。",
     ),
     durationMs: z.number().describe("本次执行耗时（毫秒）。"),
 });
@@ -43,6 +47,8 @@ export const z3CheckTool: ToolDefinition<
         "\n- 文件即真相源：declare-const / declare-fun 符号声明、断言、" +
         "(check-sat)、(get-model) / (get-unsat-core) 都写进文件维护（可加注释）；" +
         "每次调用重新读取磁盘。" +
+        "\n- 一个文件一次只放一个 (check-sat)：status 只报告最后一个结果，" +
+        "完整输出序列在 output 里；多场景验证请拆成多个文件多次调用。" +
         "\n- unsat 是正常判定结果（约束冲突），不是失败；仅 status=error 才需要修脚本。",
     inputSchema,
     outputSchema,

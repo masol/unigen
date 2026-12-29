@@ -14,23 +14,133 @@ const DEFAULT_MAX_MODULES = 3;
 
 type Z3SolverApi = Awaited<ReturnType<typeof init>>;
 
+// ----------------------------------------------------------------------------
+// 进程级 z3 注册表（跨模块 / 跨 chunk 的进程级单例）
+// ----------------------------------------------------------------------------
+
+const Z3_GLOBAL_STATE_KEY = Symbol.for('unigen.singleton.z3GlobalState');
+
+interface Z3GlobalState {
+    /**
+     * 本进程内所有池 entry 各自 `init()` 出来的**独立** z3 wasm 实例。
+     * 供 `disposeGlobalZ3()` 在进程退出前统一 kill 内部 worker。
+     */
+    apis: Set<Z3SolverApi>;
+    /**
+     * `init()` 的串行链：同一时刻只允许一个 init 在执行。
+     *
+     * 并发 init 没有收益，且可能在同一批全局对象上竞争。串行化保证
+     * 「每个 entry 各自独立 init」依序发生；初始化完成之后，各独立 wasm
+     * 实例上的调用完全并行（见 acquireFreshApi 的并发前提说明）。
+     */
+    initChain: Promise<unknown>;
+}
+
+function getGlobalState(): Z3GlobalState {
+    const holder = globalThis as unknown as Record<symbol, Z3GlobalState | undefined>;
+    const existing = holder[Z3_GLOBAL_STATE_KEY];
+    if (
+        existing &&
+        existing.apis instanceof Set &&
+        typeof existing.initChain?.then === 'function'
+    ) {
+        return existing;
+    }
+    // 结构不符（旧版本残留在 globalThis 上的状态 / 被其它 chunk 写入）：
+    // 重建，避免访问缺失字段。
+    const fresh: Z3GlobalState = {
+        apis: new Set(),
+        initChain: Promise.resolve(),
+    };
+    holder[Z3_GLOBAL_STATE_KEY] = fresh;
+    return fresh;
+}
+
+async function killApi(api: Z3SolverApi): Promise<void> {
+    try {
+        await killThreads(api.em);
+    } catch {
+        /* best-effort */
+    }
+}
+
+/**
+ * 创建一个**独立**的 z3 wasm 实例（每次 `init()` 一份独立 wasm 堆）。
+ *
+ * ⚠️ 并发安全的前提：每个池 entry 都必须持有自己的 api 实例。
+ *
+ * z3-solver 的低层 async API 通过 Asyncify 在 wasm 上执行，而 Asyncify
+ * 状态（与 wasm 内存一样）是**按 wasm 实例**维护的。同一实例上若既有
+ * async 调用正在挂起、又并发执行同步 API（mk_config / mk_context_rc）
+ * 或另一个 async 调用，会破坏 Asyncify 状态机：
+ *   - Emscripten 直接抛 "you can't execute multiple async functions at the
+ *     same time; let the previous one finish first"；
+ *   - 更危险的是，并发的同步 API 会在同一块 wasm 内存上写坏挂起调用的
+ *     中间状态，导致 eval 读到乱码——实测表现为莫名其妙的
+ *     "(error ... unexpected character)"，且可能解出被污染脚本的结果。
+ *
+ * 因此「每 entry 一个独立 api」是并行的必要条件；`init()` 串行化只是
+ * 避免并发初始化期的竞争，完全不影响初始化完成后的并行度。
+ *
+ * 关于多次 init 的监听器：本模块的 entry 数量受 maxModules 限制、每个
+ * entry 只 init 一次并长期复用，init 次数有界；早先「每次 check 都 init
+ * 且不释放」才是 MaxListeners 累积的来源，此处不存在。
+ */
+async function acquireFreshApi(): Promise<Z3SolverApi> {
+    const state = getGlobalState();
+
+    const run = async (): Promise<Z3SolverApi> => {
+        const api = await init();
+        state.apis.add(api);
+        return api;
+    };
+
+    // 链式串行：无论前一个 init 成败都继续下一个。
+    const next = state.initChain.then(run, run);
+    state.initChain = next.then(
+        () => undefined,
+        () => undefined,
+    );
+    return next;
+}
+
+/**
+ * 释放本进程内所有已 `init()` 出来的 z3 wasm 实例的内部 worker 线程。
+ *
+ * **必须在进程退出前由启动编排调用一次**（在 `appLife.beforeQuit` 的 tap 里）。
+ * 不 kill，Node 的 worker 线程会阻止进程退出。
+ *
+ * 与 `Z3Manager.shutdown()` 的分工：
+ *  - `Z3Manager.shutdown()` 关闭该 manager 的池、拒绝后续请求，**不 kill**
+ *    各个 wasm 实例——因为同一进程里可能有多个 `Z3Manager` 实例，各自持有
+ *    独立 api 实例；
+ *  - `disposeGlobalZ3()` 是进程级退出清理：统一 kill 注册表中所有实例。
+ *
+ * 幂等：重复调用安全（已清空集合再次调用为空操作）。
+ */
+export async function disposeGlobalZ3(): Promise<void> {
+    const state = getGlobalState();
+    const apis = [...state.apis];
+    state.apis.clear();
+    await Promise.allSettled(apis.map((api) => killApi(api)));
+}
+
 export interface Z3ManagerOptions {
     /**
-     * 池内 z3 模块（init() 实例）数量上限，默认 3。
+     * 池内 z3 实例（独立 wasm 实例 + 独立 context）数量上限，默认 3。
      *
-     * 不建议按 CPU 核数取值：每个模块加载一份完整 wasm 堆与内部 worker，
-     * 内存成倍增长；且低层 async API 每个模块同一时刻只能执行一个调用，
-     * 并行度 = 模块数。LLM 工具场景的并发通常为 1~3，默认 3 已够用；
-     * 确有高并发需求时显式传入，如 Math.min(os.cpus().length, 4)。
+     * 并行度 = 池大小；每个 entry 持有自己的 wasm 实例与串行队列，不同
+     * entry 的调用可真正并行。LLM 工具场景并发通常为 1~3，默认 3 够用。
      */
     maxModules?: number;
 }
 
 interface PoolEntry {
     api: Z3SolverApi;
-    /** 每模块一个串行队列：保证同一 module 上绝不并发调用 Z3 API。 */
+    /** 每 entry 一个串行队列：同一 wasm 实例上的调用绝不并发
+     *  （同一实例上，async 与同步 API 之间也互斥——Asyncify 状态共享）。 */
     queue: SerializedQueue;
-    /** 已入队（含执行中）的任务数；0 表示空闲。用于选取最空闲模块。 */
+    /** 已入队（含执行中）的任务数；0 表示空闲。用于选取最空闲 entry。 */
     tasks: number;
 }
 
@@ -47,7 +157,10 @@ function errorMessage(err: unknown): string {
  */
 function parseStatus(output: string, error: string): Z3Status {
     if (error.trim().length > 0) return 'error';
-    if (/\(\s*error\s+"/i.test(output)) return 'error';
+    // z3 的真实 error 输出是「独占行首的 `(error "...")`」。锚定行首后，
+    // echo / 字符串常量里偶尔出现的 "(error " 字样不会再被误判成求解错误
+    // （此前用 /\(\s*error\s+"/ 任意位置匹配，会误报这类正常输出）。
+    if (/^\s*\(\s*error\b/im.test(output)) return 'error';
 
     let status: Z3Status = 'unknown';
     for (const line of output.split(/\r?\n/)) {
@@ -58,36 +171,51 @@ function parseStatus(output: string, error: string): Z3Status {
 }
 
 /**
+ * 归一超时值：非法（非有限数 / <=0）一律回落到默认值。
+ *
+ * ⚠️ 绝不能把非法值静默处理成「不注入 :timeout」：z3 对 `:timeout 0` 的
+ * 解释是「不限时」，而脚本一旦挂住会永久占住一个池 entry（同一队列里
+ * 排在其后的任务全部饿死），工具侧表现为永远 pending。
+ */
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+    return timeoutMs && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_TIMEOUT_MS;
+}
+
+/**
  * 在脚本开头注入默认超时。
  *
  * z3 的 :timeout 单位是毫秒；文件内后续的 (set-option :timeout ...)
- * 会覆盖这里的默认值，因此无需解析文件内容。
+ * 会覆盖这里的默认值，因此无需解析文件内容。timeoutMs 已由
+ * resolveTimeoutMs 归一为正数，这里不再做防御分支。
  */
 function injectTimeout(script: string, timeoutMs: number): string {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return script;
     return `(set-option :timeout ${Math.ceil(timeoutMs)})\n${script}`;
 }
 
 /**
- * Z3 SMT 服务实现（wasm 版，基于 z3-solver，模块池 + 每模块串行队列）。
+ * Z3 SMT 服务实现（wasm 版，基于 z3-solver，实例池 + 每 entry 串行队列）。
  *
- * 并发模型（对应 z3-solver 文档约束）：
- *   - 低层 async API 不允许同一 module 并发调用（第二个会直接抛错），
- *     且长调用进行中不能对同一 module 调用同步 Z3 API。
- *     → 每个 PoolEntry 持有一个 SerializedQueue，context 的创建/销毁
- *       （mk_config / mk_context_rc / del_config 等同步 API）与
+ * 并发模型（对应 z3-solver / Emscripten Asyncify 约束）：
+ *   - Asyncify 状态与 wasm 内存是**按 wasm 实例**的，同一实例同一时刻
+ *     只能有一个操作（包括「async 挂起期间不得并发同步 API」）。
+ *     → 每个 PoolEntry 持有**独立**的 Z3SolverApi（各自 init() 的 wasm
+ *       实例），并配一个 SerializedQueue；context 的创建/销毁
+ *       （mk_config / mk_context_rc / del_context 等同步 API）与
  *       eval_smtlib2_string 全部在该队列任务内执行，约束自动满足。
- *   - 不同 module 的队列互相独立，可以并行 → 池带来真实并行度，
- *     上限 maxModules；达到上限后新请求排到最空闲模块的队尾。
- *   - worker 由 z3-solver 自行管理，本类只管理 module 实例的生命周期，
- *     不维护 worker pool。
+ *   - 不同 PoolEntry 有各自的 wasm 实例与队列，可以真正并行 → 池带来
+ *     真实并行度，上限 maxModules；达到上限后新请求排到最空闲 entry 的
+ *     队尾。
  *
- * 懒加载：池初始为空，首次 check 才 init() 第一个模块；后续请求在
- * 全部模块繁忙且未达上限时动态 init 新模块。
+ * 懒加载：池初始为空，首次 check 才 init 出第一个 entry；后续请求在全部
+ * entry 繁忙且未达上限时动态 init 新 entry。
  *
- * 生命周期：shutdown() 置 closed，并对所有已建模块 killThreads
- * （Node 下 worker 会阻止进程退出，必须通过 appLife.beforeQuit 注册）；
- * shutdown 后到达的请求立即以 status='error' 返回，不会挂起。
+ * 生命周期：
+ *   - `shutdown()`：本 manager 关闭，置 closed，拒绝后续请求；**不 kill**
+ *     各个 wasm 实例（同一进程可能有多个 manager 各自持有实例）。
+ *   - `disposeGlobalZ3()`：进程退出前由启动编排调用一次，统一 kill 注册表
+ *     中所有 wasm 实例的内部 worker。
  */
 export class Z3Manager implements Z3Service {
     private readonly maxModules: number;
@@ -137,7 +265,7 @@ export class Z3Manager implements Z3Service {
             return Promise.resolve(this.closedResult(started));
         }
 
-        const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        const timeoutMs = resolveTimeoutMs(options.timeoutMs);
         const normalized = content.replace(/^\uFEFF/, '');
         const script = injectTimeout(normalized, timeoutMs);
 
@@ -175,16 +303,17 @@ export class Z3Manager implements Z3Service {
     }
 
     /**
-     * 从池中取得一个模块并执行任务。
+     * 从池中取得一个 entry 并执行任务。
      *
-     * 选取顺序：空闲模块 → 未达上限则动态 init（同一时刻只允许一个
-     * 创建过程，避免并发 init 突破上限）→ 达上限则排队到最空闲模块。
+     * 占位（`tasks++`）在 `acquire()` 内部、**返回之前**完成：若像原先那样
+     * 在 `await acquire()` 之后自增，会在 await 的微任务间隙里让并发的下一个
+     * 请求也看到 `tasks === 0` → 两个请求落进同一条串行队列（结果仍正确，
+     * 但池的并行度丢失）。
      */
     private async withModule<T>(
         task: (entry: PoolEntry) => Promise<T>,
     ): Promise<T> {
-        const entry = await this.acquire();
-        entry.tasks++;
+        const entry = await this.acquire(); // 已占位（tasks 已 +1）
         try {
             return await entry.queue.add(() => task(entry));
         } finally {
@@ -192,6 +321,13 @@ export class Z3Manager implements Z3Service {
         }
     }
 
+    /**
+     * 选取并**占位**（tasks++）一个 entry。
+     *
+     * 选取顺序：空闲 entry → 未达上限则动态建（同一时刻只允许一个创建
+     * 过程，避免并发创建突破上限）→ 达上限则排队到最空闲 entry。
+     * 失败路径（closed / 创建失败）不占位，直接抛错。
+     */
     private async acquire(): Promise<PoolEntry> {
         for (; ;) {
             if (this.closed) {
@@ -199,10 +335,17 @@ export class Z3Manager implements Z3Service {
             }
 
             const idle = this.pool.find((e) => e.tasks === 0);
-            if (idle) return idle;
+            if (idle) {
+                idle.tasks++;
+                return idle;
+            }
 
             if (this.pool.length >= this.maxModules) {
-                return this.pool.reduce((a, b) => (b.tasks < a.tasks ? b : a));
+                const leastBusy = this.pool.reduce((a, b) =>
+                    (b.tasks < a.tasks ? b : a),
+                );
+                leastBusy.tasks++;
+                return leastBusy;
             }
 
             if (!this.creating) {
@@ -211,15 +354,18 @@ export class Z3Manager implements Z3Service {
                 });
             }
             await this.creating;
-            // 循环重估：新建模块可能已被其他请求占用，或池已达上限。
+            // 循环重估：新建 entry 可能已被其他请求占用，或池已达上限。
         }
     }
 
     private async createEntry(): Promise<PoolEntry> {
-        const api = await init();
+        const api = await acquireFreshApi();
         if (this.closed) {
-            // shutdown 发生在 init 期间：立即释放，不入池。
-            killThreads(api.em).catch(() => undefined);
+            // shutdown 发生在 init 期间：该 wasm 实例尚未被任何 entry 使用，
+            // 立刻 kill 并移出全局注册表，避免无主实例泄漏。
+            // （其它 entry 的实例不受影响，各自独立。）
+            getGlobalState().apis.delete(api);
+            await killApi(api);
             throw new Error('[Z3Manager] 已 shutdown，无法继续使用。');
         }
         const entry: PoolEntry = { api, queue: new SerializedQueue(), tasks: 0 };
@@ -237,35 +383,40 @@ export class Z3Manager implements Z3Service {
     }
 
     /**
-     * 释放所有池内模块的内部 worker 线程；进程退出前调用一次。
+     * 关闭本 manager：置 closed、拒绝后续请求。
      *
-     * 不调用 queue.clear()：clear 会把尚未开始任务的 promise 永久挂起
+     * **不调用 killThreads** —— 各个 wasm 实例的 worker 线程由进程退出前的
+     * `disposeGlobalZ3()` 统一释放。本方法保留 `shutdown()` 的既有接口名
+     * 以兼容启动编排（`appLife.beforeQuit` 已 tap 它）。
+     *
+     * 不调用 `queue.clear()`：clear 会把尚未开始任务的 promise 永久挂起
      * （其契约与 p-queue.clear() 一致），调用方会永远等待。改为先置
-     * closed——排队任务启动时立即返回错误结果，绝不触碰已销毁的模块；
-     * 正在执行的长调用由 killThreads 按 z3-solver 文档语义放弃
-     * （pending promise 被 reject → 该请求收到 error 结果）。
+     * closed——排队任务启动时立即返回错误结果。
      */
     async shutdown(): Promise<void> {
         if (this.closed) return;
         this.closed = true;
         this.creating = null;
-
-        const entries = this.pool;
-        this.pool = [];
-
-        await Promise.allSettled(entries.map((e) => killThreads(e.api.em)));
+        // 不清空 pool：正在执行的 eval_smtlib2_string 需要 entry 存活；
+        // closed 标志足以让新请求立即失败。
     }
 }
 
 /**
  * 工厂函数（非接口方法）：创建 Z3 服务实例，供启动编排注入 appLife。
  *
- * 用法：
- *   const z3 = createZ3Manager();          // 或 createZ3Manager({ maxModules: 3 })
- *   appLife.setZ3(z3);
- *   appLife.beforeQuit.tapPromise('z3', () => z3.shutdown());
+ * 用法（与既有编排一致，无需改动调用方）：
  *
- * 注意：这里不调用 init()，池为空，wasm 在首次 check 时懒加载。
+ * ```ts
+ * const z3 = createZ3Manager();          // 或 createZ3Manager({ maxModules: 3 })
+ * appLife.setZ3(z3);
+ * appLife.beforeQuit.tapPromise('z3', async () => {
+ *     await z3.shutdown();       // 1. manager 级关闭（置 closed）
+ *     await disposeGlobalZ3();   // 2. 进程级释放所有 wasm 实例的 worker
+ * });
+ * ```
+ *
+ * 注意：这里不调用 init()，各 wasm 实例在首次 check 时按需懒加载。
  */
 export function createZ3Manager(options: Z3ManagerOptions = {}): Z3Manager {
     return new Z3Manager(options);

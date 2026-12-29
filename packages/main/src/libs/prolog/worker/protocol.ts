@@ -8,39 +8,66 @@ import type { PrologQueryResult } from '../types.js';
  * object-literal type alias 授予隐式索引签名，**不**对 interface 授予。
  *
  * worker 职责：「装载 .pl 知识 + 执行 query + 会话级动态子句维护」。
- * 装载优先走 NODEFS 挂载的真实路径（使文件内的相对加载可用），
- * 未挂载时退回 master 下发的行内源文本。
+ * 装载统一走「虚拟会话目录」：主文件与静态引用文件按虚拟路径
+ * （/inline/<relPath>）写入 wasm 虚拟 FS（MEMFS），按「依赖在前」顺序逐份
+ * load_files——因为 master 已把静态装载指令中和，被引文件必须由 worker 显式
+ * 装载，且必须装载**已中和**的文本（磁盘原始文本仍带指令，会重新触发
+ * reconsult）。仅当 FS 完全不可用（连 writeFile 都没暴露）时最后退回流式
+ * 联合装载（inlineSource 按依赖在前顺序联合装载，相对加载不可用）。
+ * 静态引用文件由 master 扫描主文件文本（consult/ensure_loaded/use_module/
+ * `:- [文件].` 指令，含递归传递的引用）推导，调用方与工具层均不传入。
  * 动态层（assertz/retract 的子句）只活在 worker 实例里：
  * rebuildInstance（文件重载）会将其全部清空。
+ *
+ * NODEFS 项目根挂载（若当前 swipl-wasm 构建暴露 FS/NODEFS）与知识装载
+ * **解耦**：挂载只是让查询期能按 /prj 访问真实文件，不参与装载。
  */
+
+/** 静态引用预装文件（master 扫描主文件的静态装载引用推导）。 */
+export type SwiplIncludeFile = {
+    /** 相对主文件所在目录的 posix 路径，如 'lib/utils.pl'。 */
+    readonly relPath: string;
+    /** 文件全文（master 读取并**已中和**静态装载指令）。 */
+    readonly content: string;
+};
 
 /** 一次装载的输入。 */
 export type SwiplLoadSpec = {
     /** .pl 文件真实绝对路径（实例身份）。 */
     readonly filePath: string;
     /**
-     * 项目根真实绝对路径：worker 用 Emscripten NODEFS 把它挂载进 wasm
-     * 虚拟文件系统（挂载点 /prj），使文件内的相对加载（consult('utils.pl')
-     * 等）能解析到挂载树中的真实文件。null 表示不挂载
-     * （退回行内装载，相对加载不可用）。
+     * 项目根真实绝对路径：worker 尽力用 Emscripten NODEFS 把它挂载进 wasm
+     * 虚拟文件系统（挂载点 /prj），供查询期访问真实文件。
+     *
+     * ⚠️ 与知识装载解耦（见文件头注释）：知识一律走虚拟会话目录；挂载失败
+     * 只意味着 /prj 不可用，不影响主文件/引用文件装载。null 表示不挂载。
+     *
+     * ⚠️ swipl-wasm 的默认构建下 FS/NODEFS 可能被 Emscripten DCE 裁剪。
      */
     readonly basePath: string | null;
     /**
-     * .pl 文件内容快照（master 读取）。挂载可用时 worker 直接从挂载路径
-     * 读取磁盘文件，本字段仅用于降级行内装载；null 表示空知识库
-     * （master 读到空内容或文件不存在）。
+     * .pl 主文件内容快照（master 读取，**已中和静态装载指令**）。
+     *
+     * 写入虚拟 FS 的 /inline/<basename> 后 load_files；
+     * null 表示空知识库（master 读到空内容或文件不存在）——此时不 load_files。
      */
     readonly source: string | null;
+    /**
+     * 静态引用预装文件（master 扫描主文件的静态装载引用推导，**依赖在前**
+     * 顺序，内容**已中和静态装载指令**；rebuild 时整组替换）。
+     *
+     * worker 按 relPath 写入 /inline，并在主文件之前逐份 load_files。
+     */
+    readonly includeFiles: readonly SwiplIncludeFile[];
 };
 
 export type SwiplWorkerProtocol = {
     /**
      * 首次为某 key 创建 swipl 实例。
-     * - `spec.filePath` 是实例对应的 .pl 文件绝对路径，用作 load_files 的
-     *   源文件名（source_file/1、错误信息、装载簿记都会引用它）；
-     *   挂载模式下源文件名为虚拟 FS 内的挂载路径。
-     * - `spec.source` 是 .pl 文件的完整文本（仅未挂载时装载使用）；
-     *   null 表示空知识库。
+     * - `spec.filePath` 是实例对应的 .pl 文件绝对路径（实例身份；虚拟会话
+     *   目录下的主文件名为其 basename）；
+     * - `spec.source` 是已中和的主文件全文；null 表示空知识库；
+     * - `spec.includeFiles` 已中和、依赖在前，在主文件之前装载；
      * - 若 key 实例已存在，no-op（幂等）。
      */
     ensureInstance(key: string, spec: SwiplLoadSpec): Promise<void>;
