@@ -1,6 +1,6 @@
 {
-    "name": "团队搭建(请勿使用)",
+    "name": "有据通用助手",
     "id": "_weaver",
     "icon": "IconPencilRuler",
-    "description": "(请使用/agent-improver外援)指定任务类型(输入/输出)，搭建团队，并安装为团队模板。"
+    "description": "直接给你可用结果，关键结论经形式化规则验证、幻觉更低、可靠度更高；没验过的会明说。（缺点：慢、重）"
 }
