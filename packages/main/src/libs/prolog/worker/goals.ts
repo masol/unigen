@@ -64,17 +64,14 @@ export function stripTrailingDot(text: string): string {
  * 要点：term_string 解析 goal；变量名映射；nb 计数器限制解数并检测截断；
  * 每条解以 RECORD_SEP 开头，于是「无解」=空串、而「一条无绑定解」=一个 RECORD_SEP。
  *
- * inferenceLimit 非空时，把 findall 包进 call_with_inference_limit/3：
- * swipl-wasm 构建不含 library(time)，call_with_time_limit/2 不可用；
- * 推理步数上限是当前可用的保底中断手段。超限时 Result 非 true，显式
- * throw，由外层 catch/3 转成 QStatus=error，而不是卡死 worker 线程。
- * 缺省不注入——保持现有行为，不引入新约束。
+ * 超时不在 goal 里注入：swipl-wasm 下 call_with_inference_limit/3 会立即
+ * 抛出/返回内部球 time_limit_exceeded(!)，不可用；改由主进程
+ * SwiplWorkerClient 在超时后终止 worker 线程强制中断。
  *
  * ⚠️ 括号配平（曾配错导致所有 query 在读取阶段就失败，报
  * "Syntax error: Illegal start of term"）。本函数生成的文本必须严格满足：
- *   catch( ( term_string(...), ..., guardedFindall, ..., QStatus = ok, QErr = '' ),
+ *   catch( ( term_string(...), ..., findallBlock, ..., QStatus = ok, QErr = '' ),
  *          QCaught, ( QStatus = error, ... ) )
- * 其中 guardedFindall 是 findallBlock 或 call_with_inference_limit(..., ...),
  * 外层 if-then-else 的括号必须把 then / ; 两个分支都包住、在 fail 之后才闭合；
  * findall 恰好三参；catch 恰好三参。改动任何分支务必重新配平。
  */
@@ -82,7 +79,6 @@ export function buildQueryGoal(
     goalLiteral: string,
     max: number,
     once: boolean,
-    inferenceLimit?: number,
 ): string {
     const markTruncated = once ? '' : "nb_setval('$swipl_q_trunc', true),";
 
@@ -108,28 +104,12 @@ export function buildQueryGoal(
         '        QLines)',
     ].join('\n');
 
-    const guardedFindall = inferenceLimit !== undefined
-        ? [
-            'call_with_inference_limit((',
-            findallBlock,
-            `), ${inferenceLimit}, QLimitResult),`,
-            '( QLimitResult == true',
-            '-> true',
-            '; QLimitResult == false',
-            '-> throw(query_failed)',
-            '; QLimitResult = exception(QException)',
-            '-> throw(QException)',
-            '; throw(time_limit_exceeded(QLimitResult))',
-            ')',
-        ].join('\n')
-        : findallBlock;
-
     return [
         'catch(',
         '  ( term_string(QGoal, ' + goalLiteral + ', [variable_names(QNames)]),',
         "    nb_setval('$swipl_q_count', 0),",
         "    nb_setval('$swipl_q_trunc', false),",
-        guardedFindall + ',',
+        findallBlock + ',',
         "    atomic_list_concat(QLines, '', QOut),",
         "    ( nb_current('$swipl_q_trunc', true) -> QTrunc = true ; QTrunc = false ),",
         '    QStatus = ok,',
