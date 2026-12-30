@@ -514,8 +514,8 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
                 + '子句会被静默丢弃）：'
                 + collected.predicateConflicts.join('；')
                 + '。请把这些子句集中到一个 .pl 文件；如确实要分散在多个文件，'
-                + '请在主文件里为它声明 `:- multifile 谓词名/元数.`（该声明下各文件'
-                + '的子句会合并）。',
+                + '请在主文件或任一定义该谓词的文件里声明 `:- multifile 谓词名/元数.`'
+                + '（该声明下各文件的子句会合并）。',
             );
         }
 
@@ -535,8 +535,11 @@ class SwiplInstanceImpl implements ManagedSwiplInstance {
         this.lastIncludeSnapshot = collected.snapshot;
 
         // P0-3/P0-4 根治：剥离静态装载指令。
-        const installedRefs = new Set(collected.files.map((f) => f.relPath));
+        // 主文件本身也由 worker 显式装载，纳入 installedRefs，使主文件自引用
+        // 或 include 回指主文件的装载指令同样被中和，避免重复装载/递归装载。
         const mainDir = nodePath.dirname(this.filePath);
+        const installedRefs = new Set(collected.files.map((f) => f.relPath));
+        installedRefs.add(toPosixRelPath(mainDir, this.filePath));
         const strippedMain = stripStaticLoadDirectives(
             content,
             installedRefs,

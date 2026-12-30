@@ -21,19 +21,6 @@ const DEFAULT_MAX_SOLUTIONS = 16;
 const HARD_MAX_SOLUTIONS = 256;
 
 /**
- * 把 timeoutMs 估算为 call_with_inference_limit/3 的推理步数上限。
- *
- * swipl-wasm 构建不含 library(time)，call_with_time_limit/2 不可用；
- * 推理步数上限是当前可用的保底中断手段。它不是精确的墙钟超时：
- *  - 至少 MIN_INFERENCE_LIMIT 步，避免极小 timeoutMs 误杀正常查询；
- *  - 至多 MAX_INFERENCE_LIMIT 步，避免极大 timeoutMs 变成无上限；
- *  - 非法值（非有限数 / <=0）一律视为「不设超时」，与缺省一致。
- */
-const INFERENCES_PER_MS = 1000;
-const MIN_INFERENCE_LIMIT = 10_000;
-const MAX_INFERENCE_LIMIT = 50_000_000;
-
-/**
  * worker 内的实例宿主（线协议实现）。
  *
  * 职责：实例 Map 管理 + 协议方法编排（query / assert / retract 的业务语义）。
@@ -78,7 +65,6 @@ export class SwiplHost implements SwiplWorkerProtocol {
         const engine = this.getInstance(key);
         const once = options?.once === true;
         const max = once ? 1 : clampMax(options?.maxSolutions);
-        const inferenceLimit = normalizeInferenceLimit(options?.timeoutMs);
 
         const goalSource = String(queryText ?? '').trim().replace(/\.\s*$/, '');
         if (goalSource.length === 0) {
@@ -93,7 +79,6 @@ export class SwiplHost implements SwiplWorkerProtocol {
                 escapePrologString(goalSource),
                 max,
                 once,
-                inferenceLimit,
             ),
         );
         if (!res) {
@@ -113,9 +98,11 @@ export class SwiplHost implements SwiplWorkerProtocol {
             );
         }
         if (status !== 'ok') {
-            throw new Error(
-                `[SwiplWorker] query failed: ${asText(res.QErr) || '(SWI-Prolog 未给出错误详情)'
-                }`,
+            const detail = asText(res.QErr) || '(SWI-Prolog 未给出错误详情)';
+            const action = /retract/i.test(detail) ? 'retract' : 'assert';
+            throw enrichStaticProcedureError(
+                new Error(`[SwiplWorker] query failed: ${detail}`),
+                action,
             );
         }
 
@@ -294,23 +281,4 @@ function clampMax(v: unknown): number {
         return DEFAULT_MAX_SOLUTIONS;
     }
     return Math.min(Math.floor(v), HARD_MAX_SOLUTIONS);
-}
-
-/**
- * 把 timeoutMs 归一为推理步数上限。
- * 非法值（非有限数 / <=0）一律视为「不设超时」，返回 undefined。
- */
-function normalizeInferenceLimit(timeoutMs: unknown): number | undefined {
-    if (
-        typeof timeoutMs !== 'number' ||
-        !Number.isFinite(timeoutMs) ||
-        timeoutMs <= 0
-    ) {
-        return undefined;
-    }
-    const raw = timeoutMs * INFERENCES_PER_MS;
-    return Math.min(
-        MAX_INFERENCE_LIMIT,
-        Math.max(MIN_INFERENCE_LIMIT, Math.floor(raw)),
-    );
 }

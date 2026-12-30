@@ -141,6 +141,13 @@
   const headerIconBtn =
     "inline-flex size-7 items-center justify-center rounded-lg text-muted-foreground opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50";
 
+  // disabled 按钮：仍遵守"移开即消失"；仅在 group hover / focus-within 时显示 30%，
+  // 给出"存在但不可用"的反馈。
+  // 关键：不能用无条件的 disabled:opacity-30 —— 它会覆盖基础 opacity-0，
+  // 导致按钮在未 hover 时也常驻 30%（这正是"滚动到最下移开还在"的根因）。
+  const headerIconBtnDisabled =
+    "disabled:cursor-not-allowed disabled:group-hover:opacity-30 disabled:group-focus-within:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground";
+
   // 浮动工具栏按钮：统一 transition（含 opacity），禁用态有明确视觉反馈。
   // 注意：disabled 属性切换会触发 :disabled 伪类变化，进而触发 opacity 过渡。
   const floatIconBtn =
@@ -582,7 +589,7 @@
         aria-label={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
         title={showScrollBottom ? "滚动至代码块结尾" : "已到代码块结尾"}
         tabindex={floatingVisible ? -1 : undefined}
-        class="{headerIconBtn} disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
+        class="{headerIconBtn} {headerIconBtnDisabled}"
       >
         <IconArrowDown size={14} stroke={1.5} />
       </button>
